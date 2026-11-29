@@ -348,7 +348,10 @@ async def channel_wait() -> AsyncGenerator[None]:
 
 @runtime_checkable
 class Recorder(TypingProtocol):
-    """Where the runner records every report. Runner-facing; authors never call it."""
+    """Where the runner records every report. Runner-facing; authors never call it.
+
+    A recorder may also have a `started(context, factory, step, function)` method, taking the arguments `record` does and the name of the function, which the runner calls as each monitor or protocol function starts on a step, so the host can time it. The runner calls it only where the recorder has it, so a recorder without it records as before.
+    """
 
     def record(
         self, context: Context, factory: str, step: Step, reported: Reported[Report]

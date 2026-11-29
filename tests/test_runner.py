@@ -2117,3 +2117,53 @@ async def test_a_terminate_superseded_by_a_final_names_its_factory() -> None:
         ("t", registry_info(decides).name)
     ]
     assert recorder.cancelled_instances == []
+
+
+class _TimingRecorder(ListRecorder):
+    """A recorder that also takes when each function starts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.order: list[tuple[str, str, str]] = []
+
+    def started(
+        self, context: Context, factory: str, step: Step, function: str
+    ) -> None:
+        self.order.append(("started", context.path, function))
+
+    def record(
+        self, context: Context, factory: str, step: Step, reported: Reported[Any]
+    ) -> None:
+        self.order.append(("record", context.path, reported.function))
+        super().record(context, factory, step, reported)
+
+
+@pytest.mark.anyio
+async def test_a_recorder_is_told_when_each_function_starts() -> None:
+    recorder = _TimingRecorder()
+    root = resolve_sentinel([scores(), decides()])
+
+    await run_sentinel(root, host_context(recorder), before_step())
+
+    started = [(path, fn) for kind, path, fn in recorder.order if kind == "started"]
+    assert sorted(started) == [("", "run"), ("decides", "decide"), ("scores", "check")]
+    # each function starts before it reports
+    for index, (kind, path, function) in enumerate(recorder.order):
+        if kind == "record":
+            assert ("started", path, function) in recorder.order[:index]
+
+
+@pytest.mark.anyio
+async def test_a_recorder_without_started_records_as_before() -> None:
+    recorder = ListRecorder()
+    assert not hasattr(recorder, "started")
+
+    await run_sentinel(
+        resolve_sentinel([scores(), decides()]), host_context(recorder), before_step()
+    )
+
+    assert sorted(r.reported.function for r in recorder.records) == [
+        "check",
+        "decide",
+        "run",
+    ]

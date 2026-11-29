@@ -394,6 +394,9 @@ async def _run_member(
     finals: list[Final] = []
     failure: BaseException | None = None
     node = invocation(function.__name__, child_context.path)
+    started = getattr(recorder, "started", None)
+    if started is not None:
+        started(child_context, factory, step, function.__name__)
     try:
         with running(node):
             # a monitor is never handed the escalations
