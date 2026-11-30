@@ -304,65 +304,78 @@ def test_a_wait_for_a_person_comes_off_the_asker_and_its_protocols_only(
     assert {record.timestamp for record in recorder.records} == {1000.0}
 
 
+@pytest.mark.parametrize("first_ends_with", ["report", "final", "superseded"])
 def test_a_function_run_twice_at_once_on_a_step_has_each_run_s_own_times(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, first_ends_with: str
 ) -> None:
     now = _clock(monkeypatch)
     recorder = ListRecorder()
     step = before_step()
-    child = _at("c")
 
-    def begins(at: float) -> None:
+    def begins(context: Context, at: float) -> None:
         now[0] = at
-        recorder.began(child, "c", step, "check")
+        recorder.began(context, "c", step, "decide")
 
-    def reports(at: float) -> None:
+    def ends(context: Context, at: float) -> None:
         now[0] = at
-        recorder.ended(child, "c", step, "check")
-        recorder.record(
-            child,
-            "c",
-            step,
-            Reported(
-                name="c", path="c", function="check", report=Observation.score(0.0)
-            ),
-        )
+        recorder.ended(context, "c", step, "decide")
+
+    def reported(decision: Decision) -> Reported[Decision]:
+        return Reported(name="c", path="c", function="decide", report=decision)
 
     # as a protocol that runs one child twice at once, each in a task of its
-    # own: the second run starts and reports while the first is still running
-    first, second = copy_context(), copy_context()
-    first.run(begins, 0.0)
-    second.run(begins, 1.0)
-    second.run(reports, 2.0)
-    first.run(reports, 5.0)
+    # own and, as the runner gives each invocation, with a context of its
+    # own: the second starts and reports while the first is still running
+    first, second = _at("c"), _at("c")
+    first_task, second_task = copy_context(), copy_context()
+    first_task.run(begins, first, 0.0)
+    second_task.run(begins, second, 1.0)
+    second_task.run(ends, second, 2.0)
+    second_task.run(recorder.record, second, "c", step, reported(Decision.proceed()))
+    first_task.run(ends, first, 5.0)
+    first_s = [(1000.0, 1005.0, 5.0)]
+    if first_ends_with == "report":
+        first_task.run(recorder.record, first, "c", step, reported(Decision.proceed()))
+    elif first_ends_with == "final":
+        # a decide_final() is recorded later, by the task that runs the root
+        now[0] = 6.0
+        recorder.record(first, "c", step, reported(Decision.reject("no")))
+    else:
+        # a terminate that a sibling's decide_final() then supersedes is
+        # recorded again, as the same report, with a context built anew
+        ended = reported(Decision.terminate("stop"))
+        first_task.run(recorder.record, first, "c", step, ended)
+        now[0] = 6.0
+        recorder.superseded(_at("c"), "c", step, ended)
+        first_s *= 2
 
     assert [
         (record.timestamp, record.completed, record.working_time)
         for record in recorder.records
-    ] == [(1001.0, 1002.0, 1.0), (1000.0, 1005.0, 5.0)]
+    ] == [(1001.0, 1002.0, 1.0), *first_s]
 
 
-def test_an_instance_run_again_on_a_step_is_timed_over_its_latest_invocation(
+def test_an_instance_run_again_on_a_step_is_timed_over_that_invocation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = _clock(monkeypatch)
     recorder = ListRecorder()
     step = before_step()
-    group = _at("g")
 
-    def runs(function: str, start: float, end: float) -> None:
+    def runs(context: Context, function: str, start: float, end: float) -> None:
         now[0] = start
-        recorder.began(group, "g", step, function)
+        recorder.began(context, "g", step, function)
         now[0] = end
-        recorder.ended(group, "g", step, function)
+        recorder.ended(context, "g", step, function)
 
     # a protocol runs a group of two functions, then runs it again, and a
     # final decision passes the second run by
-    runs("a", 0.0, 1.0)
-    runs("b", 1.0, 2.0)
-    runs("a", 10.0, 11.0)
-    runs("b", 11.0, 13.0)
-    recorder.bypassed(group, "g", step, "g")
+    once, again = _at("g"), _at("g")
+    runs(once, "a", 0.0, 1.0)
+    runs(once, "b", 1.0, 2.0)
+    runs(again, "a", 10.0, 11.0)
+    runs(again, "b", 11.0, 13.0)
+    recorder.bypassed(again, "g", step, "g")
 
     assert _recorded(recorder) == [("g", 1013.0, 3.0)]
 

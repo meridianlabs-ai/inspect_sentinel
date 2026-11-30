@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Literal, NamedTuple, TypeAlias
 
 from inspect_ai.model import (
@@ -383,21 +382,9 @@ class _Times(NamedTuple):
     working_time: float
 
 
-_Function: TypeAlias = tuple[int, str, str]
-"""A function on a step: the step's `id`, its instance's path, and its name."""
-
-
 @dataclass
 class _FunctionRun:
     """One monitor or protocol function's run on a step."""
-
-    function: _Function
-
-    step: Step
-    """The step, held so that its `id` isn't given to another while the run is kept."""
-
-    invocation: int
-    """Which of its instance's invocations on the step it belongs to."""
 
     timestamp: float
     """When it started, in seconds since the epoch."""
@@ -412,20 +399,22 @@ class _FunctionRun:
     """When it, or a function it ran, waited for a person, on the monotonic clock."""
 
 
+@dataclass
+class _Invocation:
+    """One invocation of an instance on a step, and its functions' runs."""
+
+    context: Context
+    """The context the runner built for the invocation, which it hands to `began`, to `ended` and to every record of the invocation. Held, so that its `id` isn't given to another."""
+
+    runs: dict[str, _FunctionRun] = field(default_factory=dict[str, _FunctionRun])
+
+
 # The function runs under way on a step in the current task, outermost first.
 # The runner calls `began` and `ended` in the task that runs the function, and
 # a function's children run in tasks started from it, so this is the function
 # that is running and the protocols it runs inside.
 _running: ContextVar[tuple[_FunctionRun, ...]] = ContextVar(
     "inspect_sentinel_sidecar_running", default=()
-)
-
-# Each function's run that last ended in the current task. The runner records
-# a function's report in the task that ran it, straight after `ended`, so a
-# report takes the times of its own run, even where a protocol runs the same
-# function twice at once.
-_ended_here: ContextVar[Mapping[_Function, _FunctionRun]] = ContextVar(
-    "inspect_sentinel_sidecar_ended_here", default=MappingProxyType({})
 )
 
 
@@ -460,46 +449,37 @@ class ListRecorder:
 
     def __init__(self) -> None:
         self.records: list[Record] = []
-        # each function's runs, in the order they began
-        self._runs: dict[_Function, list[_FunctionRun]] = {}
-        # how many times over an instance has been invoked again on a step
-        self._invocations: dict[tuple[int, str], int] = {}
+        # each invocation of an instance, by the `id` of the context the
+        # runner built for it, which tells one from another where a protocol
+        # runs an instance twice on a step, at once or in turn
+        self._invocations: dict[int, _Invocation] = {}
+        # each path's latest invocation, for a record whose context isn't its
+        # invocation's own
+        self._latest: dict[str, _Invocation] = {}
+        # the times each report was recorded with, by the report's `id`, with
+        # the report held so that its `id` isn't given to another
+        self._recorded: dict[int, tuple[Reported[Report], _Times | None]] = {}
 
     def began(self, context: Context, factory: str, step: Step, function: str) -> None:
-        instance = (id(step), context.path)
-        runs = self._runs.setdefault((*instance, function), [])
-        if runs and runs[-1].invocation == self._invocation(instance):
-            # a protocol is running the instance again on the step; the
-            # functions that follow this one belong to the same invocation
-            self._invocations[instance] = runs[-1].invocation + 1
-        run = _FunctionRun(
-            (*instance, function),
-            step,
-            self._invocation(instance),
-            timestamp=time.time(),
-            started=time.monotonic(),
+        invocation = self._invocations.get(id(context))
+        if invocation is None or invocation.context is not context:
+            invocation = self._invocations[id(context)] = _Invocation(context)
+        self._latest[context.path] = invocation
+        run = invocation.runs[function] = _FunctionRun(
+            timestamp=time.time(), started=time.monotonic()
         )
-        runs.append(run)
         _running.set((*_running.get(), run))
 
     def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
-        at = (id(step), context.path, function)
-        running = _running.get()
-        run: _FunctionRun | None
-        if running and running[-1].function == at:
-            run = running[-1]
-            _running.set(running[:-1])
-        else:
-            # not the task `began` was called in
-            run = next(
-                (r for r in reversed(self._runs.get(at, [])) if r.ended is None),
-                None,
-            )
-        if run is None:
+        runs = self._runs_of(context, function)
+        if not runs:
             return
+        [run] = runs
         run.completed = time.time()
         run.ended = time.monotonic()
-        _ended_here.set({**_ended_here.get(), at: run})
+        running = _running.get()
+        if running and running[-1] is run:
+            _running.set(running[:-1])
 
     def record(
         self, context: Context, factory: str, step: Step, reported: Reported[Report]
@@ -535,7 +515,15 @@ class ListRecorder:
         )
         # a record of an instance names no function
         function = None if isinstance(detail, str) else detail.function
-        times = self._times(step, context.path, function)
+        saved = None if isinstance(detail, str) else self._recorded.get(id(detail))
+        if kind == "superseded" and saved is not None and saved[0] is detail:
+            # a decision superseded after it was recorded comes as the same
+            # report, and not always with its invocation's context
+            times = saved[1]
+        else:
+            times = self._times(self._runs_of(context, function))
+        if kind == "record" and isinstance(detail, Reported):
+            self._recorded[id(detail)] = (detail, times)
         self.records.append(
             Record(
                 kind,
@@ -550,28 +538,20 @@ class ListRecorder:
             )
         )
 
-    def _times(self, step: Step, path: str, function: str | None) -> _Times | None:
-        """When the function a record names ran on the step, or, for a record of an instance, when its functions did in its latest invocation: from the first to start, to the last to end, or now where one hasn't. `None` where the runner said nothing of them."""
-        instance = (id(step), path)
-        if function is not None:
-            at = (*instance, function)
-            runs = self._runs.get(at, [])
-            # the run that ended in this task, which the record is of; a
-            # record written from another task, as a final or a superseded
-            # decision is, takes the function's latest run
-            here = _ended_here.get().get(at)
-            if here is None or not any(run is here for run in runs):
-                runs = runs[-1:]
-            else:
-                runs = [here]
-        else:
-            runs = [
-                run
-                for (at_step, at_path, _), runs_at in self._runs.items()
-                for run in runs_at
-                if (at_step, at_path) == instance
-                and run.invocation == self._invocation(instance)
-            ]
+    def _runs_of(self, context: Context, function: str | None) -> list[_FunctionRun]:
+        """The run of the function a record names, in the invocation the record's context is of; for a cancelled or bypassed instance, which names none, every run of that invocation."""
+        invocation = self._invocations.get(id(context))
+        if invocation is None or invocation.context is not context:
+            invocation = self._latest.get(context.path)
+        if invocation is None:
+            return []
+        if function is None:
+            return list(invocation.runs.values())
+        run = invocation.runs.get(function)
+        return [run] if run is not None else []
+
+    def _times(self, runs: Sequence[_FunctionRun]) -> _Times | None:
+        """When the runs a record is of took place: from the first to start, to the last to end, or now where one hasn't. `None` where the runner said nothing of them."""
         if not runs:
             return None
         first = min(runs, key=lambda run: run.started)
@@ -586,6 +566,3 @@ class ListRecorder:
         waits = [wait for run in runs for wait in run.waits]
         working = ended - first.started - _waited(waits, first.started, ended)
         return _Times(first.timestamp, completed, max(0.0, working))
-
-    def _invocation(self, instance: tuple[int, str]) -> int:
-        return self._invocations.get(instance, 0)
