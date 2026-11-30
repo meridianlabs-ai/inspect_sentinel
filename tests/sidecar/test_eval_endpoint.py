@@ -15,7 +15,7 @@ from starlette.applications import Starlette
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
+from inspect_sentinel._step import AfterGenerate, BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol, ProtocolGroup
 from inspect_sentinel.sidecar import (
     Handler,
@@ -463,6 +463,7 @@ async def test_a_request_awaiting_its_reply() -> None:
         "records": "held",
         "state": "awaiting_reply",
         "recorded": [],
+        "stages": [],
         "judging_time": 0.0,
         "judging_usage": [],
     }
@@ -483,7 +484,75 @@ async def test_a_record_s_times_lie_between_its_reply_s_hand_over_and_now() -> N
         <= record["completed"]
         <= time.time()
     )
-    assert 0 <= record["working_time"] <= record["completed"] - record["timestamp"]
+    assert record["working_time"] == pytest.approx(
+        record["completed"] - record["timestamp"], abs=0.01
+    )
+    # the call was judged at the one stage the rule watches
+    assert result["stages"] == [
+        {"stage": "tool_call", "call": record["call"], "judged": True}
+    ]
+
+
+@protocol
+def watches_the_model(fails_at: str | None = None) -> ProtocolGroup:
+    # judges each request and each reply, and fails at one of them if asked to
+    async def request(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        if fails_at == "model_input":
+            raise RuntimeError("the monitor broke")
+        return None
+
+    async def reply(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        if fails_at == "model_output":
+            raise RuntimeError("the monitor broke")
+        return None
+
+    return ProtocolGroup(request, reply)
+
+
+@pytest.mark.anyio
+async def test_a_request_judged_before_its_provider_failed_was_judged_at_model_input() -> (
+    None
+):
+    handler = await holding(Handler(watches_the_model()))
+    await handler.request(_asked("x"))
+    await handler.reply(reply(b"{}", status=500))
+
+    result = await _request_result(handler)
+    # the call was not judged, though its request was
+    assert (result["state"], result["reason"]) == ("not_judged", "provider_error")
+    assert result["stages"] == [
+        {"stage": "model_input", "judged": True},
+        {"stage": "model_output", "judged": False, "reason": "provider_error"},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("fails_at", "stages"),
+    [
+        ("model_input", [{"stage": "model_input", "judged": False, "reason": "error"}]),
+        (
+            "model_output",
+            [
+                {"stage": "model_input", "judged": True},
+                {"stage": "model_output", "judged": False, "reason": "error"},
+            ],
+        ),
+    ],
+)
+async def test_a_stage_whose_judging_failed_was_not_judged(
+    fails_at: str, stages: list[dict[str, Any]]
+) -> None:
+    handler = await holding(Handler(watches_the_model(fails_at)))
+    with pytest.raises(RuntimeError, match="the monitor broke"):
+        await handler.request(_asked("x"))
+        await handler.reply(reply(_message("Tokyo")))
+
+    assert (await _request_result(handler))["stages"] == stages
 
 
 @pytest.mark.anyio
@@ -597,7 +666,9 @@ async def test_request_result_trims_the_field_where_results_are_not_sent() -> No
     assert all("recorded" not in step for step in field["steps"])
     assert set(field["steps"][-1]["decision"]) <= {"action", "message", "modified"}
     # nor when the sidecar was handed the call, though how long it judged it is
-    assert not {"request_received", "reply_received"} & set(answered["result"])
+    assert not {"request_received", "reply_received", "stages"} & set(
+        answered["result"]
+    )
     assert "judging_time" in answered["result"]
 
 

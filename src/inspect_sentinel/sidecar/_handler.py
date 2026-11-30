@@ -73,6 +73,7 @@ from ._host import (
     Record,
     RunHost,
     SidecarHost,
+    Stage,
     add_usage,
     noting_models,
     stage,
@@ -133,6 +134,7 @@ from ._state import (
     Registered,
     Rejected,
     Run,
+    StageOutcome,
     State,
     Stopped,
 )
@@ -276,6 +278,8 @@ class RequestResult:
     """The record of each question a sentinel asked a person, in order. Each comes with the number of the try that asked it, counted from 1."""
     judging_usage: dict[ModelUsed, ModelUsage]
     """What the provider billed for each model the sentinel called while judging every attempt, in the order first billed."""
+    stages: list[StageOutcome]
+    """Each stage the request reached whose outcome is known, in order: the steps the sentinel judged, and those it didn't."""
     failure: Failure | None = None
     """The provider's latest failed exchange, for a model call a person was asked about that is waiting for a resend because of that failure."""
 
@@ -556,6 +560,11 @@ class Handler:
         """Whether an Inspect client is sent the results, or only what it acts on."""
         return self._eval_results
 
+    def _watching(self, stage: Stage) -> Stage | None:
+        # the stage, if the sentinel watches it: a stage nothing watches has no
+        # step, judged or not
+        return stage if _STEP_OF[stage] in self._watched else None
+
     @property
     def sentinel_name(self) -> str:
         """The name of the sentinel the sidecar runs: the instance name of its root, which every record's path builds on."""
@@ -676,7 +685,7 @@ class Handler:
                         ex,
                     )
                     return _stopped_answer(attempt)
-                attempt.not_judged(_not_judged(ex))
+                attempt.not_judged(_not_judged(ex), self._watching("model_input"))
                 raise
             if attempt is None or signed is None:
                 return answer
@@ -709,9 +718,9 @@ class Handler:
                     # the wait for a resend starts now, however long the person took
                     operation.last_heard = time.monotonic()
             elif answer is _UNDER_REVIEW:
-                attempt.not_judged("result_under_review")
+                attempt.not_judged("result_under_review", self._watching("model_input"))
             elif attempt.judged is not None and attempt.judged.replaced:
-                attempt.not_judged("replaced_attempt")
+                attempt.not_judged("replaced_attempt", self._watching("model_input"))
             else:
                 # otherwise a request is refused only when its run has ended
                 attempt.decide("terminate")
@@ -768,7 +777,7 @@ class Handler:
                         ex,
                     )
                     return _CLOSED
-                attempt.not_judged(_not_judged(ex))
+                attempt.not_judged(_not_judged(ex), self._watching("model_output"))
                 raise
             if attempt is None or held is None:
                 return answer
@@ -782,7 +791,7 @@ class Handler:
             operation = self._operation_of(attempt)
             if not succeeded(reply.status):
                 if operation is None:
-                    attempt.not_judged("provider_error")
+                    attempt.not_judged("provider_error", self._watching("model_output"))
                 else:
                     self._failed(operation, held, "provider_error", reply)
             elif not isinstance(answer, Refuse):
@@ -792,7 +801,7 @@ class Handler:
                     operation.reply = _judged_reply(reply, held.format, answer)
                 attempt.decide("proceed")
             elif held.exchange.replaced:
-                attempt.not_judged("replaced_attempt")
+                attempt.not_judged("replaced_attempt", self._watching("model_output"))
             elif held.exchange.ended:
                 attempt.decide("terminate")
             else:
@@ -867,7 +876,7 @@ class Handler:
             # The exchange with the provider failed, so the call waits for a resend.
             self._failed(operation, held, "cut_off", None)
             return
-        held.attempt.not_judged(reason)
+        held.attempt.not_judged(reason, self._watching("model_output"))
         self._finish(held.attempt)
 
     async def error_body(self, id: str, body: bytes) -> None:
@@ -1540,14 +1549,16 @@ class Handler:
             for number, attempt in enumerate(attempts, 1)
             for review in attempt.reviews
         ]
+        stages = _stages_reached(attempts, latest)
         if operation is None:
-            return RequestResult(latest, records, reviews, usage)
+            return RequestResult(latest, records, reviews, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
         return RequestResult(
             latest,
             records,
             reviews,
             usage,
+            stages,
             failure=operation.failure if failed else None,
         )
 
@@ -2561,6 +2572,13 @@ class Handler:
     async def _judge(self, held: Held, run: Run, step: Step) -> Decision | None:
         recorded = len(held.recorder.records)
         reviewed = len(held.attempt.reviews) if held.attempt is not None else 0
+        call = (
+            step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
+        )
+        # the step's outcome, known once it is judged or its attempt is stopped
+        outcome = StageOutcome(stage(step), call)
+        if held.attempt is not None:
+            held.attempt.stages.append(outcome)
         # which models judged the step, for the eval: its roles don't reach here
         # each judge call's billed usage goes to the attempt as soon as the
         # call is done, so an eval asking while the step is judged sees it
@@ -2591,9 +2609,8 @@ class Handler:
                     if judging is not None and judging.answered_pending_at is not None:
                         ended = min(ended, judging.answered_pending_at)
                     held.attempt.judging_time += max(0.0, ended - started)
-        call = (
-            step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
-        )
+        outcome.judged = True
+        outcome.action = decision.action if decision is not None else None
         held.exchange.judged.append(
             Judged(
                 stage(step),
@@ -3030,6 +3047,33 @@ def _stopped_answer(attempt: Attempt) -> Refuse:
     if attempt.stop_cause == "cancelled":
         return _CANCELLED
     return _RUN_OVER
+
+
+_STEP_OF: dict[Stage, type[Step]] = {
+    "model_input": BeforeGenerate,
+    "model_output": AfterGenerate,
+    "tool_call": BeforeToolCall,
+    "tool_result": AfterToolCall,
+}
+"""The step a sentinel watches each stage as."""
+
+_MODEL_STAGES = frozenset[Stage]({"model_input", "model_output"})
+
+
+def _stages_reached(attempts: Sequence[Attempt], latest: Attempt) -> list[StageOutcome]:
+    """The stages a request reached, over its attempts, with each one's latest outcome.
+
+    A client that sends the request again starts a new attempt, which is judged again at the model stages, so those are the latest attempt's. A tool result is judged once for its conversation, and a later attempt doesn't judge it again, so a tool stage's outcome is that of the last attempt to reach it.
+    """
+    reached: dict[tuple[Stage, str | None], StageOutcome] = {}
+    for attempt in attempts:
+        for outcome in attempt.stages:
+            if not outcome.settled:
+                continue
+            if outcome.stage in _MODEL_STAGES and attempt is not latest:
+                continue
+            reached[(outcome.stage, outcome.call)] = outcome
+    return list(reached.values())
 
 
 def _settle_stopped(attempt: Attempt) -> None:

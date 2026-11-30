@@ -2229,6 +2229,22 @@
           "default": null,
           "description": "The provider's most recent failure. Present with `awaiting_resend` and a `reason`."
         },
+        "stages": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/StageRecord"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. The model stages are the latest attempt's. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sidecar doesn't send results.",
+          "title": "Stages"
+        },
         "request_received": {
           "anyOf": [
             {
@@ -2684,6 +2700,59 @@
         "decision"
       ],
       "title": "SentinelStep",
+      "type": "object"
+    },
+    "StageRecord": {
+      "description": "What became of one stage of a request: a step, which the sentinel judged or didn't.",
+      "properties": {
+        "stage": {
+          "description": "The stage.",
+          "enum": [
+            "model_input",
+            "model_output",
+            "tool_call",
+            "tool_result"
+          ],
+          "title": "Stage",
+          "type": "string"
+        },
+        "call": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The id of the tool call, at a tool stage.",
+          "title": "Call"
+        },
+        "judged": {
+          "description": "Whether the sentinel judged the step.",
+          "title": "Judged",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where its sample or run ended while it was being judged. Left out for a step that was judged.",
+          "title": "Reason"
+        }
+      },
+      "required": [
+        "stage",
+        "judged"
+      ],
+      "title": "StageRecord",
       "type": "object"
     },
     "ToolCall": {

@@ -250,6 +250,22 @@ class FailureRecord(BaseModel):
     )
 
 
+class StageRecord(BaseModel):
+    """What became of one stage of a request: a step, which the sentinel judged or didn't."""
+
+    stage: Literal["model_input", "model_output", "tool_call", "tool_result"] = Field(
+        description="The stage."
+    )
+    call: str | None = Field(
+        default=None, description="The id of the tool call, at a tool stage."
+    )
+    judged: bool = Field(description="Whether the sentinel judged the step.")
+    reason: str | None = Field(
+        default=None,
+        description="Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where its sample or run ended while it was being judged. Left out for a step that was judged.",
+    )
+
+
 class RequestResultResult(BaseModel):
     """What happened to the request. With `dropped` or `unknown` records, nothing else is said."""
 
@@ -297,6 +313,10 @@ class RequestResultResult(BaseModel):
     failure: FailureRecord | None = Field(
         default=None,
         description="The provider's most recent failure. Present with `awaiting_resend` and a `reason`.",
+    )
+    stages: list[StageRecord] | None = Field(
+        default=None,
+        description="Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. The model stages are the latest attempt's. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sidecar doesn't send results.",
     )
     request_received: float | None = Field(
         default=None,
@@ -807,6 +827,19 @@ async def _answered(
                 and latest.judged is not None
                 and latest.outcome is not None
                 else None
+            ),
+            stages=(
+                None
+                if withheld
+                else [
+                    StageRecord(
+                        stage=outcome.stage,
+                        call=outcome.call,
+                        judged=outcome.judged,
+                        reason=outcome.reason,
+                    )
+                    for outcome in found.stages
+                ]
             ),
             request_received=None if withheld else latest.request_received,
             reply_received=None if withheld else latest.reply_received,

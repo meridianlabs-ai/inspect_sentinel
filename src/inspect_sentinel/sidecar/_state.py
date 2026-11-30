@@ -16,7 +16,7 @@ from pydantic import JsonValue
 
 from .._context import EvalContext, ProxyContext
 from ._exchange import Refuse, Request
-from ._host import ListRecorder, ModelUsed, Record
+from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
 from ._registration import RegisteredTask
 from ._review import Review
@@ -57,6 +57,31 @@ Stopped: TypeAlias = Literal[
 
 Outcome: TypeAlias = Literal["proceed", "reject", "terminate"]
 """What an exchange came to."""
+
+
+@dataclass
+class StageOutcome:
+    """What became of one stage of a request an eval names: a step, which the sentinel judged or didn't."""
+
+    stage: Stage
+    """The stage of the step."""
+
+    call: str | None = None
+    """The id of the tool call, at a tool stage."""
+
+    judged: bool = False
+    """Whether the sentinel judged the step. False while it is being judged too, with no `reason` yet."""
+
+    reason: str | None = None
+    """Why the step wasn't judged: the reason its attempt was not judged for, or why nobody waited for the attempt any longer."""
+
+    action: str | None = None
+    """The action of the step's decision, where it was judged and a protocol decided."""
+
+    @property
+    def settled(self) -> bool:
+        """Whether the step's outcome is known."""
+        return self.judged or self.reason is not None
 
 
 @dataclass(frozen=True)
@@ -105,6 +130,9 @@ class Attempt:
     reply_received: float | None = None
     """When the proxy handed the sidecar the attempt's reply, the whole of it for a stream, in seconds since the epoch. None for an attempt whose reply never came whole."""
 
+    stages: list[StageOutcome] = field(default_factory=list[StageOutcome])
+    """Each stage the attempt reached, in order: the steps the sentinel judged, and the one its judging stopped at."""
+
     judging_time: float = 0.0
     """How long the sentinel spent judging the attempt's request and reply, in seconds, while the client waited on the model call."""
 
@@ -129,12 +157,30 @@ class Attempt:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
+        # a step still being judged was stopped with its attempt
+        self._stop_stages(self.stop_cause or "error")
         self.settled.set()
 
-    def not_judged(self, reason: NotJudged) -> None:
-        """Mark the attempt as one that judging ended without a decision for."""
+    def not_judged(self, reason: NotJudged, reached: Stage | None = None) -> None:
+        """Mark the attempt as one that judging ended without a decision for.
+
+        Args:
+            reason: Why.
+            reached: The stage the attempt had reached, where no step was being judged: the stage of the request or reply that wasn't judged. None where the sentinel watches nothing there.
+        """
         self.state, self.reason = "not_judged", reason
+        if not self._stop_stages(reason) and reached is not None:
+            if not any(s.stage == reached and s.call is None for s in self.stages):
+                self.stages.append(StageOutcome(reached, reason=reason))
         self.settled.set()
+
+    def _stop_stages(self, reason: str) -> bool:
+        # give the steps still being judged the reason they weren't; whether
+        # there were any
+        stopped = [stage for stage in self.stages if not stage.settled]
+        for stage in stopped:
+            stage.reason = reason
+        return bool(stopped)
 
 
 @dataclass
