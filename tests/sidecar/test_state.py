@@ -5,11 +5,13 @@ import anyio
 import pytest
 
 from inspect_sentinel.sidecar import Handler, Pass, UnreadableError, _state
+from inspect_sentinel.sidecar._handler import Call, sample_totals
 from inspect_sentinel.sidecar._host import Stage
 from inspect_sentinel.sidecar._state import (
     Attempt,
     MemoryState,
     StageOutcome,
+    Tried,
     reached,
 )
 from tests.sidecar._traffic import message, reply, request, weather, weather_rule
@@ -164,8 +166,8 @@ def _not_judged(stage: Stage, reason: str, call: str | None = None) -> StageOutc
 @pytest.mark.parametrize(
     ("tries", "steps"),
     [
-        # a client sent the request again: one model call, as its latest
-        # attempt was judged
+        # a client sent the request again: one model call, as the attempt
+        # that is reported was judged
         (
             [
                 [_judged("model_input"), _not_judged("model_output", "cut_off")],
@@ -173,23 +175,19 @@ def _not_judged(stage: Stage, reason: str, call: str | None = None) -> StageOutc
             ],
             [("model_input", None, True), ("model_output", None, True)],
         ),
-        # an attempt that reached nothing, or is still being judged, hides
-        # nothing of the one before it
+        # a reply with a call the sentinel judged, sent again and answered
+        # with text alone: the call was of a reply that was replaced
+        (
+            [[_judged("tool_call", "c1")], []],
+            [],
+        ),
+        # an attempt still being judged shows what it has reached so far
         (
             [
                 [_judged("model_input"), _judged("model_output")],
                 [_judged("model_input"), StageOutcome("model_output")],
-                [],
             ],
-            [("model_input", None, True), ("model_output", None, True)],
-        ),
-        # the calls of a reply that was sent again are the latest reply's
-        (
-            [
-                [_judged("model_output"), _judged("tool_call", "c1")],
-                [_judged("model_output"), _judged("tool_call", "c2")],
-            ],
-            [("model_output", None, True), ("tool_call", "c2", True)],
+            [("model_input", None, True)],
         ),
         # a tool result is judged once, and a later attempt doesn't judge it again
         (
@@ -201,10 +199,32 @@ def _not_judged(stage: Stage, reason: str, call: str | None = None) -> StageOutc
         ),
     ],
 )
-def test_a_request_s_steps_are_those_of_its_latest_attempt_to_reach_each(
+def test_a_request_s_steps_are_those_of_the_attempt_that_is_reported(
     tries: list[list[StageOutcome]], steps: list[tuple[str, str | None, bool]]
 ) -> None:
-    assert [(s.stage, s.call, s.judged) for s in reached(tries)] == steps
+    # the latest attempt is the one reported, for a request nobody was asked about
+    assert [(s.stage, s.call, s.judged) for s in reached(tries, tries[-1])] == steps
+
+
+def test_a_sample_s_totals_count_the_attempt_reported_for_each_request() -> None:
+    paused = Tried([_judged("model_output"), _judged("tool_call", "c1")], [])
+    raced = Tried([_not_judged("model_output", "provider_error")], [])
+    # another conversation of the sample, whose provider gave its call the same id
+    other = Tried([_judged("tool_call", "c1")], [])
+
+    def steps(calls: list[Call]) -> dict[str, tuple[int, int]]:
+        return {
+            stage: (counts.total, counts.judged)
+            for stage, counts in sample_totals(calls).steps.items()
+        }
+
+    # the call a person was asked about is reported by the try that asked,
+    # though a later try of it failed with the provider
+    assert steps([Call([paused, raced], paused), Call([other], other)]) == {
+        "model_output": (1, 1),
+        "tool_call": (2, 2),
+    }
+    assert steps([Call([paused, raced], raced)]) == {"model_output": (1, 0)}
 
 
 def test_a_reply_judged_again_takes_the_place_of_the_one_cut_off() -> None:

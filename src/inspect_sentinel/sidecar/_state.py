@@ -88,22 +88,29 @@ REPLY_STAGES = frozenset[Stage]({"model_output", "tool_call"})
 """The stages of a reply. The others are a request's."""
 
 
-def reached(tries: Sequence[Sequence[StageOutcome]]) -> list[StageOutcome]:
-    """The steps of one request an eval names whose outcome is known, from what each attempt at the request reached, in order.
+def reached(
+    tries: Sequence[Sequence[StageOutcome]], current: Sequence[StageOutcome]
+) -> list[StageOutcome]:
+    """The steps of one request an eval names whose outcome is known, in order.
 
-    A client that sends the request again starts another attempt, and the request is one model call all the same. Its request is judged again and so is the reply it gets, so `model_input` is the latest attempt's to have one, and the reply's stages are those of the latest attempt whose reply reached the sentinel. A tool result is judged once for its conversation, so each is the last attempt's to judge it. A step still being judged is left out.
+    A client that sends the request again starts another attempt, and the request is one model call all the same. Its steps are those of `current`, the attempt `request_result` reports, as its `state` and its `judgment` are. One thing is carried over from the attempts before it: a tool result is judged once for its conversation, so an attempt that sent it again didn't judge it again, and it stays a step of the request. A step still being judged is left out.
+
+    Args:
+        tries: What each attempt at the request reached.
+        current: What the attempt that is reported reached: one of `tries`.
     """
-    results: dict[str | None, StageOutcome] = {}
-    request: list[StageOutcome] = []
-    reply: list[StageOutcome] = []
-    for stages in tries:
-        settled = [stage for stage in stages if stage.settled]
-        results.update(
-            (stage.call, stage) for stage in settled if stage.stage == "tool_result"
-        )
-        request = [s for s in settled if s.stage == "model_input"][-1:] or request
-        reply = [s for s in settled if s.stage in REPLY_STAGES] or reply
-    return [*results.values(), *request, *reply]
+    own = [stage for stage in current if stage.settled]
+    judged_again = {stage.call for stage in own if stage.stage == "tool_result"}
+    before = {
+        stage.call: stage
+        for stages in tries
+        if stages is not current
+        for stage in stages
+        if stage.settled
+        and stage.stage == "tool_result"
+        and stage.call not in judged_again
+    }
+    return [*before.values(), *own]
 
 
 @dataclass(frozen=True)
@@ -148,6 +155,9 @@ class Attempt:
 
     request: str = ""
     """The eval's id for the request the attempt is at."""
+
+    tried: Tried | None = None
+    """The attempt's entry in its sample's totals, once it is counted there."""
 
     request_received: float | None = None
     """When the proxy handed the sidecar the attempt's request, in seconds since the epoch."""
@@ -301,12 +311,14 @@ class Conversation:
     """For each model, by what a message says (`sent_keys`), the most copies of it that any one of the conversation's requests sent that model. What a question before a generate goes by, since `sent` holds what any model was sent. Like `sent`, it counts a request once it goes to the provider, not when it is judged: one a person approved counts when the eval's resend is passed on."""
 
 
-@dataclass(frozen=True)
+@dataclass
 class Tried:
     """What one attempt at a request adds to its sample's totals. The lists are the attempt's own, so they hold what it has reached by now."""
 
     stages: list[StageOutcome]
     reviews: list[Review]
+    forgotten: bool = False
+    """Whether the attempt was taken out of what `request_result` reports for the request, as a try that reattached to a paused model call is."""
 
 
 @dataclass

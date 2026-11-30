@@ -714,8 +714,9 @@ async def test_a_new_attempt_starts_the_runs_store_and_its_end_afresh() -> None:
     assert afresh == Pass()
     assert latest is not None
     assert (latest.outcome, latest.store) == ("proceed", {})
-    # and its totals: the attempt before had rejected lookups, this one none
-    assert ended.totals.actions.get("reject")
+    # and its totals: the attempt before had the decision that ended it, and
+    # this one has none
+    assert ended.totals.actions == {"terminate": 1}
     assert latest.totals.actions == {}
 
 

@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import anyio
 import anyio.abc
@@ -460,27 +460,30 @@ class SampleTotals:
     """The questions asked of a person."""
 
 
-def sample_totals(requests: Mapping[str, Sequence[Tried]]) -> SampleTotals:
-    """Add up what a sentinel did over an attempt at a sample, from what each attempt at each of its requests reached.
+class Call(NamedTuple):
+    """One request of an eval's, as its sample's totals count it."""
 
-    A request a client sent again is one model call, whose steps are those `reached` gives. A request Inspect retried has an id of its own, and is counted as another. A tool call is counted once at each tool stage. A step still being judged is not counted yet. A question is counted by how it ended, and one still open only as asked.
+    tries: Sequence[Tried]
+    """What each attempt at the request reached."""
+    reported: Tried
+    """The attempt `request_result` reports for it."""
+
+
+def sample_totals(calls: Sequence[Call]) -> SampleTotals:
+    """Add up what a sentinel did over an attempt at a sample, from its requests.
+
+    A request a client sent again is one model call, whose steps are those `reached` gives, as `request_result` lists them. A request Inspect retried has an id of its own, and is counted as another. A step still being judged is not counted yet. A question is counted by how it ended, and one still open only as asked.
     """
-    # a tool result is judged once for its conversation, whichever request
-    # sent it, so a tool call is one step at each tool stage
-    outcomes: dict[tuple[str, Stage, str | None], StageOutcome] = {}
+    outcomes: list[StageOutcome] = []
     asked: dict[str, Review] = {}
-    for request, tries in requests.items():
-        for outcome in reached([tried.stages for tried in tries]):
-            model_stage = outcome.call is None
-            outcomes[(request if model_stage else "", outcome.stage, outcome.call)] = (
-                outcome
-            )
+    for tries, reported in calls:
+        outcomes += reached([tried.stages for tried in tries], reported.stages)
         for tried in tries:
             for review in tried.reviews:
                 asked[review.id] = review
     steps: dict[Stage, StepCounts] = {}
     actions: dict[str, int] = {}
-    for outcome in outcomes.values():
+    for outcome in outcomes:
         counts = steps.setdefault(outcome.stage, StepCounts())
         counts.total += 1
         if outcome.judged:
@@ -807,6 +810,7 @@ class Handler:
                 attempt.not_judged("replaced_attempt", self._watching("model_input"))
             else:
                 # otherwise a request is refused only when its run has ended
+                attempt.stopped_judging("run_ended", self._watching("model_input"))
                 attempt.decide("terminate")
             return answer
 
@@ -842,7 +846,8 @@ class Handler:
                 # doesn't judge the reply, keep it or pass it on.
                 return _CLOSED
             attempt.state, attempt.reason = "judging", None
-            attempt.reply_received = received
+            # an error whose body is still arriving isn't the whole reply yet
+            attempt.reply_received = None if reply.body_follows else received
             attempt.judging_reply()
 
         async def judge() -> Answer:
@@ -888,6 +893,8 @@ class Handler:
             elif held.exchange.replaced:
                 attempt.not_judged("replaced_attempt", self._watching("model_output"))
             elif held.exchange.ended:
+                # the reply of a run that ended while the model answered wasn't judged
+                attempt.stopped_judging("run_ended", self._watching("model_output"))
                 attempt.decide("terminate")
             else:
                 attempt.decide("reject", held.exchange.message)
@@ -989,6 +996,8 @@ class Handler:
             return
         operation.failure = replace(failure, reply=replace(failure.reply, body=body))
         attempt.state, attempt.reason = "awaiting_resend", "provider_error"
+        attempt.reply_received = time.time()
+        attempt.stopped_judging("provider_error", self._watching("model_output"))
 
     def answer_question(
         self, eval_id: str, id: str, decision: str, reason: str | None
@@ -1100,8 +1109,9 @@ class Handler:
         # `request_result` reports the failure in `failure`, whatever error the eval's
         # own try received.
         operation.held = held
-        if held.attempt is not None:
-            # the reply wasn't judged, and a step of it being judged was cut short
+        if held.attempt is not None and not (reply is not None and reply.body_follows):
+            # the reply wasn't judged, and a step of it being judged was cut short;
+            # an error whose body is still arriving isn't known to be the failure yet
             held.attempt.stopped_judging(reason, self._watching("model_output"))
         # the wait starts now, for a resend or for the rest of an error's body
         operation.last_heard = time.monotonic()
@@ -1420,6 +1430,9 @@ class Handler:
                 add_usage(into.judging_usage, used, billed)
             if operation is not None:
                 into.judging_time += judging.attempt.judging_time
+        if judging.attempt.tried is not None:
+            # nor is it in the sample's totals
+            judging.attempt.tried.forgotten = True
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
 
     def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
@@ -1637,7 +1650,7 @@ class Handler:
             for number, attempt in enumerate(attempts, 1)
             for review in attempt.reviews
         ]
-        stages = reached([attempt.stages for attempt in attempts])
+        stages = reached([attempt.stages for attempt in attempts], latest.stages)
         if operation is None:
             return RequestResult(latest, records, reviews, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
@@ -1725,10 +1738,21 @@ class Handler:
         if kept is None or kept.eval_id != eval_id or kept.closed:
             return None
         await self._state.existing_run(key)
+        calls: list[Call] = []
+        for request, tries in kept.requests.items():
+            counted = [tried for tried in tries if not tried.forgotten]
+            if not counted:
+                continue
+            # the attempt `request_result` reports for the request
+            operation = self._operations.get((eval_id, request))
+            reported = operation.attempt.tried if operation is not None else None
+            calls.append(
+                Call(counted, reported if reported in counted else counted[-1])
+            )
         return SampleResult(
             "terminate" if kept.refusal is not None else "proceed",
             dict(kept.store.items()),
-            sample_totals(kept.requests),
+            sample_totals(calls),
         )
 
     async def end_sample(
@@ -2218,9 +2242,8 @@ class Handler:
         )
         if attempt is not None and sample_attempt == run.attempt:
             # counted in the totals of its sample's attempt
-            run.requests.setdefault(attempt.request, []).append(
-                Tried(attempt.stages, attempt.reviews)
-            )
+            attempt.tried = Tried(attempt.stages, attempt.reviews)
+            run.requests.setdefault(attempt.request, []).append(attempt.tried)
         said = call_texts(request.provider, request.body, request.format)
         # a changed call's result is of the call that ran, whichever the client holds
         ran = {id: call for turn in edited for id, call in turn.modified.items()}

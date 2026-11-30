@@ -514,6 +514,23 @@ def watches_the_model(fails_at: str | None = None) -> ProtocolGroup:
 
 
 @pytest.mark.anyio
+async def test_a_reply_that_arrives_after_its_run_ended_was_not_judged() -> None:
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule("terminate", "Tokyo")])
+    )
+    await handler.request(_asked("a", "irid-1"))
+    # another call of the sample ends the run while the first is with the provider
+    await handler.request(_asked("b", "irid-2"))
+    await handler.reply(reply(_message("Tokyo"), id="b"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+
+    assert (await _request_result(handler, "irid-1"))["stages"] == [
+        {"stage": "model_input", "judged": True},
+        {"stage": "model_output", "judged": False, "reason": "run_ended"},
+    ]
+
+
+@pytest.mark.anyio
 async def test_a_request_judged_before_its_provider_failed_was_judged_at_model_input() -> (
     None
 ):
@@ -1205,6 +1222,9 @@ async def test_a_sample_s_totals_count_each_step_once() -> None:
     # call, whose provider fails after its request was judged
     await handler.request(_asked("c", "irid-2"))
     await handler.reply(reply(b"overloaded", id="c", status=529))
+    # and a third call, whose reply holds a lookup under the same call id
+    await handler.request(_asked("d", "irid-3"))
+    await handler.reply(reply(_message("Tokyo"), id="d"))
 
     eval = await _eval(handler, "sample_result")
     async with _client(handler) as client:
@@ -1214,18 +1234,19 @@ async def test_a_sample_s_totals_count_each_step_once() -> None:
 
     result = answered["result"]
     assert result["steps"] == {
-        "model_input": {"total": 2, "judged": 2, "unjudged": {}},
+        "model_input": {"total": 3, "judged": 3, "unjudged": {}},
         "model_output": {
-            "total": 2,
-            "judged": 1,
+            "total": 3,
+            "judged": 2,
             "unjudged": {"provider_error": 1},
         },
-        # the one tool call, though two replies proposed it
-        "tool_call": {"total": 1, "judged": 1, "unjudged": {}},
+        # a lookup for each call that got a reply: the first call's is its
+        # latest reply's, and the third's is its own, whatever its id
+        "tool_call": {"total": 2, "judged": 2, "unjudged": {}},
     }
-    # the steps a protocol decided: the rejected lookup, and none at the
+    # the steps a protocol decided: the rejected lookups, and none at the
     # model stages, where the sentinel only watched
-    assert result["actions"] == {"reject": 1}
+    assert result["actions"] == {"reject": 2}
     assert result["human_reviews"] == {
         "total": 0,
         "answered": 0,
