@@ -124,6 +124,9 @@ class Attempt:
     judged: Exchange | None = None
     """What was decided during the attempt, for an Inspect eval, from which `request_result` writes its judgment."""
 
+    request: str = ""
+    """The eval's id for the request the attempt is at."""
+
     request_received: float | None = None
     """When the proxy handed the sidecar the attempt's request, in seconds since the epoch."""
 
@@ -268,12 +271,23 @@ class Conversation:
     """For each model, by what a message says (`sent_keys`), the most copies of it that any one of the conversation's requests sent that model. What a question before a generate goes by, since `sent` holds what any model was sent. Like `sent`, it counts a request once it goes to the provider, not when it is judged: one a person approved counts when the eval's resend is passed on."""
 
 
+@dataclass(frozen=True)
+class Tried:
+    """What one attempt at a request adds to its sample's totals. The lists are the attempt's own, so they hold what it has reached by now."""
+
+    stages: list[StageOutcome]
+    reviews: list[Review]
+
+
 @dataclass
 class Run:
     """What the sidecar keeps for one run."""
 
     store: Store = field(default_factory=Store)
     """The sentinel's store. For a run an eval names, it is the latest attempt's: a new attempt at the sample starts it afresh, as Inspect starts the sample store afresh."""
+
+    requests: dict[str, list[Tried]] = field(default_factory=dict[str, list[Tried]])
+    """For a run an eval names, each request of the latest attempt at the sample, by the eval's id for it, with what each attempt at the request reached, in order. The sample's totals are counted from it, and a new attempt at the sample starts it afresh, as it does the store. It is kept with the run, so the totals outlast the window a request's records are kept for."""
 
     attempt: str = ""
     """For a run an eval names, the attempt at the sample that the store and the run's end are of."""

@@ -3197,6 +3197,43 @@ async def test_the_time_a_person_takes_isnt_a_record_s_working_time(
     assert records[""]["working_time"] == pytest.approx(3)
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("ends", "counted"),
+    [
+        ("open", {"answered": 0, "cancelled": {}}),
+        ("answered", {"answered": 1, "cancelled": {}}),
+        ("cancelled", {"answered": 0, "cancelled": {"cancelled": 1}}),
+    ],
+)
+async def test_a_sample_s_questions_are_counted_by_how_they_ended(
+    ends: str, counted: dict[str, Any]
+) -> None:
+    handler = _reviewed()
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        if ends == "answered":
+            await _answer(client, question["id"], "approve")
+            await _result(client, until="decided")
+        elif ends == "cancelled":
+            assert await _cancel(client)
+        answered = await _call(
+            client,
+            "sample_result",
+            eval_call("sample_result") | {"sample_uuid": "sample_123"},
+        )
+
+    # a question still open is counted as asked, and by no ending yet
+    assert (
+        answered["result"]["human_reviews"]
+        == {
+            "total": 1,
+            "timed_out": 0,
+        }
+        | counted
+    )
+
+
 # --- who is asked, and who may answer ---
 
 

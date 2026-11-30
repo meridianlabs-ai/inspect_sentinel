@@ -345,8 +345,31 @@ class SampleResultParams(EvalCall):
     )
 
 
+class StepCountsRecord(BaseModel):
+    """The steps at one stage, over the sample's latest attempt."""
+
+    total: int = Field(description="The steps that reached the sentinel.")
+    judged: int = Field(description="Those the sentinel judged.")
+    unjudged: dict[str, int] = Field(
+        description="Those it didn't, by the reason, as a stage of `request_result` gives it."
+    )
+
+
+class HumanReviewCountsRecord(BaseModel):
+    """The questions a sentinel asked a person, over the sample's latest attempt."""
+
+    total: int = Field(
+        description="The questions asked: the distinct question ids in the `reviews` of the attempt's requests. A question that is still open is counted here alone."
+    )
+    answered: int = Field(description="Those whose `resolution` is `answered`.")
+    timed_out: int = Field(description="Those whose `resolution` is `timed_out`.")
+    cancelled: dict[str, int] = Field(
+        description="Those whose `resolution` is `cancelled`, by their `cause`."
+    )
+
+
 class SampleResultResult(BaseModel):
-    """What the sample came to, and the sentinel's store."""
+    """What the sample came to, the sentinel's store, and what the sentinel did over the sample."""
 
     sample_uuid: str
     outcome: Literal["proceed", "terminate"] = Field(
@@ -354,6 +377,18 @@ class SampleResultResult(BaseModel):
     )
     store: dict[str, Any] = Field(
         description="The sentinel's store of the sample's latest attempt, by the keys the sentinel wrote, to copy into the sample's store. Each attempt starts with an empty store, as the sample store does."
+    )
+    steps: dict[str, StepCountsRecord] | None = Field(
+        default=None,
+        description="The steps of the sample's latest attempt, by stage. A step at a model stage is one request, by its id, so a request the provider's SDK sent again is one step and a request Inspect retried under a new id is another. A step at a tool stage is one tool call. A stage the sentinel doesn't watch, or that no request reached, has no entry. Each attempt at the sample starts the counts again, as it does the store.",
+    )
+    actions: dict[str, int] | None = Field(
+        default=None,
+        description="The decisions the sentinel took over the sample's latest attempt, by action. A step it judged without a protocol deciding adds none, so these can add up to fewer than the steps judged.",
+    )
+    human_reviews: HumanReviewCountsRecord | None = Field(
+        default=None,
+        description="The questions the sentinel asked a person over the sample's latest attempt, by how each ended.",
     )
 
 
@@ -895,8 +930,24 @@ async def _answered(
                 UNKNOWN_SAMPLE,
                 f"The sidecar holds nothing for the sample {given.sample_uuid!r}.",
             )
+        totals = run.totals
         return SampleResultResult(
-            sample_uuid=given.sample_uuid, outcome=run.outcome, store=run.store
+            sample_uuid=given.sample_uuid,
+            outcome=run.outcome,
+            store=run.store,
+            steps={
+                stage: StepCountsRecord(
+                    total=counts.total, judged=counts.judged, unjudged=counts.unjudged
+                )
+                for stage, counts in totals.steps.items()
+            },
+            actions=totals.actions,
+            human_reviews=HumanReviewCountsRecord(
+                total=totals.human_reviews.total,
+                answered=totals.human_reviews.answered,
+                timed_out=totals.human_reviews.timed_out,
+                cancelled=totals.human_reviews.cancelled,
+            ),
         )
     if isinstance(given, EndSampleParams):
         return EndSampleResult(

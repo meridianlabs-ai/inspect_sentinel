@@ -17,7 +17,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from typing import Any, Literal
 
@@ -137,6 +137,7 @@ from ._state import (
     StageOutcome,
     State,
     Stopped,
+    Tried,
 )
 from ._wire import (
     Amendment,
@@ -420,6 +421,86 @@ class _ResultJudging:
     """Whether the judging asked a person. No connection waits for a person, so from then on a request that holds the same result is answered at once."""
 
 
+@dataclass
+class StepCounts:
+    """The steps at one stage."""
+
+    total: int = 0
+    """The steps that reached the sentinel."""
+    judged: int = 0
+    """Those it judged."""
+    unjudged: dict[str, int] = field(default_factory=dict[str, int])
+    """Those it didn't, by the reason."""
+
+
+@dataclass
+class HumanReviewCounts:
+    """The questions a sentinel asked a person."""
+
+    total: int = 0
+    """The questions asked."""
+    answered: int = 0
+    """Those a person answered."""
+    timed_out: int = 0
+    """Those nobody answered in time."""
+    cancelled: dict[str, int] = field(default_factory=dict[str, int])
+    """Those closed before an answer, by the cause."""
+
+
+@dataclass(frozen=True)
+class SampleTotals:
+    """What a sentinel did over one attempt at a sample."""
+
+    steps: dict[Stage, StepCounts]
+    """The steps, by stage. A step at a model stage is one request of the eval's, and at a tool stage one tool call."""
+    actions: dict[str, int]
+    """The decisions taken, by action. A judged step that no protocol decided adds none."""
+    human_reviews: HumanReviewCounts
+    """The questions asked of a person."""
+
+
+def sample_totals(requests: Mapping[str, Sequence[Tried]]) -> SampleTotals:
+    """Add up what a sentinel did over an attempt at a sample, from what each attempt at each of its requests reached.
+
+    A request a client sent again is one model call, counted at the model stages by its latest attempt, which was judged again. A request Inspect retried has an id of its own, and is counted as another. A tool call is counted once at each tool stage, by the last attempt to reach it. A step still being judged is not counted yet. A question is counted by how it ended, and one still open only as asked.
+    """
+    reached: dict[tuple[str, Stage, str | None], StageOutcome] = {}
+    asked: dict[str, Review] = {}
+    for request, tries in requests.items():
+        for tried in tries:
+            for outcome in tried.stages:
+                if not outcome.settled:
+                    continue
+                if outcome.stage in _MODEL_STAGES:
+                    if tried is tries[-1]:
+                        reached[(request, outcome.stage, None)] = outcome
+                else:
+                    reached[("", outcome.stage, outcome.call)] = outcome
+            for review in tried.reviews:
+                asked[review.id] = review
+    steps: dict[Stage, StepCounts] = {}
+    actions: dict[str, int] = {}
+    for outcome in reached.values():
+        counts = steps.setdefault(outcome.stage, StepCounts())
+        counts.total += 1
+        if outcome.judged:
+            counts.judged += 1
+            if outcome.action is not None:
+                actions[outcome.action] = actions.get(outcome.action, 0) + 1
+        elif outcome.reason is not None:
+            counts.unjudged[outcome.reason] = counts.unjudged.get(outcome.reason, 0) + 1
+    reviews = HumanReviewCounts(total=len(asked))
+    for review in asked.values():
+        if review.resolution == "answered":
+            reviews.answered += 1
+        elif review.resolution == "timed_out":
+            reviews.timed_out += 1
+        elif review.resolution == "cancelled":
+            cause = review.cause or "stopped"
+            reviews.cancelled[cause] = reviews.cancelled.get(cause, 0) + 1
+    return SampleTotals(steps, actions, reviews)
+
+
 @dataclass(frozen=True)
 class SampleResult:
     """What an eval's sample came to."""
@@ -428,6 +509,8 @@ class SampleResult:
     """`terminate` if a sentinel ended the sample."""
     store: dict[str, Any]
     """The sentinel's store, by the keys the sentinel wrote."""
+    totals: SampleTotals
+    """What the sentinel did over the latest attempt at the sample."""
 
 
 class ModifyError(Exception):
@@ -662,6 +745,7 @@ class Handler:
             attempt = await self._state.attempt(
                 signed.request_id, request.id, signed.sample.eval_id
             )
+            attempt.request = signed.request_id
             attempt.request_received = received
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
@@ -1640,6 +1724,7 @@ class Handler:
         return SampleResult(
             "terminate" if kept.refusal is not None else "proceed",
             dict(kept.store.items()),
+            sample_totals(kept.requests),
         )
 
     async def end_sample(
@@ -2127,6 +2212,11 @@ class Handler:
             binding=binding,
             message_keys=sent_keys(messages, body),
         )
+        if attempt is not None and sample_attempt == run.attempt:
+            # counted in the totals of its sample's attempt
+            run.requests.setdefault(attempt.request, []).append(
+                Tried(attempt.stages, attempt.reviews)
+            )
         said = call_texts(request.provider, request.body, request.format)
         # a changed call's result is of the call that ran, whichever the client holds
         ran = {id: call for turn in edited for id, call in turn.modified.items()}
@@ -3199,6 +3289,7 @@ def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
         run.attempt = sample.attempt
         run.attempt_number = sample.attempt_number
         run.store = Store()
+        run.requests = {}
         run.refusal = None
     elif sample.attempt_number == run.attempt_number and sample.attempt != run.attempt:
         return Refuse(

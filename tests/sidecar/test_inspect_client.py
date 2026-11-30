@@ -40,7 +40,7 @@ from inspect_sentinel.sidecar import (
     read_reply,
 )
 from inspect_sentinel.sidecar import _host as sidecar_host
-from inspect_sentinel.sidecar._handler import _ENDED, RequestResult, SampleResult
+from inspect_sentinel.sidecar._handler import _ENDED, RequestResult
 from inspect_sentinel.sidecar._host import ListRecorder, SidecarHost
 from inspect_sentinel.sidecar._inspect_client import judgment, withheld_turn
 from inspect_sentinel.sidecar._state import MemoryState
@@ -712,7 +712,11 @@ async def test_a_new_attempt_starts_the_runs_store_and_its_end_afresh() -> None:
     assert ended is not None
     assert ended.outcome == "terminate"
     assert afresh == Pass()
-    assert latest == SampleResult("proceed", {})
+    assert latest is not None
+    assert (latest.outcome, latest.store) == ("proceed", {})
+    # and its totals: the attempt before had rejected lookups, this one none
+    assert ended.totals.actions.get("reject")
+    assert latest.totals.actions == {}
 
 
 @pytest.mark.anyio
@@ -1998,9 +2002,9 @@ async def test_a_header_changed_after_it_was_signed_is_refused(
     assert matching["mac"] not in answer.message
     assert not await _kept(handler, "irid-b")
     # the run is as it was: still ended, and no other run was begun
-    assert (await handler.sample_result("sample_123", "eval_789")) == SampleResult(
-        "terminate", {}
-    )
+    unchanged = await handler.sample_result("sample_123", "eval_789")
+    assert unchanged is not None
+    assert (unchanged.outcome, unchanged.store) == ("terminate", {})
     assert await handler.sample_result("sample_999", "eval_789") is None
     still = await handler.request(_from_inspect(request("c"), "irid-c"))
     assert isinstance(still, Refuse)

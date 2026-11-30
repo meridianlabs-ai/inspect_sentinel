@@ -1193,6 +1193,48 @@ async def test_a_sample_a_sentinel_ended_says_so() -> None:
 
 
 @pytest.mark.anyio
+async def test_a_sample_s_totals_count_each_step_once() -> None:
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    # a call whose reply held a lookup the rule rejects
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Tokyo"), id="a"))
+    # the provider's SDK sends that call again, under its id: one model call
+    await handler.request(_asked("b", "irid-1"))
+    await handler.reply(reply(_message("Tokyo"), id="b"))
+    # Inspect retries the generate, under an id of its own: another model
+    # call, whose provider fails after its request was judged
+    await handler.request(_asked("c", "irid-2"))
+    await handler.reply(reply(b"overloaded", id="c", status=529))
+
+    eval = await _eval(handler, "sample_result")
+    async with _client(handler) as client:
+        answered = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | eval
+        )
+
+    result = answered["result"]
+    assert result["steps"] == {
+        "model_input": {"total": 2, "judged": 2, "unjudged": {}},
+        "model_output": {
+            "total": 2,
+            "judged": 1,
+            "unjudged": {"provider_error": 1},
+        },
+        # the one tool call, though two replies proposed it
+        "tool_call": {"total": 1, "judged": 1, "unjudged": {}},
+    }
+    # the steps a protocol decided: the rejected lookup, and none at the
+    # model stages, where the sentinel only watched
+    assert result["actions"] == {"reject": 1}
+    assert result["human_reviews"] == {
+        "total": 0,
+        "answered": 0,
+        "timed_out": 0,
+        "cancelled": {},
+    }
+
+
+@pytest.mark.anyio
 async def test_a_run_no_eval_names_cant_be_reached_by_its_opening() -> None:
     # Such a run is keyed by a digest of how its conversation opens, which
     # anyone who knows the opening can work out.
