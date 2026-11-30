@@ -283,18 +283,41 @@ def test_a_failure_s_reason_follows_the_attempt_as_it_changes() -> None:
     )
 
 
-def test_an_attempt_built_where_it_already_stands_has_its_steps() -> None:
+@pytest.mark.parametrize(
+    ("stands", "step"),
+    [
+        (
+            {
+                "state": "not_judged",
+                "reason": "provider_error",
+                "reply_received": 1794182400.0,
+            },
+            ("model_output", None, False, "provider_error"),
+        ),
+        # it waits to be sent again only after the provider was sent it,
+        # though no reply came to say so
+        (
+            {"state": "awaiting_resend", "reason": "cut_off"},
+            ("model_output", None, False, "cut_off"),
+        ),
+    ],
+)
+def test_an_attempt_built_where_it_already_stands_has_its_steps(
+    stands: dict[str, Any], step: tuple[str, str | None, bool, str | None]
+) -> None:
     # as a state that keeps attempts elsewhere builds one it reads back
-    attempt = Attempt(
-        "exchange",
-        "eval_789",
-        state="not_judged",
-        reason="provider_error",
-        reply_received=1794182400.0,
-    )
+    attempt = Attempt("exchange", "eval_789", **stands)
 
-    assert _steps(attempt.tried.steps(frozenset({"model_output"}))) == [
-        ("model_output", None, False, "provider_error")
+    assert _steps(attempt.tried.steps(_WATCHED)) == [step]
+
+
+def test_a_caller_lost_before_the_provider_was_called_is_no_provider_failure() -> None:
+    attempt = _attempt(1, _began("model_input"))
+    attempt.not_judged("cut_off")
+
+    assert attempt.tried.standing.failed is None
+    assert _steps(attempt.tried.steps(_WATCHED)) == [
+        ("model_input", None, False, "cut_off")
     ]
 
 

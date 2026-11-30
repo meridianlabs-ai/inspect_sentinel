@@ -265,15 +265,14 @@ class Attempt:
                 # the reply now awaited takes the place of one before it
                 self.judging_reply()
                 object.__setattr__(self, "reply_received", None)
-        elif self.reason in ("provider_error", "cut_off") and self.state in (
-            "awaiting_resend",
-            "not_judged",
+        elif (self.state == "awaiting_resend" and self.reason is not None) or (
+            self.state == "not_judged" and self.reason == "provider_error"
         ):
-            # the last exchange with the provider failed
+            # The last exchange with the provider failed, so the request had
+            # been passed on. An attempt closed as cut off says neither: its
+            # caller may have gone before the request was.
             standing.failed = self.reason
-            if self.reason == "provider_error":
-                # which answered, so the request had been passed on
-                standing.request_passed = True
+            standing.request_passed = True
         unjudged = self._unjudged()
         standing.unjudged = (
             (standing.failed or unjudged) if unjudged is not None else None
