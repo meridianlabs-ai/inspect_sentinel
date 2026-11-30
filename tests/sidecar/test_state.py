@@ -283,6 +283,40 @@ def test_a_failure_s_reason_follows_the_attempt_as_it_changes() -> None:
     )
 
 
+def test_an_attempt_built_where_it_already_stands_has_its_steps() -> None:
+    # as a state that keeps attempts elsewhere builds one it reads back
+    attempt = Attempt(
+        "exchange",
+        "eval_789",
+        state="not_judged",
+        reason="provider_error",
+        reply_received=1794182400.0,
+    )
+
+    assert _steps(attempt.tried.steps(frozenset({"model_output"}))) == [
+        ("model_output", None, False, "provider_error")
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_attempt_begun_after_the_request_was_forgotten_comes_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clock(monkeypatch)
+    state = MemoryState(expiry=10)
+    first = await state.attempt("irid-1", "a", "eval_789")
+    second = await state.attempt("irid-1", "b", "eval_789")
+    assert first.tried.number < second.tried.number
+
+    # the request's attempts are forgotten, and its sample's run still counts
+    # them, so one that begins now has to come after them
+    now[0] += 11
+    assert not isinstance(await state.attempts("irid-1", "eval_789"), list)
+    late = await state.attempt("irid-1", "c", "eval_789")
+
+    assert late.tried.number > second.tried.number
+
+
 def test_a_reply_awaited_again_takes_the_place_of_the_one_before() -> None:
     attempt = _attempt(
         1,

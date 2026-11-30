@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import itertools
 import json
 import time
 from collections import Counter, OrderedDict
@@ -238,6 +239,14 @@ class Attempt:
         """The record of each question that a sentinel asked a person during the attempt, in the order asked."""
         return self.tried.reviews
 
+    def __post_init__(self) -> None:
+        # An attempt built as one that already stands somewhere, as a state
+        # that keeps attempts elsewhere builds one, stands there from the
+        # start: its request was passed on if it has a reply.
+        if self.reply_received is not None:
+            self.tried.standing.request_passed = True
+        self._stand(None)
+
     def __setattr__(self, name: str, value: object) -> None:
         # Where the attempt stands is kept beside its steps, in what outlasts
         # it, and follows its state from here alone. So a step the attempt
@@ -245,20 +254,30 @@ class Attempt:
         # whichever way the attempt came to it.
         object.__setattr__(self, name, value)
         if name in _STANDS_BY and "tried" in self.__dict__:
-            standing = self.tried.standing
-            if self.state == "awaiting_reply":
+            self._stand(name)
+
+    def _stand(self, changed: str | None) -> None:
+        standing = self.tried.standing
+        if self.state == "awaiting_reply":
+            standing.request_passed = True
+            standing.failed = None
+            if changed == "state":
+                # the reply now awaited takes the place of one before it
+                self.judging_reply()
+                object.__setattr__(self, "reply_received", None)
+        elif self.reason in ("provider_error", "cut_off") and self.state in (
+            "awaiting_resend",
+            "not_judged",
+        ):
+            # the last exchange with the provider failed
+            standing.failed = self.reason
+            if self.reason == "provider_error":
+                # which answered, so the request had been passed on
                 standing.request_passed = True
-                standing.failed = None
-                if name == "state":
-                    # the reply now awaited takes the place of one before it
-                    self.judging_reply()
-                    object.__setattr__(self, "reply_received", None)
-            elif self.state == "awaiting_resend" and self.reason is not None:
-                standing.failed = self.reason
-            unjudged = self._unjudged()
-            standing.unjudged = (
-                (standing.failed or unjudged) if unjudged is not None else None
-            )
+        unjudged = self._unjudged()
+        standing.unjudged = (
+            (standing.failed or unjudged) if unjudged is not None else None
+        )
 
     def _unjudged(self) -> str | None:
         if self.state == "not_judged":
@@ -635,7 +654,7 @@ class State(Protocol):
             eval_id: The eval the request's header named and proved.
 
         Returns:
-            The attempt, with `tried.number` greater than that of every attempt the request has, so that it orders the attempts as `attempts` lists them.
+            The attempt, with `tried.number` greater than that of every attempt the request has had, those no longer kept included, so that it orders the attempts as `attempts` lists them and after any a sample's run still counts.
         """
         ...
 
@@ -697,6 +716,8 @@ class MemoryState:
         # a request's id outlives its attempts, so the eval can be told they
         # were dropped and not that the request was never seen
         self._dropped = _Expiring[Dropped](expiry, limit=DROPPED_IDS)
+        # numbers the attempts in the order they are begun
+        self._attempts_begun = itertools.count(1)
         self._attempts = _Expiring[list[Attempt]](
             expiry,
             dropped=lambda key, attempts: self._dropped.put(
@@ -843,8 +864,11 @@ class MemoryState:
             attempts = list[Attempt]()
             self._attempts.put(key, attempts)
         attempt = Attempt(exchange, eval_id)
-        # its place among the request's attempts, as `attempts` lists them
-        attempt.tried.number = attempts[-1].tried.number + 1 if attempts else 1
+        # Its place among the request's attempts, as `attempts` lists them.
+        # Counted over every attempt this state begins, so that an attempt
+        # begun after the request's earlier ones were forgotten, which its
+        # sample's run still counts, comes after them too.
+        attempt.tried.number = next(self._attempts_begun)
         attempts.append(attempt)
         return attempt
 
