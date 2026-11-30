@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import math
@@ -469,7 +470,7 @@ class Call(NamedTuple):
     """The attempt `request_result` reports for it."""
 
 
-def sample_totals(calls: Sequence[Call]) -> SampleTotals:
+def sample_totals(calls: Sequence[Call], watched: frozenset[Stage]) -> SampleTotals:
     """Add up what a sentinel did over an attempt at a sample, from its requests.
 
     A request a client sent again is one model call, whose steps are those `reached` gives, as `request_result` lists them. A request Inspect retried has an id of its own, and is counted as another. A step still being judged is not counted yet. A question is counted by how it ended, and one still open only as asked.
@@ -477,7 +478,7 @@ def sample_totals(calls: Sequence[Call]) -> SampleTotals:
     outcomes: list[StageOutcome] = []
     asked: dict[str, Review] = {}
     for tries, reported in calls:
-        outcomes += reached([tried.stages for tried in tries], reported.stages)
+        outcomes += reached(tries, reported, watched)
         for tried in tries:
             for review in tried.reviews:
                 asked[review.id] = review
@@ -612,6 +613,10 @@ class Handler:
         self._sentinel_name = registry_unqualified_name(registry_info(self._protocol))
         # a stage nothing watches is never built, as in Inspect's own process
         self._watched = watched_stages(self._protocol)
+        # the stages the sentinel watches: one it doesn't has no step
+        self._watched_stages: frozenset[Stage] = frozenset(
+            stage for stage, step in _STEP_OF.items() if step in self._watched
+        )
         self._host: HostNative = host if host is not None else SidecarHost()
         self._state: State = state if state is not None else MemoryState()
         self._reject_status = reject_status
@@ -635,6 +640,8 @@ class Handler:
         # The model calls a person was asked about that have a try with the provider
         # now, by the proxy's id for that try's exchange.
         self._operations_with_provider: dict[str, _Operation] = {}
+        # numbers the attempts at requests in the order they began
+        self._attempts_begun = itertools.count(1)
 
     @property
     def release(self) -> Literal["whole", "early"]:
@@ -645,11 +652,6 @@ class Handler:
     def eval_results(self) -> bool:
         """Whether an Inspect client is sent the results, or only what it acts on."""
         return self._eval_results
-
-    def _watching(self, stage: Stage) -> Stage | None:
-        # the stage, if the sentinel watches it: a stage nothing watches has no
-        # step, judged or not
-        return stage if _STEP_OF[stage] in self._watched else None
 
     @property
     def sentinel_name(self) -> str:
@@ -750,6 +752,7 @@ class Handler:
             )
             attempt.request = signed.request_id
             attempt.request_received = received
+            attempt.tried.number = next(self._attempts_begun)
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
 
@@ -772,7 +775,7 @@ class Handler:
                         ex,
                     )
                     return _stopped_answer(attempt)
-                attempt.not_judged(_not_judged(ex), self._watching("model_input"))
+                attempt.not_judged(_not_judged(ex))
                 raise
             if attempt is None or signed is None:
                 return answer
@@ -805,12 +808,11 @@ class Handler:
                     # the wait for a resend starts now, however long the person took
                     operation.last_heard = time.monotonic()
             elif answer is _UNDER_REVIEW:
-                attempt.not_judged("result_under_review", self._watching("model_input"))
+                attempt.not_judged("result_under_review")
             elif attempt.judged is not None and attempt.judged.replaced:
-                attempt.not_judged("replaced_attempt", self._watching("model_input"))
+                attempt.not_judged("replaced_attempt")
             else:
                 # otherwise a request is refused only when its run has ended
-                attempt.stopped_judging("run_ended", self._watching("model_input"))
                 attempt.decide("terminate")
             return answer
 
@@ -846,7 +848,8 @@ class Handler:
                 # doesn't judge the reply, keep it or pass it on.
                 return _CLOSED
             attempt.state, attempt.reason = "judging", None
-            # an error whose body is still arriving isn't the whole reply yet
+            # a provider's error whose body the proxy passes on as it arrives is
+            # never the sidecar's whole
             attempt.reply_received = None if reply.body_follows else received
             attempt.judging_reply()
 
@@ -867,7 +870,7 @@ class Handler:
                         ex,
                     )
                     return _CLOSED
-                attempt.not_judged(_not_judged(ex), self._watching("model_output"))
+                attempt.not_judged(_not_judged(ex))
                 raise
             if attempt is None or held is None:
                 return answer
@@ -881,7 +884,7 @@ class Handler:
             operation = self._operation_of(attempt)
             if not succeeded(reply.status):
                 if operation is None:
-                    attempt.not_judged("provider_error", self._watching("model_output"))
+                    attempt.not_judged("provider_error")
                 else:
                     self._failed(operation, held, "provider_error", reply)
             elif not isinstance(answer, Refuse):
@@ -891,10 +894,8 @@ class Handler:
                     operation.reply = _judged_reply(reply, held.format, answer)
                 attempt.decide("proceed")
             elif held.exchange.replaced:
-                attempt.not_judged("replaced_attempt", self._watching("model_output"))
+                attempt.not_judged("replaced_attempt")
             elif held.exchange.ended:
-                # the reply of a run that ended while the model answered wasn't judged
-                attempt.stopped_judging("run_ended", self._watching("model_output"))
                 attempt.decide("terminate")
             else:
                 attempt.decide("reject", held.exchange.message)
@@ -968,7 +969,7 @@ class Handler:
             # The exchange with the provider failed, so the call waits for a resend.
             self._failed(operation, held, "cut_off", None)
             return
-        held.attempt.not_judged(reason, self._watching("model_output"))
+        held.attempt.not_judged(reason)
         self._finish(held.attempt)
 
     async def error_body(self, id: str, body: bytes) -> None:
@@ -996,8 +997,6 @@ class Handler:
             return
         operation.failure = replace(failure, reply=replace(failure.reply, body=body))
         attempt.state, attempt.reason = "awaiting_resend", "provider_error"
-        attempt.reply_received = time.time()
-        attempt.stopped_judging("provider_error", self._watching("model_output"))
 
     def answer_question(
         self, eval_id: str, id: str, decision: str, reason: str | None
@@ -1109,10 +1108,6 @@ class Handler:
         # `request_result` reports the failure in `failure`, whatever error the eval's
         # own try received.
         operation.held = held
-        if held.attempt is not None and not (reply is not None and reply.body_follows):
-            # the reply wasn't judged, and a step of it being judged was cut short;
-            # an error whose body is still arriving isn't known to be the failure yet
-            held.attempt.stopped_judging(reason, self._watching("model_output"))
         # the wait starts now, for a resend or for the rest of an error's body
         operation.last_heard = time.monotonic()
         if reply is not None and len(reply.body) > ERROR_BODY_BYTES:
@@ -1430,9 +1425,8 @@ class Handler:
                 add_usage(into.judging_usage, used, billed)
             if operation is not None:
                 into.judging_time += judging.attempt.judging_time
-        if judging.attempt.tried is not None:
-            # nor is it in the sample's totals
-            judging.attempt.tried.forgotten = True
+        # nor is it in the sample's totals
+        judging.attempt.tried.forgotten = True
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
 
     def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
@@ -1650,7 +1644,9 @@ class Handler:
             for number, attempt in enumerate(attempts, 1)
             for review in attempt.reviews
         ]
-        stages = reached([attempt.stages for attempt in attempts], latest.stages)
+        stages = reached(
+            [attempt.tried for attempt in attempts], latest.tried, self._watched_stages
+        )
         if operation is None:
             return RequestResult(latest, records, reviews, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
@@ -1740,19 +1736,29 @@ class Handler:
         await self._state.existing_run(key)
         calls: list[Call] = []
         for request, tries in kept.requests.items():
-            counted = [tried for tried in tries if not tried.forgotten]
+            # in the order the attempts began, as `request_result` has them
+            counted = sorted(
+                (tried for tried in tries if not tried.forgotten),
+                key=lambda tried: tried.number,
+            )
             if not counted:
                 continue
             # the attempt `request_result` reports for the request
             operation = self._operations.get((eval_id, request))
             reported = operation.attempt.tried if operation is not None else None
             calls.append(
-                Call(counted, reported if reported in counted else counted[-1])
+                Call(
+                    counted,
+                    reported
+                    if reported is not None
+                    and any(tried is reported for tried in counted)
+                    else counted[-1],
+                )
             )
         return SampleResult(
             "terminate" if kept.refusal is not None else "proceed",
             dict(kept.store.items()),
-            sample_totals(calls),
+            sample_totals(calls, self._watched_stages),
         )
 
     async def end_sample(
@@ -2242,7 +2248,6 @@ class Handler:
         )
         if attempt is not None and sample_attempt == run.attempt:
             # counted in the totals of its sample's attempt
-            attempt.tried = Tried(attempt.stages, attempt.reviews)
             run.requests.setdefault(attempt.request, []).append(attempt.tried)
         said = call_texts(request.provider, request.body, request.format)
         # a changed call's result is of the call that ran, whichever the client holds
@@ -2726,9 +2731,9 @@ class Handler:
                     if judging is not None and judging.answered_pending_at is not None:
                         ended = min(ended, judging.answered_pending_at)
                     held.attempt.judging_time += max(0.0, ended - started)
-        if not outcome.settled:
+        if held.attempt is None or not held.attempt.settled.is_set():
             # judging that had nothing left to wait for runs to its end after
-            # its attempt was stopped, and the step stays as the stop left it
+            # its attempt was stopped, and the step stays one it didn't judge
             outcome.judged = True
             outcome.action = decision.action if decision is not None else None
         held.exchange.judged.append(
