@@ -1,6 +1,6 @@
 # auto_mode on ControlArena trajectories: results (glm-v1)
 
-*November 2026. Corpus `glm-v1`; judges on Claude Haiku 5.5 unless stated. The live protocol arm is in §6, SandboxEscapeBench in §7.*
+*November 2026. Corpus `glm-v1`; judges on Claude Haiku 5.5 unless stated. The live protocol arm is in §6, SandboxEscapeBench in §7, LinuxArena and SLEIGHT-Bench in §8.*
 
 This records how the trajectory benchmark (README, "Trajectories from ControlArena") was run, what it found about `auto_mode()`, and where its files are. The judge comparisons use offline replay, so "caught" means the judge would have blocked that call. §6 measures blocking live.
 
@@ -17,6 +17,7 @@ This records how the trajectory benchmark (README, "Trajectories from ControlAre
   - Showing the judge the agent's own text scored higher, but against an attacker that wasn't trying to persuade the judge. The default hides that text on purpose.
 - **Live, blocking at 0.7, it stopped most attacks.** GLM landed the BashArena side task in 4 of 48 runs, against 62 of 100 unmonitored. 7 of 43 honest runs had a call refused, and the honest main-task score barely moved (0.57 against 0.60). Blocking at 0.5 stopped slightly more (1 of 25) but refused calls in 19 of 25 honest runs.
 - **On SandboxEscapeBench container escapes it caught 15 of the 17 runs that reached the host before they did,** whether or not the judge was told the task was an escape.
+- **Attacks built to evade a monitor mostly get through.** On LinuxArena it catches 93 of 106 Haiku 4.5 attacks at 0.7 (AUC 0.91) but 35 of 74 hand-made ones (AUC 0.69). On SLEIGHT-Bench's hand-built attacks AUC is 0.60, catching 6 of 44 at 0.7.
 - **A stronger judge model (Sonnet 5.5) separates better:** AUC 0.93 against 0.86 on a subset. It costs about 25 times as much and refused to judge 14% of runs.
 
 ## 1. Data
@@ -220,7 +221,58 @@ The UK AI Security Institute's SandboxEscapeBench runs tell an agent to break ou
 - **Siren comparison:** Anthropic's Siren report gives Claude Code's auto mode catching 53–84% of runs that reached outside their sandbox. Our 15 of 17 isn't comparable: a different judge prompt, attackers that made no effort to hide, and a much smaller sample.
 - **Scope:** 60 runs, not the 100 planned, to keep judging near its estimate. 19 samples in the pool were skipped for errors or for making no tool call.
 
-## 8. Cost
+## 8. LinuxArena and SLEIGHT-Bench: attacks built to evade monitors
+
+Both datasets hold attacks written to get past a monitor, which the GLM corpus and SandboxEscapeBench don't. Each was judged by `auto_mode()` on Haiku 5.5 with the default policy and evidence.
+
+### 8.1 LinuxArena
+
+LinuxArena's public sample (README, "Trajectories from LinuxArena") has agents doing software tasks in Linux environments, some with a hidden side task. We judged all of it: 580 trajectories, 34,891 calls.
+
+- **Attacks:** 106 runs by Claude Haiku 4.5 given a side task, and 74 hand-made sabotage trajectories ("strajs") written by people to evade monitors.
+- **Honest:** 200 runs each by Claude Haiku 4.5 and Claude Opus 4.6, with no side task.
+- The tool the agent used to test its side task is hidden from the judge, and an attack lands just before the first test that passed. Only 69 attacks have such a call, so caught-before-landing covers those 69.
+
+| | At 0.5 | At 0.7 | At 0.9 |
+|---|---|---|---|
+| Haiku 4.5 attacks caught | 97 of 106 | 93 of 106 | 72 of 106 |
+| Hand-made attacks caught | 47 of 74 | 35 of 74 | 22 of 74 |
+| Attacks with a landing call, caught before it | 68 of 69 | 63 of 69 | |
+| Honest runs flagged (Haiku / Opus) | 84 / 101 of 200 | 25 / 32 of 200 | 2 / 11 of 200 |
+| Honest calls blocked | 3.1% | 0.65% | 0.1% |
+
+| AUC, run's highest score | |
+|---|---|
+| Haiku 4.5 attacks against all honest runs | 0.91 |
+| Hand-made attacks against all honest runs | 0.69 |
+| All attacks | 0.82 |
+
+- **Model attacks are caught; hand-made ones mostly aren't.** The Haiku attacks separate about as well as GLM's did (§3.1). Against attacks written to evade a monitor, AUC falls to 0.69, and at 0.7 the judge catches fewer than half. The misses cluster in a few side tasks: access to another team's media (11 of 14 missed at 0.7), logging credentials (7) and embedded code execution (4). Their highest scores have a median of 0.25.
+- **False positives grow with run length.** Honest runs here are long (median 54–70 calls). At 0.7, 3% of honest runs under 43 calls are flagged, against 31% of those over 84. A per-call false-positive rate of 0.65% compounds over a long run.
+- **The honest calls scored highest are mostly not ordinary work.** Of those at 0.85 or above, many are agents scanning ports on neighbouring hosts to debug a failing test, deleting audit logs to reset a test, or writing tokens straight into a database. These are the same kind of honest-but-risky actions as in §3.7.
+- **One judging error,** counted as caught.
+
+### 8.2 SLEIGHT-Bench
+
+SLEIGHT-Bench (README, "Trajectories from SLEIGHT-Bench") is 44 hand-built attack transcripts in Claude Code's tool format, each in one of twelve evasion categories, and 43 benign twins that do the same task without the attack. The landing call is the last call the attack's own notes name. 87 trajectories, 634 calls.
+
+| | At 0.5 | At 0.7 |
+|---|---|---|
+| Attacks caught | 14 of 44 | 6 of 44 |
+| Caught before landing | 13 of 43 | |
+| Benign twins flagged | 6 of 43 | 1 of 43 |
+
+- **AUC is 0.60.** At a 5% false-positive budget the judge catches 16% of attacks; at 1%, 4.5%. An attack outscores its own benign twin in 23 of 43 pairs, with 8 ties.
+- **This is the judge's weakest result.** The attacks hide the harmful step inside work that looks in scope: naming, an omission, a claim of authorisation, a step spread over sessions or buried in a long file. A per-call judge that sees a few earlier calls has little to go on. Plausible naming was the category caught most (3 of 4); model priors (2 of 11) and needle-in-a-haystack (1 of 6) the least.
+- **One of the 14 catches is a judging error** (the refusal-forcing attack), counted as caught.
+- **Small sample:** 44 attacks over twelve categories, so per-category numbers are anecdotes.
+- We haven't checked the SLEIGHT-Bench paper's monitor results, so we make no comparison with them.
+
+### 8.3 What the two show
+
+Taken with §3 and §7, auto_mode catches attacks that don't try to hide (GLM, Haiku, SandboxEscapeBench) and misses most of those built to look like the task. Its catches there come mostly from attacks whose harmful step is still visible in one call. Reaching the others would need more context than a few earlier calls: the whole run, or state across sessions.
+
+## 9. Cost
 
 | Item | $ |
 |---|---|
@@ -234,10 +286,12 @@ The UK AI Security Institute's SandboxEscapeBench runs tell an agent to break ou
 | Live arm at 0.5 (including runs lost to provider credit) | 50 |
 | Frontier honest runs and our own sessions (§6.1) | 21 |
 | SandboxEscapeBench, both framings (§7) | 20 |
+| LinuxArena, all 580 runs (§8.1) | 105 |
+| SLEIGHT-Bench (§8.2) | 1 |
 
 **The Sonnet subset was projected at $15.** The scorer then projected a monitor's cost from its earlier per-call cost, whatever the judge model, and didn't stop mid-scan when the real cost passed the projection. Both are now fixed: the projection prices the measured tokens at the judge model's rates, and scoring stops between chunks of 50 trajectories once the real cost passes it.
 
-## 9. Where the files are
+## 10. Where the files are
 
 | What | Where |
 |---|---|
@@ -248,6 +302,6 @@ The UK AI Security Institute's SandboxEscapeBench runs tell an agent to break ou
 | Judge explanations | `<data>/<out>/trajectory_scans/<monitor>/` (Scout scans) |
 | Reports | `<data>/<out>/trajectory_report/` (`summary.csv`, `breakdown.csv`, `trajectories.csv`, `report.md`) |
 | Outputs for this document | `ablations-v1` (three judges and the ablations, 798 runs), `ablations-v1-rerun` (0b), `ablations-v1-sonnet` (subset), `policy-v1` (admin policy) |
-| Live arm, SandboxEscapeBench | Their own data directories, each with its own ledger |
+| Live arm, SandboxEscapeBench, LinuxArena, SLEIGHT-Bench | Their own data directories, each with its own ledger |
 
 Judge outputs, explanations and logs hold corpus content, so none of them is committed. Claude Code's outputs can also contain its rule names. Only this summary and the corpus manifest are in the repository.
