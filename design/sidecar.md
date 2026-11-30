@@ -2121,7 +2121,7 @@ The other three members add up what the sentinel did over the sample (section 12
 - **`actions`**, the decisions taken, by action. A step the sentinel judged without a protocol deciding adds none.
 - **`human_reviews`**, the questions asked of a person: the `total`, counted as the distinct question ids in the requests' `reviews`, and how many were `answered`, `timed_out` and `cancelled`, the last by `cause`. A question is counted by its `resolution`, so one still open is counted in the `total` alone.
 - **They are of the sample's latest attempt.** A new attempt at the sample, as under Inspect's `retry_on_error`, starts them again, as it does the store, so they describe the attempt whose transcript the eval logs. What the sentinel did over an attempt that was replaced is to be in the record log ([plan step 24](sidecar-plan.md#step-24-the-record-log)).
-- **They are kept with the sample's run**, so they outlast the window a request's records are kept for. A request refused before it was placed in the sample's run, as one that can't be read is, is not counted.
+- **They are kept with the sample's run**, so they outlast the window a request's records are kept for. A request refused before it was placed in the sample's run, as one that can't be read is, is not counted. One refused after that, as a request that arrives once the run has ended is, is counted as `request_result` lists it.
 
 A sample the sidecar holds nothing for, including another eval's, is the error `unknown_sample`, code `-32002`, so that an eval never mistakes a forgotten sample for a clean one.
 

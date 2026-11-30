@@ -2111,6 +2111,11 @@ class Handler:
                 )
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)
+            if attempt is not None and sample_attempt == run.attempt:
+                # Counted in the totals of its sample's attempt from here,
+                # where it is known to be of that attempt, so that a request
+                # refused below is counted as `request_result` reports it.
+                run.requests.setdefault(attempt.request, []).append(attempt.tried)
             # the eval holds the calls a decision acted on without their
             # arguments: the model's own go back before anything reads them
             written = request_format(request.provider, request.body, request.format)
@@ -2242,9 +2247,6 @@ class Handler:
             binding=binding,
             message_keys=sent_keys(messages, body),
         )
-        if attempt is not None and sample_attempt == run.attempt:
-            # counted in the totals of its sample's attempt
-            run.requests.setdefault(attempt.request, []).append(attempt.tried)
         said = call_texts(request.provider, request.body, request.format)
         # a changed call's result is of the call that ran, whichever the client holds
         ran = {id: call for turn in edited for id, call in turn.modified.items()}

@@ -1256,6 +1256,43 @@ async def test_a_sample_s_totals_count_each_step_once() -> None:
 
 
 @pytest.mark.anyio
+async def test_a_request_refused_because_its_run_ended_is_in_the_sample_s_totals() -> (
+    None
+):
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule("terminate", "Tokyo")])
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Tokyo"), id="a"))
+    # the run has ended, so another call of the sample is refused unjudged
+    await handler.request(_asked("b", "irid-2"))
+    eval = await _eval(handler, "sample_result")
+
+    async with _client(handler) as client:
+        first = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | eval
+        )
+        # and so is the first call, sent again: it is counted by the attempt
+        # `request_result` reports for it
+        await handler.request(_asked("c", "irid-1"))
+        again = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | eval
+        )
+
+    assert first["result"]["steps"]["model_input"] == {
+        "total": 2,
+        "judged": 1,
+        "unjudged": {"run_ended": 1},
+    }
+    refused = [{"stage": "model_input", "judged": False, "reason": "run_ended"}]
+    assert (await _request_result(handler, "irid-1"))["stages"] == refused
+    assert (await _request_result(handler, "irid-2"))["stages"] == refused
+    assert again["result"]["steps"] == {
+        "model_input": {"total": 2, "judged": 0, "unjudged": {"run_ended": 2}}
+    }
+
+
+@pytest.mark.anyio
 async def test_a_run_no_eval_names_cant_be_reached_by_its_opening() -> None:
     # Such a run is keyed by a digest of how its conversation opens, which
     # anyone who knows the opening can work out.
