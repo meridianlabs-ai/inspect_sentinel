@@ -93,6 +93,9 @@ class Standing:
     request_passed: bool = False
     """Whether the attempt's request was passed on to the provider, so that what it reaches next is its reply."""
 
+    failed: str | None = None
+    """Why the attempt's last exchange with its provider failed, while no reply has been awaited since. A reply that failed is why its stage wasn't judged, whatever closes the attempt afterwards."""
+
 
 @dataclass
 class Tried:
@@ -104,7 +107,7 @@ class Tried:
     """The record of each question a sentinel asked a person during the attempt."""
     standing: Standing = field(default_factory=Standing)
     number: int = 0
-    """Where the attempt comes among the attempts at its request, in the order they began."""
+    """Where the attempt comes among the attempts at its request, in the order `State.attempts` lists them. The state gives it as it begins the attempt, so `request_result` and a sample's totals order a request's attempts alike."""
     forgotten: bool = False
     """Whether the attempt was taken out of what `request_result` reports for the request, as a try that reattached to a paused model call is."""
 
@@ -243,12 +246,19 @@ class Attempt:
         object.__setattr__(self, name, value)
         if name in _STANDS_BY and "tried" in self.__dict__:
             standing = self.tried.standing
-            standing.unjudged = self._unjudged()
             if self.state == "awaiting_reply":
                 standing.request_passed = True
+                standing.failed = None
                 if name == "state":
                     # the reply now awaited takes the place of one before it
                     self.judging_reply()
+                    object.__setattr__(self, "reply_received", None)
+            elif self.state == "awaiting_resend" and self.reason is not None:
+                standing.failed = self.reason
+            unjudged = self._unjudged()
+            standing.unjudged = (
+                (standing.failed or unjudged) if unjudged is not None else None
+            )
 
     def _unjudged(self) -> str | None:
         if self.state == "not_judged":
@@ -623,6 +633,9 @@ class State(Protocol):
             request: The eval's id for the request. A client that retries the request sends it again under the same id.
             exchange: The proxy's id for this attempt's exchange.
             eval_id: The eval the request's header named and proved.
+
+        Returns:
+            The attempt, with `tried.number` greater than that of every attempt the request has, so that it orders the attempts as `attempts` lists them.
         """
         ...
 
@@ -830,6 +843,8 @@ class MemoryState:
             attempts = list[Attempt]()
             self._attempts.put(key, attempts)
         attempt = Attempt(exchange, eval_id)
+        # its place among the request's attempts, as `attempts` lists them
+        attempt.tried.number = attempts[-1].tried.number + 1 if attempts else 1
         attempts.append(attempt)
         return attempt
 

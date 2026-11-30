@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import itertools
 import json
 import logging
 import math
@@ -640,8 +639,6 @@ class Handler:
         # The model calls a person was asked about that have a try with the provider
         # now, by the proxy's id for that try's exchange.
         self._operations_with_provider: dict[str, _Operation] = {}
-        # numbers the attempts at requests in the order they began
-        self._attempts_begun = itertools.count(1)
 
     @property
     def release(self) -> Literal["whole", "early"]:
@@ -752,7 +749,6 @@ class Handler:
             )
             attempt.request = signed.request_id
             attempt.request_received = received
-            attempt.tried.number = next(self._attempts_begun)
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
 

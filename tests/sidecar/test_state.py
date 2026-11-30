@@ -256,8 +256,23 @@ def test_a_failure_s_reason_follows_the_attempt_as_it_changes() -> None:
         ("model_input", None, True, None)
     ]
 
-    # sent to the provider again, and cut off before any reply came
+    # the eval cancels the call instead of sending it again: the reply that
+    # came was the provider's error, and that is still why it wasn't judged
+    cancelled = _attempt(1, _judged("model_input"), state="awaiting_reply")
+    cancelled.state, cancelled.reason = "awaiting_resend", "provider_error"
+    cancelled.not_judged("cancelled")
+    assert _steps(cancelled.tried.steps(_WATCHED))[-1] == (
+        "model_output",
+        None,
+        False,
+        "provider_error",
+    )
+
+    # sent to the provider again, and cut off before any reply came: nothing
+    # of the reply before is left, its time included
+    attempt.reply_received = 1794182400.0
     attempt.state, attempt.reason = "awaiting_reply", None
+    assert attempt.reply_received is None
     assert _steps(attempt.tried.steps(_WATCHED)) == [("model_input", None, True, None)]
     attempt.state, attempt.reason = "awaiting_resend", "cut_off"
     assert _steps(attempt.tried.steps(_WATCHED))[-1] == (
