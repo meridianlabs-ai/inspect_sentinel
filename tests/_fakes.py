@@ -28,6 +28,7 @@ from inspect_sentinel._step import (
     BeforeToolCall,
     Step,
 )
+from inspect_sentinel._times import FunctionTimes
 
 T = TypeVar("T")
 
@@ -198,44 +199,83 @@ class ListRecorder:
         self.supersessions.append(Recorded(context, factory, step, reported))
 
 
+class TimedRecord(NamedTuple):
+    kind: str
+    path: str
+    name: str
+    times: FunctionTimes | None
+
+
 class TimedListRecorder(ListRecorder):
-    """A `ListRecorder` that is also a `TimedRecorder`, keeping every call in `calls` in the order made, as `(method, path, function or instance name)`."""
+    """A `ListRecorder` that is also a `TimedRecorder`, keeping each record's times in `timed`, in the order made. A record's `name` is its function's, or its instance's where it names no function."""
+
+    takes_times = True
 
     def __init__(self) -> None:
         super().__init__()
-        self.calls: list[tuple[str, str, str]] = []
-
-    def began(self, context: Context, factory: str, step: Step, function: str) -> None:
-        self.calls.append(("began", context.path, function))
-
-    def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
-        self.calls.append(("ended", context.path, function))
+        self.timed: list[TimedRecord] = []
 
     def record(
-        self, context: Context, factory: str, step: Step, reported: Reported[Report]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
         super().record(context, factory, step, reported)
-        self.calls.append(("record", context.path, reported.function))
+        self.timed.append(TimedRecord("record", context.path, reported.function, times))
 
     def failed(
-        self, context: Context, factory: str, step: Step, failed: Failed
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
         super().failed(context, factory, step, failed)
-        self.calls.append(("failed", context.path, failed.function))
+        self.timed.append(TimedRecord("failed", context.path, failed.function, times))
 
-    def cancelled(self, context: Context, factory: str, step: Step, name: str) -> None:
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
         super().cancelled(context, factory, step, name)
-        self.calls.append(("cancelled", context.path, name))
+        self.timed.append(TimedRecord("cancelled", context.path, name, times))
 
-    def bypassed(self, context: Context, factory: str, step: Step, name: str) -> None:
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
         super().bypassed(context, factory, step, name)
-        self.calls.append(("bypassed", context.path, name))
+        self.timed.append(TimedRecord("bypassed", context.path, name, times))
 
     def superseded(
-        self, context: Context, factory: str, step: Step, reported: Reported[Decision]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Decision],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
         super().superseded(context, factory, step, reported)
-        self.calls.append(("superseded", context.path, reported.function))
+        self.timed.append(
+            TimedRecord("superseded", context.path, reported.function, times)
+        )
 
 
 def eval_context() -> EvalContext:
