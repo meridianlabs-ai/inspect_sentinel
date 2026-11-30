@@ -2229,6 +2229,32 @@
           "default": null,
           "description": "The provider's most recent failure. Present with `awaiting_resend` and a `reason`."
         },
+        "request_received": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the proxy handed the sidecar the latest attempt's request, in seconds since the epoch. Left out where the sidecar doesn't send results.",
+          "title": "Request Received"
+        },
+        "reply_received": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the proxy handed the sidecar the latest attempt's reply, the whole of it for a stream, in seconds since the epoch. Left out for an attempt whose reply hasn't come, or never came whole, and where the sidecar doesn't send results.",
+          "title": "Reply Received"
+        },
         "judging_time": {
           "anyOf": [
             {

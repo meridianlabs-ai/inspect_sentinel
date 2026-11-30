@@ -99,6 +99,12 @@ class Attempt:
     judged: Exchange | None = None
     """What was decided during the attempt, for an Inspect eval, from which `request_result` writes its judgment."""
 
+    request_received: float | None = None
+    """When the proxy handed the sidecar the attempt's request, in seconds since the epoch."""
+
+    reply_received: float | None = None
+    """When the proxy handed the sidecar the attempt's reply, the whole of it for a stream, in seconds since the epoch. None for an attempt whose reply never came whole."""
+
     judging_time: float = 0.0
     """How long the sentinel spent judging the attempt's request and reply, in seconds, while the client waited on the model call."""
 

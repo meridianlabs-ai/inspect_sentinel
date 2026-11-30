@@ -451,10 +451,14 @@ async def _request_result(
 @pytest.mark.anyio
 async def test_a_request_awaiting_its_reply() -> None:
     handler = await holding(Handler(weather_rule()))
+    before = time.time()
     await handler.request(_asked("x"))
 
+    result = await _request_result(handler)
+    # when the sidecar was handed the request; it has been handed no reply
+    assert before <= result.pop("request_received") <= time.time()
     # weather_rule watches only tool calls, so nothing was judged or billed yet
-    assert await _request_result(handler) == {
+    assert result == {
         "id": "irid-1",
         "records": "held",
         "state": "awaiting_reply",
@@ -462,6 +466,24 @@ async def test_a_request_awaiting_its_reply() -> None:
         "judging_time": 0.0,
         "judging_usage": [],
     }
+
+
+@pytest.mark.anyio
+async def test_a_record_s_times_lie_between_its_reply_s_hand_over_and_now() -> None:
+    handler = await holding(Handler(weather_rule("reject", "Tokyo")))
+    await handler.request(_asked("x"))
+    await handler.reply(reply(_message("Tokyo")))
+
+    result = await _request_result(handler)
+    [record] = result["recorded"]
+    assert (
+        result["request_received"]
+        <= result["reply_received"]
+        <= record["timestamp"]
+        <= record["completed"]
+        <= time.time()
+    )
+    assert 0 <= record["working_time"] <= record["completed"] - record["timestamp"]
 
 
 @pytest.mark.anyio
@@ -574,6 +596,9 @@ async def test_request_result_trims_the_field_where_results_are_not_sent() -> No
     assert field["trimmed"] is True
     assert all("recorded" not in step for step in field["steps"])
     assert set(field["steps"][-1]["decision"]) <= {"action", "message", "modified"}
+    # nor when the sidecar was handed the call, though how long it judged it is
+    assert not {"request_received", "reply_received"} & set(answered["result"])
+    assert "judging_time" in answered["result"]
 
 
 @pytest.mark.anyio
@@ -897,6 +922,8 @@ async def test_a_request_never_seen_is_unknown() -> None:
 
 class _Clock:
     now = 0.0
+
+    time = staticmethod(time.time)
 
     @classmethod
     def monotonic(cls) -> float:

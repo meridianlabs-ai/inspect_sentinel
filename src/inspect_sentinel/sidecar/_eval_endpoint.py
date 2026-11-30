@@ -298,6 +298,14 @@ class RequestResultResult(BaseModel):
         default=None,
         description="The provider's most recent failure. Present with `awaiting_resend` and a `reason`.",
     )
+    request_received: float | None = Field(
+        default=None,
+        description="When the proxy handed the sidecar the latest attempt's request, in seconds since the epoch. Left out where the sidecar doesn't send results.",
+    )
+    reply_received: float | None = Field(
+        default=None,
+        description="When the proxy handed the sidecar the latest attempt's reply, the whole of it for a stream, in seconds since the epoch. Left out for an attempt whose reply hasn't come, or never came whole, and where the sidecar doesn't send results.",
+    )
     judging_time: float | None = Field(
         default=None,
         ge=0,
@@ -777,6 +785,8 @@ async def _answered(
         if not isinstance(found, RequestResult):
             return RequestResultResult(id=given.id, records=found)
         latest = found.latest
+        # an eval that isn't sent results is told what it acts on and no more
+        withheld = not (results and handler.eval_results)
         return RequestResultResult(
             id=given.id,
             records="held",
@@ -791,13 +801,15 @@ async def _answered(
                 judgment(
                     latest.judged,
                     latest.outcome,
-                    trimmed=not (results and handler.eval_results),
+                    trimmed=withheld,
                 )
                 if latest.state == "decided"
                 and latest.judged is not None
                 and latest.outcome is not None
                 else None
             ),
+            request_received=None if withheld else latest.request_received,
+            reply_received=None if withheld else latest.reply_received,
             judging_time=latest.judging_time,
             judging_usage=judging_usage(found.judging_usage),
             reviews=[

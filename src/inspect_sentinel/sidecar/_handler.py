@@ -626,6 +626,7 @@ class Handler:
             UnregisteredSampleError: If the request names a sample that a task registered beforehand doesn't hold, or the handler's strictness refuses a request it can't place.
             JudgingTimeoutError: If the handler has a judging timeout and the sentinel didn't finish within it.
         """
+        received = time.time()
         try:
             signed = signed_sample(request.headers)
         except UnreadableError as ex:
@@ -652,6 +653,7 @@ class Handler:
             attempt = await self._state.attempt(
                 signed.request_id, request.id, signed.sample.eval_id
             )
+            attempt.request_received = received
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
 
@@ -737,6 +739,7 @@ class Handler:
             ModifyError: If the sentinel decides `modify` of a call the sidecar can't change, and rejects none of the turn's calls.
             JudgingTimeoutError: If the handler has a judging timeout and the sentinel didn't finish within it.
         """
+        received = time.time()
         held = await self._released(reply.id)
         attempt = held.attempt if held is not None else None
         if attempt is not None:
@@ -746,6 +749,7 @@ class Handler:
                 # doesn't judge the reply, keep it or pass it on.
                 return _CLOSED
             attempt.state, attempt.reason = "judging", None
+            attempt.reply_received = received
 
         async def judge() -> Answer:
             try:
