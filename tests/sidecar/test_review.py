@@ -33,6 +33,7 @@ from inspect_sentinel.sidecar import (
     Request,
     SidecarHost,
     _handler,
+    _host,
     _state,
 )
 from inspect_sentinel.sidecar._errors import JudgingTimeoutError
@@ -2831,6 +2832,8 @@ def _clocks(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
     monkeypatch.setattr(_state, "time", Clock)
     monkeypatch.setattr(_handler, "time", Clock)
+    # and the recorder's, which times each record on it
+    monkeypatch.setattr(_host, "time", Clock)
     return now
 
 
@@ -3167,6 +3170,31 @@ async def test_the_time_a_person_takes_isnt_judging_time(
     # `judging_time` stops when the handler answers "pending review". It holds
     # the sentinel's three seconds and none of the person's ten minutes.
     assert result["judging_time"] == pytest.approx(3)
+
+
+@pytest.mark.anyio
+async def test_the_time_a_person_takes_isnt_a_record_s_working_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clocks(monkeypatch)
+    handler = Handler(sequential([takes(now, 3), human(stages=["tool_call"])]))
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        # the person takes ten minutes
+        now[0] += 600
+        await _answer(client, question["id"], "approve")
+        result = await _result(client, until="decided")
+
+    records = {record["path"]: record for record in result["recorded"]}
+    # the protocol that ran before the person was asked took its three seconds,
+    # and reported before the question was asked
+    assert records["takes"]["working_time"] == pytest.approx(3)
+    [review] = result["reviews"]
+    assert records["takes"]["completed"] <= review["asked"]
+    # human() waited ten minutes for the person, which is not its work, nor
+    # that of the protocol it ran inside
+    assert records["human"]["working_time"] == pytest.approx(0)
+    assert records[""]["working_time"] == pytest.approx(3)
 
 
 # --- who is asked, and who may answer ---
