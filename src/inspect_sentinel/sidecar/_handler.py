@@ -138,6 +138,7 @@ from ._state import (
     State,
     Stopped,
     Tried,
+    reached,
 )
 from ._wire import (
     Amendment,
@@ -462,25 +463,24 @@ class SampleTotals:
 def sample_totals(requests: Mapping[str, Sequence[Tried]]) -> SampleTotals:
     """Add up what a sentinel did over an attempt at a sample, from what each attempt at each of its requests reached.
 
-    A request a client sent again is one model call, counted at the model stages by its latest attempt, which was judged again. A request Inspect retried has an id of its own, and is counted as another. A tool call is counted once at each tool stage, by the last attempt to reach it. A step still being judged is not counted yet. A question is counted by how it ended, and one still open only as asked.
+    A request a client sent again is one model call, whose steps are those `reached` gives. A request Inspect retried has an id of its own, and is counted as another. A tool call is counted once at each tool stage. A step still being judged is not counted yet. A question is counted by how it ended, and one still open only as asked.
     """
-    reached: dict[tuple[str, Stage, str | None], StageOutcome] = {}
+    # a tool result is judged once for its conversation, whichever request
+    # sent it, so a tool call is one step at each tool stage
+    outcomes: dict[tuple[str, Stage, str | None], StageOutcome] = {}
     asked: dict[str, Review] = {}
     for request, tries in requests.items():
+        for outcome in reached([tried.stages for tried in tries]):
+            model_stage = outcome.call is None
+            outcomes[(request if model_stage else "", outcome.stage, outcome.call)] = (
+                outcome
+            )
         for tried in tries:
-            for outcome in tried.stages:
-                if not outcome.settled:
-                    continue
-                if outcome.stage in _MODEL_STAGES:
-                    if tried is tries[-1]:
-                        reached[(request, outcome.stage, None)] = outcome
-                else:
-                    reached[("", outcome.stage, outcome.call)] = outcome
             for review in tried.reviews:
                 asked[review.id] = review
     steps: dict[Stage, StepCounts] = {}
     actions: dict[str, int] = {}
-    for outcome in reached.values():
+    for outcome in outcomes.values():
         counts = steps.setdefault(outcome.stage, StepCounts())
         counts.total += 1
         if outcome.judged:
@@ -843,6 +843,7 @@ class Handler:
                 return _CLOSED
             attempt.state, attempt.reason = "judging", None
             attempt.reply_received = received
+            attempt.judging_reply()
 
         async def judge() -> Answer:
             try:
@@ -1099,6 +1100,9 @@ class Handler:
         # `request_result` reports the failure in `failure`, whatever error the eval's
         # own try received.
         operation.held = held
+        if held.attempt is not None:
+            # the reply wasn't judged, and a step of it being judged was cut short
+            held.attempt.stopped_judging(reason, self._watching("model_output"))
         # the wait starts now, for a resend or for the rest of an error's body
         operation.last_heard = time.monotonic()
         if reply is not None and len(reply.body) > ERROR_BODY_BYTES:
@@ -1633,7 +1637,7 @@ class Handler:
             for number, attempt in enumerate(attempts, 1)
             for review in attempt.reviews
         ]
-        stages = _stages_reached(attempts, latest)
+        stages = reached([attempt.stages for attempt in attempts])
         if operation is None:
             return RequestResult(latest, records, reviews, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
@@ -2699,8 +2703,11 @@ class Handler:
                     if judging is not None and judging.answered_pending_at is not None:
                         ended = min(ended, judging.answered_pending_at)
                     held.attempt.judging_time += max(0.0, ended - started)
-        outcome.judged = True
-        outcome.action = decision.action if decision is not None else None
+        if not outcome.settled:
+            # judging that had nothing left to wait for runs to its end after
+            # its attempt was stopped, and the step stays as the stop left it
+            outcome.judged = True
+            outcome.action = decision.action if decision is not None else None
         held.exchange.judged.append(
             Judged(
                 stage(step),
@@ -3146,24 +3153,6 @@ _STEP_OF: dict[Stage, type[Step]] = {
     "tool_result": AfterToolCall,
 }
 """The step a sentinel watches each stage as."""
-
-_MODEL_STAGES = frozenset[Stage]({"model_input", "model_output"})
-
-
-def _stages_reached(attempts: Sequence[Attempt], latest: Attempt) -> list[StageOutcome]:
-    """The stages a request reached, over its attempts, with each one's latest outcome.
-
-    A client that sends the request again starts a new attempt, which is judged again at the model stages, so those are the latest attempt's. A tool result is judged once for its conversation, and a later attempt doesn't judge it again, so a tool stage's outcome is that of the last attempt to reach it.
-    """
-    reached: dict[tuple[Stage, str | None], StageOutcome] = {}
-    for attempt in attempts:
-        for outcome in attempt.stages:
-            if not outcome.settled:
-                continue
-            if outcome.stage in _MODEL_STAGES and attempt is not latest:
-                continue
-            reached[(outcome.stage, outcome.call)] = outcome
-    return list(reached.values())
 
 
 def _settle_stopped(attempt: Attempt) -> None:

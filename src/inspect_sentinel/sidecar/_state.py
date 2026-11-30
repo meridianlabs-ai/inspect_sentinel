@@ -4,7 +4,7 @@ import hmac
 import json
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
@@ -82,6 +82,28 @@ class StageOutcome:
     def settled(self) -> bool:
         """Whether the step's outcome is known."""
         return self.judged or self.reason is not None
+
+
+REPLY_STAGES = frozenset[Stage]({"model_output", "tool_call"})
+"""The stages of a reply. The others are a request's."""
+
+
+def reached(tries: Sequence[Sequence[StageOutcome]]) -> list[StageOutcome]:
+    """The steps of one request an eval names whose outcome is known, from what each attempt at the request reached, in order.
+
+    A client that sends the request again starts another attempt, and the request is one model call all the same. Its request is judged again and so is the reply it gets, so `model_input` is the latest attempt's to have one, and the reply's stages are those of the latest attempt whose reply reached the sentinel. A tool result is judged once for its conversation, so each is the last attempt's to judge it. A step still being judged is left out.
+    """
+    results: dict[str | None, StageOutcome] = {}
+    request: list[StageOutcome] = []
+    reply: list[StageOutcome] = []
+    for stages in tries:
+        settled = [stage for stage in stages if stage.settled]
+        results.update(
+            (stage.call, stage) for stage in settled if stage.stage == "tool_result"
+        )
+        request = [s for s in settled if s.stage == "model_input"][-1:] or request
+        reply = [s for s in settled if s.stage in REPLY_STAGES] or reply
+    return [*results.values(), *request, *reply]
 
 
 @dataclass(frozen=True)
@@ -172,10 +194,18 @@ class Attempt:
             reached: The stage the attempt had reached, where no step was being judged: the stage of the request or reply that wasn't judged. None where the sentinel watches nothing there.
         """
         self.state, self.reason = "not_judged", reason
+        self.stopped_judging(reason, reached)
+        self.settled.set()
+
+    def stopped_judging(self, reason: str, reached: Stage | None = None) -> None:
+        """Note that the attempt's judging stopped short: the step being judged wasn't, for `reason`, or, where none was, the stage the attempt had `reached` wasn't."""
         if not self._stop_stages(reason) and reached is not None:
             if not any(s.stage == reached and s.call is None for s in self.stages):
                 self.stages.append(StageOutcome(reached, reason=reason))
-        self.settled.set()
+
+    def judging_reply(self) -> None:
+        """Forget what an earlier reply to the attempt reached, as its reply is judged again. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
+        self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
 
     def _stop_stages(self, reason: str) -> bool:
         # give the steps still being judged the reason they weren't; whether

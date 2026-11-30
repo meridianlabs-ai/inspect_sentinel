@@ -316,7 +316,7 @@ class RequestResultResult(BaseModel):
     )
     stages: list[StageRecord] | None = Field(
         default=None,
-        description="Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. The model stages are the latest attempt's. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sidecar doesn't send results.",
+        description="Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. Where a client sent the request again, each stage is that of the latest attempt to reach it, and the calls of a reply are the latest reply's. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sidecar doesn't send results.",
     )
     request_received: float | None = Field(
         default=None,

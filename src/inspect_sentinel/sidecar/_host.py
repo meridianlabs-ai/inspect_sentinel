@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -403,8 +404,8 @@ class _FunctionRun:
 class _Invocation:
     """One invocation of an instance on a step, and its functions' runs."""
 
-    context: Context
-    """The context the runner built for the invocation, which it hands to `began`, to `ended` and to every record of the invocation. Held, so that its `id` isn't given to another."""
+    context: weakref.ref[Context]
+    """The context the runner built for the invocation, which it hands to `began`, to `ended` and to every record of the invocation. Held weakly: it reaches the request's messages through its host, which the recorder mustn't keep for as long as the records are kept. A context that is gone no longer matches, so its `id` given to another is not taken for it."""
 
     runs: dict[str, _FunctionRun] = field(default_factory=dict[str, _FunctionRun])
 
@@ -462,8 +463,10 @@ class ListRecorder:
 
     def began(self, context: Context, factory: str, step: Step, function: str) -> None:
         invocation = self._invocations.get(id(context))
-        if invocation is None or invocation.context is not context:
-            invocation = self._invocations[id(context)] = _Invocation(context)
+        if invocation is None or invocation.context() is not context:
+            invocation = self._invocations[id(context)] = _Invocation(
+                weakref.ref(context)
+            )
         self._latest[context.path] = invocation
         run = invocation.runs[function] = _FunctionRun(
             timestamp=time.time(), started=time.monotonic()
@@ -541,7 +544,7 @@ class ListRecorder:
     def _runs_of(self, context: Context, function: str | None) -> list[_FunctionRun]:
         """The run of the function a record names, in the invocation the record's context is of; for a cancelled or bypassed instance, which names none, every run of that invocation."""
         invocation = self._invocations.get(id(context))
-        if invocation is None or invocation.context is not context:
+        if invocation is None or invocation.context() is not context:
             invocation = self._latest.get(context.path)
         if invocation is None:
             return []

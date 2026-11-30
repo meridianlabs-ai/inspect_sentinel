@@ -1,4 +1,6 @@
+import gc
 import logging
+import weakref
 from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
@@ -378,6 +380,24 @@ def test_an_instance_run_again_on_a_step_is_timed_over_that_invocation(
     recorder.bypassed(again, "g", step, "g")
 
     assert _recorded(recorder) == [("g", 1013.0, 3.0)]
+
+
+def test_the_recorder_doesnt_keep_an_invocation_s_context() -> None:
+    # the context reaches the request's messages through its host, and the
+    # recorder is kept for as long as the records are
+    recorder = ListRecorder()
+    step = before_step()
+    context = _at("c")
+    gone = weakref.ref(context)
+    recorder.began(context, "c", step, "decide")
+    recorder.ended(context, "c", step, "decide")
+    recorder.bypassed(context, "c", step, "c")
+
+    del context
+    gc.collect()
+
+    assert gone() is None
+    assert recorder.records[0].working_time is not None
 
 
 def test_a_recorder_the_runner_doesnt_time_records_no_times() -> None:
