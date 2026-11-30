@@ -324,4 +324,8 @@ def record_json(record: Record) -> dict[str, Any]:
         written["name"] = detail
     if record.call is not None:
         written["call"] = record.call
+    if record.timestamp is not None:
+        written["timestamp"] = record.timestamp
+        written["completed"] = record.completed
+        written["working_time"] = record.working_time
     return written
