@@ -6,7 +6,7 @@ A *monitor* observes a step of an agent's execution and reports a suspicion scor
 from ._context import Context, EvalContext, InspectSample, ProxyContext
 from ._decorators import monitor, protocol
 from ._final import decide_final
-from ._host import Host, HumanAnswer
+from ._host import Host, HumanAnswer, HumanChannel, HumanQuestion
 from ._portable import PortabilityError
 from ._preprocess import (
     AllMessages,
@@ -14,9 +14,11 @@ from ._preprocess import (
     LastTurns,
     NewSinceLastReport,
     StepPreprocessor,
+    Unrenderable,
     Window,
     preprocess_step,
     step_as_str,
+    unrenderable,
 )
 from ._protocols import (
     concurrent,
@@ -51,6 +53,7 @@ from ._step import (
     AfterToolCall,
     BeforeGenerate,
     BeforeToolCall,
+    HiddenMessages,
     HumanDecision,
     Step,
     Truncation,
@@ -85,10 +88,13 @@ __all__ = [
     "Escalations",
     "EvalContext",
     "Failed",
+    "HiddenMessages",
     "Host",
     "HumanAnswer",
     "HumanDecision",
+    "HumanQuestion",
     "HumanStandIn",
+    "HumanChannel",
     "InspectSample",
     "Monitor",
     "MonitorFailedError",
@@ -131,8 +137,10 @@ __all__ = [
     "LastTurns",
     "NewSinceLastReport",
     "StepPreprocessor",
+    "Unrenderable",
     "Window",
     "preprocess_step",
+    "unrenderable",
     "threshold",
     "tool_matches",
     "__version__",

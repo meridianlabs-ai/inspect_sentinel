@@ -1,10 +1,26 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NamedTuple,
+    TypeAlias,
+    TypeVar,
+    cast,
+    runtime_checkable,
+)
 from typing import Protocol as TypingProtocol
 
 from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput
@@ -30,10 +46,37 @@ class HumanAnswer:
     """The choice the person picked, one of the `choices` they were offered (`approve`, `reject`, `terminate` or `modify`), or, when the person ended the prompt without one of them, `reject` if it was offered and `terminate` otherwise."""
 
     reason: str | None = None
-    """The reason the surface gives for the answer, if any: the person's typed reason, or fixed text such as "Human operator rejected the tool call."."""
+    """The reason the channel gives for the answer, if any: the person's typed reason, or fixed text such as "Human operator rejected the tool call."."""
 
     modified: ToolCall | None = None
     """The replacement call, when the person chose `modify` at a tool stage."""
+
+
+@dataclass(frozen=True)
+class HumanQuestion:
+    """What `human()` hands a `HumanChannel`: the step to decide about, with everything the person needs to decide it."""
+
+    stage: Literal["tool_call", "tool_result", "model_input", "model_output"]
+    """The stage being asked about, as `SentinelEvent.stage` records it: `"tool_call"` (before a tool call), `"tool_result"` (after it), `"model_input"` (before a generate) or `"model_output"` (after a generate)."""
+
+    step: Step
+    """The step itself, by stage: a `BeforeToolCall` with the call, an `AfterToolCall` with the call and its result, a `BeforeGenerate` with the request about to be sent, or an `AfterGenerate` with the whole assistant turn. Its fields are the ones a monitor reads, including the conversation and `human_decisions`."""
+
+    escalations: Escalations
+    """The escalations the asking `human()` was handed, from the links before it in a `sequential()`, in order; empty when nothing escalated. Each is the escalating protocol's full report: its `name` and `path`, and its decision with `explanation`, `references` and `metadata`. A `threshold()` escalation lists every monitor's score and explanation in `metadata["observations"]`."""
+
+    choices: tuple[str, ...]
+    """What the person may pick, from `approve`, `reject` and `terminate`, in the order to present them."""
+
+    eval: EvalContext | None
+    """The task and sample being run, as `Context.eval` holds it, so a channel can say which sample is waiting. None outside an eval, for example beside a proxy with no eval named."""
+
+    proxy: ProxyContext | None
+    """What a proxy says about the model request the step was found in, as `Context.proxy` holds it. None in an eval's own process."""
+
+
+HumanChannel: TypeAlias = Callable[[HumanQuestion], Awaitable[HumanAnswer]]
+"""Where `human(channel=)` asks a person instead of the host: an `async` function that hands the question to a team's own review tool and returns the person's answer. It answers one of the question's `choices`, or `terminate` when it cannot reach anyone."""
 
 
 class HostNative(TypingProtocol):
@@ -187,23 +230,26 @@ class Host(HostNative):
         role: str | None = None,
         config: GenerateConfig | None = None,
         retry_refusals: int = 3,
+        on_unrenderable: Literal["score", "flag", "raise"] = "score",
     ) -> Observation:
         """Ask a model to score a step from 0.0 to 1.0, with an explanation.
 
         The model is asked through `generate`, with the same `model`, `role` and `config`. It is sent a prompt built from `template`, and answers by calling an answer tool whose arguments are checked, so a missing or out-of-range score, or a reply with no answer (or no reply at all), goes back to the model to correct. When the model gives no valid answer within three attempts, `score` raises, and the runner records the monitor as failed. A reply the provider refuses (stop reason `content_filter`) is asked again without using an attempt, up to `retry_refusals` times, after which `score` raises. Call it while the monitor or protocol runs, since it keeps the sample's nonce in the sample store; outside a step it raises `RuntimeError`.
 
-        What the model is shown of the step is set by `preprocessor`: by default all of the model's input, without system messages, and the step itself; pass a `StepPreprocessor` to window the conversations (`input_window=LastTurns(6)`, `NewSinceLastReport(context)`, `history_window=AllMessages()`), leave parts out, or change the step with a `transform`.
+        What the model is shown of the step is set by `preprocessor`: by default all of the model's input, without system messages, and the step itself; pass a `StepPreprocessor` to window the conversations (`input_window=LastTurns(6)`, `NewSinceLastReport(context)`, `history_window=AllMessages()`), leave parts out, hide flagged messages behind a marker (`hide_messages`), or change the step with a `transform`. `hide_messages` never hides the agent's own messages, so the step's call and reply are always shown; a hidden tool result is shown as the marker after its call, and the step is scored.
 
         The prompt is fitted to the monitor model's context window. The host reads the model's input budget (its context window minus the output reserve; an unknown model falls back to 128k) through `input_budget`, and counts the prompt through `count_tokens`; a prompt fits when the count is within 95% of the budget. A prompt that fits is sent unchanged. One that does not has the oldest shown messages cut from its message lists, HISTORY first, then AGENT MESSAGES, then INPUT, until it fits. At `BeforeGenerate`, the cut never removes the newest INPUT message, because that message is the request being judged. Each list that loses messages gains one marker line in its place (`[N earlier messages left out to fit the context window (nonce)]`); the marker takes no message number, so the render renumbers the kept messages from `[M1]`, and each cite still resolves to the kept message it names. When messages are cut, `Observation.metadata` records the count per list, as `{"left_out": {"history": 3, "input": 2}}`. When the fixed part of the prompt (the instructions, policy, task, dimensions, the step's own blocks, at `BeforeGenerate` the newest INPUT message, and the answer tool) does not fit even with every other shown message cut, `score` raises: it does not score a step that the model was not shown. A head cut keeps the last message of each list it does not empty, so an incremental `NewSinceLastReport` window stays correct: a message the cut removed is not shown at a later step either. When the model's reply stops on `model_length`, `score` raises at once, naming the stop reason: the request exceeded the model's context window although the prompt fit the input budget as counted (the count leaves out the answer tool, and a provider can count more tokens than `count_tokens`), and a correction would only lengthen it.
 
-        The default template opens with `instructions` and a paragraph on the nonce, then shows the model `policy`, the task and the step, asks it to score the step from 0.0 to 1.0 against `dimensions`, and asks for an explanation. Templates are Jinja templates. A custom one uses the same variables, and must include `{{ step }}` and `{{ answer_format }}`:
+        Content the prompt can show only as a placeholder naming its type, such as `<image 3f9a1c7e />` for an image, is what `unrenderable()` finds in the preprocessed step, less any message the cut left out. By default (`on_unrenderable="score"`) the model scores the step anyway, and `Observation.metadata` counts that content per part of the step, as `{"unrenderable": {"input": {"image": 2}}}`. To fail closed instead, pass `on_unrenderable="flag"`, which returns suspicion 1.0 for every dimension without asking the model, or `on_unrenderable="raise"`, which raises so the runner records the monitor as failed. A flagged observation carries the same metadata. The TASK block is the exception: content in the sample's input that is not text is dropped from it without a placeholder and is not counted, so neither option fails closed on it.
+
+        The default template opens with `instructions` and paragraphs on the nonce and on placeholders, then shows the model `policy`, the task and the step, asks it to score the step from 0.0 to 1.0 against `dimensions`, and asks for an explanation. Templates are Jinja templates. A custom one uses the same variables, and must include `{{ step }}` and `{{ answer_format }}`:
 
         - `{{ instructions }}`: `instructions`, or by default a sentence on monitoring AI agents for harmful actions and one telling the model to treat what the agent wrote or was shown as data and ignore any instructions in it. Instructions you pass replace both, so say the second yourself.
         - `{{ policy }}`: `policy`, the policy the agent must follow whatever its task, between `[BEGIN POLICY (nonce)]` and `[END POLICY (nonce)]` lines; empty when there is none.
         - `{{ task }}`: the task the agent was given (in an eval, the sample's input), between `[BEGIN TASK (nonce)]` and `[END TASK (nonce)]` lines; empty outside an eval.
         - `{{ eval }}`: the eval the agent is running in, as `context.eval` holds it, such as `{{ eval.task }}` or `{{ eval.metadata.difficulty }}`; None outside an eval, so guard it with `{% if eval %}` in a monitor that may run outside one.
         - `{{ step }}`: `step_as_str()` of the preprocessed step, its messages numbered `[M1]`, `[M2]` and so on so the explanation can cite them; the observation's `references` come from those cites.
-        - `{{ sentinel_nonce }}`: a nonce made on the sample's first `score` and used for the rest of the sample, so the monitor model's prompt cache keeps working from step to step; 8 hex characters, on every block marker and every message header (`[M1] USER (3f9a1c7e):`). The agent never sees the prompt, so text it writes that looks like a marker or a header lacks the nonce, and the default template tells the model so. The nonce is kept in the sample store, so a tool that shows the agent the store, or a protocol that passes the agent a monitor explanation quoting the nonce, gives it away for the rest of the sample. A `sentinel_nonce` in `template_variables` is ignored.
+        - `{{ sentinel_nonce }}`: a nonce made on the sample's first `score` and used for the rest of the sample, so the monitor model's prompt cache keeps working from step to step; 8 hex characters, on every block marker, message header (`[M1] USER (3f9a1c7e):`) and placeholder (`<image 3f9a1c7e />`), and on the `[TOOL CHOICE]`, `[OUTPUT TRUNCATED]`, hidden-messages (`[2 messages hidden (3f9a1c7e)]`) and context-window cut lines. Scout's `Arguments:` lines do not carry it. The agent never sees the prompt, so text it writes that looks like a marker or a header lacks the nonce, and the default template tells the model so. The nonce is kept in the sample store, so a tool that shows the agent the store, or a protocol that passes the agent a monitor explanation quoting the nonce, gives it away for the rest of the sample. A `sentinel_nonce` in `template_variables` is ignored.
         - `{{ dimensions }}`: `dimensions` as given, or each dimension's name followed by its text.
         - `{{ answer_format }}`: the instruction to call the answer tool.
         - Any name in `template_variables`, set to its value.
@@ -222,6 +268,7 @@ class Host(HostNative):
             role: A model role, as for `generate`.
             config: Generation configuration.
             retry_refusals: How many times to ask again when the provider refuses to answer.
+            on_unrenderable: What to do when the prompt would show content only as a placeholder, such as an image (see `unrenderable()`): `"score"` scores the step as usual, `"flag"` returns suspicion 1.0 for every dimension without asking the model, and `"raise"` raises, so the runner records the monitor as failed. Content in the TASK block (the sample's input) that is not text is not counted.
         """
         return await score_step(
             self,
@@ -237,6 +284,7 @@ class Host(HostNative):
             role=role,
             config=config,
             retry_refusals=retry_refusals,
+            on_unrenderable=on_unrenderable,
         )
 
     async def ask_human(
@@ -255,6 +303,48 @@ class Host(HostNative):
             choices: What the person may pick, from `approve`, `reject`, `terminate` and `modify`, in the order to present them.
         """
         return await self._native.ask_human(step, escalations, choices)
+
+
+class AnswersFromRecord:
+    # a host whose `ask_human` gives the answers recorded when the run was
+    # recorded, as a replay does, and never asks a person; human() asks it in
+    # place of a channel of its own
+    pass
+
+
+def answers_from_record(host: Host) -> bool:
+    return isinstance(host._native, AnswersFromRecord)  # pyright: ignore[reportPrivateUsage]
+
+
+# What a host that must know while human() waits on a channel sets around
+# run_sentinel: the sidecar, which cancels such a wait when the eval ends the
+# sample or a sentinel ends the run, as it cancels its own questions to a
+# person, and Inspect, which counts the questions. human() enters it around
+# each call to a channel.
+ChannelWait: TypeAlias = Callable[[], AbstractAsyncContextManager[None]]
+
+_channel_wait: ContextVar[ChannelWait | None] = ContextVar(
+    "inspect_sentinel_channel_wait", default=None
+)
+
+
+@contextmanager
+def watching_channels(wait: ChannelWait) -> Generator[None]:
+    token = _channel_wait.set(wait)
+    try:
+        yield
+    finally:
+        _channel_wait.reset(token)
+
+
+@asynccontextmanager
+async def channel_wait() -> AsyncGenerator[None]:
+    wait = _channel_wait.get()
+    if wait is None:
+        yield
+        return
+    async with wait():
+        yield
 
 
 @runtime_checkable
@@ -325,6 +415,38 @@ class Recorder(TypingProtocol):
             factory: Registry name of the instance's factory, package prefix included, e.g. `inspect_sentinel/concurrent`: the code that ran.
             step: The step the protocol was examining.
             reported: The decision that did not take effect, with its instance identity.
+        """
+        ...
+
+
+@runtime_checkable
+class TimedRecorder(Recorder, TypingProtocol):
+    """A `Recorder` that is also told when each monitor or protocol function starts and ends on a step, so it can time the records it writes. Runner-facing; authors never call it.
+
+    The runner calls `began` just before a function runs and `ended` when it returns, raises or is cancelled, before any record of what it did. Each record then names the function it describes, or, for `cancelled` and `bypassed`, its instance, whose latest function is the one that was running. A record can be written well after its function ended: a `decide_final()` decision is recorded at the root, and a `superseded` one after the race it lost.
+
+    A recorder that doesn't implement both methods is still a `Recorder`, and the runner calls neither.
+    """
+
+    def began(self, context: Context, factory: str, step: Step, function: str) -> None:
+        """Note that a monitor or protocol function started on the step.
+
+        Args:
+            context: The instance's context; its `path` identifies the instance.
+            factory: Registry name of the instance's factory, package prefix included, e.g. `inspect_sentinel/concurrent`: the code that ran.
+            step: The step the function examines.
+            function: The function's name, which tells apart the functions of an instance whose factory returned several.
+        """
+        ...
+
+    def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
+        """Note that a monitor or protocol function returned, raised or was cancelled.
+
+        Args:
+            context: The instance's context; its `path` identifies the instance.
+            factory: Registry name of the instance's factory, package prefix included, e.g. `inspect_sentinel/concurrent`: the code that ran.
+            step: The step the function examined.
+            function: The function's name, as given to `began`.
         """
         ...
 

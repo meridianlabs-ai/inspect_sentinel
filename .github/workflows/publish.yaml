@@ -21,7 +21,7 @@ jobs:
     if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@6fe6acfaeb946d22dd4fb673c744a3591eab0d91 # main
+      - uses: meridianlabs-ai/actions/slack-approval-ping@21aedd149692f720edb43544f84556f168461b59 # main
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"
@@ -37,7 +37,7 @@ jobs:
   build:
     permissions:
       contents: read
-    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@b6f97e6b72216233d805ce570ceb7fa2071f8a93 # main
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@21aedd149692f720edb43544f84556f168461b59 # main
     with:
       python-version: "3.13"
 
@@ -61,6 +61,26 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
+  # Announce the release in Slack once it is on PyPI, as inspect_ai,
+  # inspect_flow and inspect_swarm do. The shared action does nothing while the
+  # SLACK_WEBHOOK_URL secret (an incoming webhook for the announcement channel)
+  # is unset. A manual dispatch announces nothing: it has no release.
+  announce:
+    name: Announce in Slack
+    needs: publish
+    if: ${{ github.event_name == 'release' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: meridianlabs-ai/actions/slack-release-announce@21aedd149692f720edb43544f84556f168461b59 # main, 2026-11-16
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          title: ":rocket: inspect-sentinel ${{ github.event.release.tag_name }} released"
+          release-url: ${{ github.event.release.html_url }}
+          release-body: ${{ github.event.release.body }}
+
   # Deploy the docs site for this release once the package is on PyPI.
   docs:
     needs: publish
@@ -69,7 +89,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@4e0837bf4c5b33db42a349f3bed4ea2cb1980269 # main
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@21aedd149692f720edb43544f84556f168461b59 # main
     with:
       python-version: "3.13"
       extras: doc

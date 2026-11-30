@@ -144,7 +144,7 @@ The lists on a step are shared with Inspect, not copied, so don't modify them or
 
 A step has three message lists:
 
-- `input` is what the agent's model was sent for this one model call. Use it to score a step against what the agent's model saw when it acted. After a compaction, it holds the compacted request.
+- `input` is what the agent's model was sent for this one model call. Use it to score a step against what the agent's model saw when it acted. After a compaction, it holds the compacted request (see [After a Compaction](llm-monitors.qmd#after-a-compaction) for how a monitor model is shown it).
 - `history` is everything the agent has sent to its model so far, including messages a compaction later dropped. Use it to score the whole trajectory.
 - `agent_messages` is the message list of the outermost running `@agent` function. The agent can leave messages out of it, such as hidden side-task instructions. Use it when the monitor should see only what the agent kept.
 
@@ -187,13 +187,19 @@ def deletes_then_submits() -> Monitor:
 
 ::: {.callout-note appearance="simple"}
 If your scaffold rebuilds the model's message as a new message before running its calls, the four fields from the model call (`input`, `tools`, `tool_choice`, and `assistant_message`) are `None` in an eval, while replay from a log fills them in.
+
+For an agent run through Inspect's [agent bridge](https://inspect.aisi.org.uk/agent-bridge.html), `assistant_message` is the model's message with the call ids the bridge handed the agent. When the model's id can't name the call (e.g. the model gave an earlier, different call the same id, or, for an agent that calls the model through Google's API such as Gemini CLI, gave two calls of one turn the same id), the bridge hands the call over under a new id, and the message carries that id, so `step.call.id` still finds the call.
+
+The bridge can't always tell which call a result answers: when the model gives two calls in one turn the same id and the bridge hands both over under it, or when the bridge hands the same call to the agent more than once under the same id (e.g. in a later turn, in another conversation of the same bridge, or when a retried request gets the same response from the cache). At `AfterToolCall`, the four fields from the model call are then `None`. They are also `None` there when the bridge no longer holds the model call: the result comes after many later calls were handed over (inspect_ai warns when this happens), or the sample resumed from a checkpoint after the call was handed over. At `BeforeToolCall` these cases don't clear them, and two calls handed over under one id are both in the message under `step.call.id`.
+
+Replay from a log gives a bridged agent's tool steps the same `assistant_message`, call ids included, as long as the bridge still held the model call live and could tell which call the result answers. Where it no longer held it (after many later calls, or after a resume), or the same call was handed over in another conversation of the same bridge, the four fields were `None` at `AfterToolCall` live, and `step.message` and `step.message_id` were empty, but replay fills them all in from the log. For which of those steps replay rebuilds, see [Bridged Agents](replay.qmd#bridged-agents).
 :::
 
 ### Tool Results and Truncation
 
 At `AfterToolCall`, `result` is the tool message the agent's model will see, and `output` is the tool's full return value. They differ when the output was longer than Inspect's output limit, because `result` then holds the truncated text. To score what the agent's model saw, use `result`. If you use `output`, check it for `None`: replay sets it to `None`, because the log records only `result`.
 
-`truncated` is a `Truncation` when Inspect cut the output, with its size in `original_bytes` and the limit in `limit_bytes`. It is `False` when the output was not cut, and `None` when no record is available, as in replay from a transcript's messages. Use this field rather than looking for Inspect's "output was too long" notice in `result`, because a tool's output can contain that text.
+`truncated` is a `Truncation` when Inspect cut the output, with its size in `original_bytes` and the limit in `limit_bytes`. It is `False` when the output was not cut, and `None` when no record is available, as in replay from a transcript's messages. Use this field rather than looking for Inspect's "output was too long" notice in `result`, because a tool's output can contain that text. An LLM monitor's prompt shows a recorded cut as a line at the top of the result (see [Choosing What the Model Sees](llm-monitors.qmd#choosing-what-the-model-sees)).
 
 Output cut by a sandbox output limit or a timeout is not reported in `truncated`. Check `result.error` for those, with type `"limit"` or `"timeout"`.
 
