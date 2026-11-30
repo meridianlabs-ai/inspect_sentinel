@@ -835,14 +835,16 @@ The probe, and every later call under `/sentinel/`, carries the credentials Insp
   "service": "inspect_sentinel",
   "versions": [1],
   "release": "whole",
-  "review": true
+  "review": true,
+  "results_withheld": false,
+  "sentinel": "weather_rule"
 }
 ```
 
 - **`versions` lists the versions of the endpoint's methods.** The probe's path has no version, because the probe is how Inspect learns them. Inspect works only with a version it knows. There is one, version 1, and Inspect calls its methods at `/sentinel/v1`.
 - **`review` says whether the sidecar puts a sentinel's questions for a person to the eval** ("Questions for a person" below). Inspect looks for questions only at a sidecar that says `true`. A sidecar started with `--no-eval-results` says `false`, and one from before the methods existed says nothing, so Inspect asks neither. So `review` doesn't tell a sidecar that withholds results from an older one.
-- **`sentinel` is to say the name of the sentinel the sidecar runs** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results)): the instance name of its root. Inspect keys the sample's stats by it (section 12, "One data model, filled from two places"). A sidecar started with `--no-eval-results` leaves it out, as it tells an eval nothing about its monitors that Inspect doesn't act on.
-- **`results_withheld` is to say whether the sidecar withholds its results from an eval** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results); the name follows [#242](https://github.com/meridianlabs-ai/inspect_sentinel/issues/242)): `true` under `--no-eval-results`. A sidecar that doesn't send it is older, and Inspect records the mode as unknown, `None`, not as withheld (section 12).
+- **`sentinel` says the name of the sentinel the sidecar runs** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results)): the instance name of its root. Inspect keys the sample's stats by it (section 12, "One data model, filled from two places"). A sidecar started with `--no-eval-results` leaves it out, as it tells an eval nothing about its monitors that Inspect doesn't act on.
+- **`results_withheld` says whether the sidecar withholds its results from an eval** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results); the name follows [#242](https://github.com/meridianlabs-ai/inspect_sentinel/issues/242)): `true` under `--no-eval-results`, and `false` without it. A sidecar that doesn't send it is older, and Inspect records the mode as unknown, `None`, not as withheld (section 12).
 - **`release` says how the sidecar passes on a streamed reply.** `whole` holds every reply until it is judged. `early` lets the text and reasoning before the turn's first call go out as they arrive, and holds the rest until the turn is judged ([section 5](#what-a-sentinel-sees-under-early-release)). Inspect works only with `whole` ("Streams" below).
 
 **Which models Inspect probes.**

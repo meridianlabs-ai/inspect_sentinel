@@ -159,6 +159,8 @@ async def test_the_probe_says_which_versions_are_served() -> None:
         "versions": [1],
         "release": "whole",
         "review": True,
+        "results_withheld": False,
+        "sentinel": "weather_rule",
     }
 
 
@@ -187,6 +189,9 @@ async def test_the_probe_says_when_an_eval_isnt_asked_for_a_person(
         answered = await client.get(INFO_PATH)
 
     assert answered.json()["review"] is False
+    # and says that it withholds its results, without naming its sentinel
+    assert answered.json()["results_withheld"] is True
+    assert "sentinel" not in answered.json()
 
 
 @pytest.mark.anyio

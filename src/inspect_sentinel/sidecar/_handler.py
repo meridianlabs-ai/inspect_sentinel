@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 import anyio
 import anyio.abc
+from inspect_ai._util.registry import registry_info, registry_unqualified_name
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -517,6 +518,7 @@ class Handler:
         self._release: Literal["whole", "early"] = release
         self._keepalive = keepalive
         self._protocol = resolve_sentinel(sentinel)
+        self._sentinel_name = registry_unqualified_name(registry_info(self._protocol))
         # a stage nothing watches is never built, as in Inspect's own process
         self._watched = watched_stages(self._protocol)
         self._host: HostNative = host if host is not None else SidecarHost()
@@ -552,6 +554,11 @@ class Handler:
     def eval_results(self) -> bool:
         """Whether an Inspect client is sent the results, or only what it acts on."""
         return self._eval_results
+
+    @property
+    def sentinel_name(self) -> str:
+        """The name of the sentinel the sidecar runs: the instance name of its root, which every record's path builds on."""
+        return self._sentinel_name
 
     @property
     def keepalive(self) -> float | None:

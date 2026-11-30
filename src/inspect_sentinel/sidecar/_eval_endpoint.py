@@ -584,18 +584,24 @@ def eval_routes(
         token: A credential every call to the methods must present as a bearer token, when the endpoint has a port of its own. None where it shares the proxy's port and access control.
         results: Whether the results are sent: `sample_result`, and what each monitor and protocol recorded in `request_result`. A record holds each monitor's explanation, which tells an agent what the monitor looks for, so where an eval can't be trusted they are turned off. `request_result` is still served without them, since it is how an eval learns that a turn was refused or edited. Without results, the sidecar doesn't serve `list_pending_questions`, `answer_question`, `cancel_paused_request` or `/sentinel/v1/judged-reply` either, because an eval that isn't trusted with a monitor's explanation isn't trusted to answer for a person. Build the handler with `eval_results` off as well, so that it asks no question that nobody can answer.
     """
+    # An eval that isn't sent results is told what it acts on and no more
+    withheld = not (results and handler.eval_results)
 
     async def info(http: HttpRequest) -> Response:
-        return JSONResponse(
-            {
-                "service": "inspect_sentinel",
-                "versions": VERSIONS,
-                "release": handler.release,
-                # Whether this sidecar asks a person through the eval. An
-                # eval lists questions only at a sidecar that says so here.
-                "review": handler.eval_review and results,
-            }
-        )
+        answer: dict[str, Any] = {
+            "service": "inspect_sentinel",
+            "versions": VERSIONS,
+            "release": handler.release,
+            # Whether this sidecar asks a person through the eval. An
+            # eval lists questions only at a sidecar that says so here.
+            "review": handler.eval_review and results,
+            # Stated, so that an eval doesn't infer it from what is missing
+            "results_withheld": withheld,
+        }
+        if not withheld:
+            # Inspect keys what the sentinel did over a sample by its name
+            answer["sentinel"] = handler.sentinel_name
+        return JSONResponse(answer)
 
     def unauthorized(http: HttpRequest) -> Response | None:
         # the endpoint has a credential of its own only where it has a port
