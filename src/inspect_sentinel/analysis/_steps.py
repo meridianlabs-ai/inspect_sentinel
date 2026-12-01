@@ -327,11 +327,7 @@ def _human_reviews(
     events: list[dict[str, Any]], proxy_url: str | None, questions: _Questions
 ) -> list[dict[str, Any]]:
     if proxy_url is None:
-        return [
-            review
-            for event in events
-            if (review := questions.review(event)) is not None
-        ]
+        return [review for event in events for review in questions.reviews(event)]
     asked: list[dict[str, Any]] = []
     for event in events:
         held = parsed(_field(event, "remote_human_reviews"))
@@ -350,13 +346,17 @@ class _Questions:
         self._counts = counts[0] if len(counts) == 1 else None
         self._decided = 0
         self._ended = 0
+        # roots that raised, which may have asked: a root that isn't `human()`
+        # itself is what a question that raised below it is recorded as
+        self._raised = 0
 
     def note(self, events: list[dict[str, Any]]) -> None:
         for event in events:
             self._decided += _asked_and_decided(event)
             self._ended += _asked_and_ended(event)
+            self._raised += _may_have_asked(event)
 
-    def review(self, event: dict[str, Any]) -> dict[str, Any] | None:
+    def reviews(self, event: dict[str, Any]) -> list[dict[str, Any]]:
         review = {
             **dict.fromkeys(_REVIEW),
             # without its end, an event's time is when it was written
@@ -364,21 +364,32 @@ class _Questions:
         }
         if _asked_and_decided(event):
             if self._said("answered") != self._decided:
-                return {**review, "resolution": self._unanswered()}
+                return [{**review, "resolution": self._unanswered()}]
             action = _field(event, "action")
-            return {
-                **review,
-                "answered": event["completed"],
-                "decision": _CHOICES.get(action, action),
-                "resolution": "answered",
-            }
+            return [
+                {
+                    **review,
+                    "answered": event["completed"],
+                    "decision": _CHOICES.get(action, action),
+                    "resolution": "answered",
+                }
+            ]
         if _asked_and_ended(event):
             # every question that has no decision is one of these, or none is:
             # `human()` can end before it asks
-            total = self._said("total")
-            if total is not None and total - self._decided >= self._ended:
-                return {**review, "resolution": self._unanswered()}
-        return None
+            if self._left() >= 0:
+                return [{**review, "resolution": self._unanswered()}]
+        elif _may_have_asked(event) and self._raised == 1 and self._left() > 0:
+            # the one step the rest can be of
+            left = {**review, "resolution": self._unanswered()}
+            return [dict(left) for _ in range(self._left())]
+        return []
+
+    def _left(self) -> int:
+        # the questions asked that no `human()` event is of, below none where
+        # there are fewer than those events, or no counts
+        total = self._said("total")
+        return -1 if total is None else total - self._decided - self._ended
 
     def _said(self, name: str) -> int | None:
         return None if self._counts is None else self._counts.get(name, 0)
@@ -398,6 +409,15 @@ def _asked_and_decided(event: dict[str, Any]) -> bool:
 
 def _asked_and_ended(event: dict[str, Any]) -> bool:
     return _is_human(event) and _field(event, "status") in ("cancelled", "error")
+
+
+def _may_have_asked(event: dict[str, Any]) -> bool:
+    return (
+        _field(event, "path") == ""
+        and _field(event, "status") == "error"
+        and _field(event, "factory") != _HUMAN
+        and _field(event, "remote_proxy_url") is None
+    )
 
 
 def _is_human(event: dict[str, Any]) -> bool:

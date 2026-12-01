@@ -687,6 +687,62 @@ def test_a_question_with_no_decision_counts_where_it_was_asked(
     ] * total
 
 
+@pytest.mark.parametrize(
+    "raised,total,asked",
+    [
+        # the only step that can have asked it
+        (1, 1, 1.0),
+        # raised before it asked
+        (1, 0, 0.0),
+        # either can have
+        (2, 1, 0.0),
+    ],
+)
+def test_a_question_that_raised_below_the_root_is_of_the_step_that_can_have_asked_it(
+    written: Written, raised: int, total: int, asked: float
+) -> None:
+    events = [
+        reported(
+            factory="inspect_sentinel/concurrent",
+            step_id=f"call_{n}",
+            kind="observation",
+            status="error",
+            error="ValueError: x",
+        )
+        for n in range(raised)
+    ]
+    counts = {"total": total, "cancelled": total}
+
+    frames = written((events, {"guard": stats(human_reviews=counts)}))
+
+    [summed] = rows(summary_of(frames).steps)
+    assert summed["asked"] == asked
+    resolutions = [
+        r["resolution"] for s in steps_of(frames) for r in s["human_reviews"]
+    ]
+    assert resolutions == (["cancelled"] if asked else [])
+
+
+async def raises(question: HumanQuestion) -> HumanAnswer:
+    raise RuntimeError("The review tool is down.")
+
+
+@pytest.mark.parametrize("stages", [["model_input"], ["model_input", "model_output"]])
+def test_a_question_whose_review_tool_failed_in_an_eval_was_asked(
+    tmp_path: Path, stages: list[str]
+) -> None:
+    frames, [step] = ran(tmp_path, human(stages, channel=raises))
+
+    assert step["judged"] is False
+    # as the sample's own counts have it
+    [[stats_of]] = [
+        list(json.loads(held).values()) for held in frames[1]["sentinel_stats"]
+    ]
+    assert stats_of["human_reviews"]["total"] == 1
+    [summed] = rows(summary_of(frames).steps)
+    assert summed["asked"] == 1.0
+
+
 def test_a_question_a_sample_ended_on_is_one_that_was_asked(written: Written) -> None:
     human: Row = {"factory": "inspect_sentinel/human", "path": "human"}
     frames = written(
