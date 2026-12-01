@@ -113,6 +113,7 @@ def test_single_child_runners_are_gone() -> None:
 def test_integration_module_exports_the_host_surface() -> None:
     assert set(inspect_sentinel._integration.__all__) == {
         "Recorder",
+        "FunctionTimes",
         "TimedRecorder",
         "HostContext",
         "Sentinels",
