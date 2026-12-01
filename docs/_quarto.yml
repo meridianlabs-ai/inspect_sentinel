@@ -42,6 +42,7 @@ inspect-docs:
       contents:
         - href: configuration.qmd
         - href: approval.qmd
+        - href: measures.qmd
     - text: Development
       contents:
         - href: replay.qmd
