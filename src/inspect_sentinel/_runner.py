@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Literal, NamedTuple, TypeVar, cast
+from typing import Generic, Literal, NamedTuple, TypeVar, cast
 
 import anyio
 from anyio.abc import TaskGroup
@@ -13,10 +13,11 @@ from inspect_ai.util import LimitExceededError
 from ._context import Context, validate_instance_name
 from ._decorators import invoke, members
 from ._final import Final, Origin
-from ._host import HostContext, enter_layer, layer, running_step
+from ._host import HostContext, enter_layer, layer, running_step, timed
 from ._report import Decision, Escalations, Failed, Observation, Report, Reported
 from ._results import Decisions, Observations, Reports
 from ._step import Step
+from ._times import FunctionTimes, compute_times
 from ._types import (
     Group,
     Monitor,
@@ -42,6 +43,11 @@ from ._unhandled import (
 from ._validate import check_child, named_children, validate_shape
 
 R = TypeVar("R", bound=Report)
+
+
+class _Found(NamedTuple, Generic[R]):
+    reported: Reported[R]
+    times: FunctionTimes
 
 
 def _leaves(group: BaseExceptionGroup[BaseException]) -> list[BaseException]:
@@ -76,7 +82,9 @@ def _supersede(finals: Sequence[Final]) -> None:
                 f"Runner invariant violated: Final({ex.decision.action!r}) reached a task group without an origin; every Final leaving a child is given one by the runner."
             )
         recorder, factory = layer(origin.context, "The runner")
-        recorder.superseded(origin.context, factory, origin.step, origin.reported)
+        timed(recorder).superseded(
+            origin.context, factory, origin.step, origin.reported, times=origin.times
+        )
 
 
 def _surface(errors: Sequence[BaseException], finals: Sequence[Final]) -> BaseException:
@@ -133,7 +141,7 @@ async def run_sentinel(
         raise TypeError(
             "The root is one protocol function, as resolve_sentinel returns it; a group of functions cannot be the root."
         )
-    found: list[Reported[Decision]] = []
+    found: list[_Found[Decision]] = []
     with (
         collecting() as invocations,
         running_step(host_context.recorder, host_context.store),
@@ -158,15 +166,22 @@ async def run_sentinel(
                     f"Runner invariant violated: Final({ex.decision.action!r}) left the root without an origin."
                 ) from ex
             recorder, factory = layer(origin.context, "The runner")
-            recorder.record(origin.context, factory, origin.step, origin.reported)
+            timed(recorder).record(
+                origin.context,
+                factory,
+                origin.step,
+                origin.reported,
+                times=origin.times,
+            )
             if ex.decision.action == "escalate":
                 return unhandled([origin.reported])
             return ex.decision
     if not found:
         return None
-    if found[0].report.action == "escalate":
+    decision = found[0].reported.report
+    if decision.action == "escalate":
         return unhandled(sources(invocations))
-    return found[0].report
+    return decision
 
 
 async def run_monitors(
@@ -244,7 +259,7 @@ async def _run_named(
     observations: list[tuple[int, Reported[Observation]]] = []
     failures: list[tuple[int, Failed]] = []
     decisions: list[tuple[int, Reported[Decision]]] = []
-    terminated: list[tuple[str, Reported[Decision]]] = []
+    terminated: list[tuple[str, _Found[Decision]]] = []
 
     async def run_one(
         index: int,
@@ -255,7 +270,7 @@ async def _run_named(
         # a group's reports are kept as they arrive, so one cancelled part way
         # returns what it recorded, as a single child finishing first does
         if registry_info(child).type == "monitor":
-            observed: list[Reported[Observation]] = []
+            observed: list[_Found[Observation]] = []
             failed: list[Failed] = []
             try:
                 await _run_child(
@@ -270,10 +285,10 @@ async def _run_named(
                     failed,
                 )
             finally:
-                observations.extend((index, o) for o in observed)
+                observations.extend((index, o.reported) for o in observed)
                 failures.extend((index, f) for f in failed)
         else:
-            decided: list[Reported[Decision]] = []
+            decided: list[_Found[Decision]] = []
             try:
                 await _run_child(
                     child,
@@ -287,13 +302,13 @@ async def _run_named(
                     [],
                 )
             finally:
-                decisions.extend((index, d) for d in decided)
+                decisions.extend((index, d.reported) for d in decided)
                 terminated.extend(
                     (registry_info(child).name, d)
                     for d in decided
-                    if d.report.action == "terminate"
+                    if d.reported.report.action == "terminate"
                 )
-            if any(d.report.action == "terminate" for d in decided):
+            if any(d.reported.report.action == "terminate" for d in decided):
                 cancel()
 
     try:
@@ -302,12 +317,13 @@ async def _run_named(
                 tg.start_soon(run_one, index, name, child, tg.cancel_scope.cancel)
     except Final:
         # a decide_final() outran a terminate already recorded as a decision
-        for factory, reported in terminated:
-            recorder.superseded(
+        for factory, (reported, times) in terminated:
+            timed(recorder).superseded(
                 _child_context(context, reported.name),
                 factory,
                 step,
                 reported,
+                times=times,
             )
         raise
 
@@ -328,7 +344,7 @@ async def _run_child(
     step: Step,
     escalations: Escalations,
     name: str | None,
-    found: list[Reported[R]],
+    found: list[_Found[R]],
     failed: list[Failed],
     *,
     root: bool = False,
@@ -348,6 +364,7 @@ async def _run_child(
     if not running:
         return
     recorder = layer(child_context, "The runner").recorder
+    nodes: list[Invocation] = []
     try:
         # sequential, since a group's members share one store
         for member in running:
@@ -360,21 +377,23 @@ async def _run_child(
                 escalations,
                 child_name,
                 grouped,
+                nodes,
             )
             if isinstance(reported, Failed):
                 failed.append(reported)
             elif reported is not None:
                 found.append(reported)
                 # nothing outranks terminate, so the rest of the group does not run
-                if isinstance(reported.report, Decision) and (
-                    reported.report.action == "terminate"
-                ):
+                report = reported.reported.report
+                if isinstance(report, Decision) and report.action == "terminate":
                     break
     except anyio.get_cancelled_exc_class():
         # a recorder that raises here fails the layer, like one that raises
         # from record(); a cancellation record that cannot be written is not
         # something to paper over
-        recorder.cancelled(child_context, info.name, step, child_name)
+        timed(recorder).cancelled(
+            child_context, info.name, step, child_name, times=_times_of(nodes)
+        )
         raise
 
 
@@ -387,13 +406,15 @@ async def _run_member(
     escalations: Escalations,
     child_name: str,
     grouped: bool,
-) -> Reported[R] | Failed | None:
+    nodes: list[Invocation],
+) -> _Found[R] | Failed | None:
     recorder, factory = layer(child_context, "The runner")
     label = describe(child_name, function.__name__, grouped)
     report: Report | None = None
     finals: list[Final] = []
     failure: BaseException | None = None
     node = invocation(function.__name__, child_context.path)
+    nodes.append(node)
     try:
         with running(node):
             # a monitor is never handed the escalations
@@ -430,14 +451,23 @@ async def _run_member(
                 function=function.__name__,
                 error=failure,
             )
-            recorder.failed(child_context, factory, step, failed)
+            timed(recorder).failed(
+                child_context, factory, step, failed, times=_times_of([node])
+            )
             return failed
         raise failure
     if finals:
         # a descendant's final passes this function by: it did not finish
         own = finals[0].origin is None
         final = _on_final(
-            finals, kind, child_context, step, child_name, function.__name__, label
+            finals,
+            kind,
+            child_context,
+            step,
+            child_name,
+            function.__name__,
+            label,
+            nodes,
         )
         if own:
             _succeeded(node)
@@ -458,11 +488,16 @@ async def _run_member(
         report=report,
         function=function.__name__,
     )
-    recorder.record(child_context, factory, step, reported)
+    times = _times_of([node])
+    timed(recorder).record(child_context, factory, step, reported, times=times)
     _succeeded(node)
     if isinstance(report, Decision):
         decided(node, cast(Reported[Decision], reported))
-    return reported
+    return _Found(reported, times)
+
+
+def _times_of(nodes: Sequence[Invocation]) -> FunctionTimes:
+    return compute_times([node.run for node in nodes])
 
 
 def _succeeded(node: Invocation) -> None:
@@ -480,6 +515,7 @@ def _on_final(
     child_name: str,
     function: str,
     label: str,
+    nodes: Sequence[Invocation],
 ) -> Final:
     winner = finals[0]
     unclaimed = [ex for ex in finals if ex.origin is None]
@@ -506,10 +542,13 @@ def _on_final(
                 report=ex.decision,
                 function=function,
             ),
+            _times_of(nodes[-1:]),
         )
     if not own:
         recorder, factory = layer(child_context, "The runner")
-        recorder.bypassed(child_context, factory, step, child_name)
+        timed(recorder).bypassed(
+            child_context, factory, step, child_name, times=_times_of(nodes)
+        )
     return cast(Final, _surface([], finals))
 
 
