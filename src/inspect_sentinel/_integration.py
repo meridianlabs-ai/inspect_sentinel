@@ -2,7 +2,7 @@
 
 Everything here is re-exported from the module that defines it. inspect_ai imports from this module only, so refactors inside the package have one file to keep stable.
 
-The host implements `HostNative`, passes it with its `Recorder` and the sample store in a `HostContext`, which builds the top layer's `Context` with a `Host` around it, and invokes the resolved root through `run_sentinel`, which records the root's decision at the empty path like any layer's; a final decision is recorded there, when it takes effect, and returned as the step's outcome, so the host neither catches `Final` nor checks a decision's shape. A host whose recorder is also a `TimedRecorder` is told when each function starts and ends, to time its records, and a host that binds `watching_channels` around a step is told of each question `human()` asks through a channel.
+The host implements `HostNative`, passes it with its `Recorder` and the sample store in a `HostContext`, which builds the top layer's `Context` with a `Host` around it, and invokes the resolved root through `run_sentinel`, which records the root's decision at the empty path like any layer's; a final decision is recorded there, when it takes effect, and returned as the step's outcome, so the host neither catches `Final` nor checks a decision's shape. A host whose recorder is also a `TimedRecorder` is passed, with each record, when the function it is about ran (`FunctionTimes`), and a host that binds `watching_channels` around a step is told of each question `human()` asks through a channel.
 """
 
 from ._config import config_relative_to, sentinel_config, sentinel_from_config
@@ -18,6 +18,7 @@ from ._host import (
 from ._human_decisions import kept_human_decision, supersedes
 from ._resolve import resolve_sentinel
 from ._runner import run_sentinel
+from ._times import FunctionTimes
 from ._types import Sentinels
 
 # the name inspect_ai records the eval log's configuration through, until it
@@ -25,6 +26,7 @@ from ._types import Sentinels
 config_from_sentinel = sentinel_config
 
 __all__ = [
+    "FunctionTimes",
     "Recorder",
     "HostContext",
     "HostNative",

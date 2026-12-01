@@ -30,6 +30,8 @@ from inspect_ai.util import Store
 from ._report import Decision, Escalations, Failed, Observation, Report, Reported
 from ._score import score_step
 from ._step import Step
+from ._times import FunctionTimes
+from ._unhandled import recording_wait
 
 S = TypeVar("S", bound=Step)
 
@@ -302,7 +304,8 @@ class Host(HostNative):
             escalations: The escalations the asking protocol was handed, from the links before it in a `sequential()`, in order; empty when nothing escalated.
             choices: What the person may pick, from `approve`, `reject`, `terminate` and `modify`, in the order to present them.
         """
-        return await self._native.ask_human(step, escalations, choices)
+        with recording_wait():
+            return await self._native.ask_human(step, escalations, choices)
 
 
 class AnswersFromRecord:
@@ -340,11 +343,12 @@ def watching_channels(wait: ChannelWait) -> Generator[None]:
 @asynccontextmanager
 async def channel_wait() -> AsyncGenerator[None]:
     wait = _channel_wait.get()
-    if wait is None:
-        yield
-        return
-    async with wait():
-        yield
+    with recording_wait():
+        if wait is None:
+            yield
+            return
+        async with wait():
+            yield
 
 
 @runtime_checkable
@@ -421,34 +425,142 @@ class Recorder(TypingProtocol):
 
 @runtime_checkable
 class TimedRecorder(Recorder, TypingProtocol):
-    """A `Recorder` that is also told when each monitor or protocol function starts and ends on a step, so it can time the records it writes. Runner-facing; authors never call it.
+    """A `Recorder` that also takes when the function each record is about ran. Runner-facing; authors never call it.
 
-    The runner calls `began` just before a function runs and `ended` when it returns, raises or is cancelled, before any record of what it did. Each record then names the function it describes, or, for `cancelled` and `bypassed`, its instance, whose latest function is the one that was running. A record can be written well after its function ended: a `decide_final()` decision is recorded at the root, and a `superseded` one after the race it lost.
-
-    A recorder that doesn't implement both methods is still a `Recorder`, and the runner calls neither.
+    The runner times each function, and passes its times with every record of it as `times`, as the record is made. A recorder without `takes_times` is called as a `Recorder` is, without them. `times` has a default only so that a `TimedRecorder` is a `Recorder`; the runner always passes it here.
     """
 
-    def began(self, context: Context, factory: str, step: Step, function: str) -> None:
-        """Note that a monitor or protocol function started on the step.
+    takes_times: bool
+    """Whether the recorder takes `times`."""
 
-        Args:
-            context: The instance's context; its `path` identifies the instance.
-            factory: Registry name of the instance's factory, package prefix included, e.g. `inspect_sentinel/concurrent`: the code that ran.
-            step: The step the function examines.
-            function: The function's name, which tells apart the functions of an instance whose factory returned several.
-        """
+    def record(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """As `Recorder.record`, with the times of the function that reported."""
         ...
 
-    def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
-        """Note that a monitor or protocol function returned, raised or was cancelled.
-
-        Args:
-            context: The instance's context; its `path` identifies the instance.
-            factory: Registry name of the instance's factory, package prefix included, e.g. `inspect_sentinel/concurrent`: the code that ran.
-            step: The step the function examined.
-            function: The function's name, as given to `began`.
-        """
+    def failed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """As `Recorder.failed`, with the times of the function that raised."""
         ...
+
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """As `Recorder.cancelled`, with the times of the instance's functions, from the first to run to the one cancelled."""
+        ...
+
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """As `Recorder.bypassed`, with the times of the instance's functions, from the first to run to the one passed by."""
+        ...
+
+    def superseded(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Decision],
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """As `Recorder.superseded`, with the times of the function that decided."""
+        ...
+
+
+class _Untimed:
+    # a recorder that takes no times, as the runner calls every recorder
+    takes_times = True
+
+    def __init__(self, recorder: Recorder) -> None:
+        self._recorder = recorder
+
+    def record(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._recorder.record(context, factory, step, reported)
+
+    def failed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._recorder.failed(context, factory, step, failed)
+
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._recorder.cancelled(context, factory, step, name)
+
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._recorder.bypassed(context, factory, step, name)
+
+    def superseded(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Decision],
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._recorder.superseded(context, factory, step, reported)
+
+
+def timed(recorder: Recorder) -> TimedRecorder:
+    if isinstance(recorder, TimedRecorder) and recorder.takes_times:
+        return recorder
+    return _Untimed(recorder)
 
 
 @dataclass(frozen=True, kw_only=True)
