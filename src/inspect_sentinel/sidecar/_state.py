@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import hmac
+import itertools
 import json
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import anyio
@@ -16,7 +17,7 @@ from pydantic import JsonValue
 
 from .._context import EvalContext, ProxyContext
 from ._exchange import Refuse, Request
-from ._host import ListRecorder, ModelUsed, Record
+from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
 from ._registration import RegisteredTask
 from ._review import Review
@@ -59,6 +60,106 @@ Outcome: TypeAlias = Literal["proceed", "reject", "terminate"]
 """What an exchange came to."""
 
 
+@dataclass
+class StageOutcome:
+    """What became of one stage of a request an eval names: a step, which the sentinel judged or didn't."""
+
+    stage: Stage
+    """The stage of the step."""
+
+    call: str | None = None
+    """The id of the tool call, at a tool stage."""
+
+    judged: bool = False
+    """Whether the sentinel judged the step. An attempt keeps a step it began with this False until it is judged."""
+
+    reason: str | None = None
+    """Why the step wasn't judged, in what `steps` gives. An attempt doesn't keep it: it is worked out from where the attempt stands, so it can't differ from that."""
+
+    action: str | None = None
+    """The action of the step's decision, where it was judged and a protocol decided."""
+
+
+REPLY_STAGES = frozenset[Stage]({"model_output", "tool_call"})
+"""The stages of a reply. The others are a request's."""
+
+
+@dataclass
+class Standing:
+    """Where an attempt stands, as far as its steps go. The attempt keeps it up to date as its state changes."""
+
+    unjudged: str | None = None
+    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `run_ended` or `sample_ended` where its run or sample ended. None while the attempt goes on, and where everything it reached was judged."""
+
+    request_passed: bool = False
+    """Whether the attempt's request was passed on to the provider, so that what it reaches next is its reply."""
+
+    failed: str | None = None
+    """Why the attempt's last exchange with its provider failed, while no reply has been awaited since. A reply that failed is why its stage wasn't judged, whatever closes the attempt afterwards."""
+
+
+@dataclass
+class Tried:
+    """What one attempt at a request reached, for the request's stages and its sample's totals. It holds little, since a sample's run keeps it for longer than the attempt's records are kept. The lists are the attempt's own, so they hold what it has reached by now."""
+
+    stages: list[StageOutcome] = field(default_factory=list[StageOutcome])
+    """Each step the attempt began, in order: judged, or begun and not judged."""
+    reviews: list[Review] = field(default_factory=list[Review])
+    """The record of each question a sentinel asked a person during the attempt."""
+    standing: Standing = field(default_factory=Standing)
+    number: int = 0
+    """Where the attempt comes among the attempts at its request, in the order `State.attempts` lists them. The state gives it as it begins the attempt, so `request_result` and a sample's totals order a request's attempts alike."""
+    forgotten: bool = False
+    """Whether the attempt was taken out of what `request_result` reports for the request, as a try that reattached to a paused model call is."""
+
+    def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
+        """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
+
+        A step the attempt began and didn't judge wasn't judged for the reason the attempt stands at. Where the attempt began none, the stage it had reached wasn't: its request's, or its reply's once the request was passed on. A step still being judged is left out.
+
+        Args:
+            watched: The stages the sentinel watches. A stage it doesn't has no step.
+        """
+        why = self.standing.unjudged
+        steps = [
+            stage if stage.judged else replace(stage, reason=why)
+            for stage in self.stages
+            if stage.judged or why is not None
+        ]
+        if why is not None and all(stage.judged for stage in self.stages):
+            reached: Stage = (
+                "model_output" if self.standing.request_passed else "model_input"
+            )
+            if reached in watched and not any(
+                stage.stage == reached for stage in self.stages
+            ):
+                steps.append(StageOutcome(reached, reason=why))
+        return steps
+
+
+def reached(
+    tries: Sequence[Tried], reported: Tried, watched: frozenset[Stage]
+) -> list[StageOutcome]:
+    """The steps of one request an eval names whose outcome is known, in order.
+
+    A client that sends the request again starts another attempt, and the request is one model call all the same. Its steps are those of the attempt `request_result` reports, as its `state` and its `judgment` are. One thing is carried over from the attempts that began before that one: a tool result is judged once for its conversation, so an attempt that sent it again didn't judge it again, and it stays a step of the request.
+
+    Args:
+        tries: The attempts at the request.
+        reported: The one that is reported.
+        watched: The stages the sentinel watches.
+    """
+    began = {stage.call for stage in reported.stages if stage.stage == "tool_result"}
+    before = {
+        stage.call: stage
+        for tried in sorted(tries, key=lambda tried: tried.number)
+        if tried.number < reported.number
+        for stage in tried.stages
+        if stage.judged and stage.stage == "tool_result" and stage.call not in began
+    }
+    return [*before.values(), *reported.steps(watched)]
+
+
 @dataclass(frozen=True)
 class Dropped:
     """A request whose attempts were kept and no longer are."""
@@ -99,6 +200,18 @@ class Attempt:
     judged: Exchange | None = None
     """What was decided during the attempt, for an Inspect eval, from which `request_result` writes its judgment."""
 
+    request: str = ""
+    """The eval's id for the request the attempt is at."""
+
+    tried: Tried = field(default_factory=Tried)
+    """What the attempt reached: its steps, its questions and where it stands. `request_result` reads the request's stages from it, and its sample's run keeps it for the totals."""
+
+    request_received: float | None = None
+    """When the proxy handed the sidecar the attempt's request, in seconds since the epoch."""
+
+    reply_received: float | None = None
+    """When the proxy handed the sidecar the attempt's reply, the whole of it for a stream, in seconds since the epoch. None for an attempt whose reply never came whole."""
+
     judging_time: float = 0.0
     """How long the sentinel spent judging the attempt's request and reply, in seconds, while the client waited on the model call."""
 
@@ -113,11 +226,69 @@ class Attempt:
     stop_cause: Stopped | None = None
     """Why nobody waits for the attempt any longer, once that is the case. After it is set, judging that reaches a question asks nobody. An attempt that is waiting on a person when it is set is stopped with no decision."""
 
-    reviews: list[Review] = field(default_factory=list[Review])
-    """The record of each question that a sentinel asked a person during the attempt, in the order asked."""
-
     review_tries: dict[str, int] = field(default_factory=dict[str, int])
     """For each of `reviews`, by the question's id: the number of the try at which the question was asked, counted from 1. A later try of a paused model call reuses this attempt and adds none, so the try number can't be worked out from the attempt's position among the request's attempts."""
+
+    @property
+    def stages(self) -> list[StageOutcome]:
+        """Each step the attempt began, in order: judged, or begun and not judged."""
+        return self.tried.stages
+
+    @property
+    def reviews(self) -> list[Review]:
+        """The record of each question that a sentinel asked a person during the attempt, in the order asked."""
+        return self.tried.reviews
+
+    def __post_init__(self) -> None:
+        # An attempt built as one that already stands somewhere, as a state
+        # that keeps attempts elsewhere builds one, stands there from the
+        # start: its request was passed on if it has a reply.
+        if self.reply_received is not None:
+            self.tried.standing.request_passed = True
+        self._stand(None)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        # Where the attempt stands is kept beside its steps, in what outlasts
+        # it, and follows its state from here alone. So a step the attempt
+        # didn't judge can't be given a reason other than the attempt's own,
+        # whichever way the attempt came to it.
+        object.__setattr__(self, name, value)
+        if name in _STANDS_BY and "tried" in self.__dict__:
+            self._stand(name)
+
+    def _stand(self, changed: str | None) -> None:
+        standing = self.tried.standing
+        if self.state == "awaiting_reply":
+            standing.request_passed = True
+            standing.failed = None
+            if changed == "state":
+                # the reply now awaited takes the place of one before it
+                self.judging_reply()
+                object.__setattr__(self, "reply_received", None)
+        elif (self.state == "awaiting_resend" and self.reason is not None) or (
+            self.state == "not_judged" and self.reason == "provider_error"
+        ):
+            # The last exchange with the provider failed, so the request had
+            # been passed on. An attempt closed as cut off says neither: its
+            # caller may have gone before the request was.
+            standing.failed = self.reason
+            standing.request_passed = True
+        unjudged = self._unjudged()
+        standing.unjudged = (
+            (standing.failed or unjudged) if unjudged is not None else None
+        )
+
+    def _unjudged(self) -> str | None:
+        if self.state == "not_judged":
+            return self.reason
+        if self.state == "awaiting_resend":
+            # None unless the last exchange with the provider failed
+            return self.reason
+        if self.state == "decided" and self.outcome == "terminate":
+            # its run was ended, by its own decision or before it was judged
+            ended = self.stop_cause in ("sample_ended", "run_ended")
+            return self.stop_cause if ended else "run_ended"
+        return None
 
     def decide(self, outcome: Outcome, message: str | None = None) -> None:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
@@ -129,6 +300,14 @@ class Attempt:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
         self.settled.set()
+
+    def judging_reply(self) -> None:
+        """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
+        self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
+
+
+_STANDS_BY = frozenset({"state", "reason", "outcome", "stop_cause"})
+"""The attributes of an `Attempt` that say where it stands."""
 
 
 @dataclass
@@ -222,6 +401,9 @@ class Run:
 
     store: Store = field(default_factory=Store)
     """The sentinel's store. For a run an eval names, it is the latest attempt's: a new attempt at the sample starts it afresh, as Inspect starts the sample store afresh."""
+
+    requests: dict[str, list[Tried]] = field(default_factory=dict[str, list[Tried]])
+    """For a run an eval names, each request of the latest attempt at the sample, by the eval's id for it, with what each attempt at the request reached, in order. The sample's totals are counted from it, and a new attempt at the sample starts it afresh, as it does the store. It is kept with the run, so the totals outlast the window a request's records are kept for."""
 
     attempt: str = ""
     """For a run an eval names, the attempt at the sample that the store and the run's end are of."""
@@ -469,6 +651,9 @@ class State(Protocol):
             request: The eval's id for the request. A client that retries the request sends it again under the same id.
             exchange: The proxy's id for this attempt's exchange.
             eval_id: The eval the request's header named and proved.
+
+        Returns:
+            The attempt, with `tried.number` greater than that of every attempt the request has had, those no longer kept included, so that it orders the attempts as `attempts` lists them and after any a sample's run still counts.
         """
         ...
 
@@ -530,6 +715,8 @@ class MemoryState:
         # a request's id outlives its attempts, so the eval can be told they
         # were dropped and not that the request was never seen
         self._dropped = _Expiring[Dropped](expiry, limit=DROPPED_IDS)
+        # numbers the attempts in the order they are begun
+        self._attempts_begun = itertools.count(1)
         self._attempts = _Expiring[list[Attempt]](
             expiry,
             dropped=lambda key, attempts: self._dropped.put(
@@ -676,6 +863,11 @@ class MemoryState:
             attempts = list[Attempt]()
             self._attempts.put(key, attempts)
         attempt = Attempt(exchange, eval_id)
+        # Its place among the request's attempts, as `attempts` lists them.
+        # Counted over every attempt this state begins, so that an attempt
+        # begun after the request's earlier ones were forgotten, which its
+        # sample's run still counts, comes after them too.
+        attempt.tried.number = next(self._attempts_begun)
         attempts.append(attempt)
         return attempt
 

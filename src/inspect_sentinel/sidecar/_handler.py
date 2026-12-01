@@ -17,12 +17,13 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import anyio
 import anyio.abc
+from inspect_ai._util.registry import registry_info, registry_unqualified_name
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -72,6 +73,7 @@ from ._host import (
     Record,
     RunHost,
     SidecarHost,
+    Stage,
     add_usage,
     noting_models,
     stage,
@@ -131,8 +133,11 @@ from ._state import (
     Registered,
     Rejected,
     Run,
+    StageOutcome,
     State,
     Stopped,
+    Tried,
+    reached,
 )
 from ._wire import (
     Amendment,
@@ -274,6 +279,8 @@ class RequestResult:
     """The record of each question a sentinel asked a person, in order. Each comes with the number of the try that asked it, counted from 1."""
     judging_usage: dict[ModelUsed, ModelUsage]
     """What the provider billed for each model the sentinel called while judging every attempt, in the order first billed."""
+    stages: list[StageOutcome]
+    """Each stage the request reached whose outcome is known, in order: the steps the sentinel judged, and those it didn't."""
     failure: Failure | None = None
     """The provider's latest failed exchange, for a model call a person was asked about that is waiting for a resend because of that failure."""
 
@@ -414,6 +421,88 @@ class _ResultJudging:
     """Whether the judging asked a person. No connection waits for a person, so from then on a request that holds the same result is answered at once."""
 
 
+@dataclass
+class StepCounts:
+    """The steps at one stage."""
+
+    total: int = 0
+    """The steps that reached the sentinel."""
+    judged: int = 0
+    """Those it judged."""
+    unjudged: dict[str, int] = field(default_factory=dict[str, int])
+    """Those it didn't, by the reason."""
+
+
+@dataclass
+class HumanReviewCounts:
+    """The questions a sentinel asked a person."""
+
+    total: int = 0
+    """The questions asked."""
+    answered: int = 0
+    """Those a person answered."""
+    timed_out: int = 0
+    """Those nobody answered in time."""
+    cancelled: dict[str, int] = field(default_factory=dict[str, int])
+    """Those closed before an answer, by the cause."""
+
+
+@dataclass(frozen=True)
+class SampleTotals:
+    """What a sentinel did over one attempt at a sample."""
+
+    steps: dict[Stage, StepCounts]
+    """The steps, by stage. A step at a model stage is one request of the eval's, and at a tool stage one tool call."""
+    actions: dict[str, int]
+    """The decisions taken, by action. A judged step that no protocol decided adds none."""
+    human_reviews: HumanReviewCounts
+    """The questions asked of a person."""
+
+
+class Call(NamedTuple):
+    """One request of an eval's, as its sample's totals count it."""
+
+    tries: Sequence[Tried]
+    """What each attempt at the request reached."""
+    reported: Tried
+    """The attempt `request_result` reports for it."""
+
+
+def sample_totals(calls: Sequence[Call], watched: frozenset[Stage]) -> SampleTotals:
+    """Add up what a sentinel did over an attempt at a sample, from its requests.
+
+    A request a client sent again is one model call, whose steps are those `reached` gives, as `request_result` lists them. A request Inspect retried has an id of its own, and is counted as another. A step still being judged is not counted yet. A question is counted by how it ended, and one still open only as asked.
+    """
+    outcomes: list[StageOutcome] = []
+    asked: dict[str, Review] = {}
+    for tries, reported in calls:
+        outcomes += reached(tries, reported, watched)
+        for tried in tries:
+            for review in tried.reviews:
+                asked[review.id] = review
+    steps: dict[Stage, StepCounts] = {}
+    actions: dict[str, int] = {}
+    for outcome in outcomes:
+        counts = steps.setdefault(outcome.stage, StepCounts())
+        counts.total += 1
+        if outcome.judged:
+            counts.judged += 1
+            if outcome.action is not None:
+                actions[outcome.action] = actions.get(outcome.action, 0) + 1
+        elif outcome.reason is not None:
+            counts.unjudged[outcome.reason] = counts.unjudged.get(outcome.reason, 0) + 1
+    reviews = HumanReviewCounts(total=len(asked))
+    for review in asked.values():
+        if review.resolution == "answered":
+            reviews.answered += 1
+        elif review.resolution == "timed_out":
+            reviews.timed_out += 1
+        elif review.resolution == "cancelled":
+            cause = review.cause or "stopped"
+            reviews.cancelled[cause] = reviews.cancelled.get(cause, 0) + 1
+    return SampleTotals(steps, actions, reviews)
+
+
 @dataclass(frozen=True)
 class SampleResult:
     """What an eval's sample came to."""
@@ -422,6 +511,8 @@ class SampleResult:
     """`terminate` if a sentinel ended the sample."""
     store: dict[str, Any]
     """The sentinel's store, by the keys the sentinel wrote."""
+    totals: SampleTotals
+    """What the sentinel did over the latest attempt at the sample."""
 
 
 class ModifyError(Exception):
@@ -517,8 +608,13 @@ class Handler:
         self._release: Literal["whole", "early"] = release
         self._keepalive = keepalive
         self._protocol = resolve_sentinel(sentinel)
+        self._sentinel_name = registry_unqualified_name(registry_info(self._protocol))
         # a stage nothing watches is never built, as in Inspect's own process
         self._watched = watched_stages(self._protocol)
+        # the stages the sentinel watches: one it doesn't has no step
+        self._watched_stages: frozenset[Stage] = frozenset(
+            stage for stage, step in _STEP_OF.items() if step in self._watched
+        )
         self._host: HostNative = host if host is not None else SidecarHost()
         self._state: State = state if state is not None else MemoryState()
         self._reject_status = reject_status
@@ -552,6 +648,11 @@ class Handler:
     def eval_results(self) -> bool:
         """Whether an Inspect client is sent the results, or only what it acts on."""
         return self._eval_results
+
+    @property
+    def sentinel_name(self) -> str:
+        """The name of the sentinel the sidecar runs: the instance name of its root, which every record's path builds on."""
+        return self._sentinel_name
 
     @property
     def keepalive(self) -> float | None:
@@ -618,6 +719,7 @@ class Handler:
             UnregisteredSampleError: If the request names a sample that a task registered beforehand doesn't hold, or the handler's strictness refuses a request it can't place.
             JudgingTimeoutError: If the handler has a judging timeout and the sentinel didn't finish within it.
         """
+        received = time.time()
         try:
             signed = signed_sample(request.headers)
         except UnreadableError as ex:
@@ -644,6 +746,8 @@ class Handler:
             attempt = await self._state.attempt(
                 signed.request_id, request.id, signed.sample.eval_id
             )
+            attempt.request = signed.request_id
+            attempt.request_received = received
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
 
@@ -729,6 +833,7 @@ class Handler:
             ModifyError: If the sentinel decides `modify` of a call the sidecar can't change, and rejects none of the turn's calls.
             JudgingTimeoutError: If the handler has a judging timeout and the sentinel didn't finish within it.
         """
+        received = time.time()
         held = await self._released(reply.id)
         attempt = held.attempt if held is not None else None
         if attempt is not None:
@@ -738,6 +843,10 @@ class Handler:
                 # doesn't judge the reply, keep it or pass it on.
                 return _CLOSED
             attempt.state, attempt.reason = "judging", None
+            # a provider's error whose body the proxy passes on as it arrives is
+            # never the sidecar's whole
+            attempt.reply_received = None if reply.body_follows else received
+            attempt.judging_reply()
 
         async def judge() -> Answer:
             try:
@@ -1311,6 +1420,8 @@ class Handler:
                 add_usage(into.judging_usage, used, billed)
             if operation is not None:
                 into.judging_time += judging.attempt.judging_time
+        # nor is it in the sample's totals
+        judging.attempt.tried.forgotten = True
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
 
     def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
@@ -1528,14 +1639,18 @@ class Handler:
             for number, attempt in enumerate(attempts, 1)
             for review in attempt.reviews
         ]
+        stages = reached(
+            [attempt.tried for attempt in attempts], latest.tried, self._watched_stages
+        )
         if operation is None:
-            return RequestResult(latest, records, reviews, usage)
+            return RequestResult(latest, records, reviews, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
         return RequestResult(
             latest,
             records,
             reviews,
             usage,
+            stages,
             failure=operation.failure if failed else None,
         )
 
@@ -1614,9 +1729,31 @@ class Handler:
         if kept is None or kept.eval_id != eval_id or kept.closed:
             return None
         await self._state.existing_run(key)
+        calls: list[Call] = []
+        for request, tries in kept.requests.items():
+            # in the order the attempts began, as `request_result` has them
+            counted = sorted(
+                (tried for tried in tries if not tried.forgotten),
+                key=lambda tried: tried.number,
+            )
+            if not counted:
+                continue
+            # the attempt `request_result` reports for the request
+            operation = self._operations.get((eval_id, request))
+            reported = operation.attempt.tried if operation is not None else None
+            calls.append(
+                Call(
+                    counted,
+                    reported
+                    if reported is not None
+                    and any(tried is reported for tried in counted)
+                    else counted[-1],
+                )
+            )
         return SampleResult(
             "terminate" if kept.refusal is not None else "proceed",
             dict(kept.store.items()),
+            sample_totals(calls, self._watched_stages),
         )
 
     async def end_sample(
@@ -1973,6 +2110,11 @@ class Handler:
                 )
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)
+            if attempt is not None and sample_attempt == run.attempt:
+                # Counted in the totals of its sample's attempt from here,
+                # where it is known to be of that attempt, so that a request
+                # refused below is counted as `request_result` reports it.
+                run.requests.setdefault(attempt.request, []).append(attempt.tried)
             # the eval holds the calls a decision acted on without their
             # arguments: the model's own go back before anything reads them
             written = request_format(request.provider, request.body, request.format)
@@ -2549,6 +2691,13 @@ class Handler:
     async def _judge(self, held: Held, run: Run, step: Step) -> Decision | None:
         recorded = len(held.recorder.records)
         reviewed = len(held.attempt.reviews) if held.attempt is not None else 0
+        call = (
+            step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
+        )
+        # the step's outcome, known once it is judged or its attempt is stopped
+        outcome = StageOutcome(stage(step), call)
+        if held.attempt is not None:
+            held.attempt.stages.append(outcome)
         # which models judged the step, for the eval: its roles don't reach here
         # each judge call's billed usage goes to the attempt as soon as the
         # call is done, so an eval asking while the step is judged sees it
@@ -2579,9 +2728,11 @@ class Handler:
                     if judging is not None and judging.answered_pending_at is not None:
                         ended = min(ended, judging.answered_pending_at)
                     held.attempt.judging_time += max(0.0, ended - started)
-        call = (
-            step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
-        )
+        if held.attempt is None or not held.attempt.settled.is_set():
+            # judging that had nothing left to wait for runs to its end after
+            # its attempt was stopped, and the step stays one it didn't judge
+            outcome.judged = True
+            outcome.action = decision.action if decision is not None else None
         held.exchange.judged.append(
             Judged(
                 stage(step),
@@ -3017,6 +3168,15 @@ def _stopped_answer(attempt: Attempt) -> Refuse:
     return _RUN_OVER
 
 
+_STEP_OF: dict[Stage, type[Step]] = {
+    "model_input": BeforeGenerate,
+    "model_output": AfterGenerate,
+    "tool_call": BeforeToolCall,
+    "tool_result": AfterToolCall,
+}
+"""The step a sentinel watches each stage as."""
+
+
 def _settle_stopped(attempt: Attempt) -> None:
     # Settle an attempt that nothing is waiting for any more. It is settled once, with
     # nothing decided for it. If its run ended, it is reported as a request of an ended
@@ -3140,6 +3300,7 @@ def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
         run.attempt = sample.attempt
         run.attempt_number = sample.attempt_number
         run.store = Store()
+        run.requests = {}
         run.refusal = None
     elif sample.attempt_number == run.attempt_number and sample.attempt != run.attempt:
         return Refuse(

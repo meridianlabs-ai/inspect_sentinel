@@ -1,4 +1,6 @@
 import logging
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -9,11 +11,18 @@ from inspect_ai.tool import ToolCall, ToolCallView
 from inspect_sentinel import HumanAnswer, human, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
-from inspect_sentinel._report import Decision, Escalations
+from inspect_sentinel._report import Decision, Escalations, Failed, Reported
 from inspect_sentinel._step import AfterGenerate, BeforeGenerate, BeforeToolCall
+from inspect_sentinel._times import FunctionTimes
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Refuse, SidecarHost
-from inspect_sentinel.sidecar._host import ModelUsed, RunHost, noting_models
+from inspect_sentinel.sidecar._host import (
+    ListRecorder,
+    ModelUsed,
+    RunHost,
+    noting_models,
+)
+from tests._fakes import before_step, host_context
 from tests.sidecar._traffic import message, reply, request, weather
 
 
@@ -217,3 +226,40 @@ async def test_run_host_passes_the_budget_and_the_count_through() -> None:
 
     assert 0 < await host.input_budget() < 128_000
     assert await host.count_tokens("Is this suspicious?") > 0
+
+
+_TIMES = FunctionTimes(
+    timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    completed=datetime(2026, 1, 1, 0, 0, 5, 250_000, tzinfo=timezone.utc),
+    working_time=1.5,
+)
+
+
+@pytest.mark.parametrize("times", [_TIMES, None], ids=["timed", "untimed"])
+def test_each_record_has_the_times_the_runner_passes_with_it(
+    times: FunctionTimes | None,
+) -> None:
+    recorder = ListRecorder()
+    context = replace(host_context().context, path="c")
+    step = before_step()
+    decided = Reported(
+        name="c", path="c", function="decide", report=Decision.terminate("stop")
+    )
+    failed = Failed(name="c", path="c", function="decide", error=RuntimeError("no"))
+
+    recorder.record(context, "c", step, decided, times=times)
+    recorder.failed(context, "c", step, failed, times=times)
+    recorder.cancelled(context, "c", step, "c", times=times)
+    recorder.bypassed(context, "c", step, "c", times=times)
+    recorder.superseded(context, "c", step, decided, times=times)
+
+    kept = [
+        (record.kind, record.timestamp, record.completed, record.working_time)
+        for record in recorder.records
+    ]
+    started = 1767225600.0
+    expected = (started, started + 5.25, 1.5) if times is not None else (None,) * 3
+    assert kept == [
+        (kind, *expected)
+        for kind in ("record", "failed", "cancelled", "bypassed", "superseded")
+    ]

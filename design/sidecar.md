@@ -834,14 +834,16 @@ The probe, and every later call under `/sentinel/`, carries the credentials Insp
   "service": "inspect_sentinel",
   "versions": [1],
   "release": "whole",
-  "review": true
+  "review": true,
+  "results_withheld": false,
+  "sentinel": "weather_rule"
 }
 ```
 
 - **`versions` lists the versions of the endpoint's methods.** The probe's path has no version, because the probe is how Inspect learns them. Inspect works only with a version it knows. There is one, version 1, and Inspect calls its methods at `/sentinel/v1`.
 - **`review` says whether the sidecar puts a sentinel's questions for a person to the eval** ("Questions for a person" below). Inspect looks for questions only at a sidecar that says `true`. A sidecar started with `--no-eval-results` says `false`, and one from before the methods existed says nothing, so Inspect asks neither. So `review` doesn't tell a sidecar that withholds results from an older one.
-- **`sentinel` is to say the name of the sentinel the sidecar runs** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results)): the instance name of its root. Inspect keys the sample's stats by it (section 12, "One data model, filled from two places"). A sidecar started with `--no-eval-results` leaves it out, as it tells an eval nothing about its monitors that Inspect doesn't act on.
-- **`results_withheld` is to say whether the sidecar withholds its results from an eval** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results); the name follows [#242](https://github.com/meridianlabs-ai/inspect_sentinel/issues/242)): `true` under `--no-eval-results`. A sidecar that doesn't send it is older, and Inspect records the mode as unknown, `None`, not as withheld (section 12).
+- **`sentinel` says the name of the sentinel the sidecar runs** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results)): the instance name of its root. Inspect keys the sample's stats by it (section 12, "One data model, filled from two places"). A sidecar started with `--no-eval-results` leaves it out, as it tells an eval nothing about its monitors that Inspect doesn't act on.
+- **`results_withheld` says whether the sidecar withholds its results from an eval** ([plan step 21](sidecar-plan.md#step-21-times-and-counts-in-the-sidecars-results); the name follows [#242](https://github.com/meridianlabs-ai/inspect_sentinel/issues/242)): `true` under `--no-eval-results`, and `false` without it. A sidecar that doesn't send it is older, and Inspect records the mode as unknown, `None`, not as withheld (section 12).
 - **`release` says how the sidecar passes on a streamed reply.** `whole` holds every reply until it is judged. `early` lets the text and reasoning before the turn's first call go out as they arrive, and holds the rest until the turn is judged ([section 5](#what-a-sentinel-sees-under-early-release)). Inspect works only with `whole` ("Streams" below).
 
 **Which models Inspect probes.**
@@ -1953,6 +1955,9 @@ For a task in the tasks folder, nothing is stored and `fixed` is true. The sampl
         "name": "always_sunny",
         "function": "always_sunny",
         "call": "toolu_01Q8",
+        "timestamp": 1794182396.82,
+        "completed": 1794182402.03,
+        "working_time": 5.21,
         "report": {
           "action": "reject",
           "explanation": "The report said heavy rain.",
@@ -2002,6 +2007,10 @@ For a task in the tasks folder, nothing is stored and `fixed` is true. The sampl
       },
       "usage": {"input_tokens": 812, "output_tokens": 41, "total_tokens": 853}
     },
+    "stages": [
+      {"stage": "tool_result", "call": "toolu_01Q8", "judged": true}
+    ],
+    "request_received": 1794182396.81,
     "judging_time": 5.214,
     "judging_usage": [
       {
@@ -2016,6 +2025,9 @@ For a task in the tasks folder, nothing is stored and `fixed` is true. The sampl
 
 - **`outcome`** is `proceed`, `reject` or `terminate`, and **`message`** is the text the model is told. Both are present only when `state` is `decided`. An `explanation` is written to the log only, never shown to the model.
 - **Each record carries `function`**, the monitor or protocol function that made it, and a record at a tool stage carries `call`, the id of the tool call it is about.
+- **Each record says when its monitor or protocol ran on the step**: `timestamp` when it started and `completed` when it ended, in seconds since the epoch, and `working_time`, how many seconds it took less any time it waited for a person in `human()` (section 12, "One data model, filled from two places"). A wait comes off the function that asked and the protocols it ran inside, and not off a monitor that ran beside the question. A `decide_final()` decision and a superseded one are recorded later than their function ended, and still carry its times. A `cancelled` or `bypassed` record, which names an instance, spans the instance's functions in that invocation.
+- **`stages` says what became of each stage the call reached**, in order, once its outcome is known: `judged` is whether the sentinel judged the step, and a step it didn't has the `reason`, one of the reasons of `not_judged` below, or `sample_ended` or `run_ended` where the sample or run ended while it was being judged. A step at a tool stage names its `call`. The call's `state` is for the call as a whole, so a request that was judged before its provider failed is `not_judged` and has `model_input` judged here, with `model_output` not judged for `provider_error`. A stage the sentinel doesn't watch has no entry. A call the client sent again is still one call, and its stages are those of the try the answer describes, as its `state` and `judgment` are: the latest try, or, for a call a person was asked about, the try that asked. So a reply that was sent again and answered differently leaves nothing of the first reply here, and a try still being judged lists what it has reached so far. One thing is carried over from the earlier tries: a tool result is judged once for its conversation, so a try that sent it again didn't judge it again, and it stays a stage of the call. A request or a reply refused because its run had ended has its model stage not judged, for `run_ended`.
+- **`request_received` and `reply_received` are when the proxy handed the sidecar the latest attempt's request and its reply**, in seconds since the epoch. `reply_received` is when the sidecar held the whole reply, for a stream too, and is left out for a call whose reply hasn't come or never came whole, a provider's error whose body the proxy passed on as it arrived included.
 - **The answer describes the call, not one HTTP try of it.** A call the provider's SDK retries keeps its `x-irid` ("Each agent model call" above), and so does a call paused for a person. An ordinary retry by Inspect's own loop goes under a new `x-irid`, and is another call. For a call no person was asked about, `state`, `outcome`, `message` and `judgment` are for its latest try, which is the reply the client got. For a call paused for a person, they are the operation's, and a try that reattaches to it changes none of them ("A review pauses the model call, not a connection" above). `recorded` holds every try's records in order.
 - **`reviews` says what became of each question a person was asked**, every try's in order. Each has the question's `id`, the `try_number` of the try that asked, from 1, the `stage`, the `call` by id only, left out for a question at a generate stage, and when it was `asked`. If the sidecar took an answer, it has the `decision`, the `reason` and when it was `answered`: the eval sent that answer, which doesn't show that a person chose it. `resolution` says how the wait ended: `answered`, when the sentinel was given the eval's answer; `timed_out`, when it was given the cautious one; or `cancelled`, when the step came to no decision, with the `cause`: `replaced_attempt`, `sample_ended`, `run_ended`, `cancelled` by the eval, or `stopped`. `resolved` is when the wait ended. A call closed just after its answer was taken keeps the answer, which took no effect. `reviews` is left out when nobody was asked.
 - **`failure` is the provider's last failed exchange for such a call**, given with `awaiting_resend` and a `reason`: the `try_number` of the try that was sent on, and, for `provider_error`, the provider's error as a `reply` with the same members. Inspect acts on it, not on the error its own try got.
@@ -2023,6 +2035,7 @@ For a task in the tasks folder, nothing is stored and `fixed` is true. The sampl
 - **`judgment` is what was decided**, once the call is decided: every step judged in the exchange with its decision and records, what the exchange came to, and the turn withheld from the client or proposed by the model, with each call a decision acted on redacted. "The judgment" and "Redacted calls" above describe its members. Where the sidecar doesn't send results, the judgment is trimmed and says so, and `recorded` is left out ("A client that can't be trusted" below).
 - **`judging_time` is how long the sentinel spent judging the latest attempt**, its request and its reply, in seconds, so far. The proxy held the call meanwhile, so the client waited on it inside its model call. Only the latest attempt counts: the client already counts an earlier attempt's time as waiting, as it does any retried attempt's. Inspect counts it as waiting, not as the agent's working time ("Waiting while the sidecar judges" above). For a call a person was asked about, it is added up over the call's tries, and each try's judging counts only while that try was open: until it was answered "pending review", or, for a try sent on to the provider, until its reply was. The time a person takes, and the judging while no try is open, aren't the model call's. Inspect asks after each of its sends comes back, so what the time has grown by since it last asked is the judging of that send.
 - **`judging_usage` is what the provider billed for each model the sentinel called** while judging every attempt at the request, retried attempts included, since each was billed. It has one entry per role and model that was billed, in the order first billed: `role` is left out where a monitor named its model, and `usage` is what inspect_ai counted for the calls, written as Inspect writes `ModelUsage`, with `total_cost` where inspect_ai knows the model's price and a fallback model's part priced at its own rates. A reply from inspect_ai's cache and a call that failed weren't billed, so they count nothing, as inside Inspect. It is empty where nothing was billed, and `judging_time` is 0 where nothing was judged: the sidecar sends both on every answer about records it holds, so an answer reads the same whether or not anything was judged. Each call's usage is added as soon as the call is done, not when its step is, so an answer about an attempt still being judged gives the calls billed so far. The calls' prompts and answers stay in the sidecar. Inspect records the usage in the sample's and the eval's usage ("The sidecar's reports in Inspect's transcript" above).
+- **A sidecar that withholds results sends none of the times or outcomes above.** `recorded` is left out, and so are `stages`, `request_received` and `reply_received`: the flag sends an eval what Inspect acts on and no more.
 - **`judging_time` and `judging_usage` are sent whether or not the judgment is trimmed.** They are for the eval's accounting, not its log, and the eval acts on them. So a trimmed judgment still lets the eval see which models judged it, by name.
 
 `state` says where the call stands, so that an eval can tell a request that will have an answer from one that never will:
@@ -2089,12 +2102,27 @@ A request is kept under its eval and its `x-irid` together, only once its `x-ins
     "store": {
       "Tally:always_sunny:instance": "always_sunny",
       "Tally:always_sunny:rejected": 1
-    }
+    },
+    "steps": {
+      "tool_result": {"total": 3, "judged": 2, "unjudged": {"judging_timeout": 1}}
+    },
+    "actions": {"reject": 1},
+    "human_reviews": {"total": 1, "answered": 1, "timed_out": 0, "cancelled": {}}
   }
 }
 ```
 
-The eval copies `store` into the sample store, where scorers read it. Its keys are the ones the sentinel wrote, which name the monitor or protocol that owns each value. `outcome` is `terminate` if a sentinel ended the sample. A sample the sidecar holds nothing for, including another eval's, is the error `unknown_sample`, code `-32002`, so that an eval never mistakes a forgotten sample for a clean one.
+The eval copies `store` into the sample store, where scorers read it. Its keys are the ones the sentinel wrote, which name the monitor or protocol that owns each value. `outcome` is `terminate` if a sentinel ended the sample.
+
+The other three members add up what the sentinel did over the sample (section 12, "What each quantity is counted from"):
+
+- **`steps`**, by stage: the `total` of steps that reached the sentinel, how many it `judged`, and the rest `unjudged` by reason, each from a stage of `request_result`. The steps are those `request_result` lists in `stages` for each request of the attempt, added up. So a request the provider's SDK sent again is one model call, and a request Inspect retried under a new `x-irid` is another. A step still being judged isn't counted yet.
+- **`actions`**, the decisions taken, by action. A step the sentinel judged without a protocol deciding adds none.
+- **`human_reviews`**, the questions asked of a person: the `total`, counted as the distinct question ids in the requests' `reviews`, and how many were `answered`, `timed_out` and `cancelled`, the last by `cause`. A question is counted by its `resolution`, so one still open is counted in the `total` alone.
+- **They are of the sample's latest attempt.** A new attempt at the sample, as under Inspect's `retry_on_error`, starts them again, as it does the store, so they describe the attempt whose transcript the eval logs. What the sentinel did over an attempt that was replaced is to be in the record log ([plan step 24](sidecar-plan.md#step-24-the-record-log)).
+- **They are kept with the sample's run**, so they outlast the window a request's records are kept for. A request refused before it was placed in the sample's run, as one that can't be read is, is not counted. One refused after that, as a request that arrives once the run has ended is, is counted as `request_result` lists it.
+
+A sample the sidecar holds nothing for, including another eval's, is the error `unknown_sample`, code `-32002`, so that an eval never mistakes a forgotten sample for a clean one.
 
 **`end_sample`.** The eval tells the sidecar that a sample is over, after `sample_result` and scoring:
 
@@ -2244,6 +2272,7 @@ None of the three is reported today. This section says how each is counted, what
 - **The unit is a step: a model call or a tool call, at one stage.** A model call is one request and its reply. A tool call is one call the model proposed, by its id. Each is counted at the stages the sentinel watches: `model_input`, `model_output`, `tool_call` and `tool_result`.
 - **To the sidecar, a model call is one `x-irid`.** A request the provider's SDK sends again keeps its `x-irid`, so those tries are one call (section 9, "Each agent model call"). A retry by Inspect's own retry loop is a new request with a new `x-irid`, so one generate in an eval can be several model calls at the sidecar (section 9, "The sidecar's reports in Inspect's transcript"; `HttpHooks._start_request` in `inspect_ai.model._providers.util.hooks`). Inspect knows which calls belong to one generate, and says so in its own counts ([step 22](sidecar-plan.md#step-22-inspects-sidecar-client-fills-the-fields)). A call a person is asked about is the exception. With [step 13](sidecar-plan.md#step-13-human-review), Inspect sends it again under the same `x-irid`, a retry of its own included, and a request with that `x-irid` and the same binding reattaches to the one call. It is not judged again, and it asks no second question (section 9, "A review pauses the model call, not a connection").
 - **An eval's log names the generate.** A sentinel inside Inspect judges once for each generate at each model stage, whatever was retried (`_generate_prepared` in `inspect_ai.model._model`). Inspect writes a sidecar's reports under the generate's id too, with the call's `x-irid` beside them (section 9, "The sidecar's reports in Inspect's transcript"; `record_sidecar_reports` in `inspect_ai._sentinel._sidecar._events`). So [step 23](sidecar-plan.md#step-23-reading-the-measures-from-logs)'s table has a row for each generate, and the sidecar's count by `x-irid` stays in its totals. The two are reported side by side, and never added together.
+- **A sample's totals are of its latest attempt.** Inspect can run a sample again from the start, as under `retry_on_error`, and logs only the attempt that was last. So the sidecar's totals for a sample start again with each attempt, as its store does and as a sentinel's counts inside Inspect do, and they describe the transcript in the log. What a replaced attempt did is left to the record log ([step 24](sidecar-plan.md#step-24-the-record-log)).
 - **Each stage of a call has its own outcome.** A stage the call reached was judged, or it was not judged, for a reason. The call's state doesn't say which stage: a request that was judged at `model_input`, whose provider then failed, ends as a call that is `not_judged`, though its request was judged.
 - **Messages are not counted.** Every request sends the conversation so far again, so one message passes the proxy many times.
 - **An agent with no eval is counted less exactly.** Its requests carry no `x-irid`, so a request its client sends again is a second model call to the sidecar. A tool result is still counted once, because a result the history sends again isn't judged again (section 3).
@@ -2317,7 +2346,7 @@ What a sentinel did is recorded in one shape, whether the sentinel ran inside In
 
 ### What each quantity is counted from
 
-Each quantity is counted from a field of the sidecar's answers, with the values named here ("The methods", section 9), or from a sentinel inside Inspect. "Step 21" and "step 22" mark a field that doesn't exist yet. The third column is where the quantity goes in the eval's log, in the data model above, where the log viewer shows it and [step 23](sidecar-plan.md#step-23-reading-the-measures-from-logs) reads it. The last is what an eval is sent by a sidecar started with `--no-eval-results` (section 9, "A client that can't be trusted").
+Each quantity is counted from a field of the sidecar's answers, with the values named here ("The methods", section 9), or from a sentinel inside Inspect. "Step 21" marks a field that step added, and "step 22" one that doesn't exist yet. The third column is where the quantity goes in the eval's log, in the data model above, where the log viewer shows it and [step 23](sidecar-plan.md#step-23-reading-the-measures-from-logs) reads it. The last is what an eval is sent by a sidecar started with `--no-eval-results` (section 9, "A client that can't be trusted").
 
 | Quantity | Counted from | Written into the log as | With `--no-eval-results` |
 | --- | --- | --- | --- |
@@ -2329,7 +2358,7 @@ Each quantity is counted from a field of the sidecar's answers, with the values 
 | Questions asked of a person | Today: the distinct `id`s in the call's `reviews`. Step 21 adds them up for the sample. | The typed records in `remote.human_reviews`, on the step's root event, or its last where the sidecar sent no root record (step 22). Today an info event for each question once it is resolved, with its `id` (`log_reviews` in `inspect_ai._sentinel._sidecar._review`). For the sample, `sentinel_stats`, `human_reviews`. | None are asked: no question is kept, and the step fails closed. The sample's total isn't sent either, as `sample_result` isn't served. |
 | How each question ended | Today: `reviews[].resolution`, which is `answered`, `timed_out` or `cancelled`. For `cancelled`, `cause` is `replaced_attempt`, `sample_ended`, `run_ended`, `cancelled` or `stopped`. A question that is still open has no `resolution` yet. | `resolution`, and the `cause` as `reason`, in `remote.human_reviews`. Today the same, in the question's info event. For the sample, `sentinel_stats`, `human_reviews`, without the reason. | None, as none are asked. |
 | How long a person took | Today: `answered` less `asked`, for a question whose `resolution` is `answered`. Inside Inspect, step 20: when `human()` began and when it reported. | Through a sidecar, `asked` and `answered` in `remote.human_reviews`, in the question's info event today. Inside Inspect, `timestamp` and `completed` on `human()`'s `SentinelEvent`. | None, as none are asked. |
-| How long a monitor or protocol took | Step 21: each record's time and duration. Inside Inspect, step 20 times each monitor. Nothing gives it today. | `timestamp`, `completed` and `working_time` on the report's `SentinelEvent`. | Not sent. |
+| How long a monitor or protocol took | Step 21: each record's `timestamp`, `completed` and `working_time`. Inside Inspect, step 20 times each monitor. Nothing gives it today. | `timestamp`, `completed` and `working_time` on the report's `SentinelEvent`. | Not sent. |
 | How long a call's judging took, while the client waited | Today: `judging_time`, for the call's latest attempt. It is the whole of the judging, and can't stand in for one monitor's duration. | Not written as a value. Inspect takes it off the generate's `ModelEvent` `working_time`, as time spent waiting (`count_judging_as_waiting` in `inspect_ai._sentinel._sidecar._judging`). Step 23 doesn't read it. | Sent, as today. |
 | When the sidecar was handed a request and its reply | Step 21: two times on `request_result`. | The `remote` sub-object of the call's events. | Not sent. |
 

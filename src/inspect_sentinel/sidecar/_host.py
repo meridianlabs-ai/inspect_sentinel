@@ -21,6 +21,7 @@ from .._context import Context, EvalContext
 from .._host import HostNative, HumanAnswer
 from .._report import Decision, Escalations, Failed, Report, Reported
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall, Step
+from .._times import FunctionTimes
 from ._inspect_ai import Billed, billing, get_model_input_budget
 
 logger = logging.getLogger(__name__)
@@ -362,33 +363,78 @@ class Record:
     call: str | None = None
     """The id of the tool call, at a tool stage."""
 
+    timestamp: float | None = None
+    """When the monitor or protocol started on the step, in seconds since the epoch."""
+
+    completed: float | None = None
+    """When it ended, in seconds since the epoch. A final or a superseded decision is recorded later than this."""
+
+    working_time: float | None = None
+    """How many seconds it took, less the time it waited for a person in `human()`."""
+
 
 class ListRecorder:
-    """Keeps what the runner records, in order."""
+    """Keeps what the runner records, in order, each with when its monitor or protocol ran, as the runner timed it."""
+
+    takes_times = True
 
     def __init__(self) -> None:
         self.records: list[Record] = []
 
     def record(
-        self, context: Context, factory: str, step: Step, reported: Reported[Report]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
-        self._add("record", context, factory, step, reported)
+        self._add("record", context, factory, step, reported, times)
 
     def failed(
-        self, context: Context, factory: str, step: Step, failed: Failed
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
-        self._add("failed", context, factory, step, failed)
+        self._add("failed", context, factory, step, failed, times)
 
-    def cancelled(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._add("cancelled", context, factory, step, name)
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._add("cancelled", context, factory, step, name, times)
 
-    def bypassed(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._add("bypassed", context, factory, step, name)
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._add("bypassed", context, factory, step, name, times)
 
     def superseded(
-        self, context: Context, factory: str, step: Step, reported: Reported[Decision]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Decision],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
-        self._add("superseded", context, factory, step, reported)
+        self._add("superseded", context, factory, step, reported, times)
 
     def _add(
         self,
@@ -397,10 +443,21 @@ class ListRecorder:
         factory: str,
         step: Step,
         detail: Reported[Report] | Reported[Decision] | Failed | str,
+        times: FunctionTimes | None,
     ) -> None:
         call = (
             step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
         )
         self.records.append(
-            Record(kind, stage(step), context.path, factory, detail, call)
+            Record(
+                kind,
+                stage(step),
+                context.path,
+                factory,
+                detail,
+                call,
+                timestamp=times.timestamp.timestamp() if times is not None else None,
+                completed=times.completed.timestamp() if times is not None else None,
+                working_time=times.working_time if times is not None else None,
+            )
         )

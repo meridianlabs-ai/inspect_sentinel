@@ -1,11 +1,19 @@
 import gc
 import weakref
+from typing import Any
 
 import anyio
 import pytest
 
 from inspect_sentinel.sidecar import Handler, Pass, UnreadableError, _state
-from inspect_sentinel.sidecar._state import MemoryState
+from inspect_sentinel.sidecar._handler import Call, sample_totals
+from inspect_sentinel.sidecar._host import Stage
+from inspect_sentinel.sidecar._state import (
+    Attempt,
+    MemoryState,
+    StageOutcome,
+    reached,
+)
 from tests.sidecar._traffic import message, reply, request, weather, weather_rule
 
 
@@ -145,3 +153,253 @@ async def test_a_pin_is_undone_by_as_many_unpins(
     now[0] += 0.2
 
     assert await state.existing_run("run") is run
+
+
+_WATCHED: frozenset[Stage] = frozenset(
+    {"model_input", "model_output", "tool_call", "tool_result"}
+)
+
+
+def _judged(stage: Stage, call: str | None = None) -> StageOutcome:
+    return StageOutcome(stage, call, judged=True)
+
+
+def _began(stage: Stage, call: str | None = None) -> StageOutcome:
+    return StageOutcome(stage, call)
+
+
+def _attempt(number: int, *stages: StageOutcome, **stands: Any) -> Attempt:
+    # an attempt that began the steps, and then came to stand as given
+    attempt = Attempt("exchange", "eval_789")
+    attempt.tried.number = number
+    attempt.stages.extend(stages)
+    for name, value in stands.items():
+        setattr(attempt, name, value)
+    return attempt
+
+
+def _steps(steps: list[StageOutcome]) -> list[tuple[str, str | None, bool, str | None]]:
+    return [(s.stage, s.call, s.judged, s.reason) for s in steps]
+
+
+@pytest.mark.parametrize(
+    ("stages", "stands", "steps"),
+    [
+        # the provider failed after the request was judged
+        (
+            [_judged("model_input")],
+            {
+                "state": "awaiting_reply",
+                "reason": "provider_error",
+                "then": "not_judged",
+            },
+            [
+                ("model_input", None, True, None),
+                ("model_output", None, False, "provider_error"),
+            ],
+        ),
+        # the judging of a step failed: the step it stopped at wasn't judged
+        (
+            [_judged("tool_result", "c1"), _began("model_input")],
+            {"reason": "error", "then": "not_judged"},
+            [("tool_result", "c1", True, None), ("model_input", None, False, "error")],
+        ),
+        # the client went away before any step of the request began
+        (
+            [],
+            {"reason": "cut_off", "then": "not_judged"},
+            [("model_input", None, False, "cut_off")],
+        ),
+        # still being judged: the step under way isn't listed yet
+        (
+            [_judged("model_input"), _began("model_output")],
+            {},
+            [("model_input", None, True, None)],
+        ),
+        # a reply that arrived after another request ended the run
+        (
+            [_judged("model_input")],
+            {"state": "awaiting_reply", "outcome": "terminate", "then": "decided"},
+            [
+                ("model_input", None, True, None),
+                ("model_output", None, False, "run_ended"),
+            ],
+        ),
+    ],
+)
+def test_an_attempt_s_steps_follow_where_it_stands(
+    stages: list[StageOutcome],
+    stands: dict[str, Any],
+    steps: list[tuple[str, str | None, bool, str | None]],
+) -> None:
+    stands = dict(stands)
+    then = stands.pop("then", None)
+    attempt = _attempt(1, *stages, **stands)
+    if then is not None:
+        attempt.state = then
+
+    assert _steps(attempt.tried.steps(_WATCHED)) == steps
+
+
+def test_a_failure_s_reason_follows_the_attempt_as_it_changes() -> None:
+    # a model call a person was asked about, whose provider failed twice
+    attempt = _attempt(1, _judged("model_input"), state="awaiting_reply")
+    attempt.state, attempt.reason = "awaiting_resend", "provider_error"
+    assert _steps(attempt.tried.steps(_WATCHED))[-1] == (
+        "model_output",
+        None,
+        False,
+        "provider_error",
+    )
+    # a sentinel that doesn't watch replies has no step there to miss
+    assert _steps(attempt.tried.steps(frozenset({"model_input"}))) == [
+        ("model_input", None, True, None)
+    ]
+
+    # the eval cancels the call instead of sending it again: the reply that
+    # came was the provider's error, and that is still why it wasn't judged
+    cancelled = _attempt(1, _judged("model_input"), state="awaiting_reply")
+    cancelled.state, cancelled.reason = "awaiting_resend", "provider_error"
+    cancelled.not_judged("cancelled")
+    assert _steps(cancelled.tried.steps(_WATCHED))[-1] == (
+        "model_output",
+        None,
+        False,
+        "provider_error",
+    )
+
+    # sent to the provider again, and cut off before any reply came: nothing
+    # of the reply before is left, its time included
+    attempt.reply_received = 1794182400.0
+    attempt.state, attempt.reason = "awaiting_reply", None
+    assert attempt.reply_received is None
+    assert _steps(attempt.tried.steps(_WATCHED)) == [("model_input", None, True, None)]
+    attempt.state, attempt.reason = "awaiting_resend", "cut_off"
+    assert _steps(attempt.tried.steps(_WATCHED))[-1] == (
+        "model_output",
+        None,
+        False,
+        "cut_off",
+    )
+
+
+@pytest.mark.parametrize(
+    ("stands", "step"),
+    [
+        (
+            {
+                "state": "not_judged",
+                "reason": "provider_error",
+                "reply_received": 1794182400.0,
+            },
+            ("model_output", None, False, "provider_error"),
+        ),
+        # it waits to be sent again only after the provider was sent it,
+        # though no reply came to say so
+        (
+            {"state": "awaiting_resend", "reason": "cut_off"},
+            ("model_output", None, False, "cut_off"),
+        ),
+    ],
+)
+def test_an_attempt_built_where_it_already_stands_has_its_steps(
+    stands: dict[str, Any], step: tuple[str, str | None, bool, str | None]
+) -> None:
+    # as a state that keeps attempts elsewhere builds one it reads back
+    attempt = Attempt("exchange", "eval_789", **stands)
+
+    assert _steps(attempt.tried.steps(_WATCHED)) == [step]
+
+
+def test_a_caller_lost_before_the_provider_was_called_is_no_provider_failure() -> None:
+    attempt = _attempt(1, _began("model_input"))
+    attempt.not_judged("cut_off")
+
+    assert attempt.tried.standing.failed is None
+    assert _steps(attempt.tried.steps(_WATCHED)) == [
+        ("model_input", None, False, "cut_off")
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_attempt_begun_after_the_request_was_forgotten_comes_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clock(monkeypatch)
+    state = MemoryState(expiry=10)
+    first = await state.attempt("irid-1", "a", "eval_789")
+    second = await state.attempt("irid-1", "b", "eval_789")
+    assert first.tried.number < second.tried.number
+
+    # the request's attempts are forgotten, and its sample's run still counts
+    # them, so one that begins now has to come after them
+    now[0] += 11
+    assert not isinstance(await state.attempts("irid-1", "eval_789"), list)
+    late = await state.attempt("irid-1", "c", "eval_789")
+
+    assert late.tried.number > second.tried.number
+
+
+def test_a_reply_awaited_again_takes_the_place_of_the_one_before() -> None:
+    attempt = _attempt(
+        1,
+        _judged("model_input"),
+        _judged("model_output"),
+        _judged("tool_call", "c1"),
+        state="awaiting_reply",
+    )
+    stages = attempt.stages
+    attempt.state, attempt.reason = "awaiting_resend", "cut_off"
+
+    # the call is sent to the provider again
+    attempt.state = "awaiting_reply"
+
+    assert attempt.stages is stages
+    assert [stage.stage for stage in stages] == ["model_input"]
+
+
+def test_a_request_s_steps_are_those_of_the_attempt_that_is_reported() -> None:
+    # a client sent the request again: its first attempt judged a tool result
+    # and timed out judging another, and its second judges that one again
+    first = _attempt(
+        1,
+        _judged("tool_result", "c1"),
+        _began("tool_result", "c2"),
+        reason="judging_timeout",
+        state="not_judged",
+    )
+    second = _attempt(2, _began("tool_result", "c2"))
+    tries = [first.tried, second.tried]
+
+    # the tool result the first judged is carried over, and the one being
+    # judged again isn't listed by the reason it had before
+    assert _steps(reached(tries, second.tried, _WATCHED)) == [
+        ("tool_result", "c1", True, None)
+    ]
+    # nothing is carried back to an attempt from one that began after it
+    assert _steps(reached(tries, first.tried, _WATCHED)) == [
+        ("tool_result", "c1", True, None),
+        ("tool_result", "c2", False, "judging_timeout"),
+    ]
+
+
+def test_a_sample_s_totals_count_the_attempt_reported_for_each_request() -> None:
+    paused = _attempt(1, _judged("model_output"), _judged("tool_call", "c1")).tried
+    raced = _attempt(2, state="awaiting_reply", reason="provider_error")
+    raced.state = "not_judged"
+    # another conversation of the sample, whose provider gave its call the same id
+    other = _attempt(1, _judged("tool_call", "c1")).tried
+
+    def steps(calls: list[Call]) -> dict[str, tuple[int, int]]:
+        return {
+            stage: (counts.total, counts.judged)
+            for stage, counts in sample_totals(calls, _WATCHED).steps.items()
+        }
+
+    # the call a person was asked about is reported by the try that asked,
+    # though a later try of it failed with the provider
+    assert steps([Call([paused, raced.tried], paused), Call([other], other)]) == {
+        "model_output": (1, 1),
+        "tool_call": (2, 2),
+    }
+    assert steps([Call([paused, raced.tried], raced.tried)]) == {"model_output": (1, 0)}

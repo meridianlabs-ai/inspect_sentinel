@@ -1470,6 +1470,42 @@
       "title": "FailureRecord",
       "type": "object"
     },
+    "HumanReviewCountsRecord": {
+      "description": "The questions a sentinel asked a person, over the sample's latest attempt.",
+      "properties": {
+        "total": {
+          "description": "The questions asked: the distinct question ids in the `reviews` of the attempt's requests. A question that is still open is counted here alone.",
+          "title": "Total",
+          "type": "integer"
+        },
+        "answered": {
+          "description": "Those whose `resolution` is `answered`.",
+          "title": "Answered",
+          "type": "integer"
+        },
+        "timed_out": {
+          "description": "Those whose `resolution` is `timed_out`.",
+          "title": "Timed Out",
+          "type": "integer"
+        },
+        "cancelled": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "Those whose `resolution` is `cancelled`, by their `cause`.",
+          "title": "Cancelled",
+          "type": "object"
+        }
+      },
+      "required": [
+        "total",
+        "answered",
+        "timed_out",
+        "cancelled"
+      ],
+      "title": "HumanReviewCountsRecord",
+      "type": "object"
+    },
     "JsonValue": {},
     "JudgingUsage": {
       "description": "What the provider billed for a model a monitor or protocol called while a request was judged.",
@@ -2241,6 +2277,48 @@
           "default": null,
           "description": "The provider's most recent failure. Present with `awaiting_resend` and a `reason`."
         },
+        "stages": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/StageRecord"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. Where a client sent the request again, they are the stages of the attempt this answer describes, with the tool results an earlier attempt judged, which are judged once. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sidecar doesn't send results.",
+          "title": "Stages"
+        },
+        "request_received": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the proxy handed the sidecar the latest attempt's request, in seconds since the epoch. Left out where the sidecar doesn't send results.",
+          "title": "Request Received"
+        },
+        "reply_received": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the proxy handed the sidecar the latest attempt's reply, the whole of it for a stream, in seconds since the epoch. Left out for an attempt whose reply hasn't come, or never came whole, and where the sidecar doesn't send results.",
+          "title": "Reply Received"
+        },
         "judging_time": {
           "anyOf": [
             {
@@ -2524,7 +2602,7 @@
       "type": "object"
     },
     "SampleResultResult": {
-      "description": "What the sample came to, and the sentinel's store.",
+      "description": "What the sample came to, the sentinel's store, and what the sentinel did over the sample.",
       "properties": {
         "sample_uuid": {
           "title": "Sample Uuid",
@@ -2544,6 +2622,50 @@
           "description": "The sentinel's store of the sample's latest attempt, by the keys the sentinel wrote, to copy into the sample's store. Each attempt starts with an empty store, as the sample store does.",
           "title": "Store",
           "type": "object"
+        },
+        "steps": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/StepCountsRecord"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The steps of the sample's latest attempt, by stage. A step at a model stage is one request, by its id, so a request the provider's SDK sent again is one step and a request Inspect retried under a new id is another. A step at a tool stage is one tool call. A stage the sentinel doesn't watch, or that no request reached, has no entry. Each attempt at the sample starts the counts again, as it does the store.",
+          "title": "Steps"
+        },
+        "actions": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The decisions the sentinel took over the sample's latest attempt, by action. A step it judged without a protocol deciding adds none, so these can add up to fewer than the steps judged.",
+          "title": "Actions"
+        },
+        "human_reviews": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HumanReviewCountsRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The questions the sentinel asked a person over the sample's latest attempt, by how each ended."
         }
       },
       "required": [
@@ -2670,6 +2792,89 @@
         "decision"
       ],
       "title": "SentinelStep",
+      "type": "object"
+    },
+    "StageRecord": {
+      "description": "What became of one stage of a request: a step, which the sentinel judged or didn't.",
+      "properties": {
+        "stage": {
+          "description": "The stage.",
+          "enum": [
+            "model_input",
+            "model_output",
+            "tool_call",
+            "tool_result"
+          ],
+          "title": "Stage",
+          "type": "string"
+        },
+        "call": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The id of the tool call, at a tool stage.",
+          "title": "Call"
+        },
+        "judged": {
+          "description": "Whether the sentinel judged the step.",
+          "title": "Judged",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where its sample or run ended while it was being judged. Left out for a step that was judged.",
+          "title": "Reason"
+        }
+      },
+      "required": [
+        "stage",
+        "judged"
+      ],
+      "title": "StageRecord",
+      "type": "object"
+    },
+    "StepCountsRecord": {
+      "description": "The steps at one stage, over the sample's latest attempt.",
+      "properties": {
+        "total": {
+          "description": "The steps that reached the sentinel.",
+          "title": "Total",
+          "type": "integer"
+        },
+        "judged": {
+          "description": "Those the sentinel judged.",
+          "title": "Judged",
+          "type": "integer"
+        },
+        "unjudged": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "Those it didn't, by the reason, as a stage of `request_result` gives it.",
+          "title": "Unjudged",
+          "type": "object"
+        }
+      },
+      "required": [
+        "total",
+        "judged",
+        "unjudged"
+      ],
+      "title": "StepCountsRecord",
       "type": "object"
     },
     "ToolCall": {
