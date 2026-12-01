@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import logging
-import time
-import weakref
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Literal, NamedTuple, TypeAlias
+from typing import Literal, TypeAlias
 
 from inspect_ai.model import (
     ChatMessage,
@@ -23,6 +21,7 @@ from .._context import Context, EvalContext
 from .._host import HostNative, HumanAnswer
 from .._report import Decision, Escalations, Failed, Report, Reported
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall, Step
+from .._times import FunctionTimes
 from ._inspect_ai import Billed, billing, get_model_input_budget
 
 logger = logging.getLogger(__name__)
@@ -312,11 +311,10 @@ class RunHost:
         self, step: Step, escalations: Escalations, choices: Sequence[str]
     ) -> HumanAnswer:
         """Ask a person about the step, if the run has someone to ask. Otherwise return the answer of the sidecar's own host."""
-        with waiting_for_person():
-            if self._ask is not None:
-                check_choices(step, choices)
-                return await self._ask(step, escalations, choices)
-            return await self._host.ask_human(step, escalations, choices)
+        if self._ask is not None:
+            check_choices(step, choices)
+            return await self._ask(step, escalations, choices)
+        return await self._host.ask_human(step, escalations, choices)
 
 
 def check_choices(step: Step, choices: Sequence[str]) -> None:
@@ -375,135 +373,68 @@ class Record:
     """How many seconds it took, less the time it waited for a person in `human()`."""
 
 
-class _Times(NamedTuple):
-    """A record's times, as `Record` holds them."""
-
-    timestamp: float
-    completed: float
-    working_time: float
-
-
-@dataclass
-class _FunctionRun:
-    """One monitor or protocol function's run on a step."""
-
-    timestamp: float
-    """When it started, in seconds since the epoch."""
-
-    started: float
-    """When it started, on the monotonic clock, which its duration is measured on."""
-
-    completed: float | None = None
-    ended: float | None = None
-
-    waits: list[tuple[float, float]] = field(default_factory=list[tuple[float, float]])
-    """When it, or a function it ran, waited for a person, on the monotonic clock."""
-
-
-@dataclass
-class _Invocation:
-    """One invocation of an instance on a step, and its functions' runs."""
-
-    context: weakref.ref[Context]
-    """The context the runner built for the invocation, which it hands to `began`, to `ended` and to every record of the invocation. Held weakly: it reaches the request's messages through its host, which the recorder mustn't keep for as long as the records are kept. A context that is gone no longer matches, so its `id` given to another is not taken for it."""
-
-    runs: dict[str, _FunctionRun] = field(default_factory=dict[str, _FunctionRun])
-
-
-# The function runs under way on a step in the current task, outermost first.
-# The runner calls `began` and `ended` in the task that runs the function, and
-# a function's children run in tasks started from it, so this is the function
-# that is running and the protocols it runs inside.
-_running: ContextVar[tuple[_FunctionRun, ...]] = ContextVar(
-    "inspect_sentinel_sidecar_running", default=()
-)
-
-
-@contextmanager
-def waiting_for_person() -> Generator[None]:
-    """Leave the time the block takes out of a working time: that of the function that asks a person in it, and of the protocols it runs inside. A function that runs beside the question keeps its whole duration."""
-    start = time.monotonic()
-    try:
-        yield
-    finally:
-        wait = (start, time.monotonic())
-        for run in _running.get():
-            run.waits.append(wait)
-
-
-def _waited(waits: Sequence[tuple[float, float]], start: float, end: float) -> float:
-    # how much of [start, end] the waits cover, a time two of them share
-    # counted once
-    covered = 0.0
-    reached = start
-    for begin, finish in sorted(waits):
-        begin = max(begin, reached)
-        finish = min(finish, end)
-        if finish > begin:
-            covered += finish - begin
-            reached = finish
-    return covered
-
-
 class ListRecorder:
-    """Keeps what the runner records, in order, each with when its monitor or protocol ran."""
+    """Keeps what the runner records, in order, each with when its monitor or protocol ran, as the runner timed it."""
+
+    takes_times = True
 
     def __init__(self) -> None:
         self.records: list[Record] = []
-        # each invocation of an instance, by the `id` of the context the
-        # runner built for it, which tells one from another where a protocol
-        # runs an instance twice on a step, at once or in turn
-        self._invocations: dict[int, _Invocation] = {}
-        # each path's latest invocation, for a record whose context isn't its
-        # invocation's own
-        self._latest: dict[str, _Invocation] = {}
-        # the times each report was recorded with, by the report's `id`, with
-        # the report held so that its `id` isn't given to another
-        self._recorded: dict[int, tuple[Reported[Report], _Times | None]] = {}
-
-    def began(self, context: Context, factory: str, step: Step, function: str) -> None:
-        invocation = self._invocations.get(id(context))
-        if invocation is None or invocation.context() is not context:
-            invocation = self._invocations[id(context)] = _Invocation(
-                weakref.ref(context)
-            )
-        self._latest[context.path] = invocation
-        run = invocation.runs[function] = _FunctionRun(
-            timestamp=time.time(), started=time.monotonic()
-        )
-        _running.set((*_running.get(), run))
-
-    def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
-        runs = self._runs_of(context, function)
-        if not runs:
-            return
-        [run] = runs
-        run.completed = time.time()
-        run.ended = time.monotonic()
-        running = _running.get()
-        if running and running[-1] is run:
-            _running.set(running[:-1])
 
     def record(
-        self, context: Context, factory: str, step: Step, reported: Reported[Report]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
-        self._add("record", context, factory, step, reported)
+        self._add("record", context, factory, step, reported, times)
 
     def failed(
-        self, context: Context, factory: str, step: Step, failed: Failed
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
-        self._add("failed", context, factory, step, failed)
+        self._add("failed", context, factory, step, failed, times)
 
-    def cancelled(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._add("cancelled", context, factory, step, name)
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._add("cancelled", context, factory, step, name, times)
 
-    def bypassed(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._add("bypassed", context, factory, step, name)
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._add("bypassed", context, factory, step, name, times)
 
     def superseded(
-        self, context: Context, factory: str, step: Step, reported: Reported[Decision]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Decision],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
-        self._add("superseded", context, factory, step, reported)
+        self._add("superseded", context, factory, step, reported, times)
 
     def _add(
         self,
@@ -512,21 +443,11 @@ class ListRecorder:
         factory: str,
         step: Step,
         detail: Reported[Report] | Reported[Decision] | Failed | str,
+        times: FunctionTimes | None,
     ) -> None:
         call = (
             step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
         )
-        # a record of an instance names no function
-        function = None if isinstance(detail, str) else detail.function
-        saved = None if isinstance(detail, str) else self._recorded.get(id(detail))
-        if kind == "superseded" and saved is not None and saved[0] is detail:
-            # a decision superseded after it was recorded comes as the same
-            # report, and not always with its invocation's context
-            times = saved[1]
-        else:
-            times = self._times(self._runs_of(context, function))
-        if kind == "record" and isinstance(detail, Reported):
-            self._recorded[id(detail)] = (detail, times)
         self.records.append(
             Record(
                 kind,
@@ -535,37 +456,8 @@ class ListRecorder:
                 factory,
                 detail,
                 call,
-                timestamp=times.timestamp if times is not None else None,
-                completed=times.completed if times is not None else None,
+                timestamp=times.timestamp.timestamp() if times is not None else None,
+                completed=times.completed.timestamp() if times is not None else None,
                 working_time=times.working_time if times is not None else None,
             )
         )
-
-    def _runs_of(self, context: Context, function: str | None) -> list[_FunctionRun]:
-        """The run of the function a record names, in the invocation the record's context is of; for a cancelled or bypassed instance, which names none, every run of that invocation."""
-        invocation = self._invocations.get(id(context))
-        if invocation is None or invocation.context() is not context:
-            invocation = self._latest.get(context.path)
-        if invocation is None:
-            return []
-        if function is None:
-            return list(invocation.runs.values())
-        run = invocation.runs.get(function)
-        return [run] if run is not None else []
-
-    def _times(self, runs: Sequence[_FunctionRun]) -> _Times | None:
-        """When the runs a record is of took place: from the first to start, to the last to end, or now where one hasn't. `None` where the runner said nothing of them."""
-        if not runs:
-            return None
-        first = min(runs, key=lambda run: run.started)
-        ends = [
-            (run.ended, run.completed)
-            for run in runs
-            if run.ended is not None and run.completed is not None
-        ]
-        ended, completed = (
-            max(ends) if len(ends) == len(runs) else (time.monotonic(), time.time())
-        )
-        waits = [wait for run in runs for wait in run.waits]
-        working = ended - first.started - _waited(waits, first.started, ended)
-        return _Times(first.timestamp, completed, max(0.0, working))

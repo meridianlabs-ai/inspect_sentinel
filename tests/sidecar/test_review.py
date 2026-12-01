@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 import anyio
@@ -15,7 +16,7 @@ from inspect_ai.tool import ToolCallContent
 from inspect_ai.tool._tool_call import substitute_tool_call_content
 from starlette.applications import Starlette
 
-from inspect_sentinel import Sentinel, human, preprocess_step, sequential
+from inspect_sentinel import Sentinel, _times, human, preprocess_step, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
@@ -33,7 +34,6 @@ from inspect_sentinel.sidecar import (
     Request,
     SidecarHost,
     _handler,
-    _host,
     _state,
 )
 from inspect_sentinel.sidecar._errors import JudgingTimeoutError
@@ -2832,8 +2832,10 @@ def _clocks(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
     monkeypatch.setattr(_state, "time", Clock)
     monkeypatch.setattr(_handler, "time", Clock)
-    # and the recorder's, which times each record on it
-    monkeypatch.setattr(_host, "time", Clock)
+    # and the runner's, which times each monitor and protocol on it
+    monkeypatch.setattr(
+        _times, "now", lambda: _times.Instant(datetime.now(timezone.utc), now[0])
+    )
     return now
 
 

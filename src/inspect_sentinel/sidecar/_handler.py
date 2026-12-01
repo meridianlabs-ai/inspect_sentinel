@@ -77,7 +77,6 @@ from ._host import (
     add_usage,
     noting_models,
     stage,
-    waiting_for_person,
 )
 from ._inspect_ai import VIEWED_TOOLS, tool_call_view
 from ._inspect_client import (
@@ -3133,14 +3132,12 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
             await anyio.lowlevel.checkpoint()
         judging.channels_waiting += 1
         try:
-            with waiting_for_person():
-                yield
+            yield
         finally:
             judging.channels_waiting -= 1
         return
     if in_run is None:
-        with waiting_for_person():
-            yield
+        yield
         return
     in_run.run = held.run
     if ended:
@@ -3149,8 +3146,7 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
         await anyio.lowlevel.checkpoint()
     in_run.channels_waiting += 1
     try:
-        with waiting_for_person():
-            yield
+        yield
     finally:
         in_run.channels_waiting -= 1
 

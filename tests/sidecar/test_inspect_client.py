@@ -2,6 +2,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 import anyio
@@ -14,6 +15,7 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCallError
 from inspect_ai.util import StoreModel
 
+from inspect_sentinel import _times
 from inspect_sentinel._context import Context, InspectSample, ProxyContext
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._protocols import concurrent
@@ -39,7 +41,6 @@ from inspect_sentinel.sidecar import (
     _state,
     read_reply,
 )
-from inspect_sentinel.sidecar import _host as sidecar_host
 from inspect_sentinel.sidecar._handler import _ENDED, RequestResult
 from inspect_sentinel.sidecar._host import ListRecorder, SidecarHost
 from inspect_sentinel.sidecar._inspect_client import judgment, withheld_turn
@@ -420,16 +421,8 @@ async def test_the_rejection_that_ends_the_run_says_the_run_ended() -> None:
 async def test_a_run_ended_at_a_result_is_refused_with_the_result_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Clock:
-        @staticmethod
-        def time() -> float:
-            return 1000.0
-
-        @staticmethod
-        def monotonic() -> float:
-            return 0.0
-
-    monkeypatch.setattr(sidecar_host, "time", Clock)
+    at = datetime.fromtimestamp(1000, timezone.utc)
+    monkeypatch.setattr(_times, "now", lambda: _times.Instant(at, 0.0))
     handler = await holding(Handler(storm_rule()))
     asked = _from_inspect(request(then=ran("Oslo", "A storm.")))
 
