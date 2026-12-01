@@ -43,4 +43,6 @@ def test_examples_have_twins() -> None:
 
 @pytest.mark.parametrize(("litellm", "envoy"), _twins(), ids=lambda path: path.name)
 def test_twin_examples_share_their_rule_and_task(litellm: Path, envoy: Path) -> None:
+    # an example whose code is somewhere else would compare nothing
+    assert _shared_files(litellm)
     assert _shared_files(litellm) == _shared_files(envoy)

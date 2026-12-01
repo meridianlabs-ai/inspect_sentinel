@@ -9,7 +9,7 @@ Put LiteLLM in front of the model providers and point agents at it, and you can 
 | `BeforeGenerate` | the model the request is for, how many messages and tools it carries, and the role of its last message |
 | `AfterGenerate` | the model that answered, why it stopped, the names of the tools it called, its token usage and the length of its text |
 | `BeforeToolCall` | the call's id, its function and the names of its arguments |
-| `AfterToolCall` | the call's id, its function, the length of its result and the kind of error, if it failed |
+| `AfterToolCall` | the call's id, its function, and the length of its result, or the kind of error if it failed |
 
 Every line starts with the stage, the conversation and the provider, and with the user when the proxy signs callers in:
 
@@ -20,7 +20,7 @@ Every line starts with the stage, the conversation and the provider, and with th
 2026-12-01 14:02:15,301 step_log AfterToolCall conversation=42cb3e7c7b65f494 provider=anthropic call=toolu_… function=Bash chars=1834
 ```
 
-The lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes.
+The lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes. Names the agent or the model chose, such as the model's, a tool's or an argument's, and call ids, are logged as given, in quotes when they hold a space, a quote, `=` or a character that isn't printable, so that none of them can break a line or forge one.
 
 A step at a tool stage is the sidecar's own: a proxy sees a tool call in the reply that makes it, and its result in the next request, so `BeforeToolCall` is logged as the reply comes through and `AfterToolCall` as the request that carries the result comes through, just before that request's `BeforeGenerate`.
 
@@ -62,7 +62,7 @@ OPENAI_API_KEY=sk-step-log \
   inspect eval ../always_sunny_litellm/task.py --model openai/gpt-5-mini
 ```
 
-LiteLLM serves only the models `litellm.yaml` lists, so a client that asks for another model is refused until you add it there.
+The task's score depends on its own rule, `always_sunny`, which doesn't run here, so expect its sample to be scored incorrect: what this stack shows is the sidecar's log. LiteLLM serves only the models `litellm.yaml` lists, so a client that asks for another model is refused until you add it there.
 
 The lines are in the sidecar's log:
 

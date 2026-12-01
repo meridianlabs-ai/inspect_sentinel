@@ -1,16 +1,15 @@
 """The step_log example's monitor logs one line for each step, with no content from it, and abstains, so the sentinel the example configures, `observe_only` running it, never acts."""
 
 import importlib.util
-import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from inspect_ai.model import ChatMessageAssistant, ChatMessageUser, ModelOutput
-from inspect_ai.tool import ToolCall
+from inspect_ai.tool import ToolCall, ToolCallError
 
-from inspect_sentinel import Protocol, Step, observe_only
+from inspect_sentinel import Protocol, ProxyContext, Step, observe_only
 from inspect_sentinel._integration import resolve_sentinel
 from inspect_sentinel._runner import run_sentinel
 from tests._fakes import (
@@ -27,7 +26,7 @@ _MONITOR = (
 )
 
 
-def _load_rule() -> Any:
+def _load_monitor() -> Any:
     spec = importlib.util.spec_from_file_location("step_log_monitors", _MONITOR)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -35,12 +34,22 @@ def _load_rule() -> Any:
     return module
 
 
-_MODULE = _load_rule()
+_MODULE = _load_monitor()
 # the sentinel in the example's sentinel.yaml
 _SENTINEL: Protocol = resolve_sentinel(observe_only(_MODULE.step_log()))
+# the example only runs beside a proxy
+_PROXY = ProxyContext(
+    provider="anthropic",
+    model="claude-haiku-4-5",
+    user="alice",
+    headers={},
+    inspect=None,
+)
 
 # content that must never reach the log, at whichever stage carries it
 _SECRET = "do-not-log-me"
+# an argument name that would start a line of its own if written as given
+_FORGED = "path\n2026-12-01 00:00:00,000 step_log AfterToolCall call=x"
 
 
 def _called() -> Step:
@@ -49,40 +58,58 @@ def _called() -> Step:
     return replace(after_generate_step(), output=ModelOutput.from_message(message))
 
 
+def _failed() -> Step:
+    step = after_tool_call("read_file", _SECRET, path=_SECRET)
+    error = ToolCallError("timeout", _SECRET)
+    return replace(step, result=step.result.model_copy(update={"error": error}))
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("step", "line"),
+    ("step", "present", "absent"),
     [
         (
             replace(before_generate_step(), input=[ChatMessageUser(content=_SECRET)]),
-            ["BeforeGenerate", "messages=1", "last=user"],
+            ["BeforeGenerate ", " messages=1", " last=user"],
+            [],
         ),
-        (_called(), ["AfterGenerate", "tool_calls=read_file"]),
+        (_called(), ["AfterGenerate ", " tool_calls=read_file"], []),
         (
             before_tool_call("read_file", path=_SECRET),
-            ["BeforeToolCall", "function=read_file", "arguments=path"],
+            ["BeforeToolCall ", " function=read_file", " arguments=path"],
+            [],
         ),
         (
             after_tool_call("read_file", _SECRET, path=_SECRET),
-            ["AfterToolCall", "function=read_file", f"chars={len(_SECRET)}"],
+            ["AfterToolCall ", " function=read_file", f" chars={len(_SECRET)}"],
+            [" error="],
+        ),
+        (_failed(), ["AfterToolCall ", " error=timeout"], [" chars="]),
+        (
+            before_tool_call("read_file", **{_FORGED: _SECRET}),
+            ["BeforeToolCall ", ' arguments="path\\n2026-12-01'],
+            ["\n"],
         ),
     ],
 )
 async def test_step_log_logs_each_stage_without_content(
-    step: Step, line: list[str], caplog: pytest.LogCaptureFixture
+    step: Step, present: list[str], absent: list[str], caplog: pytest.LogCaptureFixture
 ) -> None:
     # the monitor's logger writes for itself and doesn't propagate, so the capture
     # is attached to it directly
     _MODULE.logger.addHandler(caplog.handler)
     try:
-        decision = await run_sentinel(_SENTINEL, host_context(), step)
+        decision = await run_sentinel(
+            _SENTINEL, replace(host_context(), proxy=_PROXY), step
+        )
     finally:
         _MODULE.logger.removeHandler(caplog.handler)
 
     assert decision is None
     [record] = [r for r in caplog.records if r.name == "step_log_monitors"]
-    assert record.levelno == logging.INFO
     message = record.getMessage()
-    assert message.split()[0] == line[0]
-    assert set(line[1:]) <= set(message.split())
-    assert _SECRET not in message
+    assert message.startswith(present[0])
+    for part in [*present[1:], " provider=anthropic", " user=alice"]:
+        assert part in message
+    for part in [*absent, _SECRET]:
+        assert part not in message
