@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.1](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.0...0.4.1) (2026-12-01)
+
+
+### Features
+
+* Inspect can time each monitor and protocol, and count questions human() asks through a channel ([#293](https://github.com/meridianlabs-ai/inspect_sentinel/issues/293)) ([b846927](https://github.com/meridianlabs-ai/inspect_sentinel/commit/b8469276e52eddd79fbd6fdfef7ff17457a98457))
+* **sidecar:** an eval is told when each check ran, what became of each stage of a call, and totals for its sample ([#297](https://github.com/meridianlabs-ai/inspect_sentinel/issues/297)) ([cf66e9f](https://github.com/meridianlabs-ai/inspect_sentinel/commit/cf66e9f377c17d0185b8a107b9ec762ca998d6ad))
+* the runner times each monitor and protocol, and passes the times with each record ([#300](https://github.com/meridianlabs-ai/inspect_sentinel/issues/300)) ([765fabf](https://github.com/meridianlabs-ai/inspect_sentinel/commit/765fabf8c3dcbc8d68f91643d4b30031282c7214))
+
+
+### Bug Fixes
+
+* **human:** eval_retry() finds a channel named by a file relative to where human() was created ([#289](https://github.com/meridianlabs-ai/inspect_sentinel/issues/289)) ([f4932f0](https://github.com/meridianlabs-ai/inspect_sentinel/commit/f4932f0804c92859e19e4cb76b68e4d8ba7b5697))
+* only human() can be registered as human ([#299](https://github.com/meridianlabs-ai/inspect_sentinel/issues/299)) ([d335ccf](https://github.com/meridianlabs-ai/inspect_sentinel/commit/d335ccfe7284b9b50b3f11848bd3dcf2b23cc38b))
+* sentinel passes against inspect_ai main, ahead of its next release ([#283](https://github.com/meridianlabs-ai/inspect_sentinel/issues/283)) ([11de179](https://github.com/meridianlabs-ai/inspect_sentinel/commit/11de1799abc77b6e8b5312372d50f7ff304cd186))
+* **sidecar:** an eval is told when a person's question closes before anyone answers ([#273](https://github.com/meridianlabs-ai/inspect_sentinel/issues/273)) ([d5102eb](https://github.com/meridianlabs-ai/inspect_sentinel/commit/d5102eb087fd66b0d9536b27f4498c6c4b0a1fa6))
+
 ## [0.4.0](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.3.2...0.4.0) (2026-11-23)
 
 
