@@ -13,6 +13,7 @@ from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_ai.model import ModelOutput, get_model
 from inspect_ai.solver import generate, use_tools
 from inspect_ai.tool import Tool, tool
+from inspect_ai.util import span
 
 from inspect_sentinel import (
     AfterGenerate,
@@ -20,10 +21,14 @@ from inspect_sentinel import (
     Context,
     Decision,
     Escalations,
+    HumanAnswer,
+    HumanQuestion,
     Monitor,
     Observation,
     Protocol,
+    human,
     monitor,
+    observe_only,
     protocol,
     run_monitors,
 )
@@ -227,7 +232,8 @@ def test_a_step_is_a_row_with_what_reported_and_its_decision(written: Written) -
         )
     )
 
-    assert (step["sentinel"], step["stage"], step["step_id"]) == (
+    assert (step["sentinel"], step["root"], step["stage"], step["step_id"]) == (
+        "guard",
         "guard",
         "tool_call",
         "call_1",
@@ -256,7 +262,7 @@ def test_a_sentinel_inside_and_a_sidecar_give_the_same_table(written: Written) -
     inside = steps_of(written((events(), INSIDE)))
     through = steps_of(written((events(remote=remote()), THROUGH)))
 
-    apart = {"log", "eval_id", "sample_id", "proxy_url", "request_id"}
+    apart = {"log", "eval_id", "sample_id", "sentinel", "proxy_url", "request_id"}
     assert len(inside) == 2
     assert [{k: v for k, v in s.items() if k not in apart} for s in inside] == [
         {k: v for k, v in s.items() if k not in apart} for s in through
@@ -347,20 +353,35 @@ def test_a_step_id_the_conversation_reuses_is_a_step_each_time(
             True,
             None,
         ),
-        # one of two that did, whose decision was then superseded
+        # one whose decision another then superseded
         (
             [
-                reported(status="bypassed"),
-                reported(path="first", action="reject"),
-                reported(path="late", action="terminate"),
-                reported(path="late", action="terminate", status="superseded"),
+                reported(status="bypassed", stage="model_output"),
+                reported(path="first", action="proceed", stage="model_output"),
+                reported(path="late", action="terminate", stage="model_output"),
+                reported(
+                    path="late",
+                    action="terminate",
+                    stage="model_output",
+                    status="superseded",
+                ),
             ],
-            "reject",
+            "proceed",
             True,
             None,
         ),
+        # an escalation nobody handled ends the run
+        ([reported(action="escalate")], "terminate", True, None),
     ],
-    ids=["unjudged", "cancelled", "raised", "monitors", "final", "superseded"],
+    ids=[
+        "unjudged",
+        "cancelled",
+        "raised",
+        "monitors",
+        "final",
+        "superseded",
+        "escalated",
+    ],
 )
 def test_what_a_step_came_to(
     written: Written,
@@ -499,9 +520,9 @@ def test_a_summary_is_grouped_as_asked(written: Written, by: tuple[str, ...]) ->
             [
                 reported(),
                 reported(step_id="gen_1", stage="model_output"),
-                reported(step_id="gen_2", stage="model_output", factory="other"),
+                reported(step_id="gen_2", stage="model_output", remote=remote()),
             ],
-            INSIDE,
+            {**INSIDE, **THROUGH},
         )
     )
 
@@ -514,6 +535,138 @@ def test_a_summary_is_grouped_as_asked(written: Written, by: tuple[str, ...]) ->
         ("eval_id",): [3],
     }
     assert [row["steps"] for row in summed] == groups[by]
+
+
+def test_a_call_id_two_calls_share_is_a_step_each_after_a_final_decision(
+    written: Written,
+) -> None:
+    def ended(action: str) -> list[SentinelEvent]:
+        return [
+            reported(status="bypassed", remote=remote()),
+            reported(path="final", action=action, remote=remote()),
+        ]
+
+    steps = steps_of(written(([*ended("reject"), *ended("proceed")], THROUGH)))
+
+    assert [s["action"] for s in steps] == ["reject", "proceed"]
+
+
+def test_every_step_of_a_sentinel_has_its_key(written: Written) -> None:
+    # one that wasn't judged, and one whose root abstained, name no root
+    frames = written(
+        (
+            [
+                reported(remote=remote()),
+                unjudged(step_id="gen_1", stage="model_output", remote=remote()),
+                observed(step_id="call_2", remote=remote()),
+            ],
+            THROUGH,
+        )
+    )
+
+    assert [s["root"] for s in steps_of(frames)] == ["guard", None, None]
+    summary = summary_of(frames)
+    [summed], [total] = rows(summary.steps), rows(summary.totals)
+    assert (summed["steps"], summed["coverage"]) == (3, 2 / 3)
+    # as the totals have it
+    assert summed["sentinel"] == total["sentinel"] == "guard (http://proxy.test)"
+
+
+def test_a_log_with_no_stats_names_a_sentinel_by_its_root(written: Written) -> None:
+    [step] = steps_of(written(([reported(factory="pkg/guard")], None)))
+
+    assert (step["sentinel"], step["root"]) == ("guard", "pkg/guard")
+
+
+@pytest.mark.parametrize("second_withholds", [True, False])
+def test_sidecars_at_one_address_are_never_taken_for_one_another(
+    written: Written, second_withholds: bool
+) -> None:
+    held = {
+        "a": sidecar_stats(model_calls=2),
+        "a (2)": sidecar_stats(remote={"results_withheld": second_withholds}),
+    }
+    frames = written(
+        (
+            [
+                reported(remote=remote("irid-1")),
+                reported(step_id="call_2", remote=remote("irid-2")),
+            ],
+            held,
+        )
+    )
+
+    steps = steps_of(frames)
+    assert {s["sentinel"] for s in steps} == {None}
+    coverage = "unknown" if second_withholds else "counted"
+    assert {s["coverage"] for s in steps} == {coverage}
+    totals = rows(summary_of(frames).totals)
+    assert [(x["missing_calls"], x["unattributed_samples"]) for x in totals] == [
+        (0, 1),
+        (0, 1),
+    ]
+
+
+def test_a_question_a_sample_ended_on_is_one_that_was_asked(written: Written) -> None:
+    human: Row = {"factory": "inspect_sentinel/human", "path": "human"}
+    frames = written(
+        (
+            [
+                # one answered, in a log with no times
+                reported(**human, step_id="call_1"),
+                # and one the sample's time limit cancelled
+                reported(**human, step_id="call_2", status="cancelled"),
+            ],
+            {
+                "guard": stats(
+                    complete=False,
+                    human_reviews={"total": 2, "answered": 1, "cancelled": 1},
+                )
+            },
+        )
+    )
+
+    [[answered], [cancelled]] = [s["human_reviews"] for s in steps_of(frames)]
+    assert (answered["decision"], answered["resolution"]) == ("approve", "answered")
+    assert (answered["asked"], answered["answered"]) == (None, None)
+    assert (cancelled["decision"], cancelled["resolution"]) == (None, "cancelled")
+    [summed] = rows(summary_of(frames).steps)
+    assert (summed["asked"], summed["person_time_median"]) == (1.0, None)
+
+
+def test_a_monitor_that_raised_took_its_time_too(written: Written) -> None:
+    frames = written(
+        (
+            [
+                observed(completed=at(1), working_time=1.0),
+                observed(
+                    path="slow",
+                    status="error",
+                    error="ValueError: x",
+                    suspicion=None,
+                    completed=at(30),
+                    working_time=30.0,
+                ),
+                reported(),
+            ],
+            INSIDE,
+        )
+    )
+
+    [summed] = rows(summary_of(frames).steps)
+
+    assert summed["monitor_time_median"] == 15.5
+
+
+def test_a_step_with_no_start_is_in_the_period_its_log_recorded_it(
+    written: Written,
+) -> None:
+    frames = written(([reported(timestamp=at(5))], INSIDE))
+
+    [step] = steps_of(frames)
+    assert (step["timestamp"], step["recorded"]) == (None, at(5))
+    assert len(rows(summary_of(frames, start=at(5), end=at(6)).steps)) == 1
+    assert rows(summary_of(frames, start=at(6)).steps) == []
 
 
 def test_a_period_keeps_the_steps_that_began_in_it(written: Written) -> None:
@@ -609,8 +762,8 @@ def test_totals_add_up_the_complete_samples_and_say_what_they_leave_out(
         "tool_call": {"total": 5, "judged": 3, "unjudged": {"error": 2}}
     }
     assert total["actions"] == {"reject": 3}
-    # counted by Inspect, so the samples left out have them too
-    assert total["model_calls"] == 4
+    # of the samples added up, and of every sample
+    assert (total["model_calls"], total["sent_calls"]) == (2, 4)
 
 
 def test_withheld_totals_are_none_and_not_zero(written: Written) -> None:
@@ -640,7 +793,7 @@ def test_calls_the_log_has_no_record_of_are_missing(written: Written) -> None:
 
     [total] = rows(summary.totals)
     assert (total["model_calls"], total["unrecorded_calls"]) == (4, 1)
-    assert total["missing_calls"] == 1
+    assert (total["sent_calls"], total["missing_calls"]) == (4, 2)
     # and aren't steps that weren't judged
     [summed] = rows(summary.steps)
     assert (summed["steps"], summed["coverage"]) == (2, 1.0)
@@ -730,6 +883,90 @@ def weather() -> Tool:
         return "Sunny."
 
     return execute
+
+
+async def approves(question: HumanQuestion) -> HumanAnswer:
+    return HumanAnswer(decision="approve")
+
+
+@protocol(portable=False)
+def in_its_own_span(children: list[Monitor]) -> Protocol:
+    async def check(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision:
+        async with span("checks"):
+            await run_monitors(children, context, step)
+        return Decision.proceed()
+
+    return check
+
+
+@protocol
+def escalates() -> Protocol:
+    async def check(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision:
+        return Decision.escalate("Ask someone.")
+
+    return check
+
+
+def ran(tmp_path: Path, sentinel: Any) -> tuple[Frames, list[Row]]:
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate(), sentinel=sentinel),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+    )
+    frames = read(log.location)
+    return frames, steps_of(frames)
+
+
+def test_a_protocols_own_span_doesnt_split_its_step(tmp_path: Path) -> None:
+    frames, steps = ran(tmp_path, in_its_own_span([scores_turns()]))
+
+    [step] = steps
+    assert len(step["reports"]) == 2
+    [total] = rows(summary_of(frames).totals)
+    assert total["steps"]["model_output"]["total"] == 1
+    assert total["sentinel"] == step["sentinel"] == "in_its_own_span"
+
+
+def test_an_escalation_nobody_handles_is_a_termination(tmp_path: Path) -> None:
+    frames, steps = ran(tmp_path, escalates())
+
+    [step] = steps
+    assert step["action"] == "terminate"
+    # as it was reported
+    assert [r["action"] for r in step["reports"]] == ["escalate"]
+    summary = summary_of(frames)
+    [summed], [total] = rows(summary.steps), rows(summary.totals)
+    assert summed["terminated"] == 1.0
+    assert total["actions"] == {"terminate": 1}
+
+
+def test_a_sentinel_that_only_observes_has_its_key(tmp_path: Path) -> None:
+    _, steps = ran(tmp_path, observe_only([scores_turns()]))
+
+    [step] = steps
+    assert (step["sentinel"], step["judged"], step["action"]) == (
+        "observe_only",
+        True,
+        None,
+    )
+
+
+def test_a_persons_answer_in_an_eval_is_read_from_its_log(tmp_path: Path) -> None:
+    frames, steps = ran(tmp_path, human(["model_output"], channel=approves))
+
+    [step] = steps
+    [review] = step["human_reviews"]
+    assert (review["decision"], review["resolution"]) == ("approve", "answered")
+    [summed] = rows(summary_of(frames).steps)
+    assert summed["asked"] == 1.0
+    # inspect_ai 0.3.293 logs no times
+    if step["completed"] is not None:
+        assert summed["person_time_median"] >= 0
 
 
 def test_a_sentinel_in_an_eval_is_measured_from_its_log(tmp_path: Path) -> None:

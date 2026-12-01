@@ -30,6 +30,7 @@ _COLUMNS = [
     "eval_id",
     "sample_id",
     "sentinel",
+    "root",
     "proxy_url",
     "request_id",
     "conversation",
@@ -45,6 +46,7 @@ _COLUMNS = [
     "timestamp",
     "completed",
     "working_time",
+    "recorded",
     "human_reviews",
     "coverage",
 ]
@@ -60,7 +62,7 @@ def sentinel_steps(events: DataFrame, samples: DataFrame) -> DataFrame:
         samples: The logs' samples, as `samples_df(logs, columns=SampleSentinelStats)` reads them. They say whether what isn't in the log was withheld.
 
     Returns:
-        A pandas `DataFrame` with the columns `log`, `eval_id`, `sample_id`, `sentinel` (the root's factory, `None` where a sidecar didn't send it), `proxy_url` and `request_id` (the proxy's address and the call's `x-irid`, `None` inside Inspect), `conversation`, `step_id`, `execution_id`, `stage`, `reports` (a list of what each monitor and protocol reported: its `path`, `factory`, `function`, `kind`, `status`, `action`, `suspicion` and `working_time`), `action` (the decision the step came to, `None` where no protocol decided), `judged`, `reason` (why it wasn't judged), `audit`, `trimmed`, `timestamp`, `completed` and `working_time` (the root's, `None` where its log has none), `human_reviews` (a list of the questions asked of a person: each one's `id`, `asked`, `answered`, `decision`, `resolution` and `reason`; inside Inspect `resolution` is `None` unless the sample's counts say every question was answered), and `coverage`: `"counted"` where the log says of each step whether it was judged, `"withheld"` where a sidecar withholds its results, and `"unknown"` where it can't be told, as for a log from before Inspect recorded it.
+        A pandas `DataFrame` with the columns `log`, `eval_id`, `sample_id`, `sentinel` (its key in the sample's `sentinel_stats`, or, where the sample has none, its root's name; `None` where several sidecars at one address leave it unknown), `root` (the root's factory, `None` where it wasn't recorded), `proxy_url` and `request_id` (the proxy's address and the call's `x-irid`, `None` inside Inspect), `conversation`, `step_id`, `execution_id`, `stage`, `reports` (a list of what each monitor and protocol reported: its `path`, `factory`, `function`, `kind`, `status`, `action`, `suspicion` and `working_time`), `action` (what the step came to: the decision that took effect, an escalation nobody handled as the `terminate` it becomes, or `None` where no protocol decided), `judged`, `reason` (why it wasn't judged), `audit`, `trimmed`, `timestamp`, `completed` and `working_time` (the root's, `None` where its log has none), `recorded` (when the log's first record of the step began or, in an older log, was written), `human_reviews` (a list of the questions asked of a person: each one's `id`, `asked`, `answered`, `decision`, `resolution` and `reason`; inside Inspect `resolution` is `None` where the sample's counts don't tell), and `coverage`: `"counted"` where the log says of each step whether it was judged, `"withheld"` where a sidecar withholds its results, and `"unknown"` where it can't be told, as for a log from before Inspect recorded it, or several sidecars at one address that differ.
 
     Raises:
         ValueError: If a frame lacks a column, naming it.
@@ -69,9 +71,15 @@ def sentinel_steps(events: DataFrame, samples: DataFrame) -> DataFrame:
         sample_key(row): sample_stats(row)
         for row in records(samples, ("sample_id", "sentinel_stats"), _SAMPLES)
     }
+    grouped = _grouped(records(events, _NEEDED, _EVENTS))
+    closed: dict[tuple[Any, ...], int] = {}
+    for step in grouped:
+        at = sample_key(step.events[0])
+        closed[at] = closed.get(at, 0) + sum(map(_closed_question, step.events))
     rows = [
-        _row(step, stats.get(sample_key(step.events[0]), {}))
-        for step in _grouped(records(events, _NEEDED, _EVENTS))
+        _row(step, stats.get(at, {}), closed[at])
+        for step in grouped
+        for at in (sample_key(step.events[0]),)
     ]
     # object columns, which keep a missing value None rather than NaN
     frame = pandas().DataFrame(rows, columns=_COLUMNS, dtype=object)
@@ -83,7 +91,6 @@ _NEEDED = (
     "eval_id",
     "sample_id",
     "event",
-    "span_id",
     "timestamp",
     "completed",
     "working_time",
@@ -116,17 +123,24 @@ _NEEDED = (
 class _Step:
     events: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     root_status: str | None = None
+    # a `decide_final()` bypassed the root, and its decision comes next
+    final: bool = False
 
 
 def _field(event: dict[str, Any], name: str) -> Any:
     return event[_PREFIX + name]
 
 
+_GENERATE_STAGES = ("model_input", "model_output")
+
+
 def _grouped(rows: list[dict[str, Any]]) -> list[_Step]:
-    # A step id the conversation reuses starts a new step once the root has
-    # reported for the earlier one. A superseded record names a decision
-    # already recorded, so it never starts one, and nor does the marker that a
-    # step whose root was cancelled or raised wasn't judged.
+    # A generate's id names one step at each stage. A tool call's can be used
+    # again, so once the root has reported for a call, the id's next record
+    # starts another step. A superseded record names a decision already
+    # recorded, so it never does, and nor does the marker that a step whose
+    # root was cancelled or raised wasn't judged. Not by the span they are in:
+    # a protocol can open spans of its own within a step.
     steps: list[_Step] = []
     latest: dict[tuple[Any, ...], _Step] = {}
     for event in rows:
@@ -137,32 +151,38 @@ def _grouped(rows: list[dict[str, Any]]) -> list[_Step]:
             *sample_key(event),
             _field(event, "remote_proxy_url"),
             _field(event, "remote_request_id"),
-            event["span_id"],
             _field(event, "conversation"),
             _field(event, "stage"),
             execution_id if execution_id is not None else _field(event, "step_id"),
         )
-        status = _field(event, "status")
-        is_root = _field(event, "path") == ""
         step = latest.get(key)
-        if step is None or not _continues(step, status, is_root):
+        if step is None or not _continues(step, event):
             step = latest[key] = _Step()
             steps.append(step)
         step.events.append(event)
-        if is_root and status not in ("bypassed", "superseded"):
+        status = _field(event, "status")
+        if _field(event, "path") == "":
+            if status == "bypassed":
+                step.final = True
+            elif status != "superseded":
+                step.root_status = status
+        elif step.final and _decided(event):
             step.root_status = status
     return steps
 
 
-def _continues(step: _Step, status: str, is_root: bool) -> bool:
-    if step.root_status is None or status == "superseded":
+def _continues(step: _Step, event: dict[str, Any]) -> bool:
+    if step.root_status is None or _field(event, "stage") in _GENERATE_STAGES:
         return True
-    return (
-        is_root and status == "unjudged" and step.root_status in ("cancelled", "error")
+    status = _field(event, "status")
+    return status == "superseded" or (
+        _field(event, "path") == ""
+        and status == "unjudged"
+        and step.root_status in ("cancelled", "error")
     )
 
 
-def _row(step: _Step, stats: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _row(step: _Step, stats: dict[str, dict[str, Any]], closed: int) -> dict[str, Any]:
     first = step.events[0]
     standing = _standing(step.events)
     outcome = _outcome(standing)
@@ -185,11 +205,13 @@ def _row(step: _Step, stats: dict[str, dict[str, Any]]) -> dict[str, Any]:
         None,
     )
     root = next((_field(e, "factory") for e in roots if _field(e, "factory")), None)
+    own = [name for name, s in stats.items() if proxy_of(s) == proxy_url]
     return {
         "log": first.get("log"),
         "eval_id": first["eval_id"],
         "sample_id": first["sample_id"],
-        "sentinel": root,
+        "sentinel": own[0] if len(own) == 1 else _name(root) if not own else None,
+        "root": root,
         "proxy_url": proxy_url,
         "request_id": _field(first, "remote_request_id"),
         "conversation": _field(first, "conversation"),
@@ -197,7 +219,7 @@ def _row(step: _Step, stats: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "execution_id": _field(first, "execution_id"),
         "stage": _field(first, "stage"),
         "reports": [_report(e) for e in step.events if _field(e, "factory")],
-        "action": _field(outcome, "action") if outcome is not None else None,
+        "action": _effective(outcome),
         "judged": marker is None,
         "reason": (
             _field(marker, "reason") or _field(marker, "status")
@@ -206,12 +228,24 @@ def _row(step: _Step, stats: dict[str, dict[str, Any]]) -> dict[str, Any]:
         ),
         "audit": any(bool(_field(e, "audit")) for e in step.events),
         "trimmed": any(bool(_field(e, "remote_trimmed")) for e in step.events),
-        "timestamp": timed["timestamp"] if timed is not None else first["timestamp"],
+        "timestamp": timed["timestamp"] if timed is not None else None,
         "completed": timed["completed"] if timed is not None else None,
         "working_time": timed["working_time"] if timed is not None else None,
-        "human_reviews": _human_reviews(step.events, proxy_url, stats),
+        "recorded": first["timestamp"],
+        "human_reviews": _human_reviews(step.events, proxy_url, stats, closed),
         "coverage": _coverage(stats, proxy_url),
     }
+
+
+def _name(factory: str | None) -> str | None:
+    # as Inspect keys a sample's stats, without the package
+    return factory.rpartition("/")[2] if factory is not None else None
+
+
+def _effective(outcome: dict[str, Any] | None) -> str | None:
+    # the runner ends the run on an escalation nobody is left to handle
+    action = _field(outcome, "action") if outcome is not None else None
+    return "terminate" if action == "escalate" else action
 
 
 def _standing(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -269,10 +303,15 @@ def _suspicion(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
 
 
+# a person's choice, by the decision `human()` makes of it
+_CHOICES = {"proceed": "approve"}
+
+
 def _human_reviews(
     events: list[dict[str, Any]],
     proxy_url: str | None,
     stats: dict[str, dict[str, Any]],
+    closed: int,
 ) -> list[dict[str, Any]]:
     if proxy_url is not None:
         asked: list[dict[str, Any]] = []
@@ -282,35 +321,57 @@ def _human_reviews(
         return [{name: review.get(name) for name in _REVIEW} for review in asked]
     # Inside Inspect, a `human()` event's own times are the question's. It
     # doesn't say how the question ended, and one whose prompt was closed gets
-    # a cautious decision, so that is known only where the sample's counts say
-    # every question was answered.
-    resolution = "answered" if _all_answered(stats) else None
-    return [
-        {
-            "id": None,
-            "asked": event["timestamp"],
-            "answered": event["completed"],
-            "decision": _field(event, "action"),
-            "resolution": resolution,
-            "reason": None,
-        }
-        for event in events
-        if _field(event, "factory") == _HUMAN
-        and _field(event, "status") == "reported"
-        and event["completed"] is not None
-        and _field(event, "action") is not None
-    ]
+    # a cautious decision, so only the sample's counts can tell.
+    resolution = "answered" if _answered(stats, closed) else None
+    reviews: list[dict[str, Any]] = []
+    for event in events:
+        timed = event["completed"] is not None
+        action = _field(event, "action")
+        if _closed_question(event):
+            reviews.append(
+                {
+                    **dict.fromkeys(_REVIEW),
+                    "asked": event["timestamp"] if timed else None,
+                    "resolution": "cancelled",
+                }
+            )
+        elif _field(event, "factory") == _HUMAN and _decided(event):
+            reviews.append(
+                {
+                    **dict.fromkeys(_REVIEW),
+                    "asked": event["timestamp"] if timed else None,
+                    "answered": event["completed"],
+                    "decision": _CHOICES.get(action, action),
+                    "resolution": resolution,
+                }
+            )
+    return reviews
 
 
-def _all_answered(stats: dict[str, dict[str, Any]]) -> bool:
+def _closed_question(event: dict[str, Any]) -> bool:
+    return (
+        _field(event, "factory") == _HUMAN
+        and _field(event, "status") == "cancelled"
+        and _field(event, "remote_proxy_url") is None
+    )
+
+
+def _answered(stats: dict[str, dict[str, Any]], closed: int) -> bool:
+    # whether each `human()` decision in the sample's log is a person's answer:
+    # the questions that ended another way are those whose events say so
     counts = [s.get("human_reviews") for s in stats.values() if proxy_of(s) is None]
     return bool(counts) and all(
-        c is not None and c.get("answered", 0) == c.get("total", 0) for c in counts
+        c is not None
+        and c.get("timed_out", 0) == 0
+        and c.get("cancelled", 0) == closed
+        and c.get("answered", 0) > 0
+        for c in counts
     )
 
 
 def _coverage(stats: dict[str, dict[str, Any]], proxy_url: str | None) -> str:
+    # several sidecars at one address can't be told apart on its events
     said = {withheld(s) for s in stats.values() if proxy_of(s) == proxy_url}
-    if True in said:
+    if said == {True}:
         return "withheld"
     return "counted" if said == {False} else "unknown"

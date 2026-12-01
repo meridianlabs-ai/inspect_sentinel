@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ _NEEDED = (
     "action",
     "judged",
     "timestamp",
+    "recorded",
     "human_reviews",
     "coverage",
 )
@@ -40,7 +42,7 @@ class SentinelSummary:
     """The table of steps, summed up by group. Its columns are the groups', then `steps`; `counted_steps`, those of logs that say of each step whether it was judged, with `judged`, `unjudged` and `coverage` (`judged` of `counted_steps`, `None` where there are none); `withheld_steps` and `unknown_steps`, the rest; `rejected`, `modified`, `terminated` and `asked` (of a person), as shares of `steps`; and `monitor_time_median`, `monitor_time_p95`, `person_time_median` and `person_time_p95`, in seconds, `None` where no time was recorded."""
 
     totals: DataFrame
-    """The samples' own `sentinel_stats`, added up by sentinel over the samples whose stats are complete, and by eval where the steps are. Its columns are `sentinel` (the stats' key), `samples`, those added up; `incomplete_samples`, those left out, with `incomplete_reasons`, how many for each reason; `withheld_samples` and `unknown_samples`, those through a sidecar that withholds its results, or didn't say; `steps`, `actions` and `human_reviews`, `None` where no sample has them; and, over every sample, `model_calls`, `unrecorded_calls`, those that can't be verified, and `missing_calls`, those the log has no record of."""
+    """The samples' own `sentinel_stats`, added up by sentinel over the samples whose stats are complete, and by eval where the steps are. Its columns are `sentinel` (the stats' key), `samples`, those added up; `incomplete_samples`, those left out, with `incomplete_reasons`, how many for each reason; `withheld_samples` and `unknown_samples`, those through a sidecar that withholds its results, or didn't say; `steps`, `actions` and `human_reviews`, `None` where no sample has them, and `model_calls` and `unrecorded_calls` (those that can't be verified), over the samples added up; and, over every sample, `sent_calls`, the model calls Inspect sent through it, and `missing_calls`, how many more those are than the calls the log has a record of, with `unattributed_samples`, those left out of it since several sidecars at one address can't be told apart on their events."""
 
 
 def summarize_sentinel(
@@ -57,9 +59,9 @@ def summarize_sentinel(
     Args:
         steps: The table of steps, from `sentinel_steps()`.
         samples: The samples it was made with, from `samples_df(logs, columns=SampleSentinelStats)`.
-        by: What to group the steps by: any of `"sentinel"` (the root's factory), `"stage"` and `"eval_id"`. None of them sums up every step in one row.
-        start: The earliest step to count, by its `timestamp`.
-        end: The time to count steps before. The totals have no times, so a period doesn't change them.
+        by: What to group the steps by: any of `"sentinel"` (a sentinel's key in the samples' stats, as the totals have it), `"stage"` and `"eval_id"`. None of them sums up every step in one row.
+        start: The earliest step to count, by when it began, or when its log has it recorded where that isn't known.
+        end: The time to count steps before, likewise. The totals have no times, so a period doesn't change them.
 
     Raises:
         ValueError: If `by` names another column, a frame lacks a column, or `start` or `end` has no timezone.
@@ -75,8 +77,8 @@ def summarize_sentinel(
     within = [
         step
         for step in every
-        if (start is None or step["timestamp"] >= start)
-        and (end is None or step["timestamp"] < end)
+        for began in (step["timestamp"] or step["recorded"],)
+        if (start is None or began >= start) and (end is None or began < end)
     ]
     return SentinelSummary(
         steps=_summed(within, tuple(by)),
@@ -118,13 +120,14 @@ def _summed(steps: list[dict[str, Any]], by: tuple[str, ...]) -> DataFrame:
 def _measures(steps: list[dict[str, Any]]) -> dict[str, Any]:
     counted = [s for s in steps if s["coverage"] == "counted"]
     judged = sum(bool(s["judged"]) for s in counted)
-    # a sidecar that withholds its results sends no times either
+    # a sidecar that withholds its results sends no times. A monitor that
+    # raised took its time too
     monitor_times = [
         report["working_time"]
         for step in steps
         for report in step["reports"]
         if report["kind"] == "observation"
-        and report["status"] == "reported"
+        and report["status"] in ("reported", "error")
         and report["working_time"] is not None
     ]
     person_times = [
@@ -185,7 +188,9 @@ _TOTAL_COLUMNS = [
     "human_reviews",
     "model_calls",
     "unrecorded_calls",
+    "sent_calls",
     "missing_calls",
+    "unattributed_samples",
 ]
 
 
@@ -195,12 +200,14 @@ def _totals(
     # the calls through each sidecar that the log has a record of
     logged: dict[tuple[Any, ...], set[Any]] = {}
     for step in steps:
-        if step["proxy_url"] is not None:
+        if step["proxy_url"] is not None and step["request_id"] is not None:
             at = (*sample_key(step), step["proxy_url"])
             logged.setdefault(at, set()).add(step["request_id"])
     totals: dict[tuple[Any, ...], dict[str, Any]] = {}
     for sample in samples:
-        for name, stats in sample_stats(sample).items():
+        held = sample_stats(sample)
+        at_address = Counter(proxy_of(stats) for stats in held.values())
+        for name, stats in held.items():
             key = (sample["eval_id"], name) if by_eval else (name,)
             total = totals.setdefault(
                 key,
@@ -210,8 +217,9 @@ def _totals(
                     **_no_totals(),
                 },
             )
-            at = (*sample_key(sample), proxy_of(stats))
-            _add(total, stats, len(logged.get(at, ())))
+            proxy = proxy_of(stats)
+            calls = logged.get((*sample_key(sample), proxy), ())
+            _add(total, stats, len(calls) if at_address[proxy] == 1 else None)
     rows = [totals[key] for key in sorted(totals, key=lambda k: tuple(map(str, k)))]
     columns = [*(["eval_id"] if by_eval else []), *_TOTAL_COLUMNS]
     return cast("DataFrame", pandas().DataFrame(rows, columns=columns, dtype=object))
@@ -229,19 +237,21 @@ def _no_totals() -> dict[str, Any]:
         "human_reviews": None,
         "model_calls": 0,
         "unrecorded_calls": 0,
+        "sent_calls": 0,
         "missing_calls": 0,
+        "unattributed_samples": 0,
     }
 
 
-def _add(total: dict[str, Any], stats: dict[str, Any], logged: int) -> None:
+def _add(total: dict[str, Any], stats: dict[str, Any], logged: int | None) -> None:
     remote = stats.get("remote")
     if remote:
         calls = remote.get("model_calls") or 0
-        unrecorded = remote.get("unrecorded_calls") or 0
-        total["model_calls"] += calls
-        total["unrecorded_calls"] += unrecorded
-        # beyond those the sidecar itself has no record of
-        total["missing_calls"] += max(calls - unrecorded - logged, 0)
+        total["sent_calls"] += calls
+        if logged is None:
+            total["unattributed_samples"] += 1
+        else:
+            total["missing_calls"] += max(calls - logged, 0)
         said = withheld(stats)
         total["withheld_samples"] += said is True
         total["unknown_samples"] += said is None
@@ -252,6 +262,9 @@ def _add(total: dict[str, Any], stats: dict[str, Any], logged: int) -> None:
         reasons[reason] = reasons.get(reason, 0) + 1
         return
     total["samples"] += 1
+    if remote:
+        for name in ("model_calls", "unrecorded_calls"):
+            total[name] += remote.get(name) or 0
     for name in ("steps", "actions", "human_reviews"):
         counts = stats.get(name)
         if counts is not None:
