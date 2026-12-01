@@ -1,5 +1,4 @@
 import functools
-import importlib.metadata
 import importlib.util
 import subprocess
 import sys
@@ -15,7 +14,6 @@ from inspect_ai import eval, eval_retry, task_with
 from inspect_ai.log import SentinelConfig
 from inspect_ai.tool import ToolCall
 from inspect_ai.util import Store
-from packaging.version import Version
 
 from inspect_sentinel import (
     Context,
@@ -555,6 +553,60 @@ def test_nested_and_named_channels_are_recorded_relative(
     assert listed[0]["params"]["channel"] == "tasks/b.py:ask"
 
 
+def _lone_sequential_of_a_list(channel: str) -> Sentinel:
+    return concurrent(sequential([loud(), human(["tool_call"], channel=channel)]))
+
+
+def _lone_concurrent_of_a_mapping(channel: str) -> Sentinel:
+    return sequential(concurrent({"desk": human(["tool_call"], channel=channel)}))
+
+
+def _two_levels_of_lone_nesting(channel: str) -> Sentinel:
+    return sequential(sequential(human(["tool_call"], channel=channel)))
+
+
+@pytest.mark.parametrize(
+    "made,path",
+    [
+        pytest.param(
+            _lone_sequential_of_a_list,
+            ("params", "children", "params", "children", 1),
+            id="a lone sequential of a list",
+        ),
+        pytest.param(
+            _lone_concurrent_of_a_mapping,
+            ("params", "children", "params", "children", "desk"),
+            id="a lone concurrent of a mapping",
+        ),
+        pytest.param(
+            _two_levels_of_lone_nesting,
+            ("params", "children", "params", "children"),
+            id="two levels of lone nesting",
+        ),
+    ],
+)
+def test_a_channel_under_a_lone_composition_is_recorded_relative(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    made: Callable[[str], Sentinel],
+    path: tuple[str | int, ...],
+) -> None:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "review.py").write_text(_answer_file("task"))
+    monkeypatch.chdir(tasks)
+
+    logged = config_relative_to(made("review.py:ask"), str(tmp_path))
+
+    recorded: Any = logged.model_dump()
+    for key in path:
+        recorded = recorded[key]
+    assert recorded["params"]["channel"] == "tasks/review.py:ask"
+    # rebuilt from the launch directory, as a retry does, it names the same file
+    monkeypatch.chdir(tmp_path)
+    assert config_relative_to(sentinel_from_config(logged), str(tmp_path)) == logged
+
+
 @protocol
 def reads_policy(policy_file: str, notes: str = "notes.py:x") -> Protocol:
     async def decide(
@@ -753,14 +805,6 @@ async def ask(question):
 """
 
 
-def _inspect_ai_version() -> Version:
-    return Version(importlib.metadata.version("inspect-ai"))
-
-
-@pytest.mark.skipif(
-    _inspect_ai_version() < Version("0.3.293"),
-    reason="before inspect-ai 0.3.293, the log records a task's own channel file relative to the task file's directory, and eval_retry() rebuilds it where the eval was launched, so it is not found",
-)
 @pytest.mark.parametrize(
     ("channel", "file", "reason"),
     [
@@ -822,11 +866,6 @@ def test_a_channel_named_relative_to_a_task_file_in_a_subdirectory_is_found_on_r
     assert reason in retried_log.samples[0].model_dump_json()
 
 
-_GATE = pytest.mark.skipif(
-    _inspect_ai_version() < Version("0.3.293"),
-    reason="before inspect-ai 0.3.293, the log records a task's own channel file relative to where it was made, and eval_retry() rebuilds it where the eval was launched",
-)
-
 ROOT_FILE = BESIDE_FILE.replace(
     "approved by the channel beside the task file", "approved by the root's channel"
 )
@@ -843,7 +882,6 @@ def _import_task_file(file: Path, name: str, monkeypatch: pytest.MonkeyPatch) ->
     return module
 
 
-@_GATE
 @pytest.mark.parametrize("called_as", ["object", "name"])
 def test_an_imported_task_factorys_channel_is_found_where_it_was_made_on_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, called_as: str
@@ -878,7 +916,6 @@ def test_an_imported_task_factorys_channel_is_found_where_it_was_made_on_retry(
     assert "approved by the root's channel" in retried_log.samples[0].model_dump_json()
 
 
-@_GATE
 def test_a_channel_made_elsewhere_and_attached_to_a_task_is_found_on_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -918,7 +955,6 @@ def test_a_channel_made_elsewhere_and_attached_to_a_task_is_found_on_retry(
     assert "approved elsewhere" in retried_log.samples[0].model_dump_json()
 
 
-@_GATE
 @pytest.mark.parametrize("beside_link", [False, True])
 def test_a_task_files_channel_named_through_a_symlink_is_found_on_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, beside_link: bool
@@ -954,7 +990,6 @@ def test_a_task_files_channel_named_through_a_symlink_is_found_on_retry(
     assert "approved through the link" in retried_log.samples[0].model_dump_json()
 
 
-@_GATE
 def test_a_task_files_channel_in_a_tuple_of_children_is_found_on_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

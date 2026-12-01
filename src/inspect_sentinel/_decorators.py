@@ -549,8 +549,20 @@ def _origins(
                 children = [((name, key), item) for key, item in entries.items()]
         for prefix, child in children:
             for path, origin in instance_origins(child).items():
+                if prefix == ("params", name):
+                    # a lone child is a registry dict, where its own entries
+                    # are under `params`
+                    path = _in_registry_dict(path)
                 found[prefix + path] = origin
     return found
+
+
+def _in_registry_dict(path: tuple[str | int, ...]) -> tuple[str | int, ...]:
+    # an origin's path in entry form (`children`, 0, ...) as the path in a
+    # registry dict (`params`, `children`, 0, ...), at each level of nesting
+    if not path or path[0] == "params":
+        return path
+    return ("params", *path[:2], *_in_registry_dict(path[2:]))
 
 
 def instance_origins(instance: object) -> Origins:
