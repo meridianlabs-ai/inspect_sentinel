@@ -1,4 +1,4 @@
-"""The step_log example's monitor logs one line for each step, with no content from it, and abstains, so the sentinel the example configures, `observe_only` running it, never acts."""
+"""The step_log example's monitor logs one line for each step, with no content from it, and abstains, so `observe_only` running it, as the example's `sentinel.yaml` does, never acts."""
 
 import importlib.util
 from dataclasses import replace
@@ -52,6 +52,16 @@ _SECRET = "do-not-log-me"
 _FORGED = "path\n2026-12-01 00:00:00,000 step_log AfterToolCall call=x"
 
 
+@pytest.fixture
+def captured(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> pytest.LogCaptureFixture:
+    # the monitor's logger writes for itself and doesn't propagate, so the
+    # capture takes its handlers' place for the test
+    monkeypatch.setattr(_MODULE.logger, "handlers", [caplog.handler])
+    return caplog
+
+
 def _called() -> Step:
     call = ToolCall(id="c1", function="read_file", arguments={"path": _SECRET})
     message = ChatMessageAssistant(content=_SECRET, tool_calls=[call])
@@ -90,23 +100,33 @@ def _failed() -> Step:
             ["BeforeToolCall ", ' arguments="path\\n2026-12-01'],
             ["\n"],
         ),
+        # one argument whose name has a comma, and two arguments
+        (
+            before_tool_call("read_file", **{"path,mode": _SECRET}),
+            ["BeforeToolCall ", ' arguments="path,mode"'],
+            [],
+        ),
+        (
+            before_tool_call("read_file", path=_SECRET, mode=_SECRET),
+            ["BeforeToolCall ", " arguments=path,mode"],
+            [],
+        ),
+        # nothing to say is left out
+        (replace(before_generate_step(), input=[]), ["BeforeGenerate "], [" last="]),
     ],
 )
 async def test_step_log_logs_each_stage_without_content(
-    step: Step, present: list[str], absent: list[str], caplog: pytest.LogCaptureFixture
+    step: Step,
+    present: list[str],
+    absent: list[str],
+    captured: pytest.LogCaptureFixture,
 ) -> None:
-    # the monitor's logger writes for itself and doesn't propagate, so the capture
-    # is attached to it directly
-    _MODULE.logger.addHandler(caplog.handler)
-    try:
-        decision = await run_sentinel(
-            _SENTINEL, replace(host_context(), proxy=_PROXY), step
-        )
-    finally:
-        _MODULE.logger.removeHandler(caplog.handler)
+    decision = await run_sentinel(
+        _SENTINEL, replace(host_context(), proxy=_PROXY), step
+    )
 
     assert decision is None
-    [record] = [r for r in caplog.records if r.name == "step_log_monitors"]
+    [record] = [r for r in captured.records if r.name == "step_log_monitors"]
     message = record.getMessage()
     assert message.startswith(present[0])
     for part in [*present[1:], " provider=anthropic", " user=alice"]:

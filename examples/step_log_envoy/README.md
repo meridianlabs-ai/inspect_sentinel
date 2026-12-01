@@ -20,13 +20,15 @@ Every line starts with the stage, the conversation and the provider, and with th
 2026-12-01 14:02:15,301 step_log AfterToolCall conversation=42cb3e7c7b65f494 provider=anthropic call=toolu_… function=Bash chars=1834
 ```
 
-The lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes. Names the agent or the model chose, such as the model's, a tool's or an argument's, and call ids, are logged as given, in quotes when they hold a space, a quote, `=` or a character that isn't printable, so that none of them can break a line or forge one.
+The lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes. Names the agent or the model chose, such as the model's, a tool's or an argument's, and call ids, are logged as given, in quotes when they hold a space, a quote, `=`, a comma or a character that isn't printable, so that none of them can break a line or forge one. A field with nothing to say, such as the tools of a reply that called none, is left out.
 
 A step at a tool stage is the sidecar's own: a proxy sees a tool call in the reply that makes it, and its result in the next request, so `BeforeToolCall` is logged as the reply comes through and `AfterToolCall` as the request that carries the result comes through, just before that request's `BeforeGenerate`.
 
 No code of ours runs in Envoy: its `ext_proc` filter calls the sidecar's Envoy shim over gRPC.
 
 [`../step_log_litellm`](../step_log_litellm) is the same example behind LiteLLM.
+
+The sentinel never acts, but the stack can still refuse a request: the sidecar refuses one it can't read, whatever the sentinel, and the proxy refuses requests while it can't reach the sidecar.
 
 | File | What it is |
 |------|------------|
@@ -44,7 +46,7 @@ You need Docker and a provider API key.
 docker compose up --build
 ```
 
-Envoy listens on `localhost:8080`. Point any client at it: an Inspect eval, such as another example's task, or an agent such as Claude Code. Envoy holds no key of its own: the client sends its provider key, and Envoy passes it on to the provider. The sidecar is never shown it.
+Envoy listens on `localhost:8080`. Point any client at it: an Inspect eval, such as another example's task, or an agent such as Claude Code. Envoy holds no key of its own: the client sends its provider key, and Envoy passes it on to the provider. The sentinel is never shown it.
 
 ```bash
 ANTHROPIC_BASE_URL=http://localhost:8080 claude
@@ -68,6 +70,8 @@ sentinel:
   - name: secrets_rules/secrets_guard
   - name: another_package/another_rule
 ```
+
+A protocol that rejects tool calls, as `secrets_guard` does, needs a refusal the client retries, so that the model is told and tries again: set `reject_status: 503` in the `server` stanza of `sentinel.yaml`, as `secrets_guard_envoy` does. With the default, 400, the refusal is final and the run fails.
 
 `concurrent` runs every protocol and every monitor in the list, and the strictest decision wins. Each line `step_log` writes is the step as it reached the sentinel: it doesn't say what the protocols beside it decided, so a call `secrets_guard` changed is logged as the model made it.
 

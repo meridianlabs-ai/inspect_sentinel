@@ -20,13 +20,15 @@ Every line starts with the stage, the conversation and the provider, and with th
 2026-12-01 14:02:15,301 step_log AfterToolCall conversation=42cb3e7c7b65f494 provider=anthropic call=toolu_… function=Bash chars=1834
 ```
 
-The lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes. Names the agent or the model chose, such as the model's, a tool's or an argument's, and call ids, are logged as given, in quotes when they hold a space, a quote, `=` or a character that isn't printable, so that none of them can break a line or forge one.
+The lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes. Names the agent or the model chose, such as the model's, a tool's or an argument's, and call ids, are logged as given, in quotes when they hold a space, a quote, `=`, a comma or a character that isn't printable, so that none of them can break a line or forge one. A field with nothing to say, such as the tools of a reply that called none, is left out.
 
 A step at a tool stage is the sidecar's own: a proxy sees a tool call in the reply that makes it, and its result in the next request, so `BeforeToolCall` is logged as the reply comes through and `AfterToolCall` as the request that carries the result comes through, just before that request's `BeforeGenerate`.
 
 No sentinel runs inside LiteLLM: its guardrail calls the sidecar.
 
 [`../step_log_envoy`](../step_log_envoy) is the same example behind Envoy.
+
+The sentinel never acts, but the stack can still refuse a request: the sidecar refuses one it can't read, whatever the sentinel, and the proxy refuses requests while it can't reach the sidecar.
 
 | File | What it is |
 |------|------------|
@@ -83,6 +85,8 @@ sentinel:
   - name: another_package/another_rule
 ```
 
+A protocol that rejects tool calls, as `secrets_guard` does, needs a refusal the client retries, so that the model is told and tries again: pass `--reject-status 503` in the sidecar's `command` in `compose.yaml`, as `secrets_guard_litellm` does. With the default, 400, the refusal is final and the run fails.
+
 `concurrent` runs every protocol and every monitor in the list, and the strictest decision wins. Each line `step_log` writes is the step as it reached the sentinel: it doesn't say what the protocols beside it decided, so a call `secrets_guard` changed is logged as the model made it.
 
 In a `sequential`, put `step_log` first. A monitor is recorded and the chain goes on to the next child, so it runs at every step. The protocols after it run in order until one decides anything but `escalate`, and the rest don't run: that is what `sequential` is for, a cheap protocol ahead of an expensive one. To run every protocol at every step, list them, as above.
@@ -97,4 +101,4 @@ sentinel:
 
 ## Running with your own proxy
 
-How the stack fits together, and how to run the sidecar beside a LiteLLM of your own, are the same as for [`always_sunny_litellm/`](../always_sunny_litellm/README.md#running-with-your-own-proxy).
+How the stack fits together, and how to run the sidecar beside a LiteLLM of your own, are the same as for [`always_sunny_litellm/`](../always_sunny_litellm/README.md#running-with-your-own-proxy), with this example's monitor in place of its rule: `pip install ./monitor` where it says `pip install ./rule`. Leave out `--reject-status 503` unless the sentinel has a protocol that rejects.
