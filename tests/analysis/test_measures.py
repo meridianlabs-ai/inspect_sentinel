@@ -449,18 +449,29 @@ def test_a_question_is_read_from_a_sidecar_and_from_inside(written: Written) -> 
         assert (summed["asked"], summed["person_time_median"]) == (1.0, 30.0)
 
 
-@pytest.mark.parametrize("counts", [None, {"total": 2, "answered": 1, "cancelled": 1}])
+@pytest.mark.parametrize(
+    "counts,resolution",
+    [
+        # no counts, or another question that may be the one answered
+        (None, None),
+        ({"total": 2, "answered": 2}, None),
+        ({"total": 2, "timed_out": 1, "cancelled": 1}, None),
+        ({"total": 1, "cancelled": 1}, "cancelled"),
+        ({"total": 1, "timed_out": 1}, "timed_out"),
+    ],
+)
 def test_how_a_question_inside_inspect_ended_isnt_guessed(
-    written: Written, counts: Row | None
+    written: Written, counts: Row | None, resolution: str | None
 ) -> None:
-    # a prompt that was closed gets a cautious decision too
+    # a prompt that was closed gets a cautious decision, which isn't an answer
     human = reported(
         factory="inspect_sentinel/human", action="reject", completed=at(30)
     )
     frames = written(([human], {"guard": stats(human_reviews=counts)}))
 
     [asked] = steps_of(frames)[0]["human_reviews"]
-    assert asked["resolution"] is None
+    assert asked["resolution"] == resolution
+    assert (asked["answered"], asked["decision"]) == (None, None)
     [summed] = rows(summary_of(frames).steps)
     assert (summed["asked"], summed["person_time_median"]) == (1.0, None)
 
@@ -551,6 +562,39 @@ def test_a_call_id_two_calls_share_is_a_step_each_after_a_final_decision(
     assert [s["action"] for s in steps] == ["reject", "proceed"]
 
 
+def test_a_call_id_two_calls_share_is_a_step_each_where_the_root_abstained(
+    written: Written,
+) -> None:
+    steps = steps_of(
+        written(
+            (
+                [
+                    observed(span_id="a", suspicion=0.1),
+                    # run twice by its protocol
+                    observed(span_id="a", suspicion=0.2),
+                    observed(span_id="b", suspicion=0.9),
+                ],
+                INSIDE,
+            )
+        )
+    )
+
+    assert [[r["suspicion"] for r in s["reports"]] for s in steps] == [
+        [0.1, 0.2],
+        [0.9],
+    ]
+
+
+def test_a_protocols_own_span_doesnt_split_a_call_with_no_execution(
+    written: Written,
+) -> None:
+    [step] = steps_of(
+        written(([observed(span_id="own"), reported(span_id="sentinel")], INSIDE))
+    )
+
+    assert len(step["reports"]) == 2
+
+
 def test_every_step_of_a_sentinel_has_its_key(written: Written) -> None:
     # one that wasn't judged, and one whose root abstained, name no root
     frames = written(
@@ -605,6 +649,42 @@ def test_sidecars_at_one_address_are_never_taken_for_one_another(
         (0, 1),
         (0, 1),
     ]
+
+
+def test_sidecars_at_one_address_with_no_calls_logged_are_each_missing_theirs(
+    written: Written,
+) -> None:
+    held = {"a": sidecar_stats(model_calls=2), "a (2)": sidecar_stats()}
+
+    totals = rows(summary_of(written(([], held))).totals)
+
+    assert [(x["missing_calls"], x["unattributed_samples"]) for x in totals] == [
+        (2, 0),
+        (1, 0),
+    ]
+
+
+@pytest.mark.parametrize("status", ["cancelled", "error"])
+@pytest.mark.parametrize("total,asked", [(1, 1.0), (0, 0.0)])
+def test_a_question_with_no_decision_counts_where_it_was_asked(
+    written: Written, status: str, total: int, asked: float
+) -> None:
+    # `human()` can be cancelled, or raise, before it asks
+    ended = reported(
+        factory="inspect_sentinel/human",
+        kind="observation",
+        status=status,
+        error="ValueError: x" if status == "error" else None,
+    )
+    counts = {"total": total, "cancelled": total}
+
+    frames = written(([ended], {"guard": stats(human_reviews=counts)}))
+
+    [summed] = rows(summary_of(frames).steps)
+    assert summed["asked"] == asked
+    assert [r["resolution"] for s in steps_of(frames) for r in s["human_reviews"]] == [
+        "cancelled"
+    ] * total
 
 
 def test_a_question_a_sample_ended_on_is_one_that_was_asked(written: Written) -> None:
@@ -794,6 +874,7 @@ def test_calls_the_log_has_no_record_of_are_missing(written: Written) -> None:
     [total] = rows(summary.totals)
     assert (total["model_calls"], total["unrecorded_calls"]) == (4, 1)
     assert (total["sent_calls"], total["missing_calls"]) == (4, 2)
+    assert total["sent_unrecorded_calls"] == 1
     # and aren't steps that weren't judged
     [summed] = rows(summary.steps)
     assert (summed["steps"], summed["coverage"]) == (2, 1.0)

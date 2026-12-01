@@ -42,7 +42,7 @@ class SentinelSummary:
     """The table of steps, summed up by group. Its columns are the groups', then `steps`; `counted_steps`, those of logs that say of each step whether it was judged, with `judged`, `unjudged` and `coverage` (`judged` of `counted_steps`, `None` where there are none); `withheld_steps` and `unknown_steps`, the rest; `rejected`, `modified`, `terminated` and `asked` (of a person), as shares of `steps`; and `monitor_time_median`, `monitor_time_p95`, `person_time_median` and `person_time_p95`, in seconds, `None` where no time was recorded."""
 
     totals: DataFrame
-    """The samples' own `sentinel_stats`, added up by sentinel over the samples whose stats are complete, and by eval where the steps are. Its columns are `sentinel` (the stats' key), `samples`, those added up; `incomplete_samples`, those left out, with `incomplete_reasons`, how many for each reason; `withheld_samples` and `unknown_samples`, those through a sidecar that withholds its results, or didn't say; `steps`, `actions` and `human_reviews`, `None` where no sample has them, and `model_calls` and `unrecorded_calls` (those that can't be verified), over the samples added up; and, over every sample, `sent_calls`, the model calls Inspect sent through it, and `missing_calls`, how many more those are than the calls the log has a record of, with `unattributed_samples`, those left out of it since several sidecars at one address can't be told apart on their events."""
+    """The samples' own `sentinel_stats`, added up by sentinel over the samples whose stats are complete, and by eval where the steps are. Its columns are `sentinel` (the stats' key), `samples`, those added up; `incomplete_samples`, those left out, with `incomplete_reasons`, how many for each reason; `withheld_samples` and `unknown_samples`, those through a sidecar that withholds its results, or didn't say; `steps`, `actions` and `human_reviews`, `None` where no sample has them, and `model_calls` and `unrecorded_calls` (those that can't be verified), over the samples added up; and, over every sample, `sent_calls`, the model calls Inspect sent through it, `sent_unrecorded_calls`, those of them that can't be verified, and `missing_calls`, how many more those are than the calls the log has a record of, with `unattributed_samples`, those left out of it since several sidecars at one address can't be told apart on their events."""
 
 
 def summarize_sentinel(
@@ -189,6 +189,7 @@ _TOTAL_COLUMNS = [
     "model_calls",
     "unrecorded_calls",
     "sent_calls",
+    "sent_unrecorded_calls",
     "missing_calls",
     "unattributed_samples",
 ]
@@ -219,7 +220,9 @@ def _totals(
             )
             proxy = proxy_of(stats)
             calls = logged.get((*sample_key(sample), proxy), ())
-            _add(total, stats, len(calls) if at_address[proxy] == 1 else None)
+            # none is none of any of theirs
+            known = at_address[proxy] == 1 or not calls
+            _add(total, stats, len(calls) if known else None)
     rows = [totals[key] for key in sorted(totals, key=lambda k: tuple(map(str, k)))]
     columns = [*(["eval_id"] if by_eval else []), *_TOTAL_COLUMNS]
     return cast("DataFrame", pandas().DataFrame(rows, columns=columns, dtype=object))
@@ -238,6 +241,7 @@ def _no_totals() -> dict[str, Any]:
         "model_calls": 0,
         "unrecorded_calls": 0,
         "sent_calls": 0,
+        "sent_unrecorded_calls": 0,
         "missing_calls": 0,
         "unattributed_samples": 0,
     }
@@ -248,6 +252,7 @@ def _add(total: dict[str, Any], stats: dict[str, Any], logged: int | None) -> No
     if remote:
         calls = remote.get("model_calls") or 0
         total["sent_calls"] += calls
+        total["sent_unrecorded_calls"] += remote.get("unrecorded_calls") or 0
         if logged is None:
             total["unattributed_samples"] += 1
         else:

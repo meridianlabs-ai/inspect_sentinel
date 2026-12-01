@@ -62,7 +62,7 @@ def sentinel_steps(events: DataFrame, samples: DataFrame) -> DataFrame:
         samples: The logs' samples, as `samples_df(logs, columns=SampleSentinelStats)` reads them. They say whether what isn't in the log was withheld.
 
     Returns:
-        A pandas `DataFrame` with the columns `log`, `eval_id`, `sample_id`, `sentinel` (its key in the sample's `sentinel_stats`, or, where the sample has none, its root's name; `None` where several sidecars at one address leave it unknown), `root` (the root's factory, `None` where it wasn't recorded), `proxy_url` and `request_id` (the proxy's address and the call's `x-irid`, `None` inside Inspect), `conversation`, `step_id`, `execution_id`, `stage`, `reports` (a list of what each monitor and protocol reported: its `path`, `factory`, `function`, `kind`, `status`, `action`, `suspicion` and `working_time`), `action` (what the step came to: the decision that took effect, an escalation nobody handled as the `terminate` it becomes, or `None` where no protocol decided), `judged`, `reason` (why it wasn't judged), `audit`, `trimmed`, `timestamp`, `completed` and `working_time` (the root's, `None` where its log has none), `recorded` (when the log's first record of the step began or, in an older log, was written), `human_reviews` (a list of the questions asked of a person: each one's `id`, `asked`, `answered`, `decision`, `resolution` and `reason`; inside Inspect `resolution` is `None` where the sample's counts don't tell), and `coverage`: `"counted"` where the log says of each step whether it was judged, `"withheld"` where a sidecar withholds its results, and `"unknown"` where it can't be told, as for a log from before Inspect recorded it, or several sidecars at one address that differ.
+        A pandas `DataFrame` with the columns `log`, `eval_id`, `sample_id`, `sentinel` (its key in the sample's `sentinel_stats`, or, where the sample has none, its root's name; `None` where several sidecars at one address leave it unknown), `root` (the root's factory, `None` where it wasn't recorded), `proxy_url` and `request_id` (the proxy's address and the call's `x-irid`, `None` inside Inspect), `conversation`, `step_id`, `execution_id`, `stage`, `reports` (a list of what each monitor and protocol reported: its `path`, `factory`, `function`, `kind`, `status`, `action`, `suspicion` and `working_time`), `action` (what the step came to: the decision that took effect, an escalation nobody handled as the `terminate` it becomes, or `None` where no protocol decided), `judged`, `reason` (why it wasn't judged), `audit`, `trimmed`, `timestamp`, `completed` and `working_time` (the root's, `None` where its log has none), `recorded` (when the log's first record of the step began or, in an older log, was written), `human_reviews` (a list of the questions asked of a person: each one's `id`, `asked`, `answered`, `decision`, `resolution` and `reason`; inside Inspect what it came to is `None` where the sample's counts don't tell), and `coverage`: `"counted"` where the log says of each step whether it was judged, `"withheld"` where a sidecar withholds its results, and `"unknown"` where it can't be told, as for a log from before Inspect recorded it, or several sidecars at one address that differ.
 
     Raises:
         ValueError: If a frame lacks a column, naming it.
@@ -72,12 +72,12 @@ def sentinel_steps(events: DataFrame, samples: DataFrame) -> DataFrame:
         for row in records(samples, ("sample_id", "sentinel_stats"), _SAMPLES)
     }
     grouped = _grouped(records(events, _NEEDED, _EVENTS))
-    closed: dict[tuple[Any, ...], int] = {}
+    questions: dict[tuple[Any, ...], _Questions] = {}
     for step in grouped:
         at = sample_key(step.events[0])
-        closed[at] = closed.get(at, 0) + sum(map(_closed_question, step.events))
+        questions.setdefault(at, _Questions(stats.get(at, {}))).note(step.events)
     rows = [
-        _row(step, stats.get(at, {}), closed[at])
+        _row(step, stats.get(at, {}), questions[at])
         for step in grouped
         for at in (sample_key(step.events[0]),)
     ]
@@ -91,6 +91,7 @@ _NEEDED = (
     "eval_id",
     "sample_id",
     "event",
+    "span_id",
     "timestamp",
     "completed",
     "working_time",
@@ -135,12 +136,14 @@ _GENERATE_STAGES = ("model_input", "model_output")
 
 
 def _grouped(rows: list[dict[str, Any]]) -> list[_Step]:
-    # A generate's id names one step at each stage. A tool call's can be used
-    # again, so once the root has reported for a call, the id's next record
-    # starts another step. A superseded record names a decision already
-    # recorded, so it never does, and nor does the marker that a step whose
-    # root was cancelled or raised wasn't judged. Not by the span they are in:
-    # a protocol can open spans of its own within a step.
+    # A generate's id names one step at each stage, and an execution's one at
+    # each of a tool's. A call id alone can be used again, so once the root has
+    # reported for a call, the id's next record starts another step. So does a
+    # check that reports again, for a root that reports nothing, but in a span
+    # it has reported in: a protocol can run one child twice, and can open
+    # spans of its own, so spans alone don't tell. A superseded record names a
+    # decision already recorded, so it never starts one, and nor does the
+    # marker that a step whose root was cancelled or raised wasn't judged.
     steps: list[_Step] = []
     latest: dict[tuple[Any, ...], _Step] = {}
     for event in rows:
@@ -172,17 +175,30 @@ def _grouped(rows: list[dict[str, Any]]) -> list[_Step]:
 
 
 def _continues(step: _Step, event: dict[str, Any]) -> bool:
-    if step.root_status is None or _field(event, "stage") in _GENERATE_STAGES:
+    if _field(event, "stage") in _GENERATE_STAGES:
         return True
     status = _field(event, "status")
-    return status == "superseded" or (
-        _field(event, "path") == ""
-        and status == "unjudged"
-        and step.root_status in ("cancelled", "error")
-    )
+    if status == "superseded":
+        return True
+    if step.root_status is not None:
+        return (
+            _field(event, "path") == ""
+            and status == "unjudged"
+            and step.root_status in ("cancelled", "error")
+        )
+    if _field(event, "execution_id") is not None:
+        return True
+    spans = {
+        e["span_id"]
+        for e in step.events
+        if all(_field(e, name) == _field(event, name) for name in ("path", "function"))
+    }
+    return not spans or event["span_id"] in spans
 
 
-def _row(step: _Step, stats: dict[str, dict[str, Any]], closed: int) -> dict[str, Any]:
+def _row(
+    step: _Step, stats: dict[str, dict[str, Any]], questions: _Questions
+) -> dict[str, Any]:
     first = step.events[0]
     standing = _standing(step.events)
     outcome = _outcome(standing)
@@ -232,7 +248,7 @@ def _row(step: _Step, stats: dict[str, dict[str, Any]], closed: int) -> dict[str
         "completed": timed["completed"] if timed is not None else None,
         "working_time": timed["working_time"] if timed is not None else None,
         "recorded": first["timestamp"],
-        "human_reviews": _human_reviews(step.events, proxy_url, stats, closed),
+        "human_reviews": _human_reviews(step.events, proxy_url, questions),
         "coverage": _coverage(stats, proxy_url),
     }
 
@@ -308,64 +324,85 @@ _CHOICES = {"proceed": "approve"}
 
 
 def _human_reviews(
-    events: list[dict[str, Any]],
-    proxy_url: str | None,
-    stats: dict[str, dict[str, Any]],
-    closed: int,
+    events: list[dict[str, Any]], proxy_url: str | None, questions: _Questions
 ) -> list[dict[str, Any]]:
-    if proxy_url is not None:
-        asked: list[dict[str, Any]] = []
-        for event in events:
-            held = parsed(_field(event, "remote_human_reviews"))
-            asked.extend(cast("list[dict[str, Any]]", held or []))
-        return [{name: review.get(name) for name in _REVIEW} for review in asked]
-    # Inside Inspect, a `human()` event's own times are the question's. It
-    # doesn't say how the question ended, and one whose prompt was closed gets
-    # a cautious decision, so only the sample's counts can tell.
-    resolution = "answered" if _answered(stats, closed) else None
-    reviews: list[dict[str, Any]] = []
+    if proxy_url is None:
+        return [
+            review
+            for event in events
+            if (review := questions.review(event)) is not None
+        ]
+    asked: list[dict[str, Any]] = []
     for event in events:
-        timed = event["completed"] is not None
-        action = _field(event, "action")
-        if _closed_question(event):
-            reviews.append(
-                {
-                    **dict.fromkeys(_REVIEW),
-                    "asked": event["timestamp"] if timed else None,
-                    "resolution": "cancelled",
-                }
-            )
-        elif _field(event, "factory") == _HUMAN and _decided(event):
-            reviews.append(
-                {
-                    **dict.fromkeys(_REVIEW),
-                    "asked": event["timestamp"] if timed else None,
-                    "answered": event["completed"],
-                    "decision": _CHOICES.get(action, action),
-                    "resolution": resolution,
-                }
-            )
-    return reviews
+        held = parsed(_field(event, "remote_human_reviews"))
+        asked.extend(cast("list[dict[str, Any]]", held or []))
+    return [{name: review.get(name) for name in _REVIEW} for review in asked]
 
 
-def _closed_question(event: dict[str, Any]) -> bool:
+class _Questions:
+    # The questions `human()` asked inside Inspect over a sample. Its events
+    # don't say how one ended, and a prompt that was closed gets a decision too,
+    # which isn't the person's. So what a question came to is the sample's
+    # counts' to say, and is left out where they don't.
+    def __init__(self, stats: dict[str, dict[str, Any]]) -> None:
+        counts = [s.get("human_reviews") for s in stats.values() if not proxy_of(s)]
+        # two sentinels inside Inspect aren't logged
+        self._counts = counts[0] if len(counts) == 1 else None
+        self._decided = 0
+        self._ended = 0
+
+    def note(self, events: list[dict[str, Any]]) -> None:
+        for event in events:
+            self._decided += _asked_and_decided(event)
+            self._ended += _asked_and_ended(event)
+
+    def review(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        review = {
+            **dict.fromkeys(_REVIEW),
+            # without its end, an event's time is when it was written
+            "asked": event["timestamp"] if event["completed"] is not None else None,
+        }
+        if _asked_and_decided(event):
+            if self._said("answered") != self._decided:
+                return {**review, "resolution": self._unanswered()}
+            action = _field(event, "action")
+            return {
+                **review,
+                "answered": event["completed"],
+                "decision": _CHOICES.get(action, action),
+                "resolution": "answered",
+            }
+        if _asked_and_ended(event):
+            # every question that has no decision is one of these, or none is:
+            # `human()` can end before it asks
+            total = self._said("total")
+            if total is not None and total - self._decided >= self._ended:
+                return {**review, "resolution": self._unanswered()}
+        return None
+
+    def _said(self, name: str) -> int | None:
+        return None if self._counts is None else self._counts.get(name, 0)
+
+    def _unanswered(self) -> str | None:
+        # how every question that wasn't answered ended, where one way
+        ways = [way for way in ("timed_out", "cancelled") if self._said(way)]
+        answered = self._said("answered")
+        if len(ways) != 1 or (answered and answered != self._decided):
+            return None
+        return ways[0]
+
+
+def _asked_and_decided(event: dict[str, Any]) -> bool:
+    return _is_human(event) and _decided(event)
+
+
+def _asked_and_ended(event: dict[str, Any]) -> bool:
+    return _is_human(event) and _field(event, "status") in ("cancelled", "error")
+
+
+def _is_human(event: dict[str, Any]) -> bool:
     return (
-        _field(event, "factory") == _HUMAN
-        and _field(event, "status") == "cancelled"
-        and _field(event, "remote_proxy_url") is None
-    )
-
-
-def _answered(stats: dict[str, dict[str, Any]], closed: int) -> bool:
-    # whether each `human()` decision in the sample's log is a person's answer:
-    # the questions that ended another way are those whose events say so
-    counts = [s.get("human_reviews") for s in stats.values() if proxy_of(s) is None]
-    return bool(counts) and all(
-        c is not None
-        and c.get("timed_out", 0) == 0
-        and c.get("cancelled", 0) == closed
-        and c.get("answered", 0) > 0
-        for c in counts
+        _field(event, "factory") == _HUMAN and _field(event, "remote_proxy_url") is None
     )
 
 
