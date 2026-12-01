@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import Literal, cast
 
 from .._context import Context
-from .._decorators import protocol, recorded_as
+from .._decorators import human_protocol, recorded_as
 from .._host import (
     HumanAnswer,
     HumanChannel,
@@ -53,7 +53,7 @@ def _recorded_channel(channel: object) -> object:
     return _channel_name(channel) if inspect.isfunction(channel) else channel
 
 
-@protocol
+@human_protocol
 @recorded_as(channel=source_reference(_recorded_channel))
 def human(
     stages: Sequence[str],

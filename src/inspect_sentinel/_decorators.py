@@ -166,7 +166,7 @@ def monitor(
 
     Raises:
         TypeError: If `version` is not an integer, `portable` is not a bool, or a factory parameter is named `name`, `params`, `version` or `meta`, the keys of a configuration entry.
-        ValueError: If `version` is negative.
+        ValueError: If `version` is negative, or the name is `human` (in any namespace), which is reserved for `human()`, whose decisions are recorded as a person's.
         PortabilityError: When the factory is called, if the monitor is portable and its code references what a portable monitor cannot use.
     """
     if factory is not None:
@@ -215,7 +215,7 @@ def protocol(
 
     Raises:
         TypeError: If `version` is not an integer, `portable` is not a bool, or a factory parameter is named `name`, `params`, `version` or `meta`, the keys of a configuration entry.
-        ValueError: If `version` is negative.
+        ValueError: If `version` is negative, or the name is `human` (in any namespace), which is reserved for `human()`, whose decisions are recorded as a person's.
         PortabilityError: When the factory is called, if the protocol is portable and its code references what a portable protocol cannot use.
     """
     if factory is not None:
@@ -331,6 +331,30 @@ def _own_stages(function: object, has_children: bool) -> frozenset[type[Any]]:
     return step_types(cast(Any, function))
 
 
+# The name `human()` registers under. The decisions recorded under it are the
+# ones hosts, replay and scout treat as a person's (`kept_human_decision`), so
+# no other factory may take it, even under its own namespace, where a log would
+# read it as the same protocol. Only `human()`'s own registration, through
+# `human_protocol`, may use it: a factory's attributes can't tell `human()` from
+# a wrapper, since `functools.wraps` copies its module and name.
+_HUMAN = "human"
+
+
+def _check_not_human(registered_name: str, reserved: bool) -> None:
+    if reserved or registered_name.rsplit("/", 1)[-1].lower() != _HUMAN:
+        return
+    raise ValueError(
+        f"{registered_name!r} can't be registered: the name '{_HUMAN}' is reserved for inspect_sentinel's human() protocol, whose decisions are recorded as a person's. Give it another name."
+    )
+
+
+def human_protocol(factory: F) -> F:
+    """Register `human()`, the one factory that may take the reserved name `human`."""
+    return cast(
+        F, _register("protocol", factory, Decision, None, 0, True, reserved=True)
+    )
+
+
 def _register(
     kind: RegistryType,
     factory: Callable[P, object],
@@ -338,8 +362,10 @@ def _register(
     name: str | None,
     version: object,
     portable: object,
+    reserved: bool = False,
 ) -> Callable[P, Any]:
     registered_name = registry_name(factory, name or factory.__name__)
+    _check_not_human(registered_name, reserved)
     if not isinstance(version, int) or isinstance(version, bool):
         raise TypeError(
             f"{registered_name}: version must be an integer, not {version!r}."
