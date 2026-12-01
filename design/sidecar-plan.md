@@ -8,7 +8,7 @@ Earlier prototype code exists for much of this. It is reused where it fits the d
 
 | Repository | Owner | What lands there |
 | --- | --- | --- |
-| `inspect_sentinel` | Meridian | the core package, the sidecar (`inspect_sentinel.sidecar`) with its Envoy shim, and the proxy hooks, each a package of its own under `src/proxies`; the runner telling a host when each function starts and ends, for step 20 |
+| `inspect_sentinel` | Meridian | the core package, the sidecar (`inspect_sentinel.sidecar`) with its Envoy shim, and the proxy hooks, each a package of its own under `src/proxies`; the runner timing each function and passing the times with every record, for steps 20 and 21 |
 | `inspect_ai` | Meridian | Inspect's sidecar client, and the asks in `sidecar.md`, "Asked of inspect_ai"; the typed log fields of step 18, a sentinel inside Inspect filling them in step 20, the sidecar client filling them in step 22, and step 23's columns in `inspect_ai.analysis` |
 | ts-mono | Meridian | the log viewer: types generated from inspect_ai's schema, and how it shows the fields of step 18 |
 | `inspect_scout` | Meridian | its schema, regenerated when inspect_ai's `SentinelEvent` changes |
