@@ -373,6 +373,23 @@ class _Try:
         ends = [e for e in self.entries if e["type"] == "end"]
         return ends[-1] if ends else None
 
+    @property
+    def paused(self) -> bool:
+        # Whether the try is one a person was asked about through its eval,
+        # which `request_result` reports for its call whatever tries came
+        # after. Its end says so, and until it has one, its question does: a
+        # question asked through the eval names the try that asked, and one
+        # asked through a team's channel names its channel.
+        end = self.end
+        if end is not None and end.get("operation"):
+            return True
+        return any(
+            entry["type"] == "review"
+            and entry.get("channel") is None
+            and entry.get("try_number") is not None
+            for entry in self.entries
+        )
+
     def steps(self) -> list[_Step]:
         # Each step the try reached, its outcome the latest the try wrote, and
         # its records those of the exchange that outcome is of. A call paused
@@ -452,8 +469,7 @@ class _Call:
         # is, or else the latest to begin.
         counted = self.counted
         for _, tried in reversed(counted):
-            end = tried.end
-            if end is not None and end.get("operation"):
+            if tried.paused:
                 return tried
         return counted[-1][1] if counted else None
 

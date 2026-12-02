@@ -1508,7 +1508,13 @@ class Handler:
 
         self._judgings_in_progress.add(judging)
         attempt.judgings += 1
-        group.start_soon(run)
+        try:
+            group.start_soon(run)
+        except BaseException:
+            # never begun, so nothing will bring these back
+            self._judgings_in_progress.discard(judging)
+            attempt.judgings -= 1
+            raise
         try:
             await judging.answerable.wait()
         except anyio.get_cancelled_exc_class():

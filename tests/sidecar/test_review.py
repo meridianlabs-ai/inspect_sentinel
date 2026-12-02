@@ -681,6 +681,34 @@ async def test_a_try_that_joins_a_paused_call_keeps_the_stage_it_didnt_judge() -
 
 
 @pytest.mark.anyio
+async def test_a_paused_call_still_open_is_read_as_unfinished_whatever_a_later_try_came_to(
+    tmp_path: Path,
+) -> None:
+    out = io.StringIO()
+    handler = _reviewed(record_log=StdoutRecordLog(out))
+    logged = tmp_path / "sidecar.log"
+    async with _serving(handler):
+        assert isinstance(await handler.request(_from_eval("x")), Pass)
+        assert isinstance(await handler.request(_from_eval("x2")), Pass)
+        # the younger try's provider fails it, and then the older's reply
+        # makes the sentinel ask a person
+        assert isinstance(await handler.reply(_error(id="x2")), Pass)
+        assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+        # the log as it is while the person is asked, as when the sidecar stops
+        _logged(handler, out)
+        logged.write_text(out.getvalue())
+
+    samples: Any = read_record_log(logged).samples
+    [sample] = samples.to_dict("records")
+    [stats] = json.loads(sample["sentinel_stats"]).values()
+
+    # the call is the paused try's, as its question says, which has no end:
+    # not the younger try's, which ended
+    assert sample["unfinished_calls"] == 1
+    assert not stats["complete"]
+
+
+@pytest.mark.anyio
 async def test_a_paused_calls_end_says_so_once_its_sample_has_ended() -> None:
     out = io.StringIO()
     handler = _reviewed(record_log=StdoutRecordLog(out))
