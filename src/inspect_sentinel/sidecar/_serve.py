@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import logging
 import os
 import sys
@@ -12,6 +13,7 @@ import anyio
 import uvicorn
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.applications import Starlette
+from uvicorn.config import LOGGING_CONFIG
 
 from .._config import parse_config_file
 from .._decorators import eval_only_names
@@ -22,6 +24,7 @@ from ._handler import Handler
 from ._host import SidecarHost
 from ._http import HEALTH_PATH, health_route
 from ._proxy_endpoint import proxy_app
+from ._record_log import StdoutRecordLog
 from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_folder
 from ._reply_stream import KEEPALIVE_SECONDS
 from ._sign import TIMESTAMP_WINDOW
@@ -174,6 +177,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="SECONDS",
         help="How long a question waits for a person's answer before it expires, when the sentinel asks one during an Inspect eval, which shows the question in its approval UI. A question that expires is answered with caution: rejected if that was offered, otherwise the run is ended. The eval then stops waiting for the person, and its approval panel withdraws the prompt. A console prompt stays open until someone answers, and an ACP client may still show its card: an answer to either is not used. By default a question has no expiry, as a person may take days. The model request is answered at once and doesn't wait meanwhile: the eval keeps a separate request open at the sidecar to learn when the question closes. The wait is not counted against --judging-timeout.",
     )
+    parser.add_argument(
+        "--record-log",
+        choices=["stdout"],
+        default=None,
+        help="Write the record log: an entry for each record a monitor or protocol makes, each stage's outcome for a call, and each question for a person, as each happens, for every call, an agent's with no eval included. stdout writes each entry as a line of JSON on standard output, and the sidecar's own logging, its access log included, goes to standard error. The operator's log system keeps the lines, and keeps them from being rewritten. Off by default.",
+    )
+    parser.add_argument(
+        "--record-log-fallback",
+        choices=["fail_open", "fail_closed"],
+        default="fail_open",
+        help="What becomes of a call an entry about which can't be written to the record log, as when standard output is closed. fail_open, the default, lets the call go ahead and warns on standard error: an agent doesn't stop because its log broke, and the entries' numbers show the gap. fail_closed refuses it, as a call the sentinel couldn't judge.",
+    )
 
 
 class EnvoySettings(BaseModel):
@@ -215,6 +230,8 @@ class ServerSettings(BaseModel):
     run_header: str | None = None
     release: Literal["whole", "early"] | None = None
     keepalive: float | None = None
+    record_log: Literal["stdout"] | None = None
+    record_log_fallback: Literal["fail_open", "fail_closed"] | None = None
 
 
 # each setting of the stanza, with the option that overrides it, and what it
@@ -251,6 +268,8 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
             "run_header",
             "release",
             "keepalive",
+            "record_log",
+            "record_log_fallback",
         )
     },
 }
@@ -391,6 +410,8 @@ def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
         timestamp_window=arguments.timestamp_window,
         review_timeout=arguments.review_timeout,
         run_header=arguments.run_header,
+        record_log=StdoutRecordLog() if arguments.record_log == "stdout" else None,
+        record_log_fallback=arguments.record_log_fallback,
     )
 
 
@@ -450,8 +471,13 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed.
     """
     _quiet_health_checks()
+    log_config = (
+        _logging_on_stderr() if arguments.record_log == "stdout" else LOGGING_CONFIG
+    )
     servers = [
-        uvicorn.Server(uvicorn.Config(app, host=arguments.host, port=port))
+        uvicorn.Server(
+            uvicorn.Config(app, host=arguments.host, port=port, log_config=log_config)
+        )
         for app, port in apps(handler, arguments)
     ]
     shim = _envoy_shim(handler, arguments)
@@ -534,6 +560,16 @@ async def _serve_all(
             # the HTTP servers have stopped, on a signal, and the shim with them
             with anyio.CancelScope(shield=True):
                 await envoy.stop(_SHIM_GRACE)
+
+
+def _logging_on_stderr() -> dict[str, Any]:
+    # uvicorn writes its access log to standard output, where the record log's
+    # entries go, which are then alone there
+    config = copy.deepcopy(LOGGING_CONFIG)
+    for handler in config["handlers"].values():
+        if handler.get("stream") == "ext://sys.stdout":
+            handler["stream"] = "ext://sys.stderr"
+    return config
 
 
 class _HealthCheckFilter(logging.Filter):

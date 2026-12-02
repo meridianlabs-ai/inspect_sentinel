@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import io
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._serve import (
     parse_arguments,
 )
@@ -163,6 +165,37 @@ async def test_inspects_headers_are_taken_out_of_the_request() -> None:
         "x-inspect-context",
         "x-irid",
     ]
+
+
+@pytest.mark.anyio
+async def test_envoys_id_for_the_request_reaches_the_record_log() -> None:
+    out = io.StringIO()
+    handler = Handler(weather_rule(), record_log=StdoutRecordLog(out))
+    headers = {"content-type": "application/json", "x-request-id": "envoy-request-1"}
+
+    await _process(
+        [
+            pb.ProcessingRequest(request_headers=_headers(headers)),
+            _REQUEST[1],
+            pb.ProcessingRequest(
+                response_headers=_headers(
+                    {":status": "200", "content-type": "application/json"}
+                )
+            ),
+            pb.ProcessingRequest(
+                response_body=pb.HttpBody(
+                    body=message(weather("Paris")), end_of_stream=True
+                )
+            ),
+        ],
+        handler,
+    )
+
+    entries = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert entries
+    # the shim's own id for the exchange, and Envoy's, which its access log has
+    [(exchange, envoy)] = {(e["exchange"], e["proxy_call_id"]) for e in entries}
+    assert (len(exchange), envoy) == (32, "envoy-request-1")
 
 
 def test_provider_at_a_path_is_refused() -> None:

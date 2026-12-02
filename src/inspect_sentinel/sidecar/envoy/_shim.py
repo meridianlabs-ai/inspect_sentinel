@@ -164,6 +164,9 @@ class _Exchange:
         )
         self._provider = given.get(PROVIDER_METADATA, "")
         self._id = uuid.uuid4().hex
+        # Envoy's own id for the request, which its access log can record, for
+        # the sidecar's record log
+        self._envoy_request_id: str | None = None
         self._headers: dict[str, str] = {}
         self._model = ""
         self._status = 0
@@ -299,6 +302,7 @@ class _Exchange:
         self._headers = {
             name: value for name, value in received.items() if name in self._shown
         }
+        self._envoy_request_id = received.get("x-request-id")
         self._request_encoding = received.get("content-encoding", "identity").lower()
         # Inspect's headers are the sidecar's, and never reach the provider
         answer = pb.ProcessingResponse(
@@ -348,6 +352,7 @@ class _Exchange:
             user=None,
             body=body,
             headers=self._headers,
+            proxy_call_id=self._envoy_request_id,
         )
         answer = await self._judge(
             self._handler.request(request), "request", reply=False

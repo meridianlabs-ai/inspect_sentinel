@@ -112,7 +112,8 @@
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired"
+                "expired",
+                "unlogged"
               ],
               "type": "string"
             },
@@ -290,6 +291,19 @@
           "description": "The request's JSON body.",
           "title": "Body",
           "type": "object"
+        },
+        "proxy_call_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sidecar writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sidecar tells nothing apart by it. A sidecar older than this field ignores it, as it does any field it doesn't know.",
+          "title": "Proxy Call Id"
         }
       },
       "required": [
@@ -713,6 +727,10 @@
     "-32007": {
       "name": "unknown_stream",
       "description": "The reply stream a call names was never begun, has ended, or expired after no call named it. A proxy hook that lost its stream refuses the call. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+    },
+    "-32014": {
+      "name": "unlogged",
+      "description": "An entry about the request or reply couldn't be written to the sidecar's record log, and the sidecar was started to refuse such a call (`record_log_fallback: fail_closed`). A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
     }
   }
 }

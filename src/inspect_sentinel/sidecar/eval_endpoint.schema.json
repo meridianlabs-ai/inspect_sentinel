@@ -2177,7 +2177,8 @@
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired"
+                "expired",
+                "unlogged"
               ],
               "type": "string"
             },

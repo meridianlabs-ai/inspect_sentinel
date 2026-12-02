@@ -35,6 +35,9 @@ class Request:
     format: Format | None = None
     """Which API the body is written in, if the proxy said. Without it, the API is worked out from `provider` and the body."""
 
+    proxy_call_id: str | None = None
+    """The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id or Envoy's `x-request-id`, for the record log. The caller may be able to set it, so nothing is told apart by it."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class Reply:

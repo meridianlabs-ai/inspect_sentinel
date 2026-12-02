@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import time
 from collections.abc import AsyncGenerator
@@ -53,6 +54,7 @@ from inspect_sentinel.sidecar._json_rpc import (
 )
 from inspect_sentinel.sidecar._proxy_endpoint import PATH as PROXY_PATH
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import ERROR_BODY_BYTES
 from inspect_sentinel.sidecar._review import UnknownQuestionError
 from inspect_sentinel.sidecar._state import ListRecorder, MemoryState
@@ -323,6 +325,46 @@ async def test_a_question_answers_the_model_call_pending_review_at_once() -> Non
         assert "outcome" not in result
         (question,) = await _list_pending(client)
         assert question["request_id"] == "irid-1"
+
+
+@pytest.mark.anyio
+async def test_a_question_is_in_the_record_log_as_asked_and_as_it_ended() -> None:
+    out = io.StringIO()
+    handler = _reviewed(record_log=StdoutRecordLog(out))
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        asked = [json.loads(line) for line in out.getvalue().splitlines()]
+        await _answer(client, question["id"], "approve", "Fine.")
+        result = await _result(client, until="decided")
+    entries = [json.loads(line) for line in out.getvalue().splitlines()]
+
+    # written as it was asked, before anyone answered, and again as it ended
+    [open_entry] = [e for e in asked if e["type"] == "review"]
+    _, ended = [e for e in entries if e["type"] == "review"]
+    assert (open_entry["id"], open_entry["resolution"]) == (question["id"], None)
+    [review] = result["reviews"]
+    assert {
+        name: ended[name]
+        for name in (
+            "id",
+            "try_number",
+            "stage",
+            "asked",
+            "decision",
+            "reason",
+            "answered",
+            "resolution",
+            "resolved",
+        )
+    } == {name: value for name, value in review.items() if name != "call"}
+    assert ended["step_id"] == review["call"]
+    assert (ended["request_id"], ended["exchange"]) == ("irid-1", "x")
+    # the call was then judged as the answer said
+    assert [
+        (e["stage"], e["judged"], e.get("action"))
+        for e in entries
+        if e["type"] == "stage"
+    ] == [("tool_call", True, "proceed")]
 
 
 @pytest.mark.anyio

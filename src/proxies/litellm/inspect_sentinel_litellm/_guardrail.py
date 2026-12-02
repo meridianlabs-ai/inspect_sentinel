@@ -14,6 +14,8 @@ It is set in LiteLLM's config, beside `guardrail`, `mode` and `default_on`:
 
 Which requests reach the class is LiteLLM's own choice: `default_on`, or a request or key that names the guardrail.
 
+The guardrail makes its own id for each exchange, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. It writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there, so that LiteLLM's logging callbacks and spend logs carry it. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`. The sidecar's record log holds both, so that a reader can find a call in LiteLLM's own logs by either.
+
 The guardrail also adds a route to LiteLLM's app, so that an Inspect eval reaches the sidecar's endpoint for evals at LiteLLM's own address. LiteLLM checks the caller's key, and the guardrail then passes everything under `/sentinel/` on to the sidecar. An eval also uses this route to fetch a reply that the sidecar held while a person decided: it sends the model call's request to `/sentinel/v1/judged-reply`, and the sidecar answers with the provider's reply and its headers. A streamed reply comes back as a stream.
 """
 
@@ -102,6 +104,9 @@ _REPLIED = "inspect_sentinel_replied"
 # request's reply, `whole` or `early`. The sidecar says which in its answer to
 # `judge_request`.
 _RELEASE = "inspect_sentinel_release"
+# the key, in LiteLLM's `spend_logs_metadata`, of the guardrail's own id for
+# the exchange, which reaches LiteLLM's logging callbacks and spend logs
+_SPEND_LOGS_ID = "inspect_sentinel_id"
 # the prefix LiteLLM adds to the name of each header a provider sent, where it
 # stores those headers with a reply
 _PROVIDER_HEADER_PREFIX = "llm_provider-"
@@ -381,6 +386,8 @@ class LiteLLMGuardrail(CustomGuardrail):
                 "model": str(data.get("model") or ""),
                 "user": getattr(user_api_key_dict, "user_id", None),
             }
+            _note_in_spend_logs(data, told["id"])
+            call_id = data.get("litellm_call_id")
             answer = await self._ask(
                 "judge_request",
                 told
@@ -391,7 +398,10 @@ class LiteLLMGuardrail(CustomGuardrail):
                         if self._shows(name)
                     },
                     "body": shown,
-                },
+                }
+                # what LiteLLM's own logs name the call by, for the sidecar's
+                # record log; an older sidecar ignores it
+                | ({"proxy_call_id": call_id} if isinstance(call_id, str) else {}),
             )
             if answer["action"] == "replace":
                 _replace_request(data, sent, _restored(answer.get("body"), as_sent))
@@ -1396,6 +1406,22 @@ def _body(data: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
         for name in cast("dict[str, Any]", sent)
         if name in data and name not in hidden
     }
+
+
+def _note_in_spend_logs(data: dict[str, Any], id: str) -> None:
+    # The guardrail's id for the exchange, in LiteLLM's `spend_logs_metadata`,
+    # which LiteLLM's logging callbacks and its spend logs carry, so that the
+    # sidecar's record log can be matched to them. It goes where LiteLLM keeps
+    # its notes on the caller, as `_body` finds them, beside whatever else the
+    # caller put there, and in place of a value the caller set under its name.
+    own = "litellm_metadata" if "litellm_metadata" in data else "metadata"
+    notes = data.get(own)
+    if not isinstance(notes, dict):
+        notes = data[own] = {}
+    notes = cast("dict[str, Any]", notes)
+    spend = notes.get("spend_logs_metadata")
+    kept = cast("dict[str, Any]", spend) if isinstance(spend, dict) else {}
+    notes["spend_logs_metadata"] = {**kept, _SPEND_LOGS_ID: id}
 
 
 def _withhold_inspect_headers(data: dict[str, Any]) -> None:

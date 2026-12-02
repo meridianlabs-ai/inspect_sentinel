@@ -736,6 +736,47 @@ def test_reply_the_sentinel_rejects_is_refused_in_its_words(
     assert let_go == []
 
 
+@pytest.mark.parametrize("on", [_MESSAGES, _CHAT, _RESPONSES], ids=lambda on: on.format)
+@pytest.mark.parametrize(
+    "spend",
+    [None, {"team": "weather", "inspect_sentinel_id": "a caller's own"}],
+    ids=["none set", "set by the caller"],
+)
+def test_the_exchanges_id_goes_in_litellms_spend_logs_and_its_call_id_to_the_sidecar(
+    monkeypatch: pytest.MonkeyPatch, on: _On, spend: dict[str, str] | None
+) -> None:
+    calls: list[Any] = []
+    data = _data(on)
+    if spend is not None:
+        data[on.notes]["spend_logs_metadata"] = dict(spend)
+
+    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+        guardrail = _make(monkeypatch, url)
+
+        async def ask() -> None:
+            try:
+                await guardrail.async_pre_call_hook(_USER, None, data, on.call_type)
+            finally:
+                await guardrail.aclose()
+
+        asyncio.run(ask())
+
+    [asked] = calls
+    told = asked["params"]
+    # in the notes LiteLLM keeps on the caller on this route, beside what the
+    # caller put there, and in place of a value it set under the guardrail's name
+    assert data[on.notes]["spend_logs_metadata"] == {
+        **({"team": "weather"} if spend is not None else {}),
+        "inspect_sentinel_id": told["id"],
+    }
+    assert told["id"] != "call-1"
+    # LiteLLM's own id for the call, which its logs also have
+    assert told["proxy_call_id"] == "call-1"
+    _fits(_METHODS["judge_request"]["params"], told)
+    # the notes are LiteLLM's, and never shown to the sidecar
+    assert told["body"] == on.body
+
+
 @pytest.mark.parametrize(("on", "streamed"), _ROUTES)
 def test_calls_the_guardrail_makes_fit_the_schema_file(
     monkeypatch: pytest.MonkeyPatch, on: _On, streamed: bool

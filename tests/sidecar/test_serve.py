@@ -1,4 +1,6 @@
 import argparse
+import base64
+import json
 import logging
 import os
 import re
@@ -593,6 +595,100 @@ def test_ctrl_c_stops_the_sidecar_cleanly(second: str | None, tmp_path: Path) ->
 
 _LISTENING = re.compile(r"(Uvicorn|Envoy shim) running on \S*:(\d+)")
 """The sidecar's line saying where a server listens, which gives the port the system chose for port 0: the number after the address's last colon, past an IPv6 host's own."""
+
+
+def test_a_sidecar_writes_its_record_log_alone_on_standard_output(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "lets_all_through.py").write_text(_RULE)
+    serving = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import lets_all_through\n"
+            "from inspect_sentinel.sidecar.__main__ import main\n"
+            "main()",
+            "--sentinel",
+            "lets_all_through",
+            "--port",
+            "0",
+            "--record-log",
+            "stdout",
+        ],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    )
+    log: list[str] = []
+    port: list[int] = []
+    started = threading.Event()
+
+    def read_log() -> None:
+        assert serving.stderr is not None
+        try:
+            with serving.stderr as stream:
+                for line in stream:
+                    log.append(line)
+                    listening = _LISTENING.search(line)
+                    if listening is not None:
+                        port.append(int(listening[2]))
+                        started.set()
+        finally:
+            started.set()
+
+    reader = threading.Thread(target=read_log, daemon=True)
+    reader.start()
+    try:
+        started.wait(60)
+        assert port, "".join(log)
+        endpoint = f"http://127.0.0.1:{port[0]}/proxy/v1"
+        for method, params in [
+            ("judge_request", {"body": json.loads(request("x").body)}),
+            (
+                "judge_reply",
+                {
+                    "status": 200,
+                    "content_type": "application/json",
+                    "body": base64.b64encode(message(weather("Oslo"))).decode(),
+                },
+            ),
+        ]:
+            answered = httpx.post(
+                endpoint,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": {
+                        "id": "x",
+                        "provider": "anthropic",
+                        "model": "claude-test",
+                    }
+                    | params,
+                },
+                timeout=10,
+            )
+            assert answered.json()["result"]["action"] == "pass"
+        serving.send_signal(signal.SIGINT)
+        serving.wait(timeout=30)
+        assert serving.stdout is not None
+        written = serving.stdout.read()
+    finally:
+        if serving.poll() is None:
+            serving.kill()
+            serving.wait()
+        reader.join(timeout=30)
+
+    # every line of standard output is an entry
+    entries = [json.loads(line) for line in written.splitlines()]
+    assert [(e["sequence"], e["type"], e["stage"]) for e in entries] == [
+        (1, "record", "tool_call"),
+        (2, "stage", "tool_call"),
+    ]
+    # uvicorn's access log, which it writes to standard output by default
+    assert any("POST /proxy/v1" in line for line in log)
 
 
 @pytest.mark.parametrize(

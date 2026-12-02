@@ -36,9 +36,14 @@ from inspect_sentinel import (
     protocol,
     run_monitors,
 )
-from inspect_sentinel.analysis import sentinel_steps, summarize_sentinel
+from inspect_sentinel.analysis import (
+    read_record_log,
+    sentinel_steps,
+    summarize_sentinel,
+)
 from inspect_sentinel.sidecar import Handler, Refuse, Replace, Reply, Request
 from inspect_sentinel.sidecar._eval_endpoint import eval_routes
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 
 Row = dict[str, Any]
 # the data frames are untyped here
@@ -269,8 +274,15 @@ def sends() -> list[tuple[int, str]]:
 def through(
     tmp_path: Path, sends: list[tuple[int, str]]
 ) -> Iterator[Callable[..., Frames]]:
-    def run(results: bool = True, failing: int = 0) -> Frames:
-        handler = Handler(guards(), eval_results=results)
+    def run(
+        results: bool = True, failing: int = 0, record_log: Path | None = None
+    ) -> Frames:
+        written = record_log.open("w") if record_log is not None else None
+        handler = Handler(
+            guards(),
+            eval_results=results,
+            record_log=StdoutRecordLog(written) if written is not None else None,
+        )
         model = _through_sidecar(handler, results, failing, sends)
         [log] = eval(
             _task(),
@@ -283,6 +295,8 @@ def through(
             display="none",
         )
         assert log.status == "success", log.error
+        if written is not None:
+            written.close()
         return _read(log.location)
 
     yield run
@@ -420,3 +434,63 @@ def test_a_sidecar_that_withholds_its_results_has_no_coverage(
     assert summed["coverage"] is None and summed["monitor_time_median"] is None
     [total] = rows(summary.totals)
     assert (total["withheld_samples"], total["steps"]) == (1, None)
+
+
+# what a record log and an eval's log name differently: the log itself, the
+# conversation, which Inspect and the sidecar each name, and the sentinel,
+# which a sample's stats key with the proxy's address
+_NAMED_APART = ("log", "conversation", "sentinel")
+
+
+def _as_named_alike(step: Row) -> Row:
+    # a generate is named by Inspect's id for it in an eval's log, and by its
+    # call's `x-irid` in a record log
+    return {
+        name: value
+        for name, value in step.items()
+        if name not in _NAMED_APART
+        and not (name == "step_id" and not step["stage"].startswith("tool"))
+    }
+
+
+@pytest.mark.parametrize("failing", [0, 1], ids=["first time", "sent again"])
+def test_a_record_log_gives_the_rows_an_eval_log_does(
+    tmp_path: Path, through: Callable[..., Frames], failing: int
+) -> None:
+    logged = tmp_path / "record_log.jsonl"
+    events, samples = frames = through(failing=failing, record_log=logged)
+    from_eval = _steps(frames)
+
+    read = read_record_log(logged, proxy_url=BASE_URL)
+    from_log = rows(sentinel_steps(*read))
+
+    assert [_as_named_alike(s) for s in from_log] == [
+        _as_named_alike(s) for s in from_eval
+    ]
+    # the same measures, and the same totals the sidecar kept for the sample
+    [summed_eval] = rows(
+        summarize_sentinel(sentinel_steps(events, samples), samples).steps
+    )
+    summary = summarize_sentinel(sentinel_steps(*read), read.samples)
+    [summed_log] = rows(summary.steps)
+    assert {k: v for k, v in summed_log.items() if k != "sentinel"} == {
+        k: v for k, v in summed_eval.items() if k != "sentinel"
+    }
+    [total] = rows(summary.totals)
+    [kept] = rows(summarize_sentinel(sentinel_steps(events, samples), samples).totals)
+    assert (total["steps"], total["actions"]) == (kept["steps"], kept["actions"])
+
+
+def test_a_record_log_counts_what_a_sidecar_withheld_from_its_eval(
+    tmp_path: Path, through: Callable[..., Frames]
+) -> None:
+    logged = tmp_path / "record_log.jsonl"
+    full = _steps(through())
+    withheld = through(results=False, record_log=logged)
+
+    from_log = rows(sentinel_steps(*read_record_log(logged, proxy_url=BASE_URL)))
+
+    assert {s["coverage"] for s in _steps(withheld)} == {"withheld"}
+    assert {s["coverage"] for s in from_log} == {"counted"}
+    assert not any(s["trimmed"] for s in from_log)
+    assert sorted(_seen(from_log)) == sorted(_seen(full))

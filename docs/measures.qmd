@@ -13,6 +13,8 @@ Once a sentinel runs over many evals, you need to say how much oversight it give
 
 Both work the same way for a sentinel inside Inspect and for one in a sidecar. Both take data frames that Inspect's [`events_df()` and `samples_df()`](https://inspect.aisi.org.uk/dataframe.html) read, with the `SentinelEventColumns` and `SampleSentinelStats` columns. Those columns need an inspect_ai release after 0.3.293 ([inspect_ai#6893](https://github.com/UKGovernmentBEIS/inspect_ai/pull/6893)).
 
+A sentinel sidecar's [record log](record-log.qmd) gives the same two frames with `read_record_log()`, for an agent with no eval as much as for an eval, and for a sidecar that withholds its results from its evals.
+
 To measure how good a monitor is, rather than what it did, see [Replay](replay.qmd).
 
 ## Measuring a Sentinel
@@ -111,7 +113,7 @@ The two frames are reported side by side and never added together. A sidecar's t
 
 Coverage is the share of the steps a sentinel judged, out of the steps that reached it. It says nothing about an action that went another way. A step the log can't say this of is left out of the share, and counted beside it:
 
-- **Withheld.** A sidecar started with `--no-eval-results` sends an eval its decisions alone, with no step that wasn't judged and no times. Its decisions are rows of the table, with `trimmed` set, and don't count towards coverage.
+- **Withheld.** A sidecar started with `--no-eval-results` sends an eval its decisions alone, with no step that wasn't judged and no times. Its decisions are rows of the table, with `trimmed` set, and don't count towards coverage. Its [record log](record-log.qmd) holds every step, which then counts.
 - **Unknown.** An older sidecar doesn't say whether it withholds its results, and a log from before Inspect recorded which steps weren't judged can't say of any step that it was. Their steps don't count either.
 
 Where no step counts, `coverage` is `None`. That isn't a coverage of zero.
@@ -131,6 +133,6 @@ Where no step counts, `coverage` is `None`. That isn't a coverage of zero.
 - **A question a sidecar's `human(channel=)` asked** has no record in the eval's log, so it isn't counted as asked, and has no part in the time a person took.
 - **A call id two tool calls share** names one step of a sidecar's where no protocol decided on the first, as the events of both look alike. So it does inside Inspect where their steps overlap, in a log from before executions had ids.
 - **A step no monitor or protocol reported on**, as where all of them abstained, has no events and so no row, though the totals count it.
-- **An agent with no eval** has no log to read.
+- **An agent with no eval** has no log of its own. Read its sidecar's [record log](record-log.qmd) instead. Its calls carry no `x-irid`, so it is counted less exactly: each generate is named by the proxy's id for its exchange, and a call its client sent again is a step of its own.
 
 See the [reference](reference/analysis.qmd) for the functions' arguments.

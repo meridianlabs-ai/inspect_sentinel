@@ -19,6 +19,7 @@ from .._context import EvalContext, ProxyContext
 from ._exchange import Refuse, Request
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
+from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
@@ -48,8 +49,9 @@ NotJudged: TypeAlias = Literal[
     "cancelled",
     "result_under_review",
     "expired",
+    "unlogged",
 ]
-"""Why a request or its reply was not judged."""
+"""Why a request or its reply was not judged. `unlogged`: an entry about it couldn't be written to the record log, and the sidecar refuses such a call (`record_log_fallback: fail_closed`)."""
 
 Stopped: TypeAlias = Literal[
     "replaced_attempt", "sample_ended", "run_ended", "cancelled", "expired"
@@ -229,6 +231,11 @@ class Attempt:
     review_tries: dict[str, int] = field(default_factory=dict[str, int])
     """For each of `reviews`, by the question's id: the number of the try at which the question was asked, counted from 1. A later try of a paused model call reuses this attempt and adds none, so the try number can't be worked out from the attempt's position among the request's attempts."""
 
+    on_settled: Callable[[Attempt], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge. It belongs to this process, and a state that keeps attempts elsewhere doesn't keep it."""
+
     @property
     def stages(self) -> list[StageOutcome]:
         """Each step the attempt began, in order: judged, or begun and not judged."""
@@ -294,12 +301,18 @@ class Attempt:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
-        self.settled.set()
+        self._settle()
 
     def not_judged(self, reason: NotJudged) -> None:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
+        self._settle()
+
+    def _settle(self) -> None:
+        first = not self.settled.is_set()
         self.settled.set()
+        if first and self.on_settled is not None:
+            self.on_settled(self)
 
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
@@ -499,6 +512,10 @@ class Held:
     """For an eval's request, a digest that identifies the request. A request sent again under the same `x-irid` must have the same digest to count as a try of the same model call."""
     message_keys: tuple[str, ...] = ()
     """Each of the request's messages as the model is sent it (`sent_keys`): what a question before a generate compares, and what `Conversation.sent_to` counts once the request goes to the provider."""
+    where: Where = field(default_factory=lambda: Where(""))
+    """The call, as the record log's entries name it. For a model call paused for a person, it moves to each try the proxy passes on."""
+    tried: Tried = field(default_factory=Tried)
+    """The steps the request and its reply reached: the attempt's, for an eval's request, and the exchange's own otherwise, from which the record log's entries for the steps it didn't judge are written."""
 
     @property
     def sent(self) -> int:

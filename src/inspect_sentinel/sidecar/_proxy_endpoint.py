@@ -25,6 +25,7 @@ from ._json_rpc import (
     METHOD_NOT_FOUND,
     SENTINEL_FAILED,
     UNKNOWN_STREAM,
+    UNLOGGED,
     UNREADABLE,
     UNREGISTERED,
     RpcError,
@@ -46,6 +47,7 @@ from ._proxy_streams import (
     StreamParams,
     TakenResult,
 )
+from ._record_log import RecordLogError
 from ._registration import UnregisteredSampleError
 from ._wire import Format, TooLargeError, UnreadableError
 
@@ -75,6 +77,10 @@ class JudgeRequestParams(BaseModel):
         description="The caller's request headers the proxy passes on, without credentials. They are the caller's claims.",
     )
     body: dict[str, Any] = Field(description="The request's JSON body.")
+    proxy_call_id: str | None = Field(
+        default=None,
+        description="The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sidecar writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sidecar tells nothing apart by it. A sidecar older than this field ignores it, as it does any field it doesn't know.",
+    )
 
 
 class JudgeReplyParams(BaseModel):
@@ -161,6 +167,10 @@ _ERRORS: dict[int, tuple[str, str]] = {
     UNKNOWN_STREAM: (
         "unknown_stream",
         f"The reply stream a call names was never begun, has ended, or expired after no call named it. A proxy hook that lost its stream refuses the call. {_NOT_JUDGED}",
+    ),
+    UNLOGGED: (
+        "unlogged",
+        f"An entry about the request or reply couldn't be written to the sidecar's record log, and the sidecar was started to refuse such a call (`record_log_fallback: fail_closed`). {_NOT_JUDGED}",
     ),
 }
 
@@ -291,6 +301,8 @@ def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
         return RpcError(UNREGISTERED, str(ex))
     if isinstance(ex, TooLargeError):
         return RpcError(UNREADABLE, str(ex))
+    if isinstance(ex, RecordLogError):
+        return RpcError(UNLOGGED, str(ex))
     if isinstance(ex, UnreadableError):
         # why is kept here, since it may quote the request or the reply
         logger.warning("The %s %r was not judged: %s", what, id, ex)
@@ -312,6 +324,7 @@ def _request(given: JudgeRequestParams) -> Request:
         user=given.user,
         body=json.dumps(given.body).encode(),
         headers={name.lower(): value for name, value in given.headers.items()},
+        proxy_call_id=given.proxy_call_id,
     )
 
 
