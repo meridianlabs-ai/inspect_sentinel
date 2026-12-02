@@ -112,8 +112,7 @@
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired",
-                "unlogged"
+                "expired"
               ],
               "type": "string"
             },
@@ -730,7 +729,7 @@
     },
     "-32014": {
       "name": "unlogged",
-      "description": "An entry about the request or reply couldn't be written to the sidecar's record log, and the sidecar was started to refuse such a call (`record_log_fallback: fail_closed`). A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+      "description": "The sidecar's record log lost an entry, or didn't write one in time, and the sidecar was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
     }
   }
 }

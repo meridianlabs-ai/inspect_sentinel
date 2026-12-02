@@ -188,7 +188,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--record-log-fallback",
         choices=["fail_open", "fail_closed"],
         default="fail_open",
-        help="What becomes of a call an entry about which can't be written to the record log, as when standard output is closed. fail_open, the default, lets the call go ahead and warns on standard error: an agent doesn't stop because its log broke, and the entries' numbers show the gap. fail_closed refuses it, as a call the sentinel couldn't judge.",
+        help="What the sidecar does once an entry can't be written to the record log, as when standard output is closed. fail_open, the default, carries on and warns on standard error: an agent doesn't stop because its log broke, and the entries' numbers show the gap. fail_closed puts the sidecar out of service until it restarts: each answer waits for the entries made before it, and once one is lost the sidecar hands on only refusals, answers its proxy that the call wasn't judged (unlogged), answers an eval nothing, and fails its health check. It needs --release whole.",
     )
 
 
@@ -310,6 +310,15 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             option, dest, convert = _OPTIONS[name]
             if not overridden(option):
                 setattr(arguments, dest, convert(value, base))
+    if (
+        arguments.record_log is not None
+        and arguments.record_log_fallback == "fail_closed"
+        and arguments.release == "early"
+    ):
+        # as the handler would refuse, said before anything is loaded
+        parser.error(
+            "--record-log-fallback fail_closed needs --release whole: text released early has gone out before its entries are written."
+        )
     return arguments
 
 
@@ -462,7 +471,10 @@ def apps(
     )
     return [
         (proxy, arguments.port),
-        (Starlette(routes=[*evals, health_route()]), arguments.eval_port),
+        (
+            Starlette(routes=[*evals, health_route(lambda: handler.record_log_failed)]),
+            arguments.eval_port,
+        ),
     ]
 
 

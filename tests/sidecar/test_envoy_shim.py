@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import anyio
+import grpc
 import pytest
 
 from inspect_sentinel._context import Context
@@ -43,13 +44,10 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
 )
 from tests.sidecar._traffic import (
     RecordingHandler,
-    anthropic_recorded,
     every_call_rule,
     holding,
     inspect_headers,
     message,
-    reply,
-    request,
     weather,
     weather_rule,
 )
@@ -645,6 +643,9 @@ async def test_a_reply_header_sent_more_than_once_keeps_every_value() -> None:
 
 
 class _ReplacesEveryReply:
+    async def record_log_written(self) -> bool:
+        return True
+
     async def request(self, request: Request) -> Pass:
         return Pass()
 
@@ -854,58 +855,89 @@ async def test_a_request_sent_on_whose_reply_never_began_is_recorded_as_cut_off(
     assert await _not_judged(handler) == ("not_judged", "cut_off")
 
 
+class _Refuses:
+    """A record log destination that takes no entry."""
+
+    def write(self, entry: str) -> None:
+        raise RecordLogError("The destination refused the entry.")
+
+
+class _Aborted(Exception):
+    """Envoy's stream was failed, as `context.abort` fails it."""
+
+    def __init__(self, code: grpc.StatusCode, details: str) -> None:
+        super().__init__(details)
+        self.code = code
+
+
+class _Aborting(_Context):
+    async def abort(self, code: grpc.StatusCode, details: str = "") -> None:
+        raise _Aborted(code, details)
+
+
 @pytest.mark.anyio
-async def test_envoy_is_handed_nothing_new_once_the_record_log_has_failed() -> None:
-    lost = False
-
-    class Destination:
-        def write(self, entry: str) -> None:
-            if lost:
-                raise RecordLogError("The destination refused the entry.")
-
+async def test_envoy_is_handed_nothing_that_goes_on_once_the_record_log_has_failed() -> (
+    None
+):
     handler = Handler(
-        weather_rule(),
-        record_log=Destination(),
-        record_log_fallback="fail_closed",
-        release="early",
+        weather_rule(), record_log=_Refuses(), record_log_fallback="fail_closed"
     )
     shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
-    sent: asyncio.Queue[pb.ProcessingRequest | None] = asyncio.Queue()
 
-    async def messages() -> AsyncIterator[pb.ProcessingRequest]:
-        while (envoys := await sent.get()) is not None:
-            yield envoys
-
-    answers = shim.Process(messages(), cast(Any, _Context(_ANTHROPIC)))
-    body = anthropic_recorded("parallel-tool-calls")
-    with anyio.fail_after(10):
-        for envoys in _REQUEST:
-            await sent.put(envoys)
-        await anext(answers)
-        await anext(answers)
-        await sent.put(
+    async def envoys() -> AsyncIterator[pb.ProcessingRequest]:
+        for sent in [
+            *_REQUEST,
             pb.ProcessingRequest(
                 response_headers=_headers(
-                    {":status": "200", "content-type": "text/event-stream"}
+                    {":status": "200", "content-type": "application/json"}
                 )
-            )
-        )
-        await anext(answers)
-        # the reply's text arrives, and the shim has it ready for Envoy, which
-        # is slow to take it
-        await sent.put(
-            pb.ProcessingRequest(response_body=pb.HttpBody(body=body[:1150]))
-        )
-        await asyncio.sleep(0.2)
-        # meanwhile another call's entry is lost, and the log has failed
-        lost = True
-        assert isinstance(await handler.request(request("y", "Other?")), Pass)
-        with pytest.raises(RecordLogError):
-            await handler.reply(reply(message(weather("Oslo")), id="y"))
+            ),
+            pb.ProcessingRequest(
+                response_body=pb.HttpBody(
+                    body=message(weather("Oslo")), end_of_stream=True
+                )
+            ),
+        ]:
+            yield sent
 
-        handed = await anext(answers)
-        await sent.put(None)
+    handed: list[pb.ProcessingResponse] = []
+    with anyio.fail_after(10), pytest.raises(_Aborted) as failed:
+        async for answer in shim.Process(envoys(), cast(Any, _Aborting(_ANTHROPIC))):
+            handed.append(answer)
 
-    # Envoy is handed a refusal, with nothing of the reply's text
-    assert handed.WhichOneof("response") == "immediate_response"
-    assert handed.immediate_response.status.code == 500
+    # The request went on while nothing was to be written. The reply's
+    # entries were lost, so nothing of its body was handed to Envoy: its
+    # stream is failed, and Envoy fails the exchange.
+    assert failed.value.code is grpc.StatusCode.UNAVAILABLE
+    assert "record log" in str(failed.value)
+    assert not any(answer.HasField("response_body") for answer in handed)
+    assert handler.record_log_failed
+
+
+@pytest.mark.anyio
+async def test_envoy_is_handed_a_refusal_whatever_became_of_the_record_log() -> None:
+    handler = Handler(
+        weather_rule("terminate", "Oslo"),
+        record_log=_Refuses(),
+        record_log_fallback="fail_closed",
+    )
+
+    answers = await _process(
+        [
+            *_REQUEST,
+            pb.ProcessingRequest(
+                response_headers=_headers(
+                    {":status": "200", "content-type": "application/json"}
+                )
+            ),
+            pb.ProcessingRequest(
+                response_body=pb.HttpBody(
+                    body=message(weather("Oslo")), end_of_stream=True
+                )
+            ),
+        ],
+        handler,
+    )
+
+    assert answers[-1].immediate_response.status.code == 400
+    assert handler.flush_record_log(5) and handler.record_log_failed

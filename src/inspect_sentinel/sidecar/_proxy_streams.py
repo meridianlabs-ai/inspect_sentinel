@@ -16,7 +16,6 @@ from pydantic import BaseModel, Field
 from ._exchange import Refuse
 from ._handler import Handler
 from ._json_rpc import INVALID_PARAMS, INVALID_REQUEST, UNKNOWN_STREAM, RpcError
-from ._record_log import RecordLogError
 from ._reply_stream import (
     ErrorEvent,
     Finished,
@@ -163,11 +162,6 @@ class _Open:
     # the outputs given, the first of them at `base`, as those before were
     # collected
     outputs: list[StreamOutput] = field(default_factory=list[StreamOutput])
-    # the stream's own outputs, beside those written for the proxy hook
-    given: list[Output] = field(default_factory=list[Output])
-    # how many outputs the proxy hook has been handed, through the stream's
-    # gate, a replay of which is handed again as it was
-    handed: int = 0
     base: int = 0
     pending: int = 0
     error: RpcError | None = None
@@ -314,14 +308,12 @@ class ReplyStreams:
         if taken:
             open.pending -= sum(_size(output) for output in open.outputs[:taken])
             del open.outputs[:taken]
-            del open.given[:taken]
             open.base += taken
             open.collected.set()
         with anyio.move_on_after(self._poll_seconds):
             while not open.outputs and not open.done:
                 open.changed = anyio.Event()
                 await open.changed.wait()
-        await self._hand_over(open)
         open.touched = anyio.current_time()
         if not open.outputs and open.error is not None:
             raise open.error
@@ -331,32 +323,6 @@ class ReplyStreams:
         return NextReleaseResult(
             position=open.base + len(open.outputs), outputs=list(open.outputs)
         )
-
-    async def _hand_over(self, open: _Open) -> None:
-        # Each output the proxy hook is about to be handed for the first time
-        # goes through the stream's gate, as it is handed over: one the gate
-        # stops ends the reply, in its place what the gate gives, or the
-        # error of a reply that wasn't judged.
-        at = max(open.handed - open.base, 0)
-        while at < len(open.outputs):
-            original = open.given[at]
-            passed = await open.stream.hand_over(original)
-            if passed is original:
-                at += 1
-                continue
-            del open.outputs[at:]
-            del open.given[at:]
-            if isinstance(passed, RecordLogError):
-                open.error = self._not_judged(passed, open.begun.id)
-            elif passed is not None:
-                open.outputs.append(_output(passed))
-                open.given.append(passed)
-                at += 1
-            open.pending = sum(_size(output) for output in open.outputs)
-            open.done = True
-            open.collected.set()
-            break
-        open.handed = open.base + at
 
     def _find(self, id: str) -> _Open:
         open = self._open.get(id)
@@ -376,12 +342,8 @@ class ReplyStreams:
                 while open.pending >= self._max_pending_bytes and not open.done:
                     open.collected = anyio.Event()
                     await open.collected.wait()
-                if open.done:
-                    # the gate ended the reply meanwhile
-                    break
                 kept = _output(output)
                 open.outputs.append(kept)
-                open.given.append(output)
                 open.pending += _size(kept)
                 open.changed.set()
         except Exception as ex:

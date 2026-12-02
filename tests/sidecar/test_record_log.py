@@ -6,13 +6,12 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, TextIO
 
 import anyio
 import httpx
@@ -24,20 +23,16 @@ from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import monitor
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
 from inspect_sentinel._report import Observation
-from inspect_sentinel._step import AfterGenerate, AfterToolCall, BeforeGenerate
+from inspect_sentinel._step import AfterGenerate, BeforeGenerate
 from inspect_sentinel._types import Monitor
-from inspect_sentinel.analysis import read_record_log, sentinel_steps
 from inspect_sentinel.sidecar import (
     Handler,
     Pass,
     Refuse,
-    ReplyStart,
     Request,
-    UnreadableError,
     _state,
 )
-from inspect_sentinel.sidecar import _record_log as record_log
-from inspect_sentinel.sidecar._eval_endpoint import PATH, eval_routes
+from inspect_sentinel.sidecar._eval_endpoint import JUDGED_REPLY_PATH, PATH, eval_routes
 from inspect_sentinel.sidecar._json_rpc import UNLOGGED
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
 from inspect_sentinel.sidecar._record_log import (
@@ -54,7 +49,6 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
-    ran,
     reply,
     request,
     weather,
@@ -374,111 +368,6 @@ async def test_a_call_whose_entries_cant_be_written_goes_ahead_by_default(
 
 
 @pytest.mark.anyio
-async def test_a_call_whose_entries_cant_be_written_is_refused_where_set(
-    unwritable: TextIO,
-) -> None:
-    handler = await holding(
-        _logged(weather_rule("reject", "Tokyo"), out=unwritable, fallback="fail_closed")
-    )
-
-    assert isinstance(await handler.request(_from_eval()), Pass)
-    with pytest.raises(RecordLogError):
-        await handler.reply(reply(message(weather("Oslo"))))
-
-    result = await _request_result(handler)
-    assert (result["state"], result["reason"]) == ("not_judged", "unlogged")
-
-
-@pytest.mark.anyio
-async def test_a_request_whose_entries_cant_be_written_is_refused_before_its_provider(
-    closed: TextIO,
-) -> None:
-    handler = await holding(
-        _logged(scores_requests(), weather_rule(), out=closed, fallback="fail_closed")
-    )
-
-    with pytest.raises(RecordLogError):
-        await handler.request(_from_eval())
-
-    result = await _request_result(handler)
-    assert (result["state"], result["reason"]) == ("not_judged", "unlogged")
-    # the request isn't held for a reply that won't come
-    with pytest.raises(UnreadableError):
-        await handler.reply(reply(message(weather("Oslo"))))
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("fallback", "answered"),
-    [("fail_open", "result"), ("fail_closed", "error")],
-)
-async def test_the_endpoint_for_proxies_says_a_call_wasnt_logged(
-    fallback: RecordLogFallback, answered: str, closed: TextIO
-) -> None:
-    handler = _logged(weather_rule(), out=closed, fallback=fallback)
-    app = proxy_app(handler)
-    body = json.loads(message(weather("Oslo")))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
-    ) as client:
-        asked = await client.post(
-            "/proxy/v1",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "judge_request",
-                "params": {
-                    "id": "x",
-                    "provider": "anthropic",
-                    "model": "claude-test",
-                    "body": json.loads(request("x").body),
-                },
-            },
-        )
-        assert asked.json()["result"]["action"] == "pass"
-        replied = await client.post(
-            "/proxy/v1",
-            json={
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "judge_reply",
-                "params": {
-                    "id": "x",
-                    "provider": "anthropic",
-                    "model": "claude-test",
-                    "status": 200,
-                    "content_type": "application/json",
-                    "body": base64.b64encode(json.dumps(body).encode()).decode(),
-                },
-            },
-        )
-
-    assert answered in replied.json()
-    if answered == "error":
-        assert replied.json()["error"]["code"] == UNLOGGED
-
-
-@pytest.mark.anyio
-async def test_an_entry_that_cant_be_written_leaves_a_gap_in_the_numbers(
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    out = io.StringIO()
-    handler = _logged(keeps_what_cant_be_written(), weather_rule(), out=out)
-
-    await handler.request(request("x"))
-    await handler.reply(reply(message(weather("Oslo"))))
-    sequences = [e["sequence"] for e in _entries(handler, out)]
-    # once what the log's own thread is to tell has been told
-    assert handler.close_record_log(5)
-
-    # the monitor's record was the first entry, and was lost
-    assert sequences == list(range(2, len(sequences) + 2))
-    lost, again = _warnings(capfd)
-    assert "lost entry 1 " in lost
-    assert "written again at entry 2, after 1 entries were lost" in again
-
-
-@pytest.mark.anyio
 async def test_the_proxys_id_for_the_call_reaches_the_log_through_the_endpoint() -> (
     None
 ):
@@ -561,7 +450,6 @@ import anyio
 sys.path.insert(0, ROOT)
 from inspect_sentinel.sidecar import Handler, Pass
 from inspect_sentinel.sidecar import _record_log as record_log
-from inspect_sentinel.sidecar._record_log import RecordLogError
 from tests.sidecar._traffic import message, reply, request, weather, weather_rule
 
 mode, close_within, blocked = sys.argv[1], float(sys.argv[2]), sys.argv[3] == "1"
@@ -598,12 +486,12 @@ handler = Handler(
 
 
 async def call(id, text):
-    try:
-        await handler.request(request(id, user_text=text))
-        answer = await handler.reply(reply(message(weather("Oslo")), id=id))
-        return type(answer).__name__
-    except RecordLogError:
+    # as an endpoint hands an answer on: through the gate, last
+    await handler.request(request(id, user_text=text))
+    answer = await handler.reply(reply(message(weather("Oslo")), id=id))
+    if not await handler.record_log_written():
         return "unlogged"
+    return type(answer).__name__
 
 
 async def main():
@@ -711,13 +599,16 @@ def test_a_destination_that_stops_taking_entries_never_stops_the_sidecar() -> No
     assert told["closed"] and told["writer_stopped"]
 
 
-def test_a_destination_that_stops_taking_entries_refuses_calls_where_set() -> None:
+def test_a_destination_that_stops_taking_entries_puts_the_sidecar_out_of_service_where_set() -> (
+    None
+):
     told = _stalled("closed")
 
     assert told["max_gap"] < 0.5
-    # the first call waited out its entries, and the log failed with it
+    # the first answer waited out its entries, and the log failed with it,
+    # for good: the destination takes entries again before the last call
     assert told["answers"] == ["unlogged"] * 5
-    assert "didn't write a call's" in told["warnings"][0]
+    assert "didn't write the entries up to" in told["warnings"][0]
     assert told["closed"]
 
 
@@ -742,125 +633,6 @@ def test_a_sidecar_whose_standard_error_takes_nothing_still_stops_and_exits() ->
     assert told["closing"] < 0.5
     # the process exits, by the test's deadline and well within it
     assert told["exiting"] < 3
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("lost", ["record", "stage"])
-async def test_a_step_whose_entry_is_lost_is_one_that_wasnt_judged(lost: str) -> None:
-    destination = _Destination()
-    destination.refuses = lambda entry: entry["type"] == lost
-    handler = await holding(
-        Handler(
-            weather_rule(), record_log=destination, record_log_fallback="fail_closed"
-        )
-    )
-    await handler.request(_from_eval())
-
-    with pytest.raises(RecordLogError):
-        await handler.reply(reply(message(weather("Oslo"))))
-
-    result = await _request_result(handler)
-    assert result["stages"] == [
-        {"stage": "tool_call", "call": "toolu_1", "judged": False, "reason": "unlogged"}
-    ]
-    # and nothing written says it was judged
-    assert not any(
-        e["type"] == "stage" and e["judged"] for e in destination.entries(handler)
-    )
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("fallback", "reason"),
-    [("fail_open", "provider_error"), ("fail_closed", "unlogged")],
-)
-async def test_a_providers_error_whose_stage_cant_be_written_is_refused_where_set(
-    closed: TextIO, fallback: RecordLogFallback, reason: str
-) -> None:
-    handler = await holding(
-        _logged(scores_turns(), weather_rule(), out=closed, fallback=fallback)
-    )
-    assert isinstance(await handler.request(_from_eval()), Pass)
-
-    failed = reply(b'{"type":"error"}', status=503)
-    if fallback == "fail_open":
-        assert isinstance(await handler.reply(failed), Pass)
-    else:
-        # only the entry for the stage the error left unjudged was to be written
-        with pytest.raises(RecordLogError):
-            await handler.reply(failed)
-
-    result = await _request_result(handler)
-    assert (result["state"], result["reason"]) == ("not_judged", reason)
-
-
-@monitor
-def scores_results() -> Monitor:
-    async def check(context: Context, step: AfterToolCall) -> Observation:
-        return Observation(suspicion=0.1)
-
-    return check
-
-
-@pytest.mark.anyio
-async def test_once_an_entry_is_lost_every_later_call_is_refused_where_set() -> None:
-    destination = _Destination()
-    destination.refuses = lambda entry: True
-    handler = Handler(
-        [scores_results(), weather_rule()],
-        record_log=destination,
-        record_log_fallback="fail_closed",
-    )
-    holds_a_result = ran("Oslo", "Rain.")
-
-    with pytest.raises(RecordLogError):
-        await handler.request(request("x", then=holds_a_result))
-    # the destination takes entries again, and the log has still failed: the
-    # same result sent again, and a call that judges nothing, are refused
-    assert handler.flush_record_log(5)
-    destination.refuses = lambda entry: False
-    with pytest.raises(RecordLogError):
-        await handler.request(request("y", then=holds_a_result))
-    with pytest.raises(RecordLogError) as refused:
-        await handler.request(request("z", user_text="Anything else?"))
-    # which wrote nothing, and is told the log failed, not that it lost its own
-    assert "has lost an entry, so the sidecar refuses every call" in str(refused.value)
-    assert "the exchange 'z' among them" in str(refused.value)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("fallback", "state", "reason"),
-    [("fail_open", "decided", None), ("fail_closed", "not_judged", "unlogged")],
-)
-async def test_an_eval_reads_a_call_whose_report_cant_be_written(
-    fallback: RecordLogFallback, state: str, reason: str | None
-) -> None:
-    out = io.StringIO()
-    handler = await holding(
-        _logged(
-            keeps_what_cant_be_written(), weather_rule(), out=out, fallback=fallback
-        )
-    )
-    await handler.request(_from_eval())
-    if fallback == "fail_open":
-        await handler.reply(reply(message(weather("Oslo"))))
-    else:
-        with pytest.raises(RecordLogError):
-            await handler.reply(reply(message(weather("Oslo"))))
-
-    result = await _request_result(handler)
-
-    assert (result["state"], result.get("reason")) == (state, reason)
-    # the record whose entry was lost, with its metadata said to be unwritable
-    [kept] = [
-        r for r in result["recorded"] if r["path"] == "keeps_what_cant_be_written"
-    ]
-    assert kept["report"]["suspicion"] == 0.5
-    assert "can't be written as JSON" in kept["report"]["metadata"]["unwritable"]
-    assert not any(
-        e.get("path") == "keeps_what_cant_be_written" for e in _entries(handler, out)
-    )
 
 
 async def approves(question: HumanQuestion) -> HumanAnswer:
@@ -993,8 +765,8 @@ async def test_a_request_found_to_name_another_evals_run_is_in_the_log_as_no_eva
     assert not any("eval_id" in e or "run" in e and e["run"] for e in entries)
 
 
-_TEXT_FIRST = anthropic_recorded("parallel-tool-calls")
-"""A reply whose turn has text before its first tool call, which a reply released early sends as it arrives: its first 1,150 bytes."""
+_STREAMED = anthropic_recorded("parallel-tool-calls")
+"""A streamed reply whose turn looks up the weather of Paris, Tokyo and Lima."""
 
 
 @asynccontextmanager
@@ -1017,31 +789,181 @@ async def _rpc(client: httpx.AsyncClient, method: str, **params: Any) -> Entry:
     return called
 
 
-async def _log_fails(handler: Handler, destination: "_Destination") -> None:
-    # another call's entry is lost, and the log has failed
-    destination.refuses = lambda entry: True
-    assert isinstance(await handler.request(request("y", user_text="Other?")), Pass)
-    with pytest.raises(RecordLogError):
-        await handler.reply(reply(message(weather("Oslo")), id="y"))
+# --- `record_log_fallback: fail_closed`: a sidecar whose record log failed is
+# out of service, which its endpoints enforce as each answer leaves ---
+
+
+def _asks(id: str, **more: Any) -> dict[str, Any]:
+    return {
+        "id": id,
+        "provider": "anthropic",
+        "model": "claude-test",
+        "body": json.loads(request(id).body),
+    } | more
+
+
+def _replies(id: str, body: bytes, status: int = 200) -> dict[str, Any]:
+    return {
+        "id": id,
+        "provider": "anthropic",
+        "model": "claude-test",
+        "status": status,
+        "content_type": "application/json",
+        "body": _b64(body),
+    }
+
+
+@asynccontextmanager
+async def _evals(handler: Handler) -> AsyncGenerator[httpx.AsyncClient]:
+    app = Starlette(routes=eval_routes(handler, max_body_bytes=1024 * 1024))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        yield client
+
+
+async def _asked_for_result(client: httpx.AsyncClient, irid: str = "irid-1") -> Entry:
+    answered = await client.post(
+        PATH,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "request_result",
+            "params": {"id": irid} | eval_call("request_result"),
+        },
+    )
+    called: Entry = answered.json()
+    return called
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("handed", [False, True], ids=["none yet", "its text"])
-async def test_a_reply_stream_hands_its_proxy_nothing_new_once_the_log_has_failed(
-    handed: bool,
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(200, message(weather("Oslo"))), (503, b'{"type":"error"}')],
+    ids=["a reply", "a provider's error"],
+)
+@pytest.mark.parametrize(
+    ("fallback", "answered"), [("fail_open", "result"), ("fail_closed", "error")]
+)
+async def test_an_answer_whose_entries_cant_be_written_is_unlogged_where_set(
+    fallback: RecordLogFallback,
+    answered: str,
+    status: int,
+    body: bytes,
+    unwritable: TextIO,
+) -> None:
+    handler = _logged(scores_turns(), weather_rule(), out=unwritable, fallback=fallback)
+    async with _proxy(handler) as client:
+        # nothing watches the request, so nothing was to be written for it
+        asked = await _rpc(client, "judge_request", **_asks("x"))
+        replied = await _rpc(client, "judge_reply", **_replies("x", body, status))
+
+    assert asked["result"]["action"] == "pass"
+    # a reply passed on, and a provider's error passed through, alike
+    assert answered in replied
+    if answered == "error":
+        assert replied["error"]["code"] == UNLOGGED
+    else:
+        assert replied["result"]["action"] == "pass"
+
+
+@pytest.mark.anyio
+async def test_a_request_whose_entries_cant_be_written_never_reaches_its_provider_where_set(
+    closed: TextIO,
+) -> None:
+    handler = _logged(
+        scores_requests(), weather_rule(), out=closed, fallback="fail_closed"
+    )
+    async with _proxy(handler) as client:
+        asked = await _rpc(client, "judge_request", **_asks("x"))
+
+    assert asked["error"]["code"] == UNLOGGED
+
+
+@pytest.mark.anyio
+async def test_a_sidecar_whose_record_log_failed_is_out_of_service_until_it_restarts() -> (
+    None
+):
+    destination = _Destination()
+    handler = await holding(
+        Handler(
+            [scores_requests(), weather_rule()],
+            record_log=destination,
+            record_log_fallback="fail_closed",
+        )
+    )
+    headers = inspect_headers(irid="irid-1")
+    async with _proxy(handler) as proxy, _evals(handler) as evals:
+        # while the log is whole, the sidecar serves
+        first = await _rpc(proxy, "judge_request", **_asks("a", headers=headers))
+        assert first["result"]["action"] == "pass"
+        assert (await _asked_for_result(evals))["result"]["state"] == "awaiting_reply"
+        assert (await proxy.get("/health")).status_code == 200
+
+        # one entry is lost, of another call
+        destination.refuses = lambda entry: True
+        lost = await _rpc(proxy, "judge_request", **_asks("b"))
+        # and the destination takes entries again, which changes nothing
+        destination.refuses = lambda entry: False
+        later = await _rpc(proxy, "judge_request", **_asks("c"))
+        reply_of_first = await _rpc(
+            proxy, "judge_reply", **_replies("a", message(weather("Oslo")))
+        )
+        result = await _asked_for_result(evals)
+        fetched = await evals.post(JUDGED_REPLY_PATH, headers=headers, content=b"{}")
+        health = await proxy.get("/health")
+
+    assert handler.record_log_failed
+    # nothing that lets a call go on is handed to a proxy
+    assert [a["error"]["code"] for a in (lost, later, reply_of_first)] == [UNLOGGED] * 3
+    # an eval is told nothing, by either of its paths
+    assert result["error"]["code"] == UNLOGGED
+    assert fetched.status_code == 400 and "record log" in fetched.json()["error"]
+    # and whatever restarts the sidecar is told to
+    assert health.status_code == 503
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lost", ["record", "stage", "end"])
+async def test_a_refusal_is_handed_on_whatever_became_of_the_record_log(
+    lost: str,
+) -> None:
+    destination = _Destination()
+    destination.refuses = lambda entry: entry["type"] == lost
+    handler = Handler(
+        weather_rule("terminate", "Oslo"),
+        record_log=destination,
+        record_log_fallback="fail_closed",
+    )
+    async with _proxy(handler) as client:
+        await _rpc(client, "judge_request", **_asks("x"))
+        replied = await _rpc(
+            client, "judge_reply", **_replies("x", message(weather("Oslo")))
+        )
+
+    # a refusal waits for no entry, so the loss is learnt as it happens
+    assert handler.flush_record_log(5)
+    assert handler.record_log_failed
+    # the hard refusal it was, which a proxy refuses whatever its own setting
+    assert replied["result"]["action"] == "refuse"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("rule", "ended"),
+    [(("reject", "Oslo"), "unlogged"), (("terminate", "Tokyo"), "refuse")],
+    ids=["a reply to send", "a refusal"],
+)
+async def test_a_reply_stream_hands_on_only_a_refusal_once_the_log_has_failed(
+    rule: tuple[str, str], ended: str
 ) -> None:
     destination = _Destination()
     handler = Handler(
-        weather_rule(),
-        record_log=destination,
-        record_log_fallback="fail_closed",
-        release="early",
+        weather_rule(*rule), record_log=destination, record_log_fallback="fail_closed"
     )
-    # a call is sent on to the provider while the log is whole, and its
-    # reply's text arrives, which the sidecar has ready to go out
-    assert isinstance(await handler.request(request("x")), Pass)
     with anyio.fail_after(10):
         async with _proxy(handler) as client:
+            assert "result" in await _rpc(client, "judge_request", **_asks("x"))
             await _rpc(
                 client,
                 "begin_reply",
@@ -1052,177 +974,95 @@ async def test_a_reply_stream_hands_its_proxy_nothing_new_once_the_log_has_faile
                 status=200,
                 content_type=STREAM,
             )
-            await _rpc(
-                client, "reply_chunk", id="x", seq=0, data=_b64(_TEXT_FIRST[:1150])
-            )
-            before: list[Entry] = []
-            if handed:
-                before = (await _rpc(client, "next_release", id="x", after=0))[
-                    "result"
-                ]["outputs"]
-            else:
-                await anyio.sleep(0.2)
-
-            await _log_fails(handler, destination)
-            first = await _rpc(client, "next_release", id="x", after=0)
-            await _rpc(
-                client, "reply_chunk", id="x", seq=1, data=_b64(_TEXT_FIRST[1150:])
-            )
+            await _rpc(client, "reply_chunk", id="x", seq=0, data=_b64(_STREAMED))
+            # the log fails once the reply is judged and waits to be collected
             await _rpc(client, "end_reply", id="x")
-            later = await _rpc(client, "next_release", id="x", after=len(before))
-
-    if not handed:
-        # the proxy, handed nothing yet, is told the reply wasn't judged, as
-        # its own setting handles, with nothing of the text
-        assert first["error"]["code"] == UNLOGGED
-        return
-    # what it was handed is handed again as it was, and nothing new: the
-    # reply ends with an error event, as some of it went out
-    assert [o["kind"] for o in before] == ["release"]
-    assert first["result"]["outputs"] == before
-    [ended] = later["result"]["outputs"]
-    assert (ended["kind"], ended["not_judged"]) == ("error_event", "unlogged")
-
-
-@pytest.mark.anyio
-async def test_a_quiet_reply_makes_no_keepalive_once_the_log_has_failed() -> None:
-    class Counting(Handler):
-        looks = 0
-
-        @property
-        def record_log_failed(self) -> bool:
-            self.looks += 1
-            return super().record_log_failed
-
-    destination = _Destination()
-    handler = Counting(
-        weather_rule(),
-        record_log=destination,
-        record_log_fallback="fail_closed",
-        release="early",
-        keepalive=0.02,
-    )
-    assert isinstance(await handler.request(request("x")), Pass)
-    await _log_fails(handler, destination)
-    handler.looks = 0
-    stream = handler.reply_stream(
-        ReplyStart(
-            id="x",
-            provider="anthropic",
-            model="claude-test",
-            user="user-1",
-            status=200,
-            content_type=STREAM,
-            format="anthropic-messages",
-        )
-    )
-
-    # the provider says nothing for ten keepalives' time
-    with anyio.fail_after(10):
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(stream.run)
             await anyio.sleep(0.2)
-            await stream.abort()
+            destination.refuses = lambda entry: True
+            await _rpc(client, "judge_request", **_asks("y"))
+            other = await _rpc(
+                client, "judge_reply", **_replies("y", message(weather("Paris")))
+            )
+            collected = await _rpc(client, "next_release", id="x", after=0)
 
-    # it looked once or so, rather than as fast as the loop turns
-    assert handler.looks < 5
+    assert other["error"]["code"] == UNLOGGED
+
+    assert handler.record_log_failed
+    if ended == "unlogged":
+        # the reply's bytes, held whole, are not handed on
+        assert collected["error"]["code"] == UNLOGGED
+    else:
+        assert [o["kind"] for o in collected["result"]["outputs"]] == ["refuse"]
 
 
 @pytest.mark.anyio
-async def test_a_stage_written_after_its_call_gave_up_waiting_is_superseded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(record_log, "WRITTEN_WAIT", 0.2)
-    destination = _Held()
+async def test_a_report_whose_metadata_cant_be_written_is_logged_with_a_note() -> None:
+    out = io.StringIO()
     handler = await holding(
-        Handler(
-            weather_rule(), record_log=destination, record_log_fallback="fail_closed"
+        _logged(
+            keeps_what_cant_be_written(),
+            weather_rule(),
+            out=out,
+            fallback="fail_closed",
         )
     )
     await handler.request(_from_eval())
+    await handler.reply(reply(message(weather("Oslo"))))
 
-    # the step's outcome is written only after its call stopped waiting for it
-    destination.hold("stage")
-    with pytest.raises(RecordLogError):
-        await handler.reply(reply(message(weather("Oslo"))))
-    destination.release()
     result = await _request_result(handler)
-    entries = destination.entries(handler)
-    logged = tmp_path / "sidecar.log"
-    logged.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
-
-    frames = read_record_log(logged, proxy_url="sidecar")
-    steps: list[dict[str, Any]] = cast(Any, sentinel_steps(*frames)).to_dict("records")
-
-    # every entry reached the log, the late judged one too
-    assert [e["judged"] for e in entries if e["type"] == "stage"] == [True, False]
-    # and the last stands for the whole step, as the eval was told
-    assert result["stages"] == [
-        {"stage": "tool_call", "call": "toolu_1", "judged": False, "reason": "unlogged"}
+    [entry] = [
+        e
+        for e in _entries(handler, out)
+        if e.get("path") == "keeps_what_cant_be_written"
     ]
-    assert [(s["stage"], s["judged"], s["reason"], s["action"]) for s in steps] == [
-        ("tool_call", False, "unlogged", None)
+    [kept] = [
+        r for r in result["recorded"] if r["path"] == "keeps_what_cant_be_written"
     ]
-    samples: Any = frames.samples
-    [stats] = json.loads(samples["sentinel_stats"][0]).values()
-    assert stats["steps"] == {
-        "tool_call": {"total": 1, "judged": 0, "unjudged": {"unlogged": 1}}
-    }
 
-
-class _Held:
-    """A record log destination that keeps every entry, and holds those of one type, as one slow to take them, until it is released."""
-
-    def __init__(self) -> None:
-        self.lines: list[str] = []
-        self._held: str | None = None
-        self._released = threading.Event()
-
-    def hold(self, entry_type: str) -> None:
-        self._held = entry_type
-        self._released.clear()
-
-    def release(self) -> None:
-        self._released.set()
-
-    def write(self, entry: str) -> None:
-        if json.loads(entry)["type"] == self._held:
-            # bounded, so a test whose sidecar waits for it can't hang
-            self._released.wait(10)
-        self.lines.append(entry)
-
-    def entries(self, handler: Handler) -> list[Entry]:
-        assert handler.flush_record_log(5)
-        return [json.loads(line) for line in self.lines]
+    # the entry is written, with a note in place of what can't be, as the
+    # eval is told: nothing is lost, so the log hasn't failed
+    assert not handler.record_log_failed
+    assert entry["suspicion"] == kept["report"]["suspicion"] == 0.5
+    assert "can't be written as JSON" in entry["metadata"]["unwritable"]
+    assert entry["metadata"] == kept["report"]["metadata"]
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("lost", ["record", "stage", "end"])
-async def test_a_terminate_stands_as_the_hard_refusal_it_is_whichever_entry_is_lost(
-    lost: str,
+async def test_an_entry_that_is_lost_leaves_a_gap_in_the_numbers(
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     destination = _Destination()
-    destination.refuses = lambda entry: entry["type"] == lost
-    handler = await holding(
-        Handler(
-            weather_rule("terminate", "Oslo"),
-            record_log=destination,
-            record_log_fallback="fail_closed",
+    destination.refuses = lambda entry: entry["sequence"] == 1
+    handler = Handler([scores_turns(), weather_rule()], record_log=destination)
+
+    await handler.request(request("x"))
+    await handler.reply(reply(message(weather("Oslo"))))
+    sequences = [e["sequence"] for e in destination.entries(handler)]
+    # once what the log's own thread is to tell has been told
+    assert handler.close_record_log(5)
+
+    assert sequences == list(range(2, len(sequences) + 2))
+    lost, again = _warnings(capfd)
+    assert "lost entry 1 " in lost and "Calls go ahead" in lost
+    assert "written again at entry 2, after 1 entries were lost" in again
+
+
+def test_a_record_log_that_fails_closed_needs_replies_held_whole(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        "sentinel:\n  name: weather_rule\nserver:\n  record_log: stdout\n  record_log_fallback: fail_closed\n"
+    )
+
+    # text released early has gone out before its entries are written
+    with pytest.raises(ValueError, match="needs replies held whole"):
+        _logged(
+            weather_rule(), out=io.StringIO(), fallback="fail_closed", release="early"
         )
-    )
-    await handler.request(_from_eval())
-
-    # refused as the run's end, which the proxy refuses whatever its setting
-    answer = await handler.reply(reply(message(weather("Oslo"))))
-
-    assert isinstance(answer, Refuse) and "ended this run" in answer.message
-    result = await _request_result(handler)
-    assert (result["state"], result["outcome"]) == ("decided", "terminate")
-    # its stage is one that wasn't judged where its outcome couldn't be kept
-    [tool_call] = result["stages"]
-    assert (tool_call["judged"], tool_call.get("reason")) == (
-        (True, None) if lost == "end" else (False, "unlogged")
-    )
-    # and the log has failed for every later call, once the entry is lost
-    assert handler.flush_record_log(5)
-    assert handler.record_log_failed
+    with pytest.raises(SystemExit):
+        parse_arguments(["--sentinel", str(config), "--release", "early"])
+    assert "needs --release whole" in capsys.readouterr().err
+    # held whole, and released early where the sidecar carries on, are taken
+    assert parse_arguments(["--sentinel", str(config)]).release == "whole"
+    _logged(weather_rule(), out=io.StringIO(), release="early")

@@ -565,11 +565,12 @@ def _time(seconds: Any) -> datetime | None:
 
 
 def _events(step: _Step, proxy_url: str) -> list[dict[str, Any]]:
-    # The step's last stage entry says what it came to, for the whole step: a
-    # step the sidecar found it couldn't log after its root decided, as when
-    # the outcome was written too late, wasn't judged, and its root's decision
-    # took no effect. Its monitors' records stand, with their times, and every
-    # entry is still in the log.
+    # The step's last stage entry says what it came to, for the whole step. A
+    # step that wasn't judged though its root had decided, as when its attempt
+    # was stopped while the judging ran to its end, has no decision that took
+    # effect: its root's record is left out, as an eval's log has none. Its
+    # monitors' records stand, with their times, and every entry is still in
+    # the log.
     outcome = step.outcome
     unjudged = outcome is not None and not outcome["judged"]
     events = [

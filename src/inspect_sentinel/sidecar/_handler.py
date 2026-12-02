@@ -594,11 +594,19 @@ class Handler:
             review_timeout: How long, in seconds, a question waits for a person's answer before it expires, when a sentinel asks a person during a run an Inspect eval names. The eval lists the question with `list_pending_questions` and answers it with `answer_question`. The sidecar answers an expired question with caution: `reject` if that was offered, otherwise `terminate`. The judging then continues. None, the default, means no expiry, because a person may take days. The time a question is open doesn't count against `judging_timeout`.
             run_header: A request header whose value names the run of a request no eval names, such as an agent's id for its session. Conversations that send the same value are one run, however they open: a tally is kept for the run, and a sentinel that ends it ends them all. The caller sets the header, so the name is trusted as the caller is, and one not seen before starts a run. By default no header does, and such a run is named by how its conversation opens. An eval's `x-inspect-context` names its run whatever else the request carries.
             record_log: Where to write the record log: an entry for each record a monitor or protocol makes, each stage's outcome for a call, and each question for a person, as each happens, for every call, whether or not an eval names it. What the handler keeps in memory for `request_result` is then a copy. None, the default, writes no record log.
-            record_log_fallback: What becomes of a call an entry about which can't be written: `fail_open`, the default, lets it go ahead, and the sidecar's own log warns; `fail_closed` refuses it as a call the sentinel couldn't judge, with the reason `unlogged`. Only an entry written before the call is answered can refuse it.
+            record_log_fallback: What the sidecar does once an entry can't be written to the record log. `fail_open`, the default, carries on, and the sidecar's own log warns. Under `fail_closed`, the record log has failed from then until the sidecar restarts, and `record_log_written` says so. The handler itself goes on judging: whatever hands its answers on, as the sidecar's endpoints and its Envoy shim do, awaits `record_log_written` before each answer that lets a call go on, and hands on only a refusal once it is False. `fail_closed` needs `release` to be `whole`, since text released early can't be held for its entries.
 
         Raises:
-            ValueError: If `keepalive`, `timestamp_window` or `review_timeout` isn't a positive number of seconds.
+            ValueError: If `keepalive`, `timestamp_window` or `review_timeout` isn't a positive number of seconds, or if a record log's `record_log_fallback` is `fail_closed` and `release` is `early`.
         """
+        if (
+            record_log is not None
+            and record_log_fallback == "fail_closed"
+            and release == "early"
+        ):
+            raise ValueError(
+                "A record log whose fallback is fail_closed needs replies held whole: text released early has gone out before its entries are written. Use release whole, or the fallback fail_open."
+            )
         if keepalive is not None and not keepalive > 0:
             raise ValueError(
                 f"A keepalive is sent after some seconds, not {keepalive}."
@@ -668,12 +676,6 @@ class Handler:
         # The model calls a person was asked about that have a try with the provider
         # now, by the proxy's id for that try's exchange.
         self._operations_with_provider: dict[str, _Operation] = {}
-        # The eval's attempts whose replies go out through a reply stream, by the
-        # proxy's id for the exchange, until the stream's last output is handed
-        # over, or the stream ends without it.
-        self._streamed: dict[str, Attempt] = {}
-        # the proxy's ids for the exchanges whose replies are reply streams
-        self._streaming: set[str] = set()
 
     @property
     def release(self) -> Literal["whole", "early"]:
@@ -697,11 +699,30 @@ class Handler:
 
     @property
     def record_log_failed(self) -> bool:
-        """Whether the record log has failed and the handler refuses calls for it: a record log that lost an entry, under `fail_closed`. Nothing more of a reply goes out from then on, but what already has."""
+        """Whether the record log has failed, under `fail_closed`: an entry was lost, or wasn't written in time. The sidecar is out of service from then until it restarts."""
         return (
             self._entries is not None
             and self._entries.fallback == "fail_closed"
             and self._entries.failed
+        )
+
+    async def record_log_written(self) -> bool:
+        """Whether an answer that lets a call go on may be handed on: the gate of `record_log_fallback: fail_closed`.
+
+        Whatever hands the handler's answers on awaits this last, as each answer leaves: the endpoint for proxies, the endpoint for evals and the Envoy shim do. A refusal needs no gate, and is handed on whatever this says.
+
+        Returns:
+            True with no record log, and under `fail_open`, without waiting. Under `fail_closed`, True once every entry made so far is written, which is waited for, for at most `WRITTEN_WAIT` seconds; False if one was lost or the wait ran out, and from then on.
+        """
+        if self._entries is None or self._entries.fallback != "fail_closed":
+            return True
+        return await self._entries.written()
+
+    def record_log_failure(self) -> RecordLogError:
+        """The error for an answer the gate stopped, which says that the record log failed and what the sidecar does about it."""
+        log = self._entries.id if self._entries is not None else ""
+        return RecordLogError(
+            f"The record log {log} lost an entry, or didn't write one in time, so the sidecar hands on nothing that lets a call go on until it restarts (record_log_fallback: fail_closed)."
         )
 
     def flush_record_log(self, timeout: float | None = None) -> bool:
@@ -822,16 +843,7 @@ class Handler:
             if operation is not None:
                 # This is a try of a model call a person was asked about. The sidecar
                 # doesn't judge it again.
-                # what a try is answered with is never the call's own result,
-                # which only the eval is handed
-                reattached = await self._reattach(operation, request, binding)
-                return await self._answered(
-                    operation.attempt.where,
-                    reattached,
-                    operation.attempt,
-                    request.id,
-                    hands_over=False,
-                )
+                return await self._reattach(operation, request, binding)
             attempt = await self._state.attempt(
                 signed.request_id, request.id, signed.sample.eval_id
             )
@@ -938,11 +950,10 @@ class Handler:
                 self._close_unnamed(
                     where, tried, outcome="terminate", unjudged="run_ended"
                 )
-            return await self._answered(where, answer, None, request.id, tried)
-        answer = await self._exchange(
+            return answer
+        return await self._exchange(
             judge, attempt, signed.sample, signed.request_id, binding
         )
-        return await self._answered(where, answer, attempt, request.id)
 
     async def reply(self, reply: Reply, *, released: bytes = b"") -> Answer:
         """Judge a reply before the proxy passes any of it on.
@@ -966,11 +977,6 @@ class Handler:
         # for the record log: a reply to a request never seen still reached
         # its stage
         where = held.where if held is not None else Where(reply.id)
-        # a reply stream hands the answer over as its output goes out, through
-        # its gate (`ReplyStream.hand_over`), which says so
-        streamed = reply.id in self._streaming
-        if streamed and attempt is not None:
-            self._streamed[reply.id] = attempt
         tried = (
             held.tried
             if held is not None
@@ -1065,35 +1071,10 @@ class Handler:
                 self._close_unnamed(
                     where, tried, outcome="terminate", unjudged="run_ended"
                 )
-            return await self._answered(where, answer, None, None, tried)
-        answer = await self._exchange(
+            return answer
+        return await self._exchange(
             judge, attempt, sample, request_id, held.binding, held
         )
-        return await self._answered(
-            where, answer, attempt, None, hands_over=not streamed
-        )
-
-    def stream_handed(self, id: str) -> None:
-        """Say that a reply stream's proxy was handed the stream's last output, so what the call came to was handed over: as a stream's gate (`ReplyStream.hand_over`) says it."""
-        self._streaming.discard(id)
-        attempt = self._streamed.pop(id, None)
-        if attempt is not None and attempt.settled.is_set():
-            attempt.published = True
-
-    async def stream_withheld(self, id: str) -> None:
-        """Say that a reply stream's gate stopped its output, so nothing more of its call goes on: the call is made `unlogged`, unless what it came to was handed over before, or refuses the call."""
-        self._streaming.discard(id)
-        attempt = self._streamed.pop(id, None)
-        if attempt is not None:
-            self._unlogged(attempt)
-        else:
-            # before the reply was judged: the request held for it is let go
-            await self.reply_not_judged(id, "unlogged")
-
-    def stream_closed(self, id: str) -> None:
-        """Say that a reply stream ended with its proxy gone, so nothing of it is handed over."""
-        self._streaming.discard(id)
-        self._streamed.pop(id, None)
 
     def reply_stream(
         self,
@@ -1113,7 +1094,6 @@ class Handler:
             max_pending_bytes: How much of what goes out as it arrives may wait for the proxy to collect it before feeding waits.
             keepalive: Whether the proxy can send its client a keepalive. Where it can't, none is given, so that a refusal keeps its status for as long as nothing else has gone out.
         """
-        self._streaming.add(start.id)
         return ReplyStream(
             self,
             start,
@@ -1189,39 +1169,6 @@ class Handler:
         attempt.state, attempt.reason = "awaiting_resend", "provider_error"
         self._log_failed_try(attempt)
 
-    async def pending_questions(
-        self, eval_id: str, sample_uuid: str | None = None, wait: float = 0
-    ) -> list[Question]:
-        """The eval's unanswered questions, oldest first, as `Reviews.list_pending` finds them, through the gate: a question not shown before is handed to the eval only once its call's entries are written, and, under `fail_closed`, while the record log hasn't failed. One the gate stops is never shown: it is closed, and its call is made `unlogged`, so no answer to it can let the call go on. One shown before is listed as it was.
-
-        Args:
-            eval_id: The eval that asks. It is never shown another eval's questions.
-            sample_uuid: If given, list only this sample's questions.
-            wait: How long to wait for a question when there are none, in seconds.
-        """
-        listed: list[Question] = []
-        for question in await self._reviews.list_pending(eval_id, sample_uuid, wait):
-            if not question.shown:
-                operation = self._operation_by_question.get(question.id)
-                where = operation.attempt.where if operation is not None else None
-                if not await self._may_hand_over(where):
-                    self._withhold(question)
-                    continue
-                if question.stopped_waiting.is_set():
-                    # answered, expired or closed meanwhile
-                    continue
-                question.shown = True
-            listed.append(question)
-        return listed
-
-    def _withhold(self, question: Question) -> None:
-        # a question the gate stops, closed before its call is made `unlogged`,
-        # so the log has it end before the call does
-        self._reviews.close([question.review], "stopped")
-        operation = self._operation_by_question.get(question.id)
-        if operation is not None:
-            self._unlogged(operation.attempt)
-
     def answer_question(
         self, eval_id: str, id: str, decision: str, reason: str | None
     ) -> None:
@@ -1276,25 +1223,14 @@ class Handler:
         # passed on, so two tries that arrive together can't both reach the provider.
         if binding != operation.binding:
             return _OTHER_REQUEST
-        attempt = operation.attempt
-        # The gate, for a resend let through to the provider: learnt before
-        # anything of the call is read below, as nothing may be awaited there.
-        # A try told only that the call has ended is handed nothing of its
-        # result, and needs no gate.
-        may = attempt.settled.is_set() or await self._may_hand_over(attempt.where)
         operation.tries += 1
         operation.last_heard = time.monotonic()
+        attempt = operation.attempt
         if attempt.settled.is_set():
-            if attempt.is_unlogged:
-                # refused as not judged, which the proxy's own setting handles
-                raise RecordLogError(self._unlogged_message(attempt.where))
             return _OVER
         held, answer = operation.held, operation.answer_on_resend
         if attempt.state != "awaiting_resend" or held is None or answer is None:
             return PENDING
-        if not may:
-            self._unlogged(attempt)
-            raise RecordLogError(self._unlogged_message(attempt.where))
         operation.held = None
         operation.current_try = operation.tries
         # the record log names this try's exchange from here on
@@ -1880,8 +1816,6 @@ class Handler:
             # as a retry of the request may have begun another attempt
             with anyio.move_on_after(min(left, _RESULT_POLL)):
                 await latest.settled.wait()
-        # the gate, for what the call came to as it is handed to the eval
-        await self._gate_result(latest)
         records: list[Record] = []
         usage: dict[ModelUsed, ModelUsage] = {}
         for attempt in attempts:
@@ -1900,8 +1834,6 @@ class Handler:
         stages = reached(
             [attempt.tried for attempt in attempts], latest.tried, self._watched_stages
         )
-        # what the attempt came to is handed to the eval now
-        self._handed(latest)
         if operation is None:
             return RequestResult(latest, records, reviews, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
@@ -1952,9 +1884,6 @@ class Handler:
         # a fetch counts as contact about the call, as a try does
         operation.last_heard = time.monotonic()
         attempt = operation.attempt
-        # the gate, for what the call came to, or a provider's error, as it is
-        # handed to the eval
-        await self._gate_result(attempt)
         failure = operation.failure
         if (
             attempt.state == "awaiting_resend"
@@ -1964,15 +1893,12 @@ class Handler:
         ):
             # The call waits for a resend because the provider failed it. Return the
             # provider's latest error.
-            self._handed(attempt)
             return _served_error(failure)
         if not attempt.settled.is_set():
             return _NOT_ENDED
         reply = operation.reply
         if attempt.state != "decided" or attempt.outcome != "proceed" or reply is None:
             return _NOT_GOING_ON
-        # what the call came to is handed to the eval now
-        self._handed(attempt)
         return reply
 
     async def sample_result(
@@ -3014,12 +2940,6 @@ class Handler:
                         ),
                         step,
                     )
-            except Exception as ex:
-                if not await self._step_written(where):
-                    # a step whose entries were lost, as a question's for a
-                    # person, fails as one that wasn't logged, whatever else
-                    raise RecordLogError(self._unlogged_message(where)) from ex
-                raise
             finally:
                 # The client waited on its model call while the step was judged, whether
                 # or not the judging failed, until the call was answered "pending
@@ -3030,27 +2950,11 @@ class Handler:
                     if judging is not None and judging.answered_pending_at is not None:
                         ended = min(ended, judging.answered_pending_at)
                     held.attempt.judging_time += max(0.0, ended - started)
-        # Under `fail_closed`, nothing of a step whose entries were lost is kept
-        # as judged or goes on. Its records are written before its outcome is,
-        # and the outcome is kept only once written too, so a step the log
-        # lost something of stays one that wasn't judged, for `unlogged`, in
-        # memory and in the log alike. Its decision goes no further, but one
-        # that refuses the call, which lets nothing go on, stands as the
-        # refusal it is: only its stage is one that wasn't judged.
-        action = decision.action if decision is not None else None
-        refuses = action in _REFUSING
-        written = await self._step_written(where)
-        if written and (held.attempt is None or not held.attempt.settled.is_set()):
+        if held.attempt is None or not held.attempt.settled.is_set():
             # judging that had nothing left to wait for runs to its end after
             # its attempt was stopped, and the step stays one it didn't judge
-            self._log_stage(where, replace(outcome, judged=True, action=action))
-            written = await self._step_written(where)
-            if written and (held.attempt is None or not held.attempt.settled.is_set()):
-                outcome.judged, outcome.action = True, action
-        if not written:
-            if not refuses:
-                raise RecordLogError(self._unlogged_message(where))
-            outcome.reason = "unlogged"
+            outcome.judged = True
+            outcome.action = decision.action if decision is not None else None
             self._log_stage(where, outcome)
         held.exchange.judged.append(
             Judged(
@@ -3234,14 +3138,12 @@ class Handler:
                 asked=asked,
             )
             # The question's entries name the try that asked, wherever the call
-            # goes after, and share whether the call's entries were written.
+            # goes after.
             asked_where, try_number = replace(held.where), operation.current_try
             question.review.on_resolved = partial(
                 self._log_review, asked_where, try_number=try_number
             )
             self._log_review(asked_where, question.review, try_number=try_number)
-            # Whether the eval may show it is the gate's to say, as the eval
-            # lists it (`pending_questions`).
             # the review record stays with the try, whether or not the step reaches a
             # decision
             attempt.reviews.append(question.review)
@@ -3301,9 +3203,9 @@ class Handler:
         step_id = outcome.call if outcome.call is not None else where.generate_id
         if not outcome.judged:
             key = (where.exchange, outcome.stage, step_id)
-            if key in where.logged.unjudged:
+            if key in where.unjudged:
                 return
-            where.logged.unjudged.add(key)
+            where.unjudged.add(key)
         self._entries.write(
             "stage",
             where,
@@ -3406,9 +3308,6 @@ class Handler:
         unshown = held.attempt.unshown if held.attempt is not None else []
         unshown.append(review)
         try:
-            # the gate, for a question shown to a person through the channel
-            if not await _submitted(self._may_hand_over(where), review):
-                raise RecordLogError(self._unlogged_message(where))
             answers: list[HumanAnswer] = []
             try:
                 yield answers.append
@@ -3425,138 +3324,6 @@ class Handler:
                 review.resolve("cancelled")
         finally:
             unshown.remove(review)
-
-    async def _step_written(self, where: Where) -> bool:
-        # Whether a step's entries so far were written, under `fail_closed`,
-        # before its outcome is kept: the one wait for a call's own entries
-        # that isn't the gate's, as what is kept in memory is what the eval is
-        # told and what is counted.
-        if self._entries is None or self._entries.fallback != "fail_closed":
-            return True
-        return await self._entries.written(where.logged)
-
-    async def _may_hand_over(self, where: Where | None) -> bool:
-        # The gate, the one place `fail_closed` is decided, at the moment
-        # something leaves the sidecar for a proxy or an eval that lets a call
-        # go on: a proxy's answer, a reply's bytes, a call's result handed to
-        # its eval, a question shown to a person, a resend let through. With
-        # the record log off, under `fail_open`, or healthy, it passes, and
-        # never waits under `fail_open`. Under `fail_closed`, it waits for the
-        # call's own entries, for at most `WRITTEN_WAIT`, and passes unless
-        # one of them, or any entry since the log began, was lost. What was
-        # handed over before, and a refusal, are its callers' to let pass.
-        if (
-            self._entries is None
-            or self._entries.fallback != "fail_closed"
-            or where is None
-        ):
-            return True
-        return await self._entries.written(where.logged)
-
-    def _unlogged_message(self, where: Where | None) -> str:
-        log = self._entries.id if self._entries is not None else ""
-        exchange = where.exchange if where is not None else ""
-        if where is not None and where.logged.lost:
-            return f"An entry about the exchange {exchange!r} couldn't be written to the record log {log}, so the sidecar refused it."
-        return f"The record log {log} has lost an entry, so the sidecar refuses every call until it restarts, the exchange {exchange!r} among them."
-
-    async def _gate_result(self, attempt: Attempt) -> None:
-        # The gate, for what an attempt came to, or a provider's failure it
-        # waits after, as it is handed to the eval. What was handed over
-        # before passes as it was, for every repeated lookup or fetch, and so
-        # does a decision that refuses the call. Anything else the gate stops
-        # is made `unlogged`, which is then what is handed over. An attempt
-        # still on its way hands over nothing new.
-        failure = attempt.state == "awaiting_resend" and attempt.reason is not None
-        if (
-            attempt.published
-            or attempt.is_unlogged
-            or _refuses(attempt)
-            or not (attempt.settled.is_set() or failure)
-        ):
-            return
-        if failure and self._failed_try(attempt) in attempt.handed_failures:
-            return
-        if not await self._may_hand_over(attempt.where):
-            self._unlogged(attempt)
-
-    def _failed_try(self, attempt: Attempt) -> int | None:
-        operation = self._operation_of(attempt)
-        failure = operation.failure if operation is not None else None
-        return failure.try_number if failure is not None else None
-
-    def _handed(self, attempt: Attempt) -> None:
-        # what the attempt came to, or the provider's failure it waits after,
-        # was handed to the eval
-        if attempt.settled.is_set():
-            attempt.published = True
-        elif attempt.state == "awaiting_resend" and attempt.reason is not None:
-            number = self._failed_try(attempt)
-            if number is not None:
-                attempt.handed_failures.add(number)
-
-    def _unlogged(self, attempt: Attempt) -> None:
-        # An eval's call the gate stopped: nothing of it goes on, and
-        # `request_result` says why, whatever it came to before. Except a
-        # result already handed to the eval, which stands, and a decision that
-        # refuses the call, a person's rejection among them, which is never
-        # undone: nothing of it goes on anyway. Done once: a call already
-        # `unlogged` is left as it is. The loss is still told, and the log has
-        # still failed.
-        if attempt.published or attempt.is_unlogged or _refuses(attempt):
-            return
-        settled = attempt.settled.is_set()
-        attempt.unlogged()
-        if settled:
-            # how it ended, again, as the first said otherwise
-            self._log_settled(attempt)
-        self._finish(attempt)
-        for judging in list(self._judgings_in_progress):
-            if judging.attempt is attempt:
-                # what judging is left of it decides nothing
-                judging.scope.cancel()
-
-    async def _answered(
-        self,
-        where: Where | None,
-        answer: Answer,
-        attempt: Attempt | None,
-        held: str | None,
-        tried: Tried | None = None,
-        *,
-        hands_over: bool = True,
-    ) -> Answer:
-        # The gate, for an exchange's answer to its proxy: one that lets
-        # anything go on, a provider's error passed through included, is
-        # refused as not judged once the gate stops it. A refusal passes as
-        # it is, so that one a proxy must make, as of a request whose header
-        # can't be proven, never becomes an error a proxy may let through, and
-        # a decision that refuses the call is the hard refusal it was. The
-        # answer hands the attempt's own result over where the exchange is
-        # the attempt's, and its proxy is handed it now (`hands_over`); never
-        # where it is another try's, whose answer says nothing of the call's
-        # result, nor a stream's, whose reply is handed over as it goes out.
-        if isinstance(answer, Refuse) or await self._may_hand_over(where):
-            if (
-                hands_over
-                and attempt is not None
-                and attempt.settled.is_set()
-                and answer not in _NOT_THE_RESULT
-            ):
-                attempt.published = True
-            return answer
-        if attempt is not None and attempt.published:
-            # the eval was handed the result while this waited, which stands
-            return answer
-        if attempt is not None:
-            self._unlogged(attempt)
-        elif where is not None and tried is not None:
-            tried.standing.request_passed = held is None
-            self._close_unnamed(where, tried, unjudged="unlogged")
-        if held is not None:
-            # refused, so no reply will come for the request held
-            await self._state.release(held)
-        raise RecordLogError(self._unlogged_message(where))
 
     def _judged(
         self,
@@ -3742,35 +3509,6 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
         yield
     finally:
         in_run.channels_waiting -= 1
-
-
-async def _submitted(logged: Awaitable[bool], review: Review) -> bool:
-    # Whether a question whose entry says it was asked may be shown, once its
-    # entries are written. One that may not, or whose wait is given up, as
-    # when its sample ends meanwhile, was never shown, and is closed once, so
-    # the log never has it open for ever.
-    try:
-        submitted = await logged
-    except BaseException:
-        if review.resolution is None:
-            review.cause = _cause_of_end()
-            review.resolve("cancelled")
-        raise
-    if not submitted:
-        review.resolve("cancelled")
-    return submitted
-
-
-_NOT_THE_RESULT = (_OVER, _OTHER_REQUEST, PENDING)
-"""Answers to a model call's try that say nothing of what the call came to."""
-
-_REFUSING = frozenset({"reject", "terminate", "escalate"})
-"""The actions of a decision that refuses the call, an escalation nobody handled being a `terminate`."""
-
-
-def _refuses(attempt: Attempt) -> bool:
-    # a decision that refused the call, which lets nothing of it go on
-    return attempt.state == "decided" and attempt.outcome in ("reject", "terminate")
 
 
 def _cause_of_end() -> Cause:

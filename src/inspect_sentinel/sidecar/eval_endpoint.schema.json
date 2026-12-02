@@ -2177,8 +2177,7 @@
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired",
-                "unlogged"
+                "expired"
               ],
               "type": "string"
             },
@@ -3202,6 +3201,10 @@
     "-32010": {
       "name": "unauthorized",
       "description": "The call's `mac` isn't made with the token the sidecar keeps for the eval, or its `timestamp` is further from the sidecar's clock than the window allows; or a `register_task` sent another token than the one the sidecar keeps for the eval."
+    },
+    "-32014": {
+      "name": "unlogged",
+      "description": "The sidecar's record log lost an entry, or didn't write one in time, and the sidecar was started to hand nothing on from then (`record_log_fallback: fail_closed`). It answers every call so until it restarts."
     }
   }
 }

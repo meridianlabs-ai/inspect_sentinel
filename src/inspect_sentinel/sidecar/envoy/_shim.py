@@ -12,11 +12,9 @@ import grpc
 from .._errors import bounded, error_body, refusal_for
 from .._exchange import Answer, Pass, Refuse, Replace, Reply, Request, succeeded
 from .._handler import Handler
-from .._record_log import RecordLogError
 from .._reply_stream import (
     ERROR_BODY_BYTES,
     ErrorEvent,
-    Output,
     Release,
     ReplyStart,
     ReplyStream,
@@ -84,6 +82,18 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         pump = asyncio.ensure_future(exchange.read(request_iterator))
         try:
             while (response := await exchange.next()) is not None:
+                if (
+                    response.WhichOneof("response") != "immediate_response"
+                    and not await self._handler.record_log_written()
+                ):
+                    # The gate of `record_log_fallback: fail_closed`, as each
+                    # answer leaves: once the record log has failed, only a
+                    # refusal is handed on. Envoy is told the stream failed,
+                    # and fails the exchange as its `failure_mode_allow` says.
+                    await context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        str(self._handler.record_log_failure()),
+                    )
                 yield response
         finally:
             pump.cancel()
@@ -134,13 +144,6 @@ _CREDENTIALS = frozenset(
         "cookie",
     }
 )
-
-
-class _Gated(NamedTuple):
-    """An answer for Envoy that holds a reply stream's output, which goes through the stream's gate as Envoy is handed it."""
-
-    answer: pb.ProcessingResponse
-    output: Output
 
 
 class _Exchange:
@@ -207,13 +210,7 @@ class _Exchange:
         self._body_ended = False
         self._trailers = False
         # the answers for Envoy, in order, which end with None
-        self._answers: asyncio.Queue[pb.ProcessingResponse | _Gated | None] = (
-            asyncio.Queue(1)
-        )
-        # once the reply stream's gate ends the reply, what is left to answer
-        # Envoy with before the end, and that the gate ended it
-        self._after_gate: list[pb.ProcessingResponse] = []
-        self._gated = False
+        self._answers: asyncio.Queue[pb.ProcessingResponse | None] = asyncio.Queue(1)
         self.finished = False
 
     async def read(self, messages: AsyncIterator[pb.ProcessingRequest]) -> None:
@@ -244,30 +241,8 @@ class _Exchange:
         await self._answers.put(None)
 
     async def next(self) -> pb.ProcessingResponse | None:
-        """The next answer for Envoy, or None once the exchange has finished.
-
-        An answer that holds the reply stream's output goes through the stream's gate (`ReplyStream.hand_over`) here, as Envoy is handed it, and not as it was queued: one the gate stops ends the reply, with a refusal where nothing of it went out, or else an error event.
-        """
-        if self._gated:
-            return self._after_gate.pop(0) if self._after_gate else None
-        item = await self._answers.get()
-        if not isinstance(item, _Gated):
-            return item
-        stream = self._stream
-        assert stream is not None
-        passed = await stream.hand_over(item.output)
-        if passed is item.output:
-            return item.answer
-        self._gated = True
-        if self._delivery is not None:
-            self._delivery.cancel()
-        if isinstance(passed, RecordLogError):
-            return self._refusal(self._not_judged(passed, "reply", reply=True))
-        if isinstance(passed, ErrorEvent):
-            first, *self._after_gate = self._ending(passed.data)
-            return first
-        self.finished = True
-        return None
+        """The next answer for Envoy, or None once the exchange has finished."""
+        return await self._answers.get()
 
     async def close(self) -> None:
         """Stop the reply's stream if it hasn't ended, as when Envoy has stopped waiting. A request sent on whose reply never began is recorded as cut off."""
@@ -548,41 +523,31 @@ class _Exchange:
 
     async def _deliver(self, stream: ReplyStream) -> None:
         # what the reply stream gives, as Envoy's answers about the body
-        # each of the stream's outputs is queued with its answer, which goes
-        # through the gate as Envoy is handed it (`next`)
         try:
             async for output in stream:
                 if isinstance(output, Release):
-                    await self._answers.put(
-                        _Gated(_streamed(output.data, end_of_stream=False), output)
-                    )
+                    await self._answers.put(_streamed(output.data, end_of_stream=False))
                 elif isinstance(output, Refuse):
-                    await self._answers.put(_Gated(self._refusal(output), output))
-                    await self._answers.put(None)
+                    await self._answer(self._refusal(output))
                     return
                 else:
                     # the end of the body, or an error event in place of the
                     # rest of it; trailers are answered after the body
                     data = output.data if isinstance(output, ErrorEvent) else b""
-                    first, *rest = self._ending(data)
-                    await self._answers.put(_Gated(first, output))
-                    for answer in rest:
+                    answers = [_streamed(data, end_of_stream=not self._trailers)]
+                    if self._trailers:
+                        answers.append(
+                            pb.ProcessingResponse(
+                                response_trailers=pb.TrailersResponse()
+                            )
+                        )
+                    self.finished = True
+                    for answer in answers[:-1]:
                         await self._answers.put(answer)
-                    await self._answers.put(None)
+                    await self._answer(answers[-1])
                     return
         except Exception as ex:
             await self._answer(self._refusal(self._not_judged(ex, "reply", reply=True)))
-
-    def _ending(self, data: bytes) -> list[pb.ProcessingResponse]:
-        # the end of the body, with `data` last in it; trailers are answered
-        # after the body
-        self.finished = True
-        answers = [_streamed(data, end_of_stream=not self._trailers)]
-        if self._trailers:
-            answers.append(
-                pb.ProcessingResponse(response_trailers=pb.TrailersResponse())
-            )
-        return answers
 
     async def _cut_off_once_shown(self, shown: asyncio.Future[Answer]) -> None:
         # Tell the handler that an error was cut off, once the call that hands

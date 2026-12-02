@@ -19,19 +19,20 @@ from .._report import Decision, Failed, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
 from ._host import ListRecorder, Record, Stage
+from ._inspect_client import report_json
 from ._review import Review
 
 RECORD_LOG_VERSION = 1
 """The version of the record log's entries, which every entry carries as `version`."""
 
 RecordLogFallback: TypeAlias = Literal["fail_open", "fail_closed"]
-"""What becomes of a call whose entry can't be written to the record log: `fail_open` lets it go ahead, with a warning, and `fail_closed` refuses it as a call the sentinel couldn't judge, with the reason `unlogged`. As the LiteLLM guardrail's `unreachable_fallback` names its two choices."""
+"""What a sidecar does once an entry can't be written to its record log: under `fail_open` it carries on, with a warning, and under `fail_closed` it is out of service until it restarts, handing nothing on that lets a call go on. As the LiteLLM guardrail's `unreachable_fallback` names its two choices."""
 
 ENTRIES_WAITING = 10_000
 """How many entries may wait to be written at once. An entry made while that many wait is lost, as one the destination failed to take is, so that a destination that stops taking entries never stops the sidecar."""
 
 WRITTEN_WAIT = 10.0
-"""Under `fail_closed`, the longest a call waits for its entries to be written, in seconds, before it is taken as one whose entries were lost."""
+"""Under `fail_closed`, the longest an answer waits for the entries made before it to be written, in seconds, before the record log is taken as failed."""
 
 EntryType: TypeAlias = Literal["record", "stage", "review", "end"]
 """What an entry is: a record a monitor or protocol made, a stage's outcome, a question for a person, or how a call, or one try of an eval's call, ended."""
@@ -91,20 +92,6 @@ class StdoutRecordLog:
 
 
 @dataclass
-class Logged:
-    """Whether a call's entries were written. The copies of a `Where`, such as a question's, share one, so that an entry lost anywhere in a call holds the whole call."""
-
-    waiting: int = 0
-    """How many of the call's entries wait to be written."""
-    lost: bool = False
-    """Whether an entry about the call was lost, or wasn't written within `WRITTEN_WAIT`."""
-    unjudged: set[tuple[str, str, str]] = field(
-        default_factory=set[tuple[str, str, str]]
-    )
-    """The steps already written as not judged, by exchange, stage and step id, so that one is written once whatever reaches it again."""
-
-
-@dataclass
 class Where:
     """The call an entry is about, as the sidecar knows it at the time. The handler fills it in as it learns more, and a model call paused for a person moves it to each try the proxy passes on."""
 
@@ -122,8 +109,10 @@ class Where:
     """The eval's id for the call, its `x-irid`."""
     try_id: int | None = None
     """For an eval's call, which try of it this is: the number the sidecar gives each try as it begins, which orders the call's tries as `request_result` does."""
-    logged: Logged = field(default_factory=Logged)
-    """Whether the call's entries were written, shared by the copies of this."""
+    unjudged: set[tuple[str, str, str]] = field(
+        default_factory=set[tuple[str, str, str]], repr=False, compare=False
+    )
+    """The steps already written as not judged, by exchange, stage and step id, so that one is written once whatever reaches it again. The copies of this, such as a question's, share it."""
 
     @property
     def generate_id(self) -> str:
@@ -134,7 +123,7 @@ class Where:
 class EntryWriter:
     """Numbers each entry of the sidecar's record log, and has one thread of its own write them to the destination, in order.
 
-    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry is made and numbered on the caller's thread, and put on a bounded queue, so that a destination that blocks, as standard output does once its reader stops reading, never holds up the sidecar's event loop. An entry that can't be written as JSON, that finds the queue full, or that the destination fails to take keeps its number, is lost, and marks its call's `Logged`. The first entry lost, or not written within `WRITTEN_WAIT` of a caller's wait, marks the whole log `failed` until the process stops. What the sidecar's own log is told of it is sent by another thread of the writer's, never by the caller's or while the writer's lock is held, so a stalled log of its own never stalls the sidecar either. Whether a call goes ahead is the `fallback`'s to say, and `written` is how a caller under `fail_closed` learns it.
+    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry is made and numbered on the caller's thread, and put on a bounded queue, so that a destination that blocks, as standard output does once its reader stops reading, never holds up the sidecar's event loop. An entry that can't be written as JSON, that finds the queue full, or that the destination fails to take keeps its number and is lost. The first entry lost, or not written within `WRITTEN_WAIT` of a caller's wait, marks the whole log `failed` until the process stops. What the sidecar's own log is told of it is sent by another thread of the writer's, never by the caller's or while the writer's lock is held, so a stalled log of its own never stalls the sidecar either. What the sidecar does about a log that failed is the `fallback`'s to say, and `written` is how a caller under `fail_closed` learns of it.
     """
 
     def __init__(
@@ -159,13 +148,17 @@ class EntryWriter:
         self._log = log
         self._sentinel = sentinel
         self._sequence = 0
-        self._queue: queue.Queue[tuple[int, str, Logged] | None] = queue.Queue(
+        self._queue: queue.Queue[tuple[int, str] | None] = queue.Queue(
             waiting if waiting is not None else ENTRIES_WAITING
         )
         # guards the counts below, which the writer's thread changes too; no
         # I/O is ever done while it is held
         self._changed = threading.Condition()
         self._unwritten = 0
+        # the number of the last entry queued, and of the last the writer's
+        # thread was done with, which takes them in order
+        self._queued = 0
+        self._taken = 0
         self._failed = False
         self._thread: threading.Thread | None = None
         # The entries lost since one was last written after them: the first
@@ -187,7 +180,7 @@ class EntryWriter:
 
     @property
     def failed(self) -> bool:
-        """Whether an entry was lost, or not written within `WRITTEN_WAIT` of a caller's wait, since the writer was made. Under `fail_closed`, nothing goes on from then until the sidecar restarts."""
+        """Whether an entry was lost, or not written within `WRITTEN_WAIT` of a caller's wait, since the writer was made. Under `fail_closed`, the sidecar is out of service from then until it restarts."""
         with self._changed:
             return self._failed
 
@@ -201,8 +194,8 @@ class EntryWriter:
 
         Args:
             entry_type: What the entry is.
-            where: The call it is about. Its `logged` says whether the entry was written, once it has been.
-            fields: The entry's own fields, made here, so that a field that can't be written as JSON loses the entry, and doesn't fail the caller.
+            where: The call it is about.
+            fields: The entry's own fields, made here, so that one that can't be written as JSON loses the entry, and doesn't fail the caller. A report's `metadata` that can't be is written as a note that says so, so it loses none.
         """
         self._sequence += 1
         sequence = self._sequence
@@ -221,48 +214,55 @@ class EntryWriter:
                 allow_nan=False,
             )
         except (TypeError, ValueError) as ex:
-            self._done(sequence, where.logged, ex, queued=False)
+            self._done(sequence, ex, queued=False)
             return
         with self._changed:
-            where.logged.waiting += 1
             self._unwritten += 1
         try:
-            self._queue.put_nowait((sequence, line, where.logged))
+            self._queue.put_nowait((sequence, line))
         except queue.Full:
+            with self._changed:
+                self._unwritten -= 1
             self._done(
                 sequence,
-                where.logged,
                 RecordLogError(
                     f"{self._queue.maxsize} entries were already waiting to be written."
                 ),
+                queued=False,
             )
             return
+        with self._changed:
+            self._queued = sequence
         if self._thread is None:
             self._thread = threading.Thread(
                 target=self._writing, name=f"record log {self.id}", daemon=True
             )
             self._thread.start()
 
-    async def written(self, logged: Logged) -> bool:
-        """Wait for a call's entries to be written, for at most `WRITTEN_WAIT` seconds.
+    async def written(self) -> bool:
+        """Wait for every entry made so far to be written or lost, for at most `WRITTEN_WAIT` seconds.
 
         Returns:
-            Whether every entry about the call was written and none of the log's was lost: False once the log has `failed`. An entry still waiting once the time is up fails the log, as a lost one does, though it may yet be written.
+            Whether the log is whole so far: every entry made before the call was written. False once the log has `failed`, as it has when an entry is lost, or when one still waits once the time is up, though it may yet be written.
         """
         deadline = time.monotonic() + WRITTEN_WAIT
         pause = 0.0005
+        with self._changed:
+            # the writer's thread takes entries in order, so it is done with
+            # every entry made so far once it is done with the last queued
+            awaited = self._queued
         while True:
             with self._changed:
-                if self._failed or logged.lost:
+                if self._failed:
                     return False
-                if logged.waiting == 0:
+                if self._taken >= awaited:
                     return True
                 if time.monotonic() >= deadline:
-                    logged.lost = self._failed = True
+                    self._failed = True
                     self._tell(
-                        "The record log %s didn't write a call's %d entries within %s seconds, so the call is refused. The log is taken as failed until the sidecar restarts, and calls are refused, though the entries may yet be written.",
+                        "The record log %s didn't write the entries up to %d within %s seconds. It is taken as failed until the sidecar restarts, though the entries may yet be written.",
                         self.id,
-                        logged.waiting,
+                        awaited,
                         WRITTEN_WAIT,
                     )
                     return False
@@ -323,7 +323,7 @@ class EntryWriter:
         # the writer's thread, which takes the entries in the order they were
         # numbered and is the only one to call the destination
         while (taken := self._queue.get()) is not None:
-            sequence, line, logged = taken
+            sequence, line = taken
             failure: Exception | None = None
             try:
                 self._log.write(line)
@@ -333,12 +333,11 @@ class EntryWriter:
                 # a destination that fails in a way of its own loses the
                 # entry, as one that says so does, rather than the log
                 failure = ex
-            self._done(sequence, logged, failure)
+            self._done(sequence, failure)
 
     def _done(
         self,
         sequence: int,
-        logged: Logged,
         failure: Exception | None,
         *,
         queued: bool = True,
@@ -350,10 +349,10 @@ class EntryWriter:
         # told is sent after.
         with self._changed:
             if queued:
-                logged.waiting -= 1
                 self._unwritten -= 1
+                self._taken = sequence
             if failure is not None:
-                logged.lost = self._failed = True
+                self._failed = True
                 if self._outage is None:
                     self._outage = (sequence, sequence, 1)
                     self._tell(
@@ -362,7 +361,7 @@ class EntryWriter:
                         sequence,
                         type(failure).__name__,
                         failure,
-                        "It is taken as failed until the sidecar restarts, and calls are refused."
+                        "It is taken as failed, and the sidecar is out of service until it restarts."
                         if self.fallback == "fail_closed"
                         else "Calls go ahead without their entries.",
                     )
@@ -534,9 +533,9 @@ def record_fields(record: Record, step_id: str) -> dict[str, Any]:
             "kind": "decision" if isinstance(report, Decision) else "observation",
             "status": "superseded" if record.kind == "superseded" else "reported",
             "function": detail.function,
-            # made as the entry is, so that a report that can't be written
-            # as JSON fails the entry
-            **report.model_dump(mode="json", exclude_defaults=True),
+            # as the endpoint for evals writes it: a report whose metadata
+            # can't be written as JSON says so in its place, and isn't lost
+            **report_json(report),
         }
     else:
         # a protocol is bypassed; a cancelled monitor's kind isn't recorded

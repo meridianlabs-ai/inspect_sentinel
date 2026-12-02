@@ -42,12 +42,12 @@ from ._proxy_streams import (
     BeginReplyParams,
     NextReleaseParams,
     NextReleaseResult,
+    ReleaseOutput,
     ReplyChunkParams,
     ReplyStreams,
     StreamParams,
     TakenResult,
 )
-from ._record_log import RecordLogError
 from ._registration import UnregisteredSampleError
 from ._wire import Format, TooLargeError, UnreadableError
 
@@ -170,7 +170,7 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     UNLOGGED: (
         "unlogged",
-        f"An entry about the request or reply couldn't be written to the sidecar's record log, and the sidecar was started to refuse such a call (`record_log_fallback: fail_closed`). {_NOT_JUDGED}",
+        f"The sidecar's record log lost an entry, or didn't write one in time, and the sidecar was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. {_NOT_JUDGED}",
     ),
 }
 
@@ -207,7 +207,9 @@ def proxy_app(
 
     A refusal is a result, because it is a decision. A request or reply that was not judged is answered with a JSON-RPC error: one that couldn't be read, one the sentinel failed on, and one the sentinel didn't finish judging within the handler's judging timeout each have a code of their own, which the schema lists under `errors`. A proxy hook refuses the call on any of them, unless its operator has chosen to let calls that weren't judged through, as Inspect fails a sample whose sentinel fails. A call larger than `max_body_bytes` is not read, and is answered with an HTTP 413.
 
-    The app also answers a health check at `/health`, which a proxy doesn't call.
+    Under the handler's `record_log_fallback` of `fail_closed`, each answer that lets a request or a reply go on waits for the record log's entries made so far, and once the record log has failed is the error `unlogged` in its place. A refusal is given as it is.
+
+    The app also answers a health check at `/health`, which a proxy doesn't call, and which answers 503 once the record log has failed so.
 
     Args:
         handler: Judges each request and each reply.
@@ -247,12 +249,19 @@ def proxy_app(
                     "A call needs an id, because its answer says what to do.",
                 )
             result = await _judge(handler, streams, asked.method, asked.params)
+            if _goes_on(result) and not await handler.record_log_written():
+                # the gate of `record_log_fallback: fail_closed`, as the
+                # answer leaves: only a refusal is handed on once it has failed
+                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
         except RpcError as ex:
             return failed(id, ex)
         return answered(id, result)
 
     return Starlette(
-        routes=[Route(PATH, call, methods=["POST"]), health_route()],
+        routes=[
+            Route(PATH, call, methods=["POST"]),
+            health_route(lambda: handler.record_log_failed),
+        ],
         lifespan=lifespan,
     )
 
@@ -293,6 +302,15 @@ async def _judge(
         raise _not_judged(ex, what, id) from None
 
 
+def _goes_on(result: BaseModel) -> bool:
+    # whether an answer lets anything of a call go on: a request or a reply
+    # passed on or replaced, or bytes of a reply stream to send. A refusal, an
+    # error event, a reply's end and a call that was only taken let nothing.
+    if isinstance(result, NextReleaseResult):
+        return any(isinstance(output, ReleaseOutput) for output in result.outputs)
+    return not isinstance(result, RefuseResult | TakenResult)
+
+
 def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
     # the JSON-RPC error that says a request or reply wasn't judged, and why
     if isinstance(ex, JudgingTimeoutError):
@@ -301,8 +319,6 @@ def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
         return RpcError(UNREGISTERED, str(ex))
     if isinstance(ex, TooLargeError):
         return RpcError(UNREADABLE, str(ex))
-    if isinstance(ex, RecordLogError):
-        return RpcError(UNLOGGED, str(ex))
     if isinstance(ex, UnreadableError):
         # why is kept here, since it may quote the request or the reply
         logger.warning("The %s %r was not judged: %s", what, id, ex)

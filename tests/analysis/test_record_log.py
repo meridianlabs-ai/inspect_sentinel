@@ -97,6 +97,32 @@ async def test_an_agent_with_no_eval_gets_the_same_measures(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
+async def test_a_steps_last_stage_entry_says_what_it_came_to(tmp_path: Path) -> None:
+    out = io.StringIO()
+    handler = Handler(weather_rule("reject", "Tokyo"), record_log=StdoutRecordLog(out))
+    await handler.request(request("x"))
+    await handler.reply(reply(message(weather("Tokyo"))))
+    logged = _written(handler, out, tmp_path / "a.log")
+    entries = [json.loads(line) for line in logged.read_text().splitlines()]
+    [judged] = [e for e in entries if e["type"] == "stage"]
+    # the step's root decided, and the step then ended as one not judged
+    later = judged | {
+        "sequence": len(entries) + 1,
+        "judged": False,
+        "reason": "sample_ended",
+    }
+    del later["action"]
+    logged.write_text("\n".join(json.dumps(e) for e in [*entries, later]) + "\n")
+
+    steps = _steps(read_record_log(logged))
+
+    # one row, not judged, without the decision that took no effect
+    assert [(s["stage"], s["action"], s["judged"], s["reason"]) for s in steps] == [
+        ("tool_call", None, False, "sample_ended")
+    ]
+
+
+@pytest.mark.anyio
 async def test_a_record_log_is_read_among_other_lines_and_other_logs(
     tmp_path: Path, caplog: Any
 ) -> None:

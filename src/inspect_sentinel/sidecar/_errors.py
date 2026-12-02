@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 from ._exchange import Refuse
-from ._record_log import RecordLogError
 from ._registration import UnregisteredSampleError
 from ._state import NotJudged
 from ._wire import Format, StreamEvent, TooLargeError, UnreadableError
@@ -32,8 +31,6 @@ def not_judged(ex: Exception) -> NotJudged:
         return "unregistered"
     if isinstance(ex, JudgingTimeoutError):
         return "judging_timeout"
-    if isinstance(ex, RecordLogError):
-        return "unlogged"
     return "error"
 
 
@@ -64,8 +61,6 @@ def refusal_for(ex: Exception, what: str, id: str, *, reply: bool) -> Refuse:
         return Refuse(400, str(ex))
     if isinstance(ex, TooLargeError):
         return Refuse(502, str(ex))
-    if isinstance(ex, RecordLogError):
-        return Refuse(500, str(ex))
     if isinstance(ex, UnreadableError):
         # why is kept here, since it may quote the request or the reply
         logger.warning("The %s %r was not judged: %s", what, id, ex)

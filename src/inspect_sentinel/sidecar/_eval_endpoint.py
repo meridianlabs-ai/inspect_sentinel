@@ -34,6 +34,7 @@ from ._json_rpc import (
     UNKNOWN_QUESTION,
     UNKNOWN_SAMPLE,
     UNKNOWN_TASK,
+    UNLOGGED,
     RpcError,
     answered,
     failed,
@@ -625,6 +626,10 @@ _ERRORS: dict[int, tuple[str, str]] = {
         "unauthorized",
         "The call's `mac` isn't made with the token the sidecar keeps for the eval, or its `timestamp` is further from the sidecar's clock than the window allows; or a `register_task` sent another token than the one the sidecar keeps for the eval.",
     ),
+    UNLOGGED: (
+        "unlogged",
+        "The sidecar's record log lost an entry, or didn't write one in time, and the sidecar was started to hand nothing on from then (`record_log_fallback: fail_closed`). It answers every call so until it restarts.",
+    ),
 }
 
 
@@ -704,7 +709,13 @@ def eval_routes(
                     METHOD_NOT_FOUND,
                     f"This sidecar sends an eval no results, so it asks no person through an eval and does not serve the method {asked.method!r}.",
                 )
+            if handler.record_log_failed:
+                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
             result = await _answer(handler, asked.method, asked.params, results)
+            if not await handler.record_log_written():
+                # the gate of `record_log_fallback: fail_closed`, as the
+                # answer leaves: an eval is told nothing once it has failed
+                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
         except RpcError as ex:
             return failed(id, ex)
         return answered(id, result)
@@ -723,6 +734,8 @@ def eval_routes(
                 },
                 status_code=404,
             )
+        if handler.record_log_failed:
+            return _unlogged(handler)
         # The headers alone decide the answer, so the sidecar refuses a
         # request before it reads any of the body.
         judged = await handler.judged_reply(
@@ -737,6 +750,10 @@ def eval_routes(
                 {"error": f"A request is at most {max_body_bytes} bytes."},
                 status_code=413,
             )
+        if not await handler.record_log_written():
+            # the gate of `record_log_fallback: fail_closed`, last, as the
+            # reply leaves
+            return _unlogged(handler)
         return _judged_reply_response(judged)
 
     return [
@@ -744,6 +761,12 @@ def eval_routes(
         Route(PATH, call, methods=["POST"]),
         Route(JUDGED_REPLY_PATH, judged_reply, methods=["POST"]),
     ]
+
+
+def _unlogged(handler: Handler) -> Response:
+    # as every refusal of the judged-reply path, with a status a provider's
+    # SDK doesn't retry by itself
+    return JSONResponse({"error": str(handler.record_log_failure())}, status_code=400)
 
 
 async def _answer(
@@ -961,7 +984,7 @@ async def _answered(
     if isinstance(given, ListPendingQuestionsParams):
         # a sidecar that keeps no token for the eval holds no question for it
         found = (
-            await handler.pending_questions(
+            await handler.reviews.list_pending(
                 given.eval_id, given.sample_uuid, given.wait
             )
             if holds
