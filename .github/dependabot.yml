@@ -41,7 +41,8 @@ updates:
         - "inspect-scout"
         - "openai"
     # Until pyright handles typeshed FloatInt (expected in 1.1.415): the 2026-11-22 typeshed
-    # stub releases fail pyright. One entry per stub, at its first such release.
+    # stub releases fail pyright. One entry per stub, at its first such release; when you
+    # remove this, restore the ignore assert in tests/test_dependency_cooldown.py.
     ignore:
       - dependency-name: "types-grpcio"
         versions: [">=1.85.0.20261122"]
