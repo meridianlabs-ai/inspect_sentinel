@@ -38,7 +38,7 @@ You need Docker and a provider API key.
 docker compose up --build
 ```
 
-Envoy listens on `localhost:8080`. Run the task with the model's base URL set to Envoy. Envoy holds no key of its own: the task sends its provider key, and Envoy passes it on to the provider. The sidecar is never shown it.
+Envoy listens on `localhost:8080`. Run the task with the model's base URL set to Envoy. Envoy holds no key of its own: the task sends its provider key, and Envoy passes it on to the provider. The sentinel is never shown it: Envoy sends the request's headers to the sidecar's Envoy shim, which keeps the key from the sentinel.
 
 ```bash
 ANTHROPIC_BASE_URL=http://localhost:8080 \
