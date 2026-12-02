@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator, Sequence
+import math
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from os import PathLike
@@ -24,6 +25,9 @@ _VERSIONS = (1,)
 """The versions of the record log's entries this reader reads."""
 
 _STAGES = ("model_input", "model_output", "tool_call", "tool_result")
+
+_REPLY_STAGES = ("model_output", "tool_call")
+"""The stages of a reply. The others are a request's."""
 
 _EVENT_COLUMNS = [
     "log",
@@ -198,6 +202,53 @@ def _is_whole(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+_LAST_TIME = 253402300799.0
+"""The last second a time can be read as, in seconds since the epoch: the end of the year 9999."""
+
+
+def _is_time(value: object) -> bool:
+    return _is_number(value) and 0 <= cast("float", value) <= _LAST_TIME
+
+
+def _is_suspicion(value: object) -> bool:
+    if isinstance(value, dict):
+        scores = cast("dict[object, object]", value)
+        return bool(scores) and all(
+            _is_text(k) and _is_number(v) for k, v in scores.items()
+        )
+    return _is_number(value)
+
+
+def _is_bool(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_duration(value: object) -> bool:
+    return _is_number(value) and cast("float", value) >= 0
+
+
+def _optional(
+    check: Callable[[object], bool], entry: dict[str, Any], *names: str
+) -> str | None:
+    # the first of the fields that is there and fails the check
+    return next(
+        (
+            name
+            for name in names
+            if entry.get(name) is not None and not check(entry[name])
+        ),
+        None,
+    )
+
+
 def _problem(entry: dict[str, Any]) -> str | None:
     # why an entry can't be read, or None if it can
     if not _is_text(entry.get("record_log")) or not entry["record_log"]:
@@ -213,8 +264,11 @@ def _problem(entry: dict[str, Any]) -> str | None:
     for name in ("exchange", "sentinel"):
         if not _is_text(entry.get(name)):
             return f"a {kind} entry has no {name}"
-    if not isinstance(entry.get("time"), (int, float)):
+    if not _is_time(entry.get("time")):
         return f"a {kind} entry has no time"
+    wrong = _optional(_is_text, entry, "run", "conversation", "proxy_call_id")
+    if wrong is not None:
+        return f"a {kind} entry's {wrong} isn't text"
     if entry.get("eval_id") is not None:
         if not all(_is_text(entry.get(n)) for n in ("eval_id", "sample_uuid")):
             return f"a {kind} entry names an eval and no sample"
@@ -223,17 +277,40 @@ def _problem(entry: dict[str, Any]) -> str | None:
     if kind == "end":
         if entry.get("state") not in ("decided", "not_judged", "discarded"):
             return "an end entry has no state"
+        if _optional(_is_text, entry, "outcome", "reason") is not None:
+            return "an end entry's outcome or reason isn't text"
+        if _optional(_is_bool, entry, "operation") is not None:
+            return "an end entry's operation isn't true or false"
         return None
     if entry.get("stage") not in _STAGES or not _is_text(entry.get("step_id")):
         return f"a {kind} entry has no step"
-    if kind == "record" and not all(
-        _is_text(entry.get(n)) for n in ("path", "factory", "kind", "status")
-    ):
-        return "a record entry has no report"
-    if kind == "stage" and not isinstance(entry.get("judged"), bool):
-        return "a stage entry doesn't say whether it was judged"
-    if kind == "review" and not _is_text(entry.get("id")):
-        return "a review entry has no question id"
+    if kind == "record":
+        if not all(
+            _is_text(entry.get(n)) for n in ("path", "factory", "kind", "status")
+        ):
+            return "a record entry has no report"
+        wrong = (
+            _optional(_is_text, entry, "function", "action", "error", "reason")
+            or _optional(_is_time, entry, "timestamp", "completed")
+            or _optional(_is_duration, entry, "working_time")
+            or _optional(_is_suspicion, entry, "suspicion")
+            or _optional(_is_bool, entry, "audit")
+        )
+        if wrong is not None:
+            return f"a record entry's {wrong} can't be read"
+    if kind == "stage":
+        if not isinstance(entry.get("judged"), bool):
+            return "a stage entry doesn't say whether it was judged"
+        if _optional(_is_text, entry, "action", "reason") is not None:
+            return "a stage entry's action or reason isn't text"
+    if kind == "review":
+        if not _is_text(entry.get("id")):
+            return "a review entry has no question id"
+        wrong = _optional(
+            _is_text, entry, "decision", "reason", "resolution", "cause", "channel"
+        ) or _optional(_is_time, entry, "asked", "answered", "resolved")
+        if wrong is not None:
+            return f"a review entry's {wrong} can't be read"
     return None
 
 
@@ -282,12 +359,28 @@ class _Try:
         return ends[-1] if ends else None
 
     def steps(self) -> list[_Step]:
-        # each step the try reached, its outcome the latest the try wrote, and
-        # its records those of the exchange that outcome is of
+        # Each step the try reached, its outcome the latest the try wrote, and
+        # its records those of the exchange that outcome is of. A call paused
+        # for a person is one try over several exchanges, and the provider is
+        # called again after a failure, as `request_result` reports the latest
+        # reply in place of the earlier: so the reply's steps are those of one
+        # exchange, taken whole, the one the try ended at, or else its last.
+        # The request's steps are judged once, whichever exchange they are of.
+        replies = [e for e in self.entries if e.get("stage") in _REPLY_STAGES]
+        end = self.end
+        reply_exchange = (
+            end["exchange"]
+            if end is not None
+            else replies[-1]["exchange"]
+            if replies
+            else None
+        )
         order: list[tuple[str, str]] = []
         held: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for entry in self.entries:
             if entry["type"] == "end":
+                continue
+            if entry["stage"] in _REPLY_STAGES and entry["exchange"] != reply_exchange:
                 continue
             key = (entry["stage"], entry["step_id"])
             if key not in held:

@@ -313,3 +313,39 @@ async def test_a_question_asked_through_a_channel_is_counted(tmp_path: Path) -> 
     assert (question["decision"], question["resolution"]) == ("approve", "answered")
     [total] = _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).totals)
     assert total["human_reviews"]["total"] == total["human_reviews"]["answered"] == 1
+
+
+@pytest.mark.anyio
+async def test_entries_with_fields_that_cant_be_read_are_passed_over(
+    tmp_path: Path, caplog: Any
+) -> None:
+    out = io.StringIO()
+    handler = await _evals_call(out)
+    whole = _written(handler, out, tmp_path / "whole.log")
+    lines = whole.read_text().splitlines()
+    first = json.loads(lines[0])
+    end = next(json.loads(line) for line in lines if json.loads(line)["type"] == "end")
+    stage = next(
+        json.loads(line) for line in lines if json.loads(line)["type"] == "stage"
+    )
+    record = next(
+        json.loads(line) for line in lines if json.loads(line)["type"] == "record"
+    )
+    # each takes the number of a real entry that comes after it
+    broken: list[dict[str, Any]] = [
+        # a run no eval names, by a key that can't be one
+        {k: v for k, v in end.items() if not k.startswith(("eval", "request", "try"))}
+        | {"run": [], "sample_uuid": None, "sequence": first["sequence"]},
+        {**stage, "action": ["proceed"], "sequence": stage["sequence"]},
+        {**record, "timestamp": 1e20, "sequence": record["sequence"]},
+        {**record, "suspicion": "high", "sequence": record["sequence"]},
+    ]
+    mixed = tmp_path / "mixed.log"
+    mixed.write_text("\n".join([*map(json.dumps, broken), *lines]) + "\n")
+
+    with caplog.at_level(logging.WARNING):
+        read = read_record_log(mixed)
+
+    assert _steps(read) == _steps(read_record_log(whole))
+    [warned] = [r.getMessage() for r in caplog.records]
+    assert "4 lines of" in warned

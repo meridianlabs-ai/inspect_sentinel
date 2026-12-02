@@ -75,9 +75,12 @@ class StdoutRecordLog:
         """Write one entry and flush it, so that it leaves the sidecar at once.
 
         Raises:
-            RecordLogError: If standard output is closed, or its reader has gone, as with a broken pipe.
+            RecordLogError: If standard output is closed, or wasn't open when the sidecar started, or its reader has gone, as with a broken pipe.
         """
         stream = self._stream if self._stream is not None else sys.stdout
+        if stream is None:
+            # as when the sidecar was started with standard output closed
+            raise RecordLogError("Standard output isn't open.")
         try:
             stream.write(entry + "\n")
             stream.flush()
@@ -132,7 +135,7 @@ class Where:
 class EntryWriter:
     """Numbers each entry of the sidecar's record log, and has one thread of its own write them to the destination, in order.
 
-    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry is made and numbered on the caller's thread, and put on a bounded queue, so that a destination that blocks, as standard output does once its reader stops reading, never holds up the sidecar's event loop. An entry that can't be written as JSON, that finds the queue full, or that the destination fails to take keeps its number, is lost, and marks its call's `Logged`; a warning goes to the sidecar's own log as entries start being lost, and again once one is written. Whether the call goes ahead is the `fallback`'s to say, and `written` is how a caller under `fail_closed` learns it.
+    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry is made and numbered on the caller's thread, and put on a bounded queue, so that a destination that blocks, as standard output does once its reader stops reading, never holds up the sidecar's event loop. An entry that can't be written as JSON, that finds the queue full, or that the destination fails to take keeps its number, is lost, and marks its call's `Logged`. The first entry lost, or not written within `WRITTEN_WAIT` of a caller's wait, marks the whole log `failed` until the process stops. What the sidecar's own log is told of it is sent by another thread of the writer's, never by the caller's or while the writer's lock is held, so a stalled log of its own never stalls the sidecar either. Whether a call goes ahead is the `fallback`'s to say, and `written` is how a caller under `fail_closed` learns it.
     """
 
     def __init__(
@@ -141,7 +144,7 @@ class EntryWriter:
         sentinel: str,
         fallback: RecordLogFallback,
         *,
-        waiting: int = ENTRIES_WAITING,
+        waiting: int | None = None,
     ) -> None:
         """Create the writer, with a new id for its log.
 
@@ -149,7 +152,7 @@ class EntryWriter:
             log: The destination.
             sentinel: The name of the sentinel the sidecar runs, which every entry carries.
             fallback: What becomes of a call whose entry can't be written.
-            waiting: How many entries may wait to be written at once.
+            waiting: How many entries may wait to be written at once. `ENTRIES_WAITING` if None.
         """
         self.id = uuid.uuid4().hex
         """The log's id, made when the sidecar starts."""
@@ -157,15 +160,32 @@ class EntryWriter:
         self._log = log
         self._sentinel = sentinel
         self._sequence = 0
-        self._queue: queue.Queue[tuple[int, str, Logged]] = queue.Queue(waiting)
-        # guards the counts below, which the writer's thread changes too
+        self._queue: queue.Queue[tuple[int, str, Logged] | None] = queue.Queue(
+            waiting if waiting is not None else ENTRIES_WAITING
+        )
+        # guards the counts below, which the writer's thread changes too; no
+        # I/O is ever done while it is held
         self._changed = threading.Condition()
         self._unwritten = 0
+        self._failed = False
         self._thread: threading.Thread | None = None
-        # the number of the first entry lost since one was last written, and
-        # how many have been lost since
-        self._lost_from: int | None = None
-        self._lost = 0
+        # The entries lost since one was last written after them: the first
+        # and the last by number, and how many. An outage ends only with an
+        # entry written whose number is past every one lost in it, so an
+        # older write that ends late doesn't end it.
+        self._outage: tuple[int, int, int] | None = None
+        # what the sidecar's own log is to be told, and the thread that tells it
+        self._told: queue.Queue[tuple[str, tuple[object, ...]] | None] = queue.Queue(
+            _TOLD_WAITING
+        )
+        self._teller: threading.Thread | None = None
+        self._untold = 0
+
+    @property
+    def failed(self) -> bool:
+        """Whether an entry was lost, or not written within `WRITTEN_WAIT` of a caller's wait, since the writer was made. Under `fail_closed`, nothing goes on from then until the sidecar restarts."""
+        with self._changed:
+            return self._failed
 
     def write(
         self,
@@ -223,17 +243,29 @@ class EntryWriter:
         """Wait for a call's entries to be written, for at most `WRITTEN_WAIT` seconds.
 
         Returns:
-            Whether every entry about the call was written. One that is still waiting once the time is up counts as lost, and the call's `logged` says so from then on.
+            Whether every entry about the call was written and none of the log's was lost: False once the log has `failed`. An entry still waiting once the time is up fails the log, as a lost one does, though it may yet be written.
         """
         deadline = time.monotonic() + WRITTEN_WAIT
         pause = 0.0005
+        waiting = 0
         while True:
             with self._changed:
-                if logged.waiting == 0 or logged.lost:
-                    return not logged.lost
-                if time.monotonic() >= deadline:
-                    logged.lost = True
+                if self._failed or logged.lost:
                     return False
+                if logged.waiting == 0:
+                    return True
+                timed_out = time.monotonic() >= deadline
+                if timed_out:
+                    logged.lost = self._failed = True
+                    waiting = logged.waiting
+            if timed_out:
+                self._tell(
+                    "The record log %s didn't write a call's %d entries within %s seconds, so the call is refused. The log is taken as failed until the sidecar restarts, and calls are refused, though the entries may yet be written.",
+                    self.id,
+                    waiting,
+                    WRITTEN_WAIT,
+                )
+                return False
             await anyio.sleep(pause)
             pause = min(pause * 2, 0.02)
 
@@ -249,11 +281,46 @@ class EntryWriter:
         with self._changed:
             return self._changed.wait_for(lambda: self._unwritten == 0, timeout)
 
+    def close(self, timeout: float | None = None) -> bool:
+        """Wait, on this thread, for every entry made so far to be written or lost, then stop the writer's threads, as the sidecar stops.
+
+        An entry still waiting once the time is up is said to be lost, on the sidecar's own log, so that a log whose last calls are missing never reads as whole; the writer's thread, blocked on the destination, is left to the process's end.
+
+        Args:
+            timeout: The longest to wait, in seconds, or None for no limit.
+
+        Returns:
+            Whether every entry was written or lost in time.
+        """
+        drained = self.flush(timeout)
+        if drained:
+            thread = self._thread
+            if thread is not None:
+                self._queue.put(None)
+                thread.join(timeout)
+        else:
+            with self._changed:
+                waiting = self._unwritten
+            # told on this thread, as the sidecar stops, where nothing else waits
+            logger.warning(
+                "The record log %s stopped with %d entries still waiting to be written, which are lost: its last calls are missing.",
+                self.id,
+                waiting,
+            )
+        teller = self._teller
+        if teller is not None:
+            try:
+                self._told.put(None, timeout=timeout)
+            except queue.Full:
+                return drained
+            teller.join(timeout)
+        return drained
+
     def _writing(self) -> None:
         # the writer's thread, which takes the entries in the order they were
         # numbered and is the only one to call the destination
-        while True:
-            sequence, line, logged = self._queue.get()
+        while (taken := self._queue.get()) is not None:
+            sequence, line, logged = taken
             failure: Exception | None = None
             try:
                 self._log.write(line)
@@ -273,39 +340,81 @@ class EntryWriter:
         *,
         queued: bool = True,
     ) -> None:
-        # One entry was written, or lost. A loss is logged and gone on from,
-        # unless the fallback refuses the call: an agent shouldn't stop because
+        # One entry was written, or lost. A loss is told and gone on from,
+        # unless the fallback refuses calls: an agent shouldn't stop because
         # its log broke, and the entry's number is left out of the log, which
-        # shows the gap.
+        # shows the gap. Only counts change under the lock; what is to be
+        # told is sent after.
+        told: tuple[str, tuple[object, ...]] | None = None
         with self._changed:
             if queued:
                 logged.waiting -= 1
                 self._unwritten -= 1
             if failure is not None:
-                logged.lost = True
-                self._lost += 1
-                if self._lost_from is None:
-                    self._lost_from = sequence
-                    logger.warning(
-                        "The record log %s couldn't be written from entry %d on (%s: %s). %s",
-                        self.id,
-                        sequence,
-                        type(failure).__name__,
-                        failure,
-                        "Calls whose entries can't be written are refused."
-                        if self.fallback == "fail_closed"
-                        else "Calls go ahead without their entries.",
+                logged.lost = self._failed = True
+                if self._outage is None:
+                    self._outage = (sequence, sequence, 1)
+                    told = (
+                        "The record log %s lost entry %d (%s: %s). %s",
+                        (
+                            self.id,
+                            sequence,
+                            type(failure).__name__,
+                            failure,
+                            "It is taken as failed until the sidecar restarts, and calls are refused."
+                            if self.fallback == "fail_closed"
+                            else "Calls go ahead without their entries.",
+                        ),
                     )
-            elif self._lost_from is not None:
-                logger.warning(
-                    "The record log %s is written again from entry %d, after %d lost from entry %d on.",
-                    self.id,
-                    sequence,
-                    self._lost,
-                    self._lost_from,
+                else:
+                    first, last, count = self._outage
+                    self._outage = (
+                        min(first, sequence),
+                        max(last, sequence),
+                        count + 1,
+                    )
+            elif self._outage is not None and sequence > self._outage[1]:
+                first, last, count = self._outage
+                self._outage = None
+                told = (
+                    "The record log %s is written again at entry %d, after %d entries were lost, numbered %d to %d among them.",
+                    (self.id, sequence, count, first, last),
                 )
-                self._lost_from, self._lost = None, 0
             self._changed.notify_all()
+        if told is not None:
+            self._tell(told[0], *told[1])
+
+    def _tell(self, message: str, *args: object) -> None:
+        # a warning for the sidecar's own log, sent by a thread of its own; a
+        # warning past what may wait is counted, and told with the next
+        try:
+            self._told.put_nowait((message, args))
+        except queue.Full:
+            with self._changed:
+                self._untold += 1
+            return
+        if self._teller is None:
+            self._teller = threading.Thread(
+                target=self._telling, name=f"record log {self.id} warnings", daemon=True
+            )
+            self._teller.start()
+
+    def _telling(self) -> None:
+        while (told := self._told.get()) is not None:
+            message, args = told
+            with self._changed:
+                untold, self._untold = self._untold, 0
+            logger.warning(message, *args)
+            if untold:
+                logger.warning(
+                    "The record log %s had %d more warnings that weren't told.",
+                    self.id,
+                    untold,
+                )
+
+
+_TOLD_WAITING = 100
+"""How many of the writer's warnings may wait to be told. One past that is counted, and the count is told with the next."""
 
 
 def _where(where: Where) -> dict[str, Any]:

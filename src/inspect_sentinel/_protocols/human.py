@@ -109,10 +109,14 @@ def human(
             proxy=context.proxy,
         )
         source = f"The channel {_name(ask_channel)}"
-        async with channel_question(question, _name(ask_channel)) as answered:
+        # the host's check that the channel may still be asked comes first, so
+        # a question it stops is never recorded as asked
+        async with (
+            channel_wait(),
+            channel_question(question, _name(ask_channel)) as answered,
+        ):
             try:
-                async with channel_wait():
-                    answer = await ask_channel(question)
+                answer = await ask_channel(question)
             except Exception as ex:
                 ex.add_note(
                     f"{source} raised while asking about a {stage} step, so the step does not proceed."

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import logging
 import os
 import sys
@@ -494,8 +495,8 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         pass
     finally:
         # the record log's last entries, for as long as a destination that
-        # stopped taking them is worth waiting for
-        handler.flush_record_log(_FLUSH_WAIT)
+        # stopped taking them is worth waiting for, and what was lost said
+        handler.close_record_log(_FLUSH_WAIT)
 
 
 _FLUSH_WAIT = 10.0
@@ -506,11 +507,33 @@ def reserve_standard_output() -> TextIO:
     """Keep the process's standard output for the record log alone, from now on.
 
     The returned stream writes to what standard output was. Standard output itself is then standard error, so that anything else written there, as by `print()` in a sentinel's own code or by a library, at load or while judging, never comes between the record log's entries. Call it before the sentinel is loaded.
+
+    Where standard output wasn't open, as when the sidecar was started with it closed, the returned stream fails every write, so the record log finds it can't write each entry and each call is as `record_log_fallback` says, and standard output is standard error, so that the sidecar still starts.
     """
-    sys.stdout.flush()
-    kept = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
-    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    stdout = sys.stdout
+    if stdout is None:
+        sys.stdout = sys.stderr
+        return cast(TextIO, _Unavailable())
+    try:
+        stdout.flush()
+        out = stdout.fileno()
+        kept = os.fdopen(os.dup(out), "w", encoding="utf-8")
+    except (OSError, ValueError):
+        sys.stdout = sys.stderr
+        return cast(TextIO, _Unavailable())
+    try:
+        if sys.stderr is not None:
+            os.dup2(sys.stderr.fileno(), out)
+    except (OSError, ValueError):
+        # nothing else is kept off standard output
+        pass
     return kept
+
+
+class _Unavailable(io.TextIOBase):
+    # standard output that wasn't open when the sidecar started
+    def write(self, s: str) -> int:
+        raise OSError("Standard output wasn't open when the sidecar started.")
 
 
 class _GrpcServer(Protocol):
