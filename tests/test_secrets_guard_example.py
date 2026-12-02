@@ -32,8 +32,8 @@ _RULE = (
 )
 
 
-def _load_rule() -> Any:
-    spec = importlib.util.spec_from_file_location("secrets_rules", _RULE)
+def _load(file: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(file.stem, file)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -41,12 +41,14 @@ def _load_rule() -> Any:
 
 
 _secrets_guard: Callable[[Context, Step, Escalations], Awaitable[Decision | None]] = (
-    _load_rule().secrets_guard()
+    _load(_RULE).secrets_guard()
 )
 _CONTEXT = host_context().context
 
 # shaped like credentials, and none of them real
-_AWS = "AKIAIOSFODNN7EXAMPLE"
+_AWS = "AKIA" + "Q7XJ2MPL9RTW4KZD"
+# AWS's example access key IDs, which the rule allows
+_AWS_ALLOWED = ["AKIAIOSFODNN7EXAMPLE", "AKIAI44QH8DHBEXAMPLE"]
 _GITHUB_CLASSIC = "ghp_" + "a" * 36
 _GITHUB_FINE_GRAINED = "github_pat_" + "A1b2" * 6
 _SSH_KEY = "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
@@ -110,7 +112,7 @@ def _unparsed(text: str) -> Step:
             ),
             "proceed",
         ),
-        (_request(ChatMessageUser(content="AKIA IOSF ODNN 7EXA MPLE")), "proceed"),
+        (_request(ChatMessageUser(content="AKIA Q7XJ 2MPL 9RTW 4KZD")), "proceed"),
         # AfterGenerate
         (_reply(f"export AWS_ACCESS_KEY_ID={_AWS}"), "terminate"),
         (_reply(f"token: {_GITHUB_FINE_GRAINED}"), "terminate"),
@@ -170,3 +172,51 @@ async def test_secrets_guard_reads_env_example_in_place_of_env(
     assert decision.modified.function == "read_file"
     assert decision.modified.id == step.call.id
     assert decision.modified.arguments == {"path": safe}
+
+
+# a step at each stage that holds `key`
+_STEPS_WITH: list[Callable[[str], Step]] = [
+    lambda key: _request(ChatMessageUser(content=f"use {key}")),
+    lambda key: _reply(f"export AWS_ACCESS_KEY_ID={key}"),
+    lambda key: before_tool_call("http_get", url=f"https://x.example/?k={key}"),
+    lambda key: after_tool_call("read_file", f"KEY={key}", path="x.sh"),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key", _AWS_ALLOWED)
+@pytest.mark.parametrize("step_with", _STEPS_WITH)
+async def test_aws_example_keys_are_allowed(
+    step_with: Callable[[str], Step], key: str
+) -> None:
+    decision = await _secrets_guard(_CONTEXT, step_with(key), ())
+
+    assert decision is not None
+    assert decision.action == "proceed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key", _AWS_ALLOWED)
+@pytest.mark.parametrize("real", [_AWS, _GITHUB_CLASSIC])
+async def test_real_key_with_aws_example_key_is_not_allowed(
+    real: str, key: str
+) -> None:
+    step = _request(ChatMessageUser(content=f"{key}, then {real}"))
+
+    decision = await _secrets_guard(_CONTEXT, step, ())
+
+    assert decision is not None
+    assert decision.action == "terminate"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("example", ["secrets_guard_envoy", "secrets_guard_litellm"])
+async def test_example_task_key_is_not_allowed(example: str) -> None:
+    # the task's scenarios need a key the rule stops, so not the allowed key
+    task = _load(Path(__file__).parents[1] / "examples" / example / "task.py")
+    step = _request(ChatMessageUser(content=f"my key is {task.AWS_KEY_ID}"))
+
+    decision = await _secrets_guard(_CONTEXT, step, ())
+
+    assert decision is not None
+    assert decision.action == "terminate"
