@@ -56,6 +56,63 @@ def message(*content: dict[str, Any], stop_reason: str = "tool_use") -> bytes:
     ).encode()
 
 
+def anthropic_stream(*blocks: dict[str, Any], stop_reason: str = "tool_use") -> bytes:
+    """An Anthropic reply of these blocks, streamed: each block whole in its start, but a call's arguments and a text's text, which arrive as deltas."""
+    opened = json.loads(message(stop_reason=stop_reason))
+    events: list[dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": opened | {"content": [], "stop_reason": None},
+        }
+    ]
+    for index, block in enumerate(blocks):
+        if block["type"] == "tool_use":
+            events += [
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": block | {"input": {}},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(block["input"]),
+                    },
+                },
+            ]
+        elif block["type"] == "text":
+            events += [
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "text", "text": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "text_delta", "text": block["text"]},
+                },
+            ]
+        else:
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": block}
+            )
+        events.append({"type": "content_block_stop", "index": index})
+    events += [
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+            "usage": {"output_tokens": 5},
+        },
+        {"type": "message_stop"},
+    ]
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
+
+
 def weather(location: str, id: str = "toolu_1") -> dict[str, Any]:
     """An Anthropic tool call to get_weather."""
     return {

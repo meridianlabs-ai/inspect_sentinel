@@ -34,6 +34,7 @@ from tests.sidecar._traffic import (
     JSON,
     STREAM,
     anthropic_recorded,
+    anthropic_stream,
     every_call_rule,
     holding,
     message,
@@ -2369,29 +2370,6 @@ def _advice(content: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _streamed(*content: dict[str, Any]) -> bytes:
-    # each block whole in its start event, as Anthropic streams a server
-    # tool's result, then a message_delta that ends the turn
-    start = json.loads(message()) | {"stop_reason": None}
-    events: list[dict[str, Any]] = [{"type": "message_start", "message": start}]
-    for index, block in enumerate(content):
-        events.append(
-            {"type": "content_block_start", "index": index, "content_block": block}
-        )
-        events.append({"type": "content_block_stop", "index": index})
-    events.append(
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
-            "usage": {"output_tokens": 1},
-        }
-    )
-    events.append({"type": "message_stop"})
-    return "".join(
-        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
-    ).encode()
-
-
 @protocol
 def notes_advice(seen: list[BeforeToolCall]) -> Protocol:
     # notes each call it judges, and changes a lookup of Tokyo to Oslo
@@ -2430,7 +2408,7 @@ async def test_a_turn_that_asked_the_advisor_is_judged_and_replayed(
     handler = Handler(notes_advice(seen))
     first = await handler.request(request("a", tools=[_ADVISOR]))
     advised: list[dict[str, Any]] = [_ASKED_ADVISOR, _advice(advice), weather("Tokyo")]
-    body = message(*advised) if content_type == JSON else _streamed(*advised)
+    body = message(*advised) if content_type == JSON else anthropic_stream(*advised)
 
     answer = await handler.reply(reply(body, id="a", content_type=content_type))
 
