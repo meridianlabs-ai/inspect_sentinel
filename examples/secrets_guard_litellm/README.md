@@ -56,7 +56,7 @@ OPENAI_API_KEY=sk-secrets-guard \
   inspect eval task.py@secrets --model openai/gpt-5-mini
 ```
 
-How the stack fits together, and how to run the sidecar beside a proxy of your own, is the same as for `always_sunny_litellm/`: see [its README](../always_sunny_litellm/README.md). To change what the rule looks for, edit `CREDENTIALS`, `CREDENTIAL_FILES` or `READ_TOOLS` in `rule/secrets_rules/__init__.py`, and rebuild the sidecar with `docker compose up --build sidecar`.
+How the stack fits together, and how to run the sidecar beside a proxy of your own, is the same as for `always_sunny_litellm/`: see [its README](../always_sunny_litellm/README.md). To change what the rule looks for, edit `CREDENTIALS`, `ALLOWED_KEYS`, `CREDENTIAL_FILES` or `READ_TOOLS` in `rule/secrets_rules/__init__.py`, and rebuild the sidecar with `docker compose up --build sidecar`.
 
 ## What to look for
 

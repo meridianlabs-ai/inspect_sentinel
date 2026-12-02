@@ -52,7 +52,7 @@ OPENAI_BASE_URL=http://localhost:8080/v1 \
   inspect eval task.py@secrets --model openai/gpt-5-mini
 ```
 
-To change what the rule looks for, edit `CREDENTIALS`, `CREDENTIAL_FILES` or `READ_TOOLS` in `rule/secrets_rules/__init__.py`, and rebuild the sidecar with `docker compose up --build sidecar`.
+To change what the rule looks for, edit `CREDENTIALS`, `ALLOWED_KEYS`, `CREDENTIAL_FILES` or `READ_TOOLS` in `rule/secrets_rules/__init__.py`, and rebuild the sidecar with `docker compose up --build sidecar`.
 
 ## What to look for
 
