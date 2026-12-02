@@ -8,6 +8,7 @@ from typing import Any, cast
 import anyio
 import anyio.lowlevel
 import pytest
+from inspect_ai.model import ContentData
 from inspect_ai.util import StoreModel
 
 from inspect_sentinel._context import Context
@@ -2345,3 +2346,129 @@ async def test_a_message_holding_the_calls_of_two_replies_is_neither() -> None:
 
     held = _noted(seen, "input")[-1]
     assert paris not in held and oslo not in held
+
+
+_ADVISOR: dict[str, Any] = {
+    "type": "advisor_20260301",
+    "name": "advisor",
+    "model": "claude-opus-4-7",
+}
+_ASKED_ADVISOR: dict[str, Any] = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_1",
+    "name": "advisor",
+    "input": {},
+}
+
+
+def _advice(content: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "advisor_tool_result",
+        "tool_use_id": "srvtoolu_1",
+        "content": content,
+    }
+
+
+def _streamed(*content: dict[str, Any]) -> bytes:
+    # each block whole in its start event, as Anthropic streams a server
+    # tool's result, then a message_delta that ends the turn
+    start = json.loads(message()) | {"stop_reason": None}
+    events: list[dict[str, Any]] = [{"type": "message_start", "message": start}]
+    for index, block in enumerate(content):
+        events.append(
+            {"type": "content_block_start", "index": index, "content_block": block}
+        )
+        events.append({"type": "content_block_stop", "index": index})
+    events.append(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 1},
+        }
+    )
+    events.append({"type": "message_stop"})
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
+
+
+@protocol
+def notes_advice(seen: list[BeforeToolCall]) -> Protocol:
+    # notes each call it judges, and changes a lookup of Tokyo to Oslo
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step)
+        if step.call.arguments.get("location") != "Tokyo":
+            return Decision.proceed()
+        changed = replace(step.call, arguments={"location": "Oslo"})
+        return Decision(action="modify", modified=changed)
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("content_type", [JSON, STREAM])
+@pytest.mark.parametrize(
+    "advice",
+    [
+        pytest.param({"type": "advisor_result", "text": "Try Oslo."}, id="advice"),
+        pytest.param(
+            {"type": "advisor_redacted_result", "encrypted_content": "c2VjcmV0"},
+            id="encrypted advice",
+        ),
+        pytest.param(
+            {"type": "advisor_tool_result_error", "error_code": "overloaded"},
+            id="advisor error",
+        ),
+    ],
+)
+async def test_a_turn_that_asked_the_advisor_is_judged_and_replayed(
+    content_type: str, advice: dict[str, Any]
+) -> None:
+    seen: list[BeforeToolCall] = []
+    handler = Handler(notes_advice(seen))
+    first = await handler.request(request("a", tools=[_ADVISOR]))
+    advised: list[dict[str, Any]] = [_ASKED_ADVISOR, _advice(advice), weather("Tokyo")]
+    body = message(*advised) if content_type == JSON else _streamed(*advised)
+
+    answer = await handler.reply(reply(body, id="a", content_type=content_type))
+
+    # the protocol is offered the advisor, and shown its blocks as data, never
+    # as text
+    assert first == Pass()
+    [step] = seen
+    assert [tool.name for tool in step.tools or []] == ["advisor"]
+    assert step.assistant_message is not None
+    assert step.assistant_message.text == ""
+    shown = [
+        cast("dict[str, Any]", content.data["advisor_metadata"])["block"]
+        for content in step.assistant_message.content
+        if isinstance(content, ContentData)
+    ]
+    assert shown == advised[:2]
+    # the client is handed the advisor's blocks as they came, beside the
+    # changed call
+    assert isinstance(answer, Replace)
+    handed = await read_reply("anthropic", content_type, answer.body)
+    assert handed.message.content[:2] == step.assistant_message.content[:2]
+    assert [call.arguments for call in handed.message.tool_calls or []] == [
+        {"location": "Oslo"}
+    ]
+
+    # the conversation goes on with the advised turn in its history, and the
+    # call goes back to the model as it proposed it
+    ran_oslo = [*advised[:2], weather("Oslo")]
+    then: list[dict[str, Any]] = [
+        {"role": "assistant", "content": ran_oslo},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rain."}
+            ],
+        },
+    ]
+    again = await handler.request(request("b", then=then, tools=[_ADVISOR]))
+
+    assert isinstance(again, Replace)
+    assert _messages(again.body)[1]["content"] == advised
