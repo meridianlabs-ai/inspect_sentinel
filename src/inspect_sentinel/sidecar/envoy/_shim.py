@@ -197,6 +197,8 @@ class _Exchange:
         # delivering the stream's output, which only forwards it, so it ends
         # with the exchange while the stream's judging goes on
         self._delivery: asyncio.Task[None] | None = None
+        # `close` stopped the delivery, and whatever called it ends the answers
+        self._delivery_stopped = False
         # the request was sent on to the provider, and a reply is owed
         self._forwarded = False
         self._body_ended = False
@@ -267,8 +269,11 @@ class _Exchange:
         # while no answer waits, since each ends the answers as its last act.
         delivery = self._delivery
         if not reading.done():
-            if delivery is None or not delivery.done() or delivery.cancelled():
-                # `close` cancels the delivery, and its caller ends the answers
+            if delivery is None or not delivery.done():
+                return False
+            if delivery.cancelled() and self._delivery_stopped:
+                # `close` cancelled it, and its caller ends the answers. A
+                # delivery cancelled by anything else leaves no one to.
                 return False
             stopped: asyncio.Future[None] = delivery
         elif reading.cancelled() or reading.exception() is not None:
@@ -287,6 +292,7 @@ class _Exchange:
     async def close(self) -> None:
         """Stop the reply's stream if it hasn't ended, as when Envoy has stopped waiting. A request sent on whose reply never began is recorded as cut off."""
         if self._delivery is not None:
+            self._delivery_stopped = True
             self._delivery.cancel()
         if self._error_end_pending:
             # The error's body didn't all arrive, so there is no whole error

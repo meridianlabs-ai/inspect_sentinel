@@ -27,6 +27,7 @@ from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
+from inspect_sentinel.sidecar._reply_stream import ReplyStream
 from inspect_sentinel.sidecar._serve import (
     parse_arguments,
 )
@@ -663,6 +664,20 @@ def cancelled_at(step: type[BeforeGenerate] | type[BeforeToolCall]) -> Protocol:
     return decide
 
 
+class _CancelledAsDelivered(ReplyStream):
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        async with self._receive:
+            raise asyncio.CancelledError
+        yield
+
+
+class _DeliveryIsCancelled(Handler):
+    """A handler whose reply streams end the task that delivers them as a cancelled task ends."""
+
+    def reply_stream(self, start: Any, **limits: Any) -> ReplyStream:
+        return _CancelledAsDelivered(self, start, **limits)
+
+
 _WEATHER = _reply(message(weather("Paris")))
 _OVERLOADED = pb.ProcessingRequest(
     response_headers=_headers({":status": "529", "content-type": "application/json"})
@@ -679,6 +694,7 @@ _OVERLOADED = pb.ProcessingRequest(
         (lambda: FailsAt("reply", "reply_not_judged"), [*_REQUEST, _OVERLOADED], 2),
         (lambda: Handler(cancelled_at(BeforeGenerate)), _REQUEST, 1),
         (lambda: Handler(cancelled_at(BeforeToolCall)), [*_REQUEST, *_WEATHER], 3),
+        (lambda: _DeliveryIsCancelled(weather_rule()), [*_REQUEST, *_WEATHER], 3),
     ],
     ids=[
         "on the request",
@@ -686,6 +702,7 @@ _OVERLOADED = pb.ProcessingRequest(
         "and again as it stops",
         "its judging of the request is cancelled",
         "its judging of the reply is cancelled",
+        "its delivery of the reply is cancelled",
     ],
 )
 async def test_exchange_the_shim_fails_on_ends_with_an_error(
@@ -696,6 +713,8 @@ async def test_exchange_the_shim_fails_on_ends_with_an_error(
     async def sent() -> AsyncIterator[pb.ProcessingRequest]:
         for each in messages:
             yield each
+        # Envoy sends nothing more, and doesn't end its side, while it waits
+        await asyncio.Event().wait()
 
     shim = EnvoyShim(handler(), max_body_bytes=1024 * 1024)
     answers: list[pb.ProcessingResponse] = []
