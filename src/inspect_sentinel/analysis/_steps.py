@@ -57,6 +57,8 @@ def sentinel_steps(events: DataFrame, samples: DataFrame) -> DataFrame:
 
     At the model stages a row is one generate, and at the tool stages one tool call, for a sentinel inside Inspect and for a sidecar alike. A step's events are grouped as Inspect's log viewer groups them, and a sentinel inside Inspect and a sidecar that saw the same step are a row each.
 
+    A row's `step_id` is the id its events name, not the key replay gives the step (`inspect_sentinel.scout`'s `replay_step_id`), so rows don't join Scout's results on `step_id`. They join by sample, `sample_id` with a result's `transcript_id` and `eval_id` with its `transcript_source_id`, and within a sample on `stage` and, with `as_reader()`'s results, on `conversation`. A replay can put a tool call in another conversation, the one whose model call proposed it, where a row has the one where the sentinel checked it. These keys name a group of steps, not one step, so add up each side by them before merging.
+
     Args:
         events: The logs' sentinel events, as `events_df(logs, columns=EventInfo + EventTiming + SentinelEventColumns, filter=lambda e: e.event == "sentinel")` reads them, in the order it gives. Events of other types are left out.
         samples: The logs' samples, as `samples_df(logs, columns=SampleSentinelStats)` reads them. They say whether what isn't in the log was withheld.
