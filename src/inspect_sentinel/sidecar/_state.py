@@ -246,6 +246,12 @@ class Attempt:
     end_logged: bool = field(default=False, repr=False, compare=False)
     """Whether the record log has the attempt's `end` entry, which it has once."""
 
+    judgings: int = field(default=0, repr=False, compare=False)
+    """How many judgings of the attempt run now, in this process. Its `end` entry waits for them."""
+
+    paused: bool = field(default=False, repr=False, compare=False)
+    """Whether the attempt is one a person was asked about, the try `request_result` reports for its call whatever tries came after. Kept here for its `end` entry, which may be written once the sample has ended and the handler has let the call go."""
+
     @property
     def stages(self) -> list[StageOutcome]:
         """Each step the attempt began, in order: judged, or begun and not judged."""

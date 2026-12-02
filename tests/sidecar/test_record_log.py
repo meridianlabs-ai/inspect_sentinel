@@ -117,9 +117,14 @@ def scores_requests() -> Monitor:
 
 @monitor
 def keeps_what_cant_be_written(held: str = "an object") -> Monitor:
-    # an observation whose metadata can't be written as JSON: an object, or
-    # an integer pydantic takes and Python's JSON encoder won't write
-    value = object() if held == "an object" else 10**5000
+    # an observation whose metadata can't be written as JSON: an object, an
+    # integer pydantic takes and Python's JSON encoder won't write, or text
+    # that isn't UTF-8, as a file's name read with a byte that isn't
+    value = {
+        "an object": object(),
+        "an integer too long": 10**5000,
+        "text that isn't UTF-8": "caf\udce9",
+    }[held]
 
     async def check(context: Context, step: AfterGenerate) -> Observation:
         return Observation(suspicion=0.5, metadata={"held": value})
@@ -1044,7 +1049,9 @@ async def test_a_reply_stream_hands_on_only_a_refusal_once_the_log_has_failed(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("held", ["an object", "an integer too long"])
+@pytest.mark.parametrize(
+    "held", ["an object", "an integer too long", "text that isn't UTF-8"]
+)
 async def test_a_report_whose_metadata_cant_be_written_is_logged_with_a_note(
     held: str,
 ) -> None:

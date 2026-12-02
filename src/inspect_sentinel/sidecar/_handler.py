@@ -1432,6 +1432,7 @@ class Handler:
             # exchange
             current = _JUDGING.set(judging)
             self._judgings_in_progress.add(judging)
+            attempt.judgings += 1
             try:
                 with judging.scope:
                     return await judge()
@@ -1446,6 +1447,7 @@ class Handler:
                 raise
             finally:
                 self._judgings_in_progress.discard(judging)
+                attempt.judgings -= 1
                 self._log_settled(attempt)
                 _JUDGING.reset(current)
 
@@ -1500,10 +1502,12 @@ class Handler:
                 self._finish(attempt)
             finally:
                 self._judgings_in_progress.discard(judging)
+                attempt.judgings -= 1
                 self._log_settled(attempt)
                 judging.answerable.set()
 
         self._judgings_in_progress.add(judging)
+        attempt.judgings += 1
         group.start_soon(run)
         try:
             await judging.answerable.wait()
@@ -1612,14 +1616,17 @@ class Handler:
                 add_usage(into.judging_usage, used, billed)
             if operation is not None:
                 into.judging_time += judging.attempt.judging_time
+        where = judging.attempt.where
+        if self._entries is not None and where is not None:
+            # Nor in what the record log has the call come to: the try's one
+            # end, after the steps it is known not to have judged.
+            judging.attempt.end_logged = True
+            if judging.attempt.settled.is_set():
+                self._log_unjudged_steps(where, judging.attempt.tried)
+            self._entries.write("end", where, lambda: end_fields("discarded"))
         # nor is it in the sample's totals
         judging.attempt.tried.forgotten = True
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
-        where = judging.attempt.where
-        if self._entries is not None and where is not None:
-            # nor in what the record log has the call come to: the try's end
-            judging.attempt.end_logged = True
-            self._entries.write("end", where, lambda: end_fields("discarded"))
 
     def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
         # The answer for a try that is being judged when another try of the same model
@@ -3052,6 +3059,7 @@ class Handler:
                 operation.last_heard = time.monotonic()
                 self._operations[key] = operation
                 self._by_attempt[id(attempt)] = operation
+                attempt.paused = True
                 tries = await self._state.attempts(request_id, sample.eval_id)
                 if isinstance(tries, list):
                     operation.tries = max(operation.tries, len(tries))
@@ -3272,17 +3280,19 @@ class Handler:
             or where is None
             or attempt.end_logged
             or not attempt.settled.is_set()
-            or any(j.attempt is attempt for j in self._judgings_in_progress)
+            or attempt.judgings
         ):
             return
         attempt.end_logged = True
         self._log_unjudged_steps(where, attempt.tried)
-        operation = self._operation_of(attempt) is not None
         self._entries.write(
             "end",
             where,
             lambda: end_fields(
-                attempt.state, attempt.outcome, attempt.reason, operation=operation
+                attempt.state,
+                attempt.outcome,
+                attempt.reason,
+                operation=attempt.paused,
             ),
         )
 

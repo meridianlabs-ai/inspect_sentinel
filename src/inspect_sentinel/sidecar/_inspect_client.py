@@ -311,9 +311,10 @@ def report_json(report: Report) -> dict[str, Any]:
     """A report, as the endpoint for evals writes it. A report whose `metadata` can't be written as JSON is written without it, and its `metadata` says why, so that the call's answer, and its record log entry lost for the same reason, can still be told of."""
     try:
         written = report.model_dump(mode="json", exclude_defaults=True)
-        # as the endpoint and the record log write it, which take less than
-        # pydantic does: no NaN, and no integer too long to write
-        json.dumps(written, allow_nan=False)
+        # As the endpoint and the record log write it, which take less than
+        # pydantic does: no NaN, no integer too long to write, and no text
+        # that isn't UTF-8, as a file's name read with a byte that isn't.
+        json.dumps(written, allow_nan=False, ensure_ascii=False).encode()
         return written
     except (TypeError, ValueError, RecursionError) as ex:
         # PydanticSerializationError is a ValueError

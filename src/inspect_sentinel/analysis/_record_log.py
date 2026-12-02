@@ -390,26 +390,16 @@ class _Try:
             if replies
             else None
         )
-        # A step is named by its stage and id. A record written after a step
-        # was judged is of another step with that id, as two calls of one
-        # reply that share an id are: each is a step, as the sidecar counts it.
-        order: list[tuple[str, str, int]] = []
-        held: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
-        latest: dict[tuple[str, str], int] = {}
-        judged: set[tuple[str, str, int]] = set()
+        # A step is named by its stage and id: calls of one reply that share
+        # an id, which no provider's reply should have, are read as one step.
+        order: list[tuple[str, str]] = []
+        held: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for entry in self.entries:
             if entry["type"] == "end":
                 continue
             if entry["stage"] in _REPLY_STAGES and entry["exchange"] != reply_exchange:
                 continue
-            named = (entry["stage"], entry["step_id"])
-            nth = latest.get(named, 0)
-            if entry["type"] == "record" and (*named, nth) in judged:
-                nth += 1
-            latest[named] = nth
-            key = (*named, nth)
-            if entry["type"] == "stage" and entry["judged"]:
-                judged.add(key)
+            key = (entry["stage"], entry["step_id"])
             if key not in held:
                 order.append(key)
             held.setdefault(key, []).append(entry)

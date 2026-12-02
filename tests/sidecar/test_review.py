@@ -658,6 +658,48 @@ async def test_a_question_cancelled_ends_in_the_record_log_before_its_stage() ->
 
 
 @pytest.mark.anyio
+async def test_a_try_that_joins_a_paused_call_keeps_the_stage_it_didnt_judge() -> None:
+    out = io.StringIO()
+    handler = Handler(
+        [notes_turns(), sequential([escalates(), human(stages=["tool_call"])])],
+        record_log=StdoutRecordLog(out),
+    )
+    async with _serving(handler):
+        assert isinstance(await handler.request(_from_eval("x")), Pass)
+        assert isinstance(await handler.request(_from_eval("x2")), Pass)
+        assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+        # the second try's reply can't be read, and the try joins the paused call
+        assert await handler.reply(reply(b"{", id="x2")) is PENDING
+
+    second = [
+        (e["type"], e.get("reason") or e.get("state"))
+        for e in _logged(handler, out)
+        if e["exchange"] == "x2"
+    ]
+    # the stage it is known not to have judged, then its one end
+    assert second == [("stage", "unreadable"), ("end", "discarded")]
+
+
+@pytest.mark.anyio
+async def test_a_paused_calls_end_says_so_once_its_sample_has_ended() -> None:
+    out = io.StringIO()
+    handler = _reviewed(record_log=StdoutRecordLog(out))
+    async with _serving(handler) as client:
+        await _paused_question(handler, client)
+        # the sample ends while a person is asked, and the handler lets the
+        # call go before its judging has unwound and its end is written
+        await _call(
+            client,
+            "end_sample",
+            eval_call("end_sample") | {"sample_uuid": "sample_123"},
+        )
+
+    [ended] = [e for e in _logged(handler, out) if e["type"] == "end"]
+    # still the try `request_result` reports, which a reader goes by
+    assert ended["operation"] is True
+
+
+@pytest.mark.anyio
 async def test_a_try_that_joins_a_paused_call_has_one_end_in_the_record_log() -> None:
     out = io.StringIO()
     handler = _reviewed(record_log=StdoutRecordLog(out))
