@@ -180,10 +180,10 @@ Envoy runs no code of ours. Its side is the Envoy shim, `inspect_sentinel.sideca
 | a reply larger than `--max-body-bytes` | the shim, 502 |
 | a reply in a content encoding other than `identity` (the route asks the provider for an uncompressed reply) | the shim, 502 |
 | a request, when the shim can't be reached | Envoy itself, 500 |
-| a request or reply the shim itself fails on, outside judging | Envoy itself, 500 |
+| a request or reply the shim itself fails on, outside judging | Envoy itself, 500 before the reply's headers have been sent to the client, and a reset stream after |
 | a request, when the shim takes longer than Envoy's wait | Envoy itself, 504 |
 
-An exchange the shim fails on ends with an error. When the shim's own handling of an exchange raises, the shim ends the exchange's gRPC stream with the status `INTERNAL`. Envoy goes on without the shim once a stream ends without an error, which would send on what was never judged. With an error, and `failure_mode_allow` off as the generated configuration has it, Envoy refuses the client itself: with a 500 and no body while the client has been sent nothing, and by cutting the reply off once part of it has gone out (**measured**, Envoy 1.39.6).
+An exchange the shim fails on ends with an error. When reading an exchange's messages from Envoy raises, outside judging, the shim ends the exchange's gRPC stream with the status `INTERNAL`. It does the same when the reading, or the delivery of the reply, stops without ending the answers, as when a judgment is cancelled or stopping the reply raises: a held reply is never timed out, so Envoy would wait for ever. A failure before the reading begins, as in reading the stream's metadata, is raised to gRPC, which ends the stream with an error of its own. Envoy goes on without the shim once a stream ends without an error, which would send on what was never judged. With an error, and `failure_mode_allow` off as the generated configuration has it, Envoy refuses the client itself: with a 500 and no body before the reply's headers have been sent to the client, and by resetting the client's stream after that (**measured**, Envoy 1.39.6).
 
 A reply refused unread is still reported to the handler, so an eval is told it wasn't judged rather than still awaited. A refusal keeps its status, 529 included, though Envoy's own list of statuses stops at 511 (**measured**, Envoy 1.39.1 and 1.39.4).
 

@@ -609,18 +609,20 @@ def test_request_the_shim_fails_on_is_refused_before_the_provider_is_called(
         headers={"content-type": "application/json"},
     )
 
-    assert answered.status_code == 500
+    # Envoy's own refusal, which has no body, where the shim's has one
+    assert (answered.status_code, answered.content) == (500, b"")
     assert stack.provider.received == []
 
 
 def test_reply_the_shim_fails_on_is_refused(stack: Stack) -> None:
     stack.use(CantHoldAReply(weather_rule()))
-    body = _answer_with(stack, "anthropic", False)
+    _answer_with(stack, "anthropic", False)
 
     answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))
 
-    assert answered.status_code == 500
-    assert answered.content != body
+    assert (answered.status_code, answered.content) == (500, b"")
+    # the request was judged and sent on, so it is the reply that failed
+    assert len(stack.provider.received) == 1
 
 
 @protocol

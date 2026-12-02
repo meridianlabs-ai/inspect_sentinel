@@ -11,7 +11,7 @@ import re
 import socket
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
@@ -23,7 +23,7 @@ import pytest
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import BeforeToolCall
+from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
@@ -651,37 +651,64 @@ class _Aborting(_Context):
         raise _Aborted(code, details)
 
 
+class _CantBeTold(Handler):
+    async def reply_not_judged(self, id: str, reason: Any) -> None:
+        raise RuntimeError("the handler broke")
+
+
+@protocol
+def cancelled_at(step: type[BeforeGenerate] | type[BeforeToolCall]) -> Protocol:
+    """End the judging of each step of one kind as a task that is cancelled ends."""
+
+    async def decide(
+        context: Context, step: Any, escalations: Escalations
+    ) -> Decision | None:
+        raise asyncio.CancelledError
+
+    decide.__annotations__["step"] = step
+    return decide
+
+
+_TOO_DEEP = pb.ProcessingRequest(
+    request_body=pb.HttpBody(body=TOO_DEEP, end_of_stream=True)
+)
+_WEATHER = _reply(message(weather("Paris")))
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("messages", "answered"),
+    ("handler", "messages", "answered"),
     [
-        (
-            # reading the model the request names fails
-            [
-                _REQUEST[0],
-                pb.ProcessingRequest(
-                    request_body=pb.HttpBody(body=TOO_DEEP, end_of_stream=True)
-                ),
-            ],
-            ["request_headers"],
-        ),
-        (
-            # the handler fails at the reply's headers
-            [*_REQUEST, *_reply(message(weather("Paris")))],
-            ["request_headers", "request_body"],
-        ),
+        # reading the model the request names fails
+        (lambda: Handler(weather_rule()), [_REQUEST[0], _TOO_DEEP], 1),
+        # the handler fails at the reply's headers
+        (lambda: CantHoldAReply(weather_rule()), [*_REQUEST, *_WEATHER], 2),
+        # a second body fails as the first case does, and so does telling the
+        # handler that the request it sent on has no reply
+        (lambda: _CantBeTold(weather_rule()), [*_REQUEST, _TOO_DEEP], 2),
+        (lambda: Handler(cancelled_at(BeforeGenerate)), _REQUEST, 1),
+        (lambda: Handler(cancelled_at(BeforeToolCall)), [*_REQUEST, *_WEATHER], 3),
     ],
-    ids=["on the request", "on the reply"],
+    ids=[
+        "on the request",
+        "on the reply",
+        "and again as it stops",
+        "its judging of the request is cancelled",
+        "its judging of the reply is cancelled",
+    ],
 )
 async def test_exchange_the_shim_fails_on_ends_with_an_error(
-    messages: list[pb.ProcessingRequest], answered: list[str]
+    handler: Callable[[], Handler],
+    messages: list[pb.ProcessingRequest],
+    answered: int,
 ) -> None:
     async def sent() -> AsyncIterator[pb.ProcessingRequest]:
         for each in messages:
             yield each
 
-    shim = EnvoyShim(CantHoldAReply(weather_rule()), max_body_bytes=1024 * 1024)
+    shim = EnvoyShim(handler(), max_body_bytes=1024 * 1024)
     answers: list[pb.ProcessingResponse] = []
+    # an exchange that never ends would leave Envoy waiting, as it would the test
     with anyio.fail_after(10), pytest.raises(_Aborted) as failed:
         async for answer in shim.Process(sent(), cast(Any, _Aborting(_ANTHROPIC))):
             answers.append(answer)
@@ -691,7 +718,8 @@ async def test_exchange_the_shim_fails_on_ends_with_an_error(
     # refuses the client itself when the stream ends with one.
     assert failed.value.code is grpc.StatusCode.INTERNAL
     # nothing was answered about the part that failed
-    assert [answer.WhichOneof("response") for answer in answers] == answered
+    kinds = ["request_headers", "request_body", "response_headers"]
+    assert [answer.WhichOneof("response") for answer in answers] == kinds[:answered]
 
 
 def _ipv6_loopback() -> bool:

@@ -40,7 +40,7 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
 
     Envoy opens one stream for each HTTP request on a route that has the filter, and sends the request's headers and body, then the reply's headers, body and trailers. The shim reads the request whole, puts it to the handler, and sends it on as it was, as the handler replaced it, or not at all, answering the client in the provider's own error format. It hands the reply to the handler's reply stream as it arrives, and sends Envoy what the stream gives: the whole reply once it is judged, or, with the handler's `release` set to `early`, the text and reasoning before the turn's first call as they arrive, and the rest once the turn is judged. While nothing has gone out, Envoy has sent the client nothing, the status included, so a refusal has a real status; after that, a refusal is an error event in the stream. Envoy's route says which API the request is written in and which provider it is for, in the gRPC metadata `sentinel-format` and `sentinel-provider`.
 
-    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the handler's judging timeout, and one with a content encoding other than `identity`. An exchange the shim itself fails on ends with the gRPC status `INTERNAL`, which Envoy refuses the client for: a stream that ended without an error would have Envoy go on without the shim. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
+    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the handler's judging timeout, and one with a content encoding other than `identity`. An exchange the shim itself fails on, or stops answering, ends with the gRPC status `INTERNAL`, which Envoy refuses the client for: a stream that ended without an error would have Envoy go on without the shim, and one that never ended would have it wait. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
 
     Args:
         handler: Judges each request and each reply.
@@ -81,7 +81,7 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         # as it arrives has ready whenever its sentinel decides
         pump = asyncio.ensure_future(exchange.read(request_iterator))
         try:
-            while (response := await exchange.next()) is not None:
+            while (response := await exchange.next(pump)) is not None:
                 yield response
             if exchange.failed:
                 # A stream that ends without an error tells Envoy to go on
@@ -204,7 +204,8 @@ class _Exchange:
         # the answers for Envoy, in order, which end with None
         self._answers: asyncio.Queue[pb.ProcessingResponse | None] = asyncio.Queue(1)
         self.finished = False
-        # the shim failed on the exchange, which is not then judged
+        # the shim failed on the exchange, or stopped before the answers
+        # ended, so what is left of the exchange is not judged
         self.failed = False
 
     async def read(self, messages: AsyncIterator[pb.ProcessingRequest]) -> None:
@@ -236,9 +237,52 @@ class _Exchange:
         await self.close()
         await self._answers.put(None)
 
-    async def next(self) -> pb.ProcessingResponse | None:
-        """The next answer for Envoy, or None once the exchange has finished."""
-        return await self._answers.get()
+    async def next(self, reading: asyncio.Future[None]) -> pb.ProcessingResponse | None:
+        """The next answer for Envoy, or None once the exchange has finished or failed. `reading` is the task that runs `read`."""
+        getting = asyncio.ensure_future(self._answers.get())
+        try:
+            while not getting.done():
+                if self._answers.empty() and self._stranded(reading):
+                    # Nothing is left that would end the answers, and Envoy
+                    # would wait for them for ever, so they end here.
+                    self.failed = True
+                    return None
+                working = {
+                    task
+                    for task in (reading, self._delivery)
+                    if task is not None and not task.done()
+                }
+                await asyncio.wait(
+                    {getting, *working}, return_when=asyncio.FIRST_COMPLETED
+                )
+            return getting.result()
+        finally:
+            getting.cancel()
+
+    def _stranded(self, reading: asyncio.Future[None]) -> bool:
+        # Whether the answers will never end, because what would end them has
+        # stopped: the reading of Envoy's messages, as when stopping the reply
+        # raises after a failure or a judgment is cancelled, or the reply's
+        # delivery, as when its stream ends without the reply's end. Read only
+        # while no answer waits, since each ends the answers as its last act.
+        delivery = self._delivery
+        if not reading.done():
+            if delivery is None or not delivery.done() or delivery.cancelled():
+                # `close` cancels the delivery, and its caller ends the answers
+                return False
+            stopped: asyncio.Future[None] = delivery
+        elif reading.cancelled() or reading.exception() is not None:
+            stopped = reading
+        elif delivery is None or delivery.done():
+            stopped = delivery if delivery is not None else reading
+        else:
+            return False
+        logger.error(
+            "The exchange %r stopped before its answers had ended.",
+            self._id,
+            exc_info=None if stopped.cancelled() else stopped.exception(),
+        )
+        return True
 
     async def close(self) -> None:
         """Stop the reply's stream if it hasn't ended, as when Envoy has stopped waiting. A request sent on whose reply never began is recorded as cut off."""
