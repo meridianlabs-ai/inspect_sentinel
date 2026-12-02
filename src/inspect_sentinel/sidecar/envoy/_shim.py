@@ -40,7 +40,7 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
 
     Envoy opens one stream for each HTTP request on a route that has the filter, and sends the request's headers and body, then the reply's headers, body and trailers. The shim reads the request whole, puts it to the handler, and sends it on as it was, as the handler replaced it, or not at all, answering the client in the provider's own error format. It hands the reply to the handler's reply stream as it arrives, and sends Envoy what the stream gives: the whole reply once it is judged, or, with the handler's `release` set to `early`, the text and reasoning before the turn's first call as they arrive, and the rest once the turn is judged. While nothing has gone out, Envoy has sent the client nothing, the status included, so a refusal has a real status; after that, a refusal is an error event in the stream. Envoy's route says which API the request is written in and which provider it is for, in the gRPC metadata `sentinel-format` and `sentinel-provider`.
 
-    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the handler's judging timeout, and one with a content encoding other than `identity`. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
+    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the handler's judging timeout, and one with a content encoding other than `identity`. An exchange the shim itself fails on ends with the gRPC status `INTERNAL`, which Envoy refuses the client for: a stream that ended without an error would have Envoy go on without the shim. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
 
     Args:
         handler: Judges each request and each reply.
@@ -83,6 +83,13 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         try:
             while (response := await exchange.next()) is not None:
                 yield response
+            if exchange.failed:
+                # A stream that ends without an error tells Envoy to go on
+                # without the shim, which lets the rest through unjudged. One
+                # that ends with an error is Envoy's to refuse.
+                await context.abort(
+                    grpc.StatusCode.INTERNAL, "The sidecar failed on the exchange."
+                )
         finally:
             pump.cancel()
             await asyncio.wait({pump})
@@ -197,14 +204,18 @@ class _Exchange:
         # the answers for Envoy, in order, which end with None
         self._answers: asyncio.Queue[pb.ProcessingResponse | None] = asyncio.Queue(1)
         self.finished = False
+        # the shim failed on the exchange, which is not then judged
+        self.failed = False
 
     async def read(self, messages: AsyncIterator[pb.ProcessingRequest]) -> None:
         """Read Envoy's messages, answering each, until the exchange has finished."""
         try:
             await self._read(messages)
         except Exception:
-            # a stream that can't go on ends, rather than leave Envoy waiting
+            # a stream that can't go on ends, rather than leave Envoy waiting,
+            # and as one that failed
             logger.error("The exchange %r failed.", self._id, exc_info=True)
+            self.failed = True
             await self.close()
             await self._answers.put(None)
 

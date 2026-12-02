@@ -32,6 +32,8 @@ from tests.sidecar._envoy import IMAGE, Scripted, Stack, docker_missing, envoy_s
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
+    TOO_DEEP,
+    CantHoldAReply,
     anthropic_recorded,
     every_call_rule,
     holding,
@@ -594,6 +596,31 @@ def test_unreadable_request_is_refused_before_the_provider_is_called(
         "The request couldn't be read, so it was not judged."
     )
     assert stack.provider.received == []
+
+
+def test_request_the_shim_fails_on_is_refused_before_the_provider_is_called(
+    stack: Stack,
+) -> None:
+    stack.use(Handler(weather_rule()))
+
+    answered = httpx.post(
+        f"{stack.url}/v1/messages",
+        content=TOO_DEEP,
+        headers={"content-type": "application/json"},
+    )
+
+    assert answered.status_code == 500
+    assert stack.provider.received == []
+
+
+def test_reply_the_shim_fails_on_is_refused(stack: Stack) -> None:
+    stack.use(CantHoldAReply(weather_rule()))
+    body = _answer_with(stack, "anthropic", False)
+
+    answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))
+
+    assert answered.status_code == 500
+    assert answered.content != body
 
 
 @protocol

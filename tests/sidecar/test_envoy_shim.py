@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import anyio
+import grpc
 import pytest
 
 from inspect_sentinel._context import Context
@@ -40,6 +41,8 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
     external_processor_pb2 as pb,
 )
 from tests.sidecar._traffic import (
+    TOO_DEEP,
+    CantHoldAReply,
     RecordingHandler,
     every_call_rule,
     holding,
@@ -633,6 +636,62 @@ async def test_reply_without_a_body_that_the_sidecar_replaces_is_refused() -> No
 
     assert answers[-1].WhichOneof("response") == "immediate_response"
     assert answers[-1].immediate_response.status.code == 500
+
+
+class _Aborted(Exception):
+    """Envoy's stream was failed, as `context.abort` fails it."""
+
+    def __init__(self, code: grpc.StatusCode, details: str) -> None:
+        super().__init__(details)
+        self.code = code
+
+
+class _Aborting(_Context):
+    async def abort(self, code: grpc.StatusCode, details: str = "") -> None:
+        raise _Aborted(code, details)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("messages", "answered"),
+    [
+        (
+            # reading the model the request names fails
+            [
+                _REQUEST[0],
+                pb.ProcessingRequest(
+                    request_body=pb.HttpBody(body=TOO_DEEP, end_of_stream=True)
+                ),
+            ],
+            ["request_headers"],
+        ),
+        (
+            # the handler fails at the reply's headers
+            [*_REQUEST, *_reply(message(weather("Paris")))],
+            ["request_headers", "request_body"],
+        ),
+    ],
+    ids=["on the request", "on the reply"],
+)
+async def test_exchange_the_shim_fails_on_ends_with_an_error(
+    messages: list[pb.ProcessingRequest], answered: list[str]
+) -> None:
+    async def sent() -> AsyncIterator[pb.ProcessingRequest]:
+        for each in messages:
+            yield each
+
+    shim = EnvoyShim(CantHoldAReply(weather_rule()), max_body_bytes=1024 * 1024)
+    answers: list[pb.ProcessingResponse] = []
+    with anyio.fail_after(10), pytest.raises(_Aborted) as failed:
+        async for answer in shim.Process(sent(), cast(Any, _Aborting(_ANTHROPIC))):
+            answers.append(answer)
+
+    # A stream that ends without an error tells Envoy to go on without the
+    # shim, which would send on, unjudged, what the shim failed on. Envoy
+    # refuses the client itself when the stream ends with one.
+    assert failed.value.code is grpc.StatusCode.INTERNAL
+    # nothing was answered about the part that failed
+    assert [answer.WhichOneof("response") for answer in answers] == answered
 
 
 def _ipv6_loopback() -> bool:

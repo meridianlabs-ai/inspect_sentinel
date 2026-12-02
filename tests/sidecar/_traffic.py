@@ -321,3 +321,14 @@ class RecordingHandler(Handler):
     async def error_body(self, id: str, body: bytes) -> None:
         self.error_bodies.append((id, body))
         await super().error_body(id, body)
+
+
+class CantHoldAReply(Handler):
+    """A handler that fails when the proxy asks it to hold a reply, outside any judgment."""
+
+    def reply_stream(self, start: Any, **limits: Any) -> Any:
+        raise RuntimeError("the handler broke")
+
+
+TOO_DEEP = b'{"model": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+"""A request nested deeper than Python's JSON reader goes, so that reading it raises `RecursionError`."""
