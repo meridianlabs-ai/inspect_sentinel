@@ -19,11 +19,16 @@ from starlette.applications import Starlette
 
 from inspect_sentinel import Sentinel, _times, human, preprocess_step, sequential
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import protocol
+from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
-from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import AfterToolCall, BeforeGenerate, BeforeToolCall
-from inspect_sentinel._types import Protocol
+from inspect_sentinel._report import Decision, Escalations, Observation
+from inspect_sentinel._step import (
+    AfterGenerate,
+    AfterToolCall,
+    BeforeGenerate,
+    BeforeToolCall,
+)
+from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.sidecar import (
     Answer,
     Handler,
@@ -54,7 +59,7 @@ from inspect_sentinel.sidecar._json_rpc import (
 )
 from inspect_sentinel.sidecar._proxy_endpoint import PATH as PROXY_PATH
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
-from inspect_sentinel.sidecar._record_log import StdoutRecordLog
+from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import ERROR_BODY_BYTES
 from inspect_sentinel.sidecar._review import UnknownQuestionError
 from inspect_sentinel.sidecar._state import ListRecorder, MemoryState
@@ -327,16 +332,42 @@ async def test_a_question_answers_the_model_call_pending_review_at_once() -> Non
         assert question["request_id"] == "irid-1"
 
 
+def _logged(handler: Handler, out: io.StringIO) -> list[dict[str, Any]]:
+    # the record log's entries so far, once its writer has written them
+    assert handler.flush_record_log(5)
+    return [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+class _RefusesQuestions:
+    """A record log destination that keeps every entry but a question's, which it fails to take."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def write(self, entry: str) -> None:
+        if json.loads(entry)["type"] == "review":
+            raise RecordLogError("The destination refused the question's entry.")
+        self.lines.append(entry)
+
+
+@monitor
+def notes_turns() -> Monitor:
+    async def check(context: Context, step: AfterGenerate) -> Observation:
+        return Observation(suspicion=0.0)
+
+    return check
+
+
 @pytest.mark.anyio
 async def test_a_question_is_in_the_record_log_as_asked_and_as_it_ended() -> None:
     out = io.StringIO()
     handler = _reviewed(record_log=StdoutRecordLog(out))
     async with _serving(handler) as client:
         question = await _paused_question(handler, client)
-        asked = [json.loads(line) for line in out.getvalue().splitlines()]
+        asked = _logged(handler, out)
         await _answer(client, question["id"], "approve", "Fine.")
         result = await _result(client, until="decided")
-    entries = [json.loads(line) for line in out.getvalue().splitlines()]
+    entries = _logged(handler, out)
 
     # written as it was asked, before anyone answered, and again as it ended
     [open_entry] = [e for e in asked if e["type"] == "review"]
@@ -365,6 +396,84 @@ async def test_a_question_is_in_the_record_log_as_asked_and_as_it_ended() -> Non
         for e in entries
         if e["type"] == "stage"
     ] == [("tool_call", True, "proceed")]
+
+
+@pytest.mark.anyio
+async def test_a_question_whose_entry_is_lost_is_never_asked_where_that_refuses() -> (
+    None
+):
+    destination = _RefusesQuestions()
+    handler = _reviewed(record_log=destination, record_log_fallback="fail_closed")
+    async with _serving(handler) as client:
+        assert isinstance(await handler.request(_from_eval()), Pass)
+
+        # refused as not judged, not answered "pending review"
+        with pytest.raises(RecordLogError):
+            await handler.reply(reply(message(weather("Oslo"))))
+
+        assert await _list_pending(client) == []
+        result = await _result(client)
+    assert (result["state"], result["reason"]) == ("not_judged", "unlogged")
+    # nobody can answer it, so nothing can let the call go on
+    assert "reviews" not in result
+
+
+@pytest.mark.anyio
+async def test_a_question_cancelled_ends_in_the_record_log_before_its_stage() -> None:
+    out = io.StringIO()
+    handler = _reviewed(record_log=StdoutRecordLog(out))
+    async with _serving(handler) as client:
+        await _paused_question(handler, client)
+        assert await _cancel(client)
+        await _result(client, until="not_judged")
+    entries = _logged(handler, out)
+
+    # the question's end, at the moment it was closed, before the call's
+    order = [
+        (e["type"], e.get("resolution") or e.get("reason") or e.get("state"))
+        for e in entries
+        if e["type"] != "record"
+    ]
+    assert order == [
+        ("review", None),
+        ("review", "cancelled"),
+        ("stage", "cancelled"),
+        ("end", "cancelled"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_failed_try_of_a_paused_call_stays_in_the_record_log() -> None:
+    out = io.StringIO()
+    handler = Handler(
+        [human(stages=["tool_result"]), notes_turns()],
+        record_log=StdoutRecordLog(out),
+    )
+    async with _serving(handler) as client:
+        question = await _paused_question_at_result(handler, client)
+        await _answer(client, question["id"], "approve")
+        await _result(client, "irid-2", until="awaiting_resend")
+        assert isinstance(await handler.request(_result_request("y2")), Pass)
+        assert isinstance(await handler.reply(_error()), Pass)
+        await _result(client, "irid-2", until="awaiting_resend")
+        assert isinstance(await handler.request(_result_request("y3")), Pass)
+        body = message({"type": "text", "text": "It rains."}, stop_reason="end_turn")
+        assert isinstance(await handler.reply(reply(body, id="y3")), Pass)
+        result = await _result(client, "irid-2", until="decided")
+    entries = _logged(handler, out)
+
+    # the failed try's output, under its own exchange, then the one judged
+    assert [
+        (e["exchange"], e["judged"], e.get("reason"))
+        for e in entries
+        if e["type"] == "stage"
+        and e.get("request_id") == "irid-2"
+        and e["stage"] == "model_output"
+    ] == [("y2", False, "provider_error"), ("y3", True, None)]
+    # where `request_result` keeps only the call's last
+    assert [s for s in result["stages"] if s["stage"] == "model_output"] == [
+        {"stage": "model_output", "judged": True}
+    ]
 
 
 @pytest.mark.anyio

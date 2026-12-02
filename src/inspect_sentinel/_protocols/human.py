@@ -12,6 +12,7 @@ from .._host import (
     HumanChannel,
     HumanQuestion,
     answers_from_record,
+    channel_question,
     channel_wait,
 )
 from .._report import Decision, Escalations
@@ -108,18 +109,20 @@ def human(
             proxy=context.proxy,
         )
         source = f"The channel {_name(ask_channel)}"
-        try:
-            async with channel_wait():
-                answer = await ask_channel(question)
-        except Exception as ex:
-            ex.add_note(
-                f"{source} raised while asking about a {stage} step, so the step does not proceed."
-            )
-            raise
-        if not isinstance(cast(object, answer), HumanAnswer):
-            raise TypeError(
-                f"{source} returned {type(answer).__name__}, not a HumanAnswer, so the step does not proceed."
-            )
+        async with channel_question(question, _name(ask_channel)) as answered:
+            try:
+                async with channel_wait():
+                    answer = await ask_channel(question)
+            except Exception as ex:
+                ex.add_note(
+                    f"{source} raised while asking about a {stage} step, so the step does not proceed."
+                )
+                raise
+            if not isinstance(cast(object, answer), HumanAnswer):
+                raise TypeError(
+                    f"{source} returned {type(answer).__name__}, not a HumanAnswer, so the step does not proceed."
+                )
+            answered(answer)
         return _decision(answer, offered[stage], source)
 
     async def tool_call(

@@ -597,10 +597,29 @@ _LISTENING = re.compile(r"(Uvicorn|Envoy shim) running on \S*:(\d+)")
 """The sidecar's line saying where a server listens, which gives the port the system chose for port 0: the number after the address's last colon, past an IPv6 host's own."""
 
 
+_PRINTS = """
+from inspect_sentinel import BeforeToolCall, Context, Decision, Escalations, protocol
+
+
+@protocol
+def lets_all_through():
+    print("loading the rule")
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        print("judging a call")
+        return Decision.proceed()
+
+    return decide
+"""
+
+
 def test_a_sidecar_writes_its_record_log_alone_on_standard_output(
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "lets_all_through.py").write_text(_RULE)
+    # a sentinel whose code prints, as it is loaded and as it judges
+    (tmp_path / "lets_all_through.py").write_text(_PRINTS)
     serving = subprocess.Popen(
         [
             sys.executable,
@@ -683,12 +702,16 @@ def test_a_sidecar_writes_its_record_log_alone_on_standard_output(
 
     # every line of standard output is an entry
     entries = [json.loads(line) for line in written.splitlines()]
-    assert [(e["sequence"], e["type"], e["stage"]) for e in entries] == [
-        (1, "record", "tool_call"),
-        (2, "stage", "tool_call"),
+    assert [(e["sequence"], e["type"]) for e in entries] == [
+        (1, "record"),
+        (2, "stage"),
+        (3, "end"),
     ]
-    # uvicorn's access log, which it writes to standard output by default
-    assert any("POST /proxy/v1" in line for line in log)
+    # uvicorn's access log, which it writes to standard output by default, and
+    # what the sentinel printed, go to standard error
+    printed = "".join(log)
+    assert "POST /proxy/v1" in printed
+    assert "loading the rule" in printed and "judging a call" in printed
 
 
 @pytest.mark.parametrize(

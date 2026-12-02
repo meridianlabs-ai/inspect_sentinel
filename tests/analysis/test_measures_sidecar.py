@@ -296,6 +296,8 @@ def through(
         )
         assert log.status == "success", log.error
         if written is not None:
+            # once the record log's writer has written every entry
+            assert handler.flush_record_log(5)
             written.close()
         return _read(log.location)
 
@@ -476,9 +478,12 @@ def test_a_record_log_gives_the_rows_an_eval_log_does(
     assert {k: v for k, v in summed_log.items() if k != "sentinel"} == {
         k: v for k, v in summed_eval.items() if k != "sentinel"
     }
+    # and the totals the sidecar kept for the sample, the calls by `x-irid` too
     [total] = rows(summary.totals)
     [kept] = rows(summarize_sentinel(sentinel_steps(events, samples), samples).totals)
-    assert (total["steps"], total["actions"]) == (kept["steps"], kept["actions"])
+    assert {k: v for k, v in total.items() if k != "sentinel"} == {
+        k: v for k, v in kept.items() if k != "sentinel"
+    }
 
 
 def test_a_record_log_counts_what_a_sidecar_withheld_from_its_eval(

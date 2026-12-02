@@ -231,10 +231,13 @@ class Attempt:
     review_tries: dict[str, int] = field(default_factory=dict[str, int])
     """For each of `reviews`, by the question's id: the number of the try at which the question was asked, counted from 1. A later try of a paused model call reuses this attempt and adds none, so the try number can't be worked out from the attempt's position among the request's attempts."""
 
+    where: Where | None = field(default=None, repr=False, compare=False)
+    """The call, as the record log's entries name it, where the handler writes a record log."""
+
     on_settled: Callable[[Attempt], None] | None = field(
         default=None, repr=False, compare=False
     )
-    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge. It belongs to this process, and a state that keeps attempts elsewhere doesn't keep it."""
+    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
 
     @property
     def stages(self) -> list[StageOutcome]:
@@ -306,6 +309,12 @@ class Attempt:
     def not_judged(self, reason: NotJudged) -> None:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
+        self._settle()
+
+    def unlogged(self) -> None:
+        """Mark the attempt as not judged because an entry about it couldn't be written to the record log, whatever it came to before, as a sidecar that refuses such a call lets none of it go on."""
+        self.state, self.outcome, self.message = "not_judged", None, None
+        self.reason = "unlogged"
         self._settle()
 
     def _settle(self) -> None:

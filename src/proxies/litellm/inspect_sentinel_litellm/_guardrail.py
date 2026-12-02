@@ -14,7 +14,7 @@ It is set in LiteLLM's config, beside `guardrail`, `mode` and `default_on`:
 
 Which requests reach the class is LiteLLM's own choice: `default_on`, or a request or key that names the guardrail.
 
-The guardrail makes its own id for each exchange, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. It writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there, so that LiteLLM's logging callbacks and spend logs carry it. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`. The sidecar's record log holds both, so that a reader can find a call in LiteLLM's own logs by either.
+The guardrail makes its own id for each exchange on a route it judges, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. Before anything else, so that a request it refuses itself carries it too, it writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there, so that LiteLLM's logging callbacks and spend logs carry it. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`. The sidecar's record log holds both, so that a reader can find a call in LiteLLM's own logs by either.
 
 The guardrail also adds a route to LiteLLM's app, so that an Inspect eval reaches the sidecar's endpoint for evals at LiteLLM's own address. LiteLLM checks the caller's key, and the guardrail then passes everything under `/sentinel/` on to the sidecar. An eval also uses this route to fetch a reply that the sidecar held while a person decided: it sends the model call's request to `/sentinel/v1/judged-reply`, and the sidecar answers with the provider's reply and its headers. A streamed reply comes back as a stream.
 """
@@ -353,6 +353,12 @@ class LiteLLMGuardrail(CustomGuardrail):
         api = _APIS.get(call_type)
         if api is None:
             return data
+        # LiteLLM's own id for the call is the caller's to set, so two requests
+        # in flight could share it. The guardrail's own goes into LiteLLM's
+        # logs first, so that a request refused here carries it too, and never
+        # a value the caller put there under its name.
+        exchange = str(uuid.uuid4())
+        _note_in_spend_logs(data, exchange)
         rewritten = sorted(
             # `False` counts, as `supports_system_message: false` is one
             name
@@ -378,15 +384,12 @@ class LiteLLMGuardrail(CustomGuardrail):
             shown, as_sent = _readable_request(api[1], sent)
             headers = _headers(record)
             told: dict[str, Any] = {
-                # LiteLLM's own id for the call is the caller's to set, so two
-                # requests in flight could share it
-                "id": str(uuid.uuid4()),
+                "id": exchange,
                 "provider": api[0],
                 "format": api[1],
                 "model": str(data.get("model") or ""),
                 "user": getattr(user_api_key_dict, "user_id", None),
             }
-            _note_in_spend_logs(data, told["id"])
             call_id = data.get("litellm_call_id")
             answer = await self._ask(
                 "judge_request",

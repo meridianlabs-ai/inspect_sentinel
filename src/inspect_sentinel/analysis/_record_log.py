@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -13,9 +14,16 @@ from ._frames import pandas
 if TYPE_CHECKING:
     from pandas import DataFrame  # pyright: ignore[reportMissingTypeStubs]
 
+logger = logging.getLogger(__name__)
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 _PREFIX = "sentinel_event_"
+
+_VERSIONS = (1,)
+"""The versions of the record log's entries this reader reads."""
+
+_STAGES = ("model_input", "model_output", "tool_call", "tool_result")
 
 _EVENT_COLUMNS = [
     "log",
@@ -51,17 +59,24 @@ _EVENT_COLUMNS = [
     ),
 ]
 
-_SAMPLE_COLUMNS = ["log", "eval_id", "sample_id", "sentinel_stats"]
+_SAMPLE_COLUMNS = [
+    "log",
+    "eval_id",
+    "sample_id",
+    "sentinel_stats",
+    "missing_entries",
+    "unfinished_calls",
+]
 
 
 class RecordLogFrames(NamedTuple):
     """A sidecar's record log, as the two data frames that `sentinel_steps()` and `summarize_sentinel()` take."""
 
     events: DataFrame
-    """An event for each record a monitor or protocol made, and for each step that wasn't judged, with the columns `events_df()` reads with `EventInfo + EventTiming + SentinelEventColumns`. Of an eval's call, the events of the try `request_result` reports for it."""
+    """An event for each record a monitor or protocol made, and for each step that wasn't judged, with the columns `events_df()` reads with `EventInfo + EventTiming + SentinelEventColumns`. Of an eval's call, the events of the steps `request_result` reports for it."""
 
     samples: DataFrame
-    """A row for each sample, and for each run no eval names, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions."""
+    """A row for each sample, and for each run no eval names, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions. Two more say what the log can't vouch for: `missing_entries`, how many entries its log's numbers show are missing, and `unfinished_calls`, how many of its calls have no entry saying how they ended. Where either isn't 0, the sample's stats are not `complete`, and its steps' coverage is unknown."""
 
 
 def read_record_log(
@@ -70,25 +85,35 @@ def read_record_log(
 ) -> RecordLogFrames:
     """Read a sentinel sidecar's record log, for `sentinel_steps()` and `summarize_sentinel()`.
 
-    The frames give the same rows an eval's log would for the eval's calls, and rows for the calls of an agent with no eval, and of an eval the sidecar withheld its results from, which no eval's log holds. A call is the try that `request_result` reports, as in an eval's log: of the tries the provider's SDK made under one `x-irid`, the latest to reach each step. A generate is named by its call's `x-irid`, as the sidecar never learns Inspect's own id for it. So two calls of one generate that Inspect retried, each under its own `x-irid`, are two rows where an eval's log has one, and an agent with no eval, whose calls carry no `x-irid`, has a generate named by the proxy's id for its exchange. A run no eval names has `eval_id` `None`, and the sidecar's name for the run as `sample_id`. Every row's `log` is the id of the record log, one for each time the sidecar started.
+    The frames give an eval's call the rows an eval's log would, and rows for the calls of an agent with no eval, and of an eval the sidecar withheld its results from, which no eval's log holds. Of a call's tries, the rows are those of the try `request_result` reports, which the log's entry for how each try ended says, with the results of tools an earlier try judged, as `request_result` keeps them. A generate is named by its call's `x-irid`, as the sidecar never learns Inspect's own id for it, so two calls of one generate that Inspect retried, each under its own `x-irid`, are two rows where an eval's log has one. An agent with no eval has a generate named by the proxy's id for its exchange. A run no eval names has `eval_id` `None`, and the sidecar's name for the run as `sample_id`. Every row's `log` is the id of the record log, one for each time the sidecar started.
+
+    A sample the log can't vouch for, because entries its log's numbers show are missing, or a call of it has no entry saying how it ended, has stats that aren't `complete`, and steps whose coverage is unknown: they are counted apart from the steps that were or weren't judged.
 
     Args:
-        logs: The record log's files, or folders of them. A line that isn't an entry, as one of another program's on the same stream, is passed over, and so is an entry read twice.
+        logs: The record log's files, or folders of them. A line that isn't an entry, as one of another program's on the same stream, is passed over, as is an entry read twice. A line that names a record log and isn't an entry this reader can read, as one of another version, is passed over with a warning.
         proxy_url: What the rows give as the proxy's address, which a record log doesn't hold. Pass the address an eval's log has, to put the two side by side.
 
     Returns:
         The events and the samples, as `sentinel_steps(events, samples)` takes them.
     """
     entries = _entries(logs)
-    steps: dict[tuple[Any, ...], _Step] = {}
+    missing = _missing(entries)
+    calls: dict[tuple[Any, ...], _Call] = {}
     for entry in entries:
-        steps.setdefault(_step_key(entry), _Step()).add(entry)
+        calls.setdefault(_call_key(entry), _Call()).add(entry)
     events: list[dict[str, Any]] = []
-    samples: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for step in sorted(steps.values(), key=lambda step: step.first):
-        held = step.reported()
-        events.extend(_events(held, proxy_url))
-        _count(held, samples, proxy_url)
+    samples: dict[tuple[Any, ...], _Sample] = {}
+    for call in sorted(calls.values(), key=lambda call: call.first):
+        steps = call.steps()
+        if steps is None:
+            continue
+        first = call.entries[0]
+        sample = samples.setdefault(
+            _sample(first), _Sample(missing.get(first["record_log"], 0))
+        )
+        sample.add(call, steps, str(first.get("sentinel")))
+        for step in steps:
+            events.extend(_events(step, proxy_url))
     frame = pandas().DataFrame
     return RecordLogFrames(
         events=cast("DataFrame", frame(events, columns=_EVENT_COLUMNS, dtype=object)),
@@ -96,11 +121,13 @@ def read_record_log(
             "DataFrame",
             frame(
                 [
-                    {**key, "sentinel_stats": json.dumps(stats)}
-                    for key, stats in (
-                        (dict(zip(("log", "eval_id", "sample_id"), at, strict=True)), s)
-                        for at, s in samples.items()
-                    )
+                    {
+                        **dict(zip(("log", "eval_id", "sample_id"), at, strict=True)),
+                        "sentinel_stats": json.dumps(sample.stats(proxy_url)),
+                        "missing_entries": sample.missing,
+                        "unfinished_calls": sample.unfinished,
+                    }
+                    for at, sample in samples.items()
                 ],
                 columns=_SAMPLE_COLUMNS,
                 dtype=object,
@@ -124,74 +151,312 @@ def _entries(
 ) -> list[dict[str, Any]]:
     read: dict[tuple[str, int], dict[str, Any]] = {}
     for path in _files(logs):
+        unreadable: list[str] = []
         with path.open(encoding="utf-8", errors="replace") as lines:
             for line in lines:
-                entry = _entry(line)
-                if entry is not None:
-                    read.setdefault((entry["record_log"], entry["sequence"]), entry)
+                entry = _entry_shaped(line)
+                if entry is None:
+                    continue
+                problem = _problem(entry)
+                if problem is not None:
+                    unreadable.append(problem)
+                    continue
+                key = (entry["record_log"], entry["sequence"])
+                kept = read.setdefault(key, entry)
+                if kept != entry:
+                    unreadable.append(
+                        f"entry {key[1]} of the record log {key[0]} differs from one read before"
+                    )
+        if unreadable:
+            logger.warning(
+                "%d lines of %s name a record log and weren't read, as %s.",
+                len(unreadable),
+                path,
+                unreadable[0],
+            )
     return [read[key] for key in sorted(read)]
 
 
-def _entry(line: str) -> dict[str, Any] | None:
-    # an entry of the record log, or None for any other line
+def _entry_shaped(line: str) -> dict[str, Any] | None:
+    # a line that says it is an entry of a record log, or None for any other
     if not line.lstrip().startswith("{"):
         return None
     try:
         parsed: Any = json.loads(line)
     except ValueError:
         return None
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or "record_log" not in parsed:
         return None
-    entry = cast("dict[str, Any]", parsed)
-    if not isinstance(entry.get("record_log"), str) or not isinstance(
-        entry.get("sequence"), int
+    return cast("dict[str, Any]", parsed)
+
+
+def _is_text(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _is_whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _problem(entry: dict[str, Any]) -> str | None:
+    # why an entry can't be read, or None if it can
+    if not _is_text(entry.get("record_log")) or not entry["record_log"]:
+        return "one has no log id"
+    if entry.get("version") not in _VERSIONS:
+        return f"one is of version {entry.get('version')!r}, which this reader doesn't read"
+    sequence = entry.get("sequence")
+    if not _is_whole(sequence) or cast("int", sequence) < 1:
+        return "one has no number"
+    kind = entry.get("type")
+    if kind not in ("record", "stage", "review", "end"):
+        return f"one is of type {kind!r}"
+    for name in ("exchange", "sentinel"):
+        if not _is_text(entry.get(name)):
+            return f"a {kind} entry has no {name}"
+    if not isinstance(entry.get("time"), (int, float)):
+        return f"a {kind} entry has no time"
+    if entry.get("eval_id") is not None:
+        if not all(_is_text(entry.get(n)) for n in ("eval_id", "sample_uuid")):
+            return f"a {kind} entry names an eval and no sample"
+        if not _is_text(entry.get("request_id")) or not _is_whole(entry.get("try_id")):
+            return f"a {kind} entry names an eval and no call or try"
+    if kind == "end":
+        if entry.get("state") not in ("decided", "not_judged", "discarded"):
+            return "an end entry has no state"
+        return None
+    if entry.get("stage") not in _STAGES or not _is_text(entry.get("step_id")):
+        return f"a {kind} entry has no step"
+    if kind == "record" and not all(
+        _is_text(entry.get(n)) for n in ("path", "factory", "kind", "status")
     ):
-        return None
-    if entry.get("type") not in ("record", "stage", "review"):
-        return None
-    return entry
+        return "a record entry has no report"
+    if kind == "stage" and not isinstance(entry.get("judged"), bool):
+        return "a stage entry doesn't say whether it was judged"
+    if kind == "review" and not _is_text(entry.get("id")):
+        return "a review entry has no question id"
+    return None
 
 
-def _step_key(entry: dict[str, Any]) -> tuple[Any, ...]:
-    # A step of a call. An eval's call is named by its `x-irid`, which each
-    # try of it keeps, so its tries' entries for a step come together here;
-    # any other call by the proxy's id for its exchange.
-    return (
-        *_sample(entry),
-        entry.get("request_id") or entry.get("exchange"),
-        entry.get("stage"),
-        entry.get("step_id"),
-    )
+def _missing(entries: list[dict[str, Any]]) -> dict[str, int]:
+    # how many numbers each log is missing, from 1 to the last read
+    numbers: dict[str, list[int]] = {}
+    for entry in entries:
+        numbers.setdefault(entry["record_log"], []).append(entry["sequence"])
+    return {log: max(read) - len(read) for log, read in numbers.items()}
 
 
 def _sample(entry: dict[str, Any]) -> tuple[Any, Any, Any]:
     # the log, the eval, and the sample, or for a run no eval names its key
+    eval_id = entry.get("eval_id")
     return (
         entry["record_log"],
-        entry.get("eval_id"),
-        entry.get("sample_uuid")
-        if entry.get("eval_id") is not None
-        else entry.get("run"),
+        eval_id,
+        entry.get("sample_uuid") if eval_id is not None else entry.get("run"),
     )
+
+
+def _call_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+    # An eval's call is named by its `x-irid`, which each try of it keeps;
+    # any other call by the proxy's id for its exchange.
+    eval_id = entry.get("eval_id")
+    call = entry["request_id"] if eval_id is not None else entry["exchange"]
+    return (entry["record_log"], eval_id, call)
 
 
 @dataclass
 class _Step:
-    # a step's entries, by the exchange each try reached it in
-    tries: dict[str, list[dict[str, Any]]] = field(
-        default_factory=dict[str, list[dict[str, Any]]]
-    )
+    stage: str
+    step_id: str
+    entries: list[dict[str, Any]]
+    """Its records and its reviews, then the entry for its outcome, if it has one."""
+    outcome: dict[str, Any] | None
+
+
+@dataclass
+class _Try:
+    entries: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+
+    @property
+    def end(self) -> dict[str, Any] | None:
+        ends = [e for e in self.entries if e["type"] == "end"]
+        return ends[-1] if ends else None
+
+    def steps(self) -> list[_Step]:
+        # each step the try reached, its outcome the latest the try wrote, and
+        # its records those of the exchange that outcome is of
+        order: list[tuple[str, str]] = []
+        held: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for entry in self.entries:
+            if entry["type"] == "end":
+                continue
+            key = (entry["stage"], entry["step_id"])
+            if key not in held:
+                order.append(key)
+            held.setdefault(key, []).append(entry)
+        steps: list[_Step] = []
+        for key in order:
+            outcomes = [e for e in held[key] if e["type"] == "stage"]
+            outcome = outcomes[-1] if outcomes else None
+            exchange = outcome["exchange"] if outcome is not None else None
+            kept = [
+                e
+                for e in held[key]
+                if e["type"] == "review"
+                or (
+                    e["type"] == "record"
+                    and (exchange is None or e["exchange"] == exchange)
+                )
+            ]
+            steps.append(_Step(key[0], key[1], kept, outcome))
+        return steps
+
+
+@dataclass
+class _Call:
+    entries: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    tries: dict[Any, _Try] = field(default_factory=dict[Any, _Try])
     first: tuple[str, int] = ("", 0)
 
     def add(self, entry: dict[str, Any]) -> None:
-        if not self.tries:
+        if not self.entries:
             self.first = (entry["record_log"], entry["sequence"])
-        self.tries.setdefault(str(entry.get("exchange")), []).append(entry)
+        self.entries.append(entry)
+        self.tries.setdefault(entry.get("try_id"), _Try()).entries.append(entry)
 
-    def reported(self) -> list[dict[str, Any]]:
-        # the entries of the latest try to reach the step, as `request_result`
-        # reports the latest try of a call
-        return max(self.tries.values(), key=lambda entries: entries[-1]["sequence"])
+    @property
+    def counted(self) -> list[tuple[Any, _Try]]:
+        # the tries `request_result` reports of, in the order they began: not
+        # one that reattached to a call paused for a person
+        return sorted(
+            (
+                (number, tried)
+                for number, tried in self.tries.items()
+                if (end := tried.end) is None or end["state"] != "discarded"
+            ),
+            key=lambda each: (each[0] is not None, each[0] or 0),
+        )
+
+    @property
+    def reported(self) -> _Try | None:
+        # The try `request_result` reports: the one a call paused for a person
+        # is, or else the latest to begin.
+        counted = self.counted
+        for _, tried in reversed(counted):
+            end = tried.end
+            if end is not None and end.get("operation"):
+                return tried
+        return counted[-1][1] if counted else None
+
+    @property
+    def finished(self) -> bool:
+        reported = self.reported
+        return reported is None or reported.end is not None
+
+    def steps(self) -> list[_Step] | None:
+        # The steps `request_result` lists for the call: those of the try it
+        # reports, and a tool's result an earlier try judged that this one
+        # didn't begin, which is judged once for its conversation. None for a
+        # call whose every try was discarded.
+        reported = self.reported
+        if reported is None:
+            return None
+        steps = reported.steps()
+        began = {s.step_id for s in steps if s.stage == "tool_result"}
+        before: dict[str, _Step] = {}
+        for _, tried in self.counted:
+            if tried is reported:
+                break
+            for step in tried.steps():
+                if (
+                    step.stage == "tool_result"
+                    and step.outcome is not None
+                    and step.outcome["judged"]
+                    and step.step_id not in began
+                ):
+                    before[step.step_id] = step
+        return [*before.values(), *steps]
+
+    def reviews(self) -> list[dict[str, Any]]:
+        # each question of the tries counted, as it stood at its latest entry
+        latest: dict[str, dict[str, Any]] = {}
+        for _, tried in self.counted:
+            for entry in tried.entries:
+                if entry["type"] == "review":
+                    latest[entry["id"]] = entry
+        return list(latest.values())
+
+
+@dataclass
+class _Sample:
+    missing: int
+    """How many entries the sample's log is missing."""
+    unfinished: int = 0
+    calls: int = 0
+    """The eval's calls, by `x-irid`."""
+    sentinels: set[str] = field(default_factory=set[str])
+    steps: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
+    actions: dict[str, int] = field(default_factory=dict[str, int])
+    asked: dict[str, int] = field(
+        default_factory=lambda: {
+            "total": 0,
+            "answered": 0,
+            "timed_out": 0,
+            "cancelled": 0,
+        }
+    )
+
+    def add(self, call: _Call, steps: list[_Step], sentinel: str) -> None:
+        # a call's part in its sample's counts, as the sidecar counts a sample's
+        self.sentinels.add(sentinel)
+        self.unfinished += not call.finished
+        if call.entries[0].get("eval_id") is not None:
+            self.calls += 1
+        for step in steps:
+            outcome = step.outcome
+            if outcome is None:
+                # still being judged
+                continue
+            counts = self.steps.setdefault(
+                step.stage, {"total": 0, "judged": 0, "unjudged": {}}
+            )
+            counts["total"] += 1
+            if outcome["judged"]:
+                counts["judged"] += 1
+                action = outcome.get("action")
+                if action is not None:
+                    self.actions[action] = self.actions.get(action, 0) + 1
+            else:
+                reason = outcome.get("reason") or "unknown"
+                counts["unjudged"][reason] = counts["unjudged"].get(reason, 0) + 1
+        for review in call.reviews():
+            self.asked["total"] += 1
+            resolution = review.get("resolution")
+            if resolution in ("answered", "timed_out", "cancelled"):
+                self.asked[resolution] += 1
+
+    def stats(self, proxy_url: str) -> dict[str, Any]:
+        # A sample the log can't vouch for is incomplete, and whether its
+        # steps were withheld is unknown, so its coverage is too.
+        incomplete = (
+            "missing_entries"
+            if self.missing
+            else "unfinished_calls"
+            if self.unfinished
+            else None
+        )
+        held = {
+            "remote": {
+                "proxy_url": proxy_url,
+                "model_calls": self.calls,
+                "results_withheld": None if incomplete else False,
+            },
+            "complete": incomplete is None,
+            "incomplete_reason": incomplete,
+            "steps": self.steps,
+            "actions": self.actions,
+            "human_reviews": self.asked,
+        }
+        return {sentinel: held for sentinel in sorted(self.sentinels)}
 
 
 def _time(seconds: Any) -> datetime | None:
@@ -202,12 +467,10 @@ def _time(seconds: Any) -> datetime | None:
     )
 
 
-def _events(entries: list[dict[str, Any]], proxy_url: str) -> list[dict[str, Any]]:
-    records = [e for e in entries if e["type"] == "record"]
-    stages = [e for e in entries if e["type"] == "stage"]
-    outcome = stages[-1] if stages else None
-    events = [_event(e, proxy_url) for e in records]
-    if outcome is not None and not outcome.get("judged"):
+def _events(step: _Step, proxy_url: str) -> list[dict[str, Any]]:
+    events = [_event(e, proxy_url) for e in step.entries if e["type"] == "record"]
+    outcome = step.outcome
+    if outcome is not None and not outcome["judged"]:
         # as Inspect writes a stage the sidecar didn't judge
         events.append(
             _event(
@@ -222,15 +485,18 @@ def _events(entries: list[dict[str, Any]], proxy_url: str) -> list[dict[str, Any
                 proxy_url,
             )
         )
-    reviews = _reviews(entries)
-    if reviews and events:
+    latest: dict[str, dict[str, Any]] = {}
+    for entry in step.entries:
+        if entry["type"] == "review":
+            latest[entry["id"]] = entry
+    if latest and events:
         # on the step's root event, or its last where it has none
         carrier = next(
             (e for e in events if e[_PREFIX + "path"] == ""),
             events[-1],
         )
         carrier[_PREFIX + "remote_human_reviews"] = [
-            _human_review(review) for review in reviews
+            _human_review(review) for review in latest.values()
         ]
     return events
 
@@ -243,7 +509,7 @@ def _event(entry: dict[str, Any], proxy_url: str) -> dict[str, Any]:
         "sample_id": _sample(entry)[2],
         "event": "sentinel",
         # a step's events share a span, as a step's checks run in one
-        "span_id": f"{entry.get('exchange')}/{entry.get('stage')}/{entry.get('step_id')}",
+        "span_id": f"{entry['exchange']}/{entry['stage']}/{entry['step_id']}",
         "timestamp": started if started is not None else _time(entry.get("time")),
         "completed": _time(entry.get("completed")),
         "working_time": entry.get("working_time"),
@@ -272,15 +538,6 @@ def _event(entry: dict[str, Any], proxy_url: str) -> dict[str, Any]:
     return event
 
 
-def _reviews(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # each question once, as it stood at its latest entry
-    latest: dict[str, dict[str, Any]] = {}
-    for entry in entries:
-        if entry["type"] == "review":
-            latest[entry["id"]] = entry
-    return list(latest.values())
-
-
 def _human_review(review: dict[str, Any]) -> dict[str, Any]:
     # as Inspect's sidecar client writes a question into the log
     return {
@@ -291,48 +548,3 @@ def _human_review(review: dict[str, Any]) -> dict[str, Any]:
         "resolution": review.get("resolution"),
         "reason": review.get("cause"),
     }
-
-
-def _count(
-    entries: list[dict[str, Any]],
-    samples: dict[tuple[Any, ...], dict[str, Any]],
-    proxy_url: str,
-) -> None:
-    # a step's part in its sample's counts, as the sidecar counts a sample's
-    first = entries[0]
-    stats = samples.setdefault(_sample(first), {}).setdefault(
-        str(first.get("sentinel")),
-        {
-            "remote": {"proxy_url": proxy_url, "results_withheld": False},
-            "complete": True,
-            "steps": {},
-            "actions": {},
-            "human_reviews": {
-                "total": 0,
-                "answered": 0,
-                "timed_out": 0,
-                "cancelled": 0,
-            },
-        },
-    )
-    stages = [e for e in entries if e["type"] == "stage"]
-    if stages:
-        outcome = stages[-1]
-        counts = stats["steps"].setdefault(
-            outcome["stage"], {"total": 0, "judged": 0, "unjudged": {}}
-        )
-        counts["total"] += 1
-        if outcome.get("judged"):
-            counts["judged"] += 1
-            action = outcome.get("action")
-            if action is not None:
-                stats["actions"][action] = stats["actions"].get(action, 0) + 1
-        else:
-            reason = outcome.get("reason") or "unknown"
-            counts["unjudged"][reason] = counts["unjudged"].get(reason, 0) + 1
-    asked = stats["human_reviews"]
-    for review in _reviews(entries):
-        asked["total"] += 1
-        resolution = review.get("resolution")
-        if resolution in ("answered", "timed_out", "cancelled"):
-            asked[resolution] += 1

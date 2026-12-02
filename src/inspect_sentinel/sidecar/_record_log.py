@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TextIO, TypeAlias
+
+import anyio
 
 from .._context import Context, InspectSample
 from .._report import Decision, Failed, Report, Reported
@@ -23,6 +27,15 @@ RECORD_LOG_VERSION = 1
 
 RecordLogFallback: TypeAlias = Literal["fail_open", "fail_closed"]
 """What becomes of a call whose entry can't be written to the record log: `fail_open` lets it go ahead, with a warning, and `fail_closed` refuses it as a call the sentinel couldn't judge, with the reason `unlogged`. As the LiteLLM guardrail's `unreachable_fallback` names its two choices."""
+
+ENTRIES_WAITING = 10_000
+"""How many entries may wait to be written at once. An entry made while that many wait is lost, as one the destination failed to take is, so that a destination that stops taking entries never stops the sidecar."""
+
+WRITTEN_WAIT = 10.0
+"""Under `fail_closed`, the longest a call waits for its entries to be written, in seconds, before it is taken as one whose entries were lost."""
+
+EntryType: TypeAlias = Literal["record", "stage", "review", "end"]
+"""What an entry is: a record a monitor or protocol made, a stage's outcome, a question for a person, or how a call, or one try of an eval's call, ended."""
 
 
 class RecordLogError(Exception):
@@ -76,6 +89,20 @@ class StdoutRecordLog:
 
 
 @dataclass
+class Logged:
+    """Whether a call's entries were written. The copies of a `Where`, such as a question's, share one, so that an entry lost anywhere in a call holds the whole call."""
+
+    waiting: int = 0
+    """How many of the call's entries wait to be written."""
+    lost: bool = False
+    """Whether an entry about the call was lost, or wasn't written within `WRITTEN_WAIT`."""
+    unjudged: set[tuple[str, str, str]] = field(
+        default_factory=set[tuple[str, str, str]]
+    )
+    """The steps already written as not judged, by exchange, stage and step id, so that one is written once whatever reaches it again."""
+
+
+@dataclass
 class Where:
     """The call an entry is about, as the sidecar knows it at the time. The handler fills it in as it learns more, and a model call paused for a person moves it to each try the proxy passes on."""
 
@@ -91,8 +118,10 @@ class Where:
     """The sample an Inspect eval named, for a request whose header passed the check."""
     request_id: str | None = None
     """The eval's id for the call, its `x-irid`."""
-    unlogged: bool = False
-    """Whether an entry about the call couldn't be written while the exchange was judged."""
+    try_id: int | None = None
+    """For an eval's call, which try of it this is: the number the sidecar gives each try as it begins, which orders the call's tries as `request_result` does."""
+    logged: Logged = field(default_factory=Logged)
+    """Whether the call's entries were written, shared by the copies of this."""
 
     @property
     def generate_id(self) -> str:
@@ -101,13 +130,18 @@ class Where:
 
 
 class EntryWriter:
-    """Numbers each entry of the sidecar's record log and writes it to its destination, as it is made.
+    """Numbers each entry of the sidecar's record log, and has one thread of its own write them to the destination, in order.
 
-    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry that can't be written keeps its number, and a warning goes to the sidecar's own log. Whether the call it is about goes ahead is the `fallback`'s to say.
+    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry is made and numbered on the caller's thread, and put on a bounded queue, so that a destination that blocks, as standard output does once its reader stops reading, never holds up the sidecar's event loop. An entry that can't be written as JSON, that finds the queue full, or that the destination fails to take keeps its number, is lost, and marks its call's `Logged`; a warning goes to the sidecar's own log as entries start being lost, and again once one is written. Whether the call goes ahead is the `fallback`'s to say, and `written` is how a caller under `fail_closed` learns it.
     """
 
     def __init__(
-        self, log: RecordLog, sentinel: str, fallback: RecordLogFallback
+        self,
+        log: RecordLog,
+        sentinel: str,
+        fallback: RecordLogFallback,
+        *,
+        waiting: int = ENTRIES_WAITING,
     ) -> None:
         """Create the writer, with a new id for its log.
 
@@ -115,6 +149,7 @@ class EntryWriter:
             log: The destination.
             sentinel: The name of the sentinel the sidecar runs, which every entry carries.
             fallback: What becomes of a call whose entry can't be written.
+            waiting: How many entries may wait to be written at once.
         """
         self.id = uuid.uuid4().hex
         """The log's id, made when the sidecar starts."""
@@ -122,69 +157,155 @@ class EntryWriter:
         self._log = log
         self._sentinel = sentinel
         self._sequence = 0
-        # the number of the first entry lost since entries were last written
+        self._queue: queue.Queue[tuple[int, str, Logged]] = queue.Queue(waiting)
+        # guards the counts below, which the writer's thread changes too
+        self._changed = threading.Condition()
+        self._unwritten = 0
+        self._thread: threading.Thread | None = None
+        # the number of the first entry lost since one was last written, and
+        # how many have been lost since
         self._lost_from: int | None = None
+        self._lost = 0
 
     def write(
         self,
-        entry_type: Literal["record", "stage", "review"],
+        entry_type: EntryType,
         where: Where,
         fields: Callable[[], Mapping[str, Any]],
-    ) -> bool:
-        """Write one entry about a call.
+    ) -> None:
+        """Number an entry about a call and queue it to be written.
 
         Args:
             entry_type: What the entry is.
-            where: The call it is about. It is marked `unlogged` if the entry can't be written.
-            fields: The entry's own fields, made here so that a field that can't be written as JSON fails the entry, and not the caller.
-
-        Returns:
-            Whether the entry was written.
+            where: The call it is about. Its `logged` says whether the entry was written, once it has been.
+            fields: The entry's own fields, made here, so that a field that can't be written as JSON loses the entry, and doesn't fail the caller.
         """
         self._sequence += 1
         sequence = self._sequence
         try:
-            entry = {
-                "record_log": self.id,
-                "version": RECORD_LOG_VERSION,
-                "sequence": sequence,
-                "time": time.time(),
-                "type": entry_type,
-                "sentinel": self._sentinel,
-                **_where(where),
-                **fields(),
-            }
-            line = json.dumps(entry, allow_nan=False)
-            self._log.write(line)
-        except (RecordLogError, TypeError, ValueError) as ex:
-            # Logged and gone on from, unless the fallback refuses the call:
-            # an agent shouldn't stop because its log broke. The entry's
-            # number is left out of the log, which shows the gap.
-            where.unlogged = True
-            if self._lost_from is None:
-                self._lost_from = sequence
+            line = json.dumps(
+                {
+                    "record_log": self.id,
+                    "version": RECORD_LOG_VERSION,
+                    "sequence": sequence,
+                    "time": time.time(),
+                    "type": entry_type,
+                    "sentinel": self._sentinel,
+                    **_where(where),
+                    **fields(),
+                },
+                allow_nan=False,
+            )
+        except (TypeError, ValueError) as ex:
+            self._done(sequence, where.logged, ex, queued=False)
+            return
+        with self._changed:
+            where.logged.waiting += 1
+            self._unwritten += 1
+        try:
+            self._queue.put_nowait((sequence, line, where.logged))
+        except queue.Full:
+            self._done(
+                sequence,
+                where.logged,
+                RecordLogError(
+                    f"{self._queue.maxsize} entries were already waiting to be written."
+                ),
+            )
+            return
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._writing, name=f"record log {self.id}", daemon=True
+            )
+            self._thread.start()
+
+    async def written(self, logged: Logged) -> bool:
+        """Wait for a call's entries to be written, for at most `WRITTEN_WAIT` seconds.
+
+        Returns:
+            Whether every entry about the call was written. One that is still waiting once the time is up counts as lost, and the call's `logged` says so from then on.
+        """
+        deadline = time.monotonic() + WRITTEN_WAIT
+        pause = 0.0005
+        while True:
+            with self._changed:
+                if logged.waiting == 0 or logged.lost:
+                    return not logged.lost
+                if time.monotonic() >= deadline:
+                    logged.lost = True
+                    return False
+            await anyio.sleep(pause)
+            pause = min(pause * 2, 0.02)
+
+    def flush(self, timeout: float | None = None) -> bool:
+        """Wait, on this thread, until every entry made so far was written or lost.
+
+        Args:
+            timeout: The longest to wait, in seconds, or None for no limit.
+
+        Returns:
+            Whether none is still waiting.
+        """
+        with self._changed:
+            return self._changed.wait_for(lambda: self._unwritten == 0, timeout)
+
+    def _writing(self) -> None:
+        # the writer's thread, which takes the entries in the order they were
+        # numbered and is the only one to call the destination
+        while True:
+            sequence, line, logged = self._queue.get()
+            failure: Exception | None = None
+            try:
+                self._log.write(line)
+            except RecordLogError as ex:
+                failure = ex
+            except Exception as ex:
+                # a destination that fails in a way of its own loses the
+                # entry, as one that says so does, rather than the log
+                failure = ex
+            self._done(sequence, logged, failure)
+
+    def _done(
+        self,
+        sequence: int,
+        logged: Logged,
+        failure: Exception | None,
+        *,
+        queued: bool = True,
+    ) -> None:
+        # One entry was written, or lost. A loss is logged and gone on from,
+        # unless the fallback refuses the call: an agent shouldn't stop because
+        # its log broke, and the entry's number is left out of the log, which
+        # shows the gap.
+        with self._changed:
+            if queued:
+                logged.waiting -= 1
+                self._unwritten -= 1
+            if failure is not None:
+                logged.lost = True
+                self._lost += 1
+                if self._lost_from is None:
+                    self._lost_from = sequence
+                    logger.warning(
+                        "The record log %s couldn't be written from entry %d on (%s: %s). %s",
+                        self.id,
+                        sequence,
+                        type(failure).__name__,
+                        failure,
+                        "Calls whose entries can't be written are refused."
+                        if self.fallback == "fail_closed"
+                        else "Calls go ahead without their entries.",
+                    )
+            elif self._lost_from is not None:
                 logger.warning(
-                    "The record log %s couldn't be written from entry %d on, which was about the exchange %r (%s: %s). %s",
+                    "The record log %s is written again from entry %d, after %d lost from entry %d on.",
                     self.id,
                     sequence,
-                    where.exchange,
-                    type(ex).__name__,
-                    ex,
-                    "Calls whose entries can't be written are refused."
-                    if self.fallback == "fail_closed"
-                    else "Calls go ahead without their entries.",
+                    self._lost,
+                    self._lost_from,
                 )
-            return False
-        if self._lost_from is not None:
-            logger.warning(
-                "The record log %s is written again from entry %d. Entries %d to %d were lost.",
-                self.id,
-                sequence,
-                self._lost_from,
-                sequence - 1,
-            )
-            self._lost_from = None
-        return True
+                self._lost_from, self._lost = None, 0
+            self._changed.notify_all()
 
 
 def _where(where: Where) -> dict[str, Any]:
@@ -207,6 +328,8 @@ def _where(where: Where) -> dict[str, Any]:
             "attempt_number": sample.attempt_number,
             "request_id": where.request_id,
         }
+        if where.try_id is not None:
+            named["try_id"] = where.try_id
     return named
 
 
@@ -280,18 +403,23 @@ def stage_fields(
     return fields
 
 
-def review_fields(review: Review, step_id: str, try_number: int) -> dict[str, Any]:
+def review_fields(
+    review: Review, step_id: str, try_number: int | None, channel: str | None = None
+) -> dict[str, Any]:
     """A question a sentinel asked a person, as `request_result`'s `reviews` say it, with the call named by its step's id.
 
     Args:
         review: The question's record, as it stands.
         step_id: The step's id, as `record_fields` takes it.
-        try_number: The number of the try of the call that asked, from 1.
+        try_number: The number of the try of the call that asked, from 1, for a question asked through the eval. None for one asked through a channel.
+        channel: The channel `human()` asked through, by name, or None for a question asked through the eval.
     """
+    channel_fields = {"channel": channel} if channel is not None else {}
     return {
         "stage": review.stage,
         "step_id": step_id,
         "id": review.id,
+        **channel_fields,
         "try_number": try_number,
         "asked": review.asked,
         "decision": review.decision,
@@ -301,6 +429,31 @@ def review_fields(review: Review, step_id: str, try_number: int) -> dict[str, An
         "cause": review.cause,
         "resolved": review.resolved,
     }
+
+
+def end_fields(
+    state: str,
+    outcome: str | None = None,
+    reason: str | None = None,
+    *,
+    operation: bool = False,
+) -> dict[str, Any]:
+    """How a call ended, or, for an eval's call, one try of it: the last entry about it.
+
+    Args:
+        state: `decided`, `not_judged`, or `discarded` for a try that `request_result` doesn't report, as one that reattached to a call paused for a person.
+        outcome: What a decided call came to.
+        reason: Why a call wasn't judged.
+        operation: Whether the try is the one a call paused for a person is, which `request_result` reports whatever tries came after it.
+    """
+    fields: dict[str, Any] = {"state": state}
+    if outcome is not None:
+        fields["outcome"] = outcome
+    if reason is not None:
+        fields["reason"] = reason
+    if operation:
+        fields["operation"] = True
+    return fields
 
 
 class LoggedRecorder:

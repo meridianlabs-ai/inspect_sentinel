@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import time
+import uuid
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -15,7 +16,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -36,7 +37,13 @@ from inspect_ai.util import Store
 from pydantic import JsonValue
 
 from .._context import EvalContext, InspectSample, ProxyContext
-from .._host import HostNative, HumanAnswer, watching_channels
+from .._host import (
+    HostNative,
+    HumanAnswer,
+    HumanQuestion,
+    recording_channel_questions,
+    watching_channels,
+)
 from .._integration import HostContext, resolve_sentinel, run_sentinel
 from .._report import Decision, Escalations
 from .._step import (
@@ -96,6 +103,7 @@ from ._record_log import (
     RecordLogError,
     RecordLogFallback,
     Where,
+    end_fields,
     record_fields,
     review_fields,
     stage_fields,
@@ -122,6 +130,7 @@ from ._reply_stream import (
     ReplyStream,
 )
 from ._review import (
+    Cause,
     Question,
     RequestAsked,
     Review,
@@ -680,6 +689,17 @@ class Handler:
         """The id of the record log the handler writes, which every entry names, made when the handler was, or None if it writes none."""
         return self._entries.id if self._entries is not None else None
 
+    def flush_record_log(self, timeout: float | None = None) -> bool:
+        """Wait, blocking this thread, until every entry of the record log made so far was written or lost, as before the sidecar stops.
+
+        Args:
+            timeout: The longest to wait, in seconds, or None for no limit.
+
+        Returns:
+            Whether none is still waiting to be written. True where the handler writes no record log.
+        """
+        return self._entries.flush(timeout) if self._entries is not None else True
+
     @property
     def keepalive(self) -> float | None:
         """Under early release, how many seconds a client may be sent nothing before it is sent a keepalive, or None for no keepalives."""
@@ -754,7 +774,7 @@ class Handler:
             signed = signed_sample(request.headers)
         except UnreadableError as ex:
             # refused rather than raised, but never judged, so not a terminate
-            self._log_unjudged(where, tried, "unreadable")
+            self._close_unnamed(where, tried, unjudged="unreadable")
             return Refuse(400, str(ex))
         sample = signed.sample if signed is not None else None
 
@@ -769,23 +789,28 @@ class Handler:
             if refused is not None:
                 # not the eval's, whatever it says: logged as a request no
                 # eval names
-                self._log_unjudged(where, tried, "unregistered")
+                self._close_unnamed(where, tried, unjudged="unregistered")
                 return Refuse(400, refused)
             binding = _binding(request, signed.sample)
             operation = self._operations.get((signed.sample.eval_id, signed.request_id))
             if operation is not None:
                 # This is a try of a model call a person was asked about. The sidecar
                 # doesn't judge it again.
-                return await self._reattach(operation, request, binding)
+                reattached = await self._reattach(operation, request, binding)
+                return await self._answered(
+                    operation.attempt.where, reattached, operation.attempt, request.id
+                )
             attempt = await self._state.attempt(
                 signed.request_id, request.id, signed.sample.eval_id
             )
             attempt.request = signed.request_id
             attempt.request_received = received
             where.sample, where.request_id = signed.sample, signed.request_id
+            where.try_id = attempt.tried.number
             tried = attempt.tried
             if self._entries is not None:
-                attempt.on_settled = partial(self._log_settled, where)
+                attempt.where = where
+                attempt.on_settled = self._log_settled
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
         # whether the judging came to an end here, rather than being stopped
@@ -800,14 +825,10 @@ class Handler:
                     "request",
                     request.id,
                 )
-                if not self._logged(where):
-                    # refused, so no reply will come for the request held
-                    await self._state.release(request.id)
-                    self._check_logged(where)
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    self._log_unjudged(where, tried, _not_judged(ex))
+                    self._close_unnamed(where, tried, unjudged=_not_judged(ex))
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its request was judged (see below). It
@@ -824,7 +845,9 @@ class Handler:
                 ended = True
                 if isinstance(answer, Refuse):
                     # a request no eval names is refused only when its run ended
-                    self._log_unjudged(where, tried, "run_ended")
+                    self._close_unnamed(
+                        where, tried, outcome="terminate", unjudged="run_ended"
+                    )
                 else:
                     tried.standing.request_passed = True
                 return answer
@@ -839,9 +862,15 @@ class Handler:
                 return _stopped_answer(attempt)
             if answer is _ANOTHER_EVALS:
                 # as when the check above refuses it: nothing of the request
-                # is kept, so `request_result` reads it as unknown
+                # is kept, so `request_result` reads it as unknown, and the
+                # record log has it as a request no eval names
                 await self._state.forget_attempt(
                     signed.request_id, signed.sample.eval_id, attempt
+                )
+                self._close_unnamed(
+                    Where(request.id, request.proxy_call_id),
+                    Tried(),
+                    unjudged="unregistered",
                 )
             elif not isinstance(answer, Refuse):
                 operation = self._operation_of(attempt)
@@ -866,13 +895,22 @@ class Handler:
             return answer
 
         if attempt is None or signed is None:
-            answer = await self._in_run(judge)
+            try:
+                answer = await self._in_run(judge)
+            except anyio.get_cancelled_exc_class():
+                if not ended:
+                    # its caller went away
+                    self._close_unnamed(where, tried, unjudged="cut_off")
+                raise
             if not ended:
-                self._log_unjudged(where, tried, "run_ended")
-            return answer
-        return await self._exchange(
+                self._close_unnamed(
+                    where, tried, outcome="terminate", unjudged="run_ended"
+                )
+            return await self._answered(where, answer, None, request.id, tried)
+        answer = await self._exchange(
             judge, attempt, signed.sample, signed.request_id, binding
         )
+        return await self._answered(where, answer, attempt, request.id)
 
     async def reply(self, reply: Reply, *, released: bytes = b"") -> Answer:
         """Judge a reply before the proxy passes any of it on.
@@ -896,7 +934,6 @@ class Handler:
         # for the record log: a reply to a request never seen still reached
         # its stage
         where = held.where if held is not None else Where(reply.id)
-        where.unlogged = False
         tried = (
             held.tried
             if held is not None
@@ -921,11 +958,10 @@ class Handler:
                 answer = await self._within_limit(
                     self._reply(reply, held, released), "reply", reply.id
                 )
-                self._check_logged(where)
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    self._log_unjudged(where, tried, _not_judged(ex))
+                    self._close_unnamed(where, tried, unjudged=_not_judged(ex))
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its reply was judged (see below). It
@@ -941,11 +977,15 @@ class Handler:
             if attempt is None or held is None:
                 ended = True
                 if not succeeded(reply.status):
-                    self._log_unjudged(where, tried, "provider_error")
-                elif isinstance(answer, Refuse) and (
-                    held is None or held.exchange.ended
-                ):
-                    self._log_unjudged(where, tried, "run_ended")
+                    self._close_unnamed(where, tried, unjudged="provider_error")
+                elif not isinstance(answer, Refuse):
+                    self._close_unnamed(where, tried, outcome="proceed")
+                elif held is None or held.exchange.ended:
+                    self._close_unnamed(
+                        where, tried, outcome="terminate", unjudged="run_ended"
+                    )
+                else:
+                    self._close_unnamed(where, tried, outcome="reject")
                 return answer
             if attempt.settled.is_set():
                 # The model call was closed while its reply was judged, for example
@@ -977,13 +1017,22 @@ class Handler:
         sample = held.proxy.inspect if held is not None else None
         request_id = held.proxy.headers.get(REQUEST_ID) if held is not None else None
         if attempt is None or held is None or sample is None or request_id is None:
-            answer = await self._in_run(judge)
+            try:
+                answer = await self._in_run(judge)
+            except anyio.get_cancelled_exc_class():
+                if not ended:
+                    # its caller went away
+                    self._close_unnamed(where, tried, unjudged="cut_off")
+                raise
             if not ended:
-                self._log_unjudged(where, tried, "run_ended")
-            return answer
-        return await self._exchange(
+                self._close_unnamed(
+                    where, tried, outcome="terminate", unjudged="run_ended"
+                )
+            return await self._answered(where, answer, None, None, tried)
+        answer = await self._exchange(
             judge, attempt, sample, request_id, held.binding, held
         )
+        return await self._answered(where, answer, attempt, None)
 
     def reply_stream(
         self,
@@ -1036,10 +1085,11 @@ class Handler:
             ):
                 operation.failure = replace(failure, reply=None)
                 attempt.state, attempt.reason = "awaiting_resend", "cut_off"
+                self._log_failed_try(attempt)
             return
         held = await self._released(id)
         if held is not None and held.attempt is None:
-            self._log_unjudged(held.where, held.tried, reason)
+            self._close_unnamed(held.where, held.tried, unjudged=reason)
         if held is None or held.attempt is None or held.attempt.settled.is_set():
             return
         operation = self._operation_of(held.attempt)
@@ -1075,6 +1125,7 @@ class Handler:
             return
         operation.failure = replace(failure, reply=replace(failure.reply, body=body))
         attempt.state, attempt.reason = "awaiting_resend", "provider_error"
+        self._log_failed_try(attempt)
 
     def answer_question(
         self, eval_id: str, id: str, decision: str, reason: str | None
@@ -1130,9 +1181,14 @@ class Handler:
         # passed on, so two tries that arrive together can't both reach the provider.
         if binding != operation.binding:
             return _OTHER_REQUEST
+        attempt = operation.attempt
+        if not attempt.settled.is_set() and not await self._was_logged(attempt.where):
+            # Under `fail_closed`, a call an entry about which was lost, as its
+            # question's, goes no further: not to the provider, whatever a
+            # person answered.
+            self._unlogged(attempt)
         operation.tries += 1
         operation.last_heard = time.monotonic()
-        attempt = operation.attempt
         if attempt.settled.is_set():
             return _OVER
         held, answer = operation.held, operation.answer_on_resend
@@ -1145,7 +1201,6 @@ class Handler:
             request.id,
             request.proxy_call_id,
         )
-        held.where.unlogged = False
         attempt.state, attempt.reason = "awaiting_reply", None
         self._operations_with_provider[request.id] = operation
         operation.with_provider = (request.id, held)
@@ -1215,6 +1270,7 @@ class Handler:
             return
         operation.failure = failure
         operation.attempt.state, operation.attempt.reason = "awaiting_resend", reason
+        self._log_failed_try(operation.attempt)
 
     def _operation_of(self, attempt: Attempt) -> _Operation | None:
         # the operation the attempt belongs to, if a person was asked about its model
@@ -1343,6 +1399,12 @@ class Handler:
                 # stopped while it waited on a channel, with nothing decided
                 _settle_stopped(attempt)
                 return _stopped_answer(attempt)
+            except anyio.get_cancelled_exc_class():
+                # The exchange's caller went away, and nothing waits for the
+                # judging. The try produced no result, as in `_abandoned`.
+                if not attempt.settled.is_set():
+                    attempt.not_judged("cut_off")
+                raise
             finally:
                 self._judgings_in_progress.discard(judging)
                 _JUDGING.reset(current)
@@ -1512,6 +1574,10 @@ class Handler:
         # nor is it in the sample's totals
         judging.attempt.tried.forgotten = True
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
+        where = judging.attempt.where
+        if self._entries is not None and where is not None:
+            # nor in what the record log has the call come to
+            self._entries.write("end", where, lambda: end_fields("discarded"))
 
     def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
         # The answer for a try that is being judged when another try of the same model
@@ -2804,6 +2870,11 @@ class Handler:
                 ),
             )
         )
+        questions = (
+            nullcontext()
+            if entries is None
+            else recording_channel_questions(partial(self._channel_question, held))
+        )
         # which models judged the step, for the eval: its roles don't reach here
         # each judge call's billed usage goes to the attempt as soon as the
         # call is done, so an eval asking while the step is judged sees it
@@ -2813,7 +2884,10 @@ class Handler:
         ) as models:
             started = time.monotonic()
             try:
-                with watching_channels(partial(_channel_waiting, held, run)):
+                with (
+                    watching_channels(partial(_channel_waiting, held, run)),
+                    questions,
+                ):
                     decision = await run_sentinel(
                         self._protocol,
                         HostContext(
@@ -2824,6 +2898,12 @@ class Handler:
                         ),
                         step,
                     )
+            except Exception as ex:
+                if not await self._was_logged(where):
+                    # a step whose entries were lost, as a question's for a
+                    # person, fails as one that wasn't logged, whatever else
+                    raise RecordLogError(self._unlogged_message(where)) from ex
+                raise
             finally:
                 # The client waited on its model call while the step was judged, whether
                 # or not the judging failed, until the call was answered "pending
@@ -2840,6 +2920,10 @@ class Handler:
             outcome.judged = True
             outcome.action = decision.action if decision is not None else None
             self._log_stage(where, outcome)
+        if not await self._was_logged(where):
+            # Under `fail_closed`, nothing of a step whose entries were lost is
+            # kept or goes on: not marked judged, nor sent.
+            raise RecordLogError(self._unlogged_message(where))
         held.exchange.judged.append(
             Judged(
                 stage(step),
@@ -3021,6 +3105,21 @@ class Handler:
                 closes=asked + timeout if timeout is not None else None,
                 asked=asked,
             )
+            # The question's entries name the try that asked, wherever the call
+            # goes after, and share whether the call's entries were written.
+            asked_where, try_number = replace(held.where), operation.current_try
+            question.review.on_resolved = partial(
+                self._log_review, asked_where, try_number=try_number
+            )
+            self._log_review(asked_where, question.review, try_number=try_number)
+            if not await self._was_logged(asked_where):
+                # Under `fail_closed`, a question whose entry, or any entry of its
+                # call before it, was lost is never asked, so no answer to it can
+                # let the call go on. The exchange is refused as not judged.
+                judging.error = RecordLogError(self._unlogged_message(asked_where))
+                self._unlogged(attempt)
+                judging.scope.cancel()
+                await anyio.lowlevel.checkpoint()
             # the review record stays with the try, whether or not the step reaches a
             # decision
             attempt.reviews.append(question.review)
@@ -3028,9 +3127,7 @@ class Handler:
             # operation, because the operation is forgotten when its sample ends. The
             # question's record must name the try that asked for as long as the record
             # is kept.
-            attempt.review_tries[question.id] = operation.current_try
-            asked_where = replace(held.where)
-            self._log_review(asked_where, question.review, operation.current_try)
+            attempt.review_tries[question.id] = try_number
             self._operation_by_question[question.id] = operation
             attempt.state = "awaiting_review"
             # A request that is waiting on this judging of a tool's result is answered
@@ -3055,9 +3152,6 @@ class Handler:
             try:
                 answer = await self._reviews.ask(question)
             finally:
-                # how the question ended, which it has by now, whether it was
-                # answered, expired or closed
-                self._log_review(asked_where, question.review, operation.current_try)
                 self._operation_by_question.pop(question.id, None)
                 judging.questions_waiting -= 1
                 if judging.questions_waiting == 0:
@@ -3078,10 +3172,16 @@ class Handler:
         return ask
 
     def _log_stage(self, where: Where, outcome: StageOutcome) -> None:
-        # one stage's outcome for a call, in the record log
+        # one stage's outcome for a call, in the record log; a step not judged
+        # is written once, whatever reaches it again
         if self._entries is None:
             return
         step_id = outcome.call if outcome.call is not None else where.generate_id
+        if not outcome.judged:
+            key = (where.exchange, outcome.stage, step_id)
+            if key in where.logged.unjudged:
+                return
+            where.logged.unjudged.add(key)
         self._entries.write(
             "stage",
             where,
@@ -3090,49 +3190,165 @@ class Handler:
             ),
         )
 
-    def _log_unjudged(self, where: Where, tried: Tried, reason: str) -> None:
-        # The steps an exchange no eval follows didn't judge, once it has come
-        # to an end, for the record log. They are worked out as an eval's
-        # attempt's are, so that the two read alike.
-        if self._entries is None:
-            return
-        tried.standing.unjudged = reason
+    def _log_unjudged_steps(self, where: Where, tried: Tried) -> None:
+        # the steps a try didn't judge, as `request_result` has them
         for outcome in tried.steps(self._watched_stages):
             if not outcome.judged:
                 self._log_stage(where, outcome)
 
-    def _log_settled(self, where: Where, attempt: Attempt) -> None:
-        # the steps an eval's attempt didn't judge, once it is settled: each
-        # step it judged was written as it was judged
-        for outcome in attempt.tried.steps(self._watched_stages):
-            if not outcome.judged:
-                self._log_stage(where, outcome)
+    def _log_failed_try(self, attempt: Attempt) -> None:
+        # A try of a call paused for a person whose exchange with the provider
+        # failed. The call waits for a resend, and the next reply takes the
+        # failed one's place in `request_result`, so its outcome is written
+        # now, under the failed try's exchange.
+        if attempt.where is not None:
+            self._log_unjudged_steps(attempt.where, attempt.tried)
 
-    def _log_review(self, where: Where, review: Review, try_number: int) -> None:
+    def _close_unnamed(
+        self,
+        where: Where,
+        tried: Tried,
+        *,
+        outcome: str | None = None,
+        unjudged: str | None = None,
+    ) -> None:
+        # An exchange no eval follows has come to an end: the steps it didn't
+        # judge, worked out as an eval's attempt's are so that the two read
+        # alike, and how it ended.
+        if self._entries is None:
+            return
+        if unjudged is not None:
+            tried.standing.unjudged = unjudged
+            self._log_unjudged_steps(where, tried)
+        self._entries.write(
+            "end",
+            where,
+            lambda: end_fields(
+                "decided" if outcome is not None else "not_judged",
+                outcome,
+                unjudged if outcome is None else None,
+            ),
+        )
+
+    def _log_settled(self, attempt: Attempt) -> None:
+        # An eval's attempt is settled: the steps it didn't judge, each step it
+        # judged having been written as it was, and how it ended.
+        where = attempt.where
+        if self._entries is None or where is None:
+            return
+        self._log_unjudged_steps(where, attempt.tried)
+        operation = self._operation_of(attempt) is not None
+        self._entries.write(
+            "end",
+            where,
+            lambda: end_fields(
+                attempt.state, attempt.outcome, attempt.reason, operation=operation
+            ),
+        )
+
+    def _log_review(
+        self,
+        where: Where,
+        review: Review,
+        *,
+        try_number: int | None = None,
+        channel: str | None = None,
+    ) -> None:
         # a question for a person, as it was asked, and again as it ended
         if self._entries is None:
             return
         step_id = review.call if review.call is not None else where.generate_id
         self._entries.write(
-            "review", where, lambda: review_fields(review, step_id, try_number)
+            "review",
+            where,
+            lambda: review_fields(review, step_id, try_number, channel),
         )
 
-    def _logged(self, where: Where) -> bool:
-        # whether the call goes on as far as the record log goes
-        return not (
-            self._entries is not None
-            and self._entries.fallback == "fail_closed"
-            and where.unlogged
+    @asynccontextmanager
+    async def _channel_question(
+        self, held: Held, question: HumanQuestion, channel: str
+    ) -> AsyncGenerator[Callable[[HumanAnswer], None]]:
+        # A question `human()` asks through a team's own channel, which no eval
+        # is shown: the record log alone has it, as it was asked and as it
+        # ended, so it stays private from an eval sent no results.
+        step = question.step
+        call = (
+            step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
         )
+        where = replace(held.where)
+        review = Review(uuid.uuid4().hex, stage(step), call, time.time())
+        review.on_resolved = partial(self._log_review, where, channel=channel)
+        self._log_review(where, review, channel=channel)
+        if not await self._was_logged(where):
+            # under `fail_closed`, a question whose entry was lost isn't asked
+            raise RecordLogError(self._unlogged_message(where))
+        answers: list[HumanAnswer] = []
+        try:
+            yield answers.append
+        except BaseException:
+            review.cause = _cause_of_end()
+            review.resolve("cancelled")
+            raise
+        if answers:
+            review.decision, review.reason = answers[0].decision, answers[0].reason
+            review.answered = time.time()
+            review.resolve("answered")
+        else:
+            review.resolve("cancelled")
 
-    def _check_logged(self, where: Where) -> None:
-        # a call an entry about which couldn't be written, under `fail_closed`,
-        # is refused as one the sentinel couldn't judge
-        if not self._logged(where):
-            assert self._entries is not None
-            raise RecordLogError(
-                f"An entry about the exchange {where.exchange!r} couldn't be written to the record log {self._entries.id}, so the sidecar refused it."
-            )
+    async def _was_logged(self, where: Where | None) -> bool:
+        # Whether a call goes on as far as the record log goes: always, unless
+        # the sidecar refuses a call an entry about which was lost. Then once
+        # every entry about it so far was written, for at most `WRITTEN_WAIT`.
+        if (
+            self._entries is None
+            or self._entries.fallback != "fail_closed"
+            or where is None
+        ):
+            return True
+        return await self._entries.written(where.logged)
+
+    def _unlogged_message(self, where: Where | None) -> str:
+        log = self._entries.id if self._entries is not None else ""
+        exchange = where.exchange if where is not None else ""
+        return f"An entry about the exchange {exchange!r} couldn't be written to the record log {log}, so the sidecar refused it."
+
+    def _unlogged(self, attempt: Attempt) -> None:
+        # An eval's call an entry about which was lost, under `fail_closed`:
+        # nothing of it goes on, and `request_result` says why, whatever it
+        # came to before.
+        settled = attempt.settled.is_set()
+        attempt.unlogged()
+        if settled:
+            # how it ended, again, as the first said otherwise
+            self._log_settled(attempt)
+        self._finish(attempt)
+
+    async def _answered(
+        self,
+        where: Where | None,
+        answer: Answer,
+        attempt: Attempt | None,
+        held: str | None,
+        tried: Tried | None = None,
+    ) -> Answer:
+        # What an exchange is answered with, once its entries are written. Under
+        # `fail_closed`, an answer that lets anything go on, a provider's error
+        # passed through included, is refused as not judged if an entry about
+        # the call was lost. A refusal stands as it is, so that one a proxy
+        # must make, as of a request whose header can't be proven, is never
+        # turned into an error that a proxy may let through.
+        if isinstance(answer, Refuse) or await self._was_logged(where):
+            return answer
+        if attempt is not None:
+            self._unlogged(attempt)
+        elif where is not None and tried is not None:
+            tried.standing.request_passed = held is None
+            self._close_unnamed(where, tried, unjudged="unlogged")
+        if held is not None:
+            # refused, so no reply will come for the request held
+            await self._state.release(held)
+        raise RecordLogError(self._unlogged_message(where))
 
     def _judged(
         self,
@@ -3318,6 +3534,20 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
         yield
     finally:
         in_run.channels_waiting -= 1
+
+
+def _cause_of_end() -> Cause:
+    # why a question for a person stopped waiting with no answer, as far as
+    # the judging that asked it knows
+    judging = _JUDGING.get()
+    if judging is not None:
+        stopped = judging.attempt.stop_cause
+        if stopped in ("replaced_attempt", "sample_ended", "run_ended", "cancelled"):
+            return stopped
+    in_run = _RUN_JUDGING.get()
+    if in_run is not None and in_run.refusal is not None:
+        return "run_ended"
+    return "stopped"
 
 
 def _run_over(held: Held, run: Run) -> bool:

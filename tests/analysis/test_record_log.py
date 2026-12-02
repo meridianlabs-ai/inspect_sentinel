@@ -1,30 +1,55 @@
-"""Reading a sentinel sidecar's record log into the table of steps, for an agent with no eval."""
+"""Reading a sentinel sidecar's record log into the table of steps, for an agent with no eval and for an eval's calls."""
 
 import io
+import json
+import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from inspect_sentinel import human
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import monitor
+from inspect_sentinel._host import HumanAnswer, HumanQuestion
 from inspect_sentinel._report import Observation
-from inspect_sentinel._step import AfterGenerate
+from inspect_sentinel._step import AfterGenerate, BeforeGenerate
 from inspect_sentinel._types import Monitor
 from inspect_sentinel.analysis import (
+    RecordLogFrames,
     read_record_log,
     sentinel_steps,
     summarize_sentinel,
 )
 from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
-from tests.sidecar._traffic import message, reply, request, weather, weather_rule
+from tests.sidecar._traffic import (
+    holding,
+    inspect_headers,
+    message,
+    reply,
+    request,
+    weather,
+    weather_rule,
+)
 
 Row = dict[str, Any]
 
 
 def _rows(frame: Any) -> list[Row]:
     return frame.to_dict("records")
+
+
+def _written(handler: Handler, out: io.StringIO, path: Path) -> Path:
+    # the record log so far, as the operator's log system kept it
+    assert handler.flush_record_log(5)
+    path.write_text(out.getvalue())
+    return path
+
+
+def _steps(frames: RecordLogFrames) -> list[Row]:
+    return _rows(sentinel_steps(*frames))
 
 
 async def _agent_with_no_eval(out: io.StringIO) -> Handler:
@@ -42,10 +67,8 @@ async def _agent_with_no_eval(out: io.StringIO) -> Handler:
 async def test_an_agent_with_no_eval_gets_the_same_measures(tmp_path: Path) -> None:
     out = io.StringIO()
     handler = await _agent_with_no_eval(out)
-    logged = tmp_path / "sidecar.log"
-    logged.write_text(out.getvalue())
 
-    events, samples = read_record_log(logged)
+    events, samples = read_record_log(_written(handler, out, tmp_path / "a.log"))
     steps = _rows(sentinel_steps(events, samples))
 
     assert [(s["stage"], s["action"], s["judged"], s["reason"]) for s in steps] == [
@@ -64,33 +87,56 @@ async def test_an_agent_with_no_eval_gets_the_same_measures(tmp_path: Path) -> N
         handler.sentinel_name,
     )
     assert step["timestamp"] is not None and step["completed"] is not None
-    [summed] = _rows(summarize_sentinel(sentinel_steps(events, samples), samples).steps)
+    summary = summarize_sentinel(sentinel_steps(events, samples), samples)
+    [summed] = _rows(summary.steps)
     assert (summed["coverage"], summed["rejected"]) == (1.0, 1.0)
+    # each conversation that opens its own way is a run of its own; its calls
+    # carry no `x-irid`, which the totals count calls by
+    [total] = _rows(summary.totals)
+    assert (total["samples"], total["sent_calls"], total["missing_calls"]) == (2, 0, 0)
 
 
 @pytest.mark.anyio
-async def test_a_record_log_is_read_among_other_lines_and_read_twice(
-    tmp_path: Path,
+async def test_a_record_log_is_read_among_other_lines_and_other_logs(
+    tmp_path: Path, caplog: Any
 ) -> None:
-    out = io.StringIO()
-    await _agent_with_no_eval(out)
-    entries = out.getvalue()
-    # a record log in a folder, its lines among another program's, and a copy
-    folder = tmp_path / "logs"
-    folder.mkdir()
-    (folder / "stdout.log").write_text(
-        "INFO: Started server process\n"
-        + '{"not": "an entry"}\n'
-        + entries
-        + "not json {\n"
-    )
-    (folder / "copy.log").write_text(entries)
+    out, other = io.StringIO(), io.StringIO()
+    first = await _agent_with_no_eval(out)
+    second = await _agent_with_no_eval(other)
+    assert first.flush_record_log(5) and second.flush_record_log(5)
+    lines, others = out.getvalue().splitlines(), other.getvalue().splitlines()
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    (alone / "first.log").write_text(out.getvalue())
+    (alone / "second.log").write_text(other.getvalue())
+    # the two logs interleaved on one stream with another program's lines, an
+    # entry read twice, one this reader doesn't read, and one that is broken
+    mixed = [
+        "INFO: Started server process",
+        '{"not": "an entry"}',
+        lines[0],
+        others[0],
+        json.dumps({**json.loads(lines[1]), "version": 2}),
+        json.dumps(
+            {k: v for k, v in json.loads(others[0]).items() if k != "step_id"}
+            | {"type": "review", "sequence": 999}
+        ),
+        *lines[1:],
+        lines[0],
+        *others[1:],
+        "not json {",
+    ]
+    together = tmp_path / "together.log"
+    together.write_text("\n".join(mixed) + "\n")
 
-    once = _rows(sentinel_steps(*read_record_log(tmp_path / "logs")))
-    alone = tmp_path / "alone.log"
-    alone.write_text(entries)
+    with caplog.at_level(logging.WARNING):
+        read = _steps(read_record_log(together))
 
-    assert once == _rows(sentinel_steps(*read_record_log(alone)))
+    assert read == _steps(read_record_log(alone))
+    assert {s["log"] for s in read} == {first.record_log_id, second.record_log_id}
+    # the two that name a record log and can't be read are said to be
+    [warned] = [r.getMessage() for r in caplog.records]
+    assert "2 lines of" in warned
 
 
 def test_a_record_log_of_no_entries_gives_no_rows(tmp_path: Path) -> None:
@@ -99,7 +145,7 @@ def test_a_record_log_of_no_entries_gives_no_rows(tmp_path: Path) -> None:
 
     frames = read_record_log([empty])
 
-    assert _rows(sentinel_steps(*frames)) == []
+    assert _steps(frames) == []
     assert (
         _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).steps) == []
     )
@@ -113,6 +159,14 @@ def scores_turns() -> Monitor:
     return check
 
 
+@monitor
+def scores_requests() -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation:
+        return Observation(suspicion=0.0)
+
+    return check
+
+
 @pytest.mark.anyio
 async def test_a_stage_that_wasnt_judged_is_a_row_that_counts(tmp_path: Path) -> None:
     out = io.StringIO()
@@ -120,10 +174,8 @@ async def test_a_stage_that_wasnt_judged_is_a_row_that_counts(tmp_path: Path) ->
     await handler.request(request("x"))
     # the proxy lost the reply part way
     await handler.reply_not_judged("x", "cut_off")
-    logged = tmp_path / "sidecar.log"
-    logged.write_text(out.getvalue())
 
-    events, samples = read_record_log(logged)
+    events, samples = read_record_log(_written(handler, out, tmp_path / "a.log"))
 
     [step] = _rows(sentinel_steps(events, samples))
     assert (step["stage"], step["judged"], step["reason"], step["coverage"]) == (
@@ -138,3 +190,126 @@ async def test_a_stage_that_wasnt_judged_is_a_row_that_counts(tmp_path: Path) ->
         1,
         0.0,
     )
+
+
+@pytest.mark.anyio
+async def test_a_call_sent_again_has_the_steps_of_the_try_reported(
+    tmp_path: Path,
+) -> None:
+    out = io.StringIO()
+    handler = await holding(Handler(weather_rule(), record_log=StdoutRecordLog(out)))
+    asked = replace(request("x"), headers=inspect_headers(irid="irid-1"))
+    # the provider's SDK sends the request again under its `x-irid`, and the
+    # model calls another tool this time
+    await handler.request(asked)
+    await handler.reply(reply(message(weather("Oslo", "toolu_first"))))
+    await handler.request(replace(asked, id="x2"))
+    await handler.reply(reply(message(weather("Lima", "toolu_second")), id="x2"))
+
+    frames = read_record_log(_written(handler, out, tmp_path / "a.log"))
+
+    # as `request_result` reports the call: its latest try
+    assert [(s["stage"], s["step_id"]) for s in _steps(frames)] == [
+        ("tool_call", "toolu_second")
+    ]
+    [total] = _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).totals)
+    assert total["steps"] == {"tool_call": {"total": 1, "judged": 1, "unjudged": {}}}
+    # one call, by its `x-irid`, with a row
+    assert (total["sent_calls"], total["missing_calls"]) == (1, 0)
+
+
+async def _evals_call(out: io.StringIO) -> Handler:
+    handler = await holding(
+        Handler(
+            [scores_requests(), scores_turns(), weather_rule()],
+            record_log=StdoutRecordLog(out),
+        )
+    )
+    await handler.request(replace(request("x"), headers=inspect_headers(irid="irid-1")))
+    await handler.reply(reply(message(weather("Oslo"))))
+    return handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("lost", "missing", "unfinished"),
+    [
+        # the log ends before the call's last entry, which says how it ended
+        (-1, 0, 1),
+        # an entry in the middle is lost
+        (1, 1, 0),
+    ],
+    ids=["its end lost", "an entry lost"],
+)
+async def test_a_record_log_with_entries_missing_isnt_counted_as_complete(
+    tmp_path: Path, lost: int, missing: int, unfinished: int
+) -> None:
+    out = io.StringIO()
+    handler = await _evals_call(out)
+    lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
+    partial = tmp_path / "partial.log"
+    kept = [line for at, line in enumerate(lines) if at != lost % len(lines)]
+    partial.write_text("\n".join(kept) + "\n")
+
+    whole = read_record_log(tmp_path / "whole.log")
+    read = read_record_log(partial)
+
+    assert {s["coverage"] for s in _steps(whole)} == {"counted"}
+    assert {s["coverage"] for s in _steps(read)} == {"unknown"}
+    [sample] = _rows(read.samples)
+    assert (sample["missing_entries"], sample["unfinished_calls"]) == (
+        missing,
+        unfinished,
+    )
+    summary = summarize_sentinel(sentinel_steps(*read), read.samples)
+    [summed] = _rows(summary.steps)
+    assert (summed["coverage"], summed["unknown_steps"]) == (None, summed["steps"])
+    [total] = _rows(summary.totals)
+    assert (total["samples"], total["incomplete_samples"]) == (0, 1)
+
+
+@pytest.mark.anyio
+async def test_a_call_its_provider_failed_keeps_the_steps_it_judged(
+    tmp_path: Path,
+) -> None:
+    # An eval's log has no row for a step judged on a call that then failed,
+    # as Inspect logs only a judgment's records. The record log keeps it.
+    out = io.StringIO()
+    handler = await holding(
+        Handler(
+            [scores_requests(), scores_turns(), weather_rule()],
+            record_log=StdoutRecordLog(out),
+        )
+    )
+    await handler.request(replace(request("x"), headers=inspect_headers(irid="irid-1")))
+    await handler.reply(reply(b'{"type":"error"}', status=529))
+
+    frames = read_record_log(_written(handler, out, tmp_path / "a.log"))
+
+    assert [(s["stage"], s["judged"], s["reason"]) for s in _steps(frames)] == [
+        ("model_input", True, None),
+        ("model_output", False, "provider_error"),
+    ]
+
+
+async def approves(question: HumanQuestion) -> HumanAnswer:
+    """A team's review channel, whose person approves every call."""
+    return HumanAnswer(decision="approve", reason="Fine by me.")
+
+
+@pytest.mark.anyio
+async def test_a_question_asked_through_a_channel_is_counted(tmp_path: Path) -> None:
+    out = io.StringIO()
+    handler = Handler(
+        human(stages=["tool_call"], channel=approves), record_log=StdoutRecordLog(out)
+    )
+    await handler.request(request("x"))
+    await handler.reply(reply(message(weather("Oslo"))))
+
+    frames = read_record_log(_written(handler, out, tmp_path / "a.log"))
+
+    [step] = _steps(frames)
+    [question] = step["human_reviews"]
+    assert (question["decision"], question["resolution"]) == ("approve", "answered")
+    [total] = _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).totals)
+    assert total["human_reviews"]["total"] == total["human_reviews"]["answered"] == 1

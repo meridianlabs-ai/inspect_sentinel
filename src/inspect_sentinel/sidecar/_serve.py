@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TextIO, cast
 
 import anyio
 import uvicorn
@@ -365,11 +365,14 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
 _KEYS = frozenset({"sentinel", "server", "tasks_folder"})
 
 
-def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
+def handler_from_arguments(
+    arguments: argparse.Namespace, *, record_log_stream: TextIO | None = None
+) -> Handler:
     """Build the handler the arguments describe.
 
     Args:
         arguments: Parsed arguments that `add_arguments` defined.
+        record_log_stream: Where a record log on standard output is written, as `reserve_standard_output` gives it. The process's standard output, as it is at each write, if None.
 
     Raises:
         ValueError: If a `--model-role` is not `ROLE=MODEL`, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
@@ -410,7 +413,9 @@ def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
         timestamp_window=arguments.timestamp_window,
         review_timeout=arguments.review_timeout,
         run_header=arguments.run_header,
-        record_log=StdoutRecordLog() if arguments.record_log == "stdout" else None,
+        record_log=StdoutRecordLog(record_log_stream)
+        if arguments.record_log == "stdout"
+        else None,
         record_log_fallback=arguments.record_log_fallback,
     )
 
@@ -487,6 +492,25 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         # a server that stops for Ctrl-C raises it again once it has stopped,
         # and stopping is what was asked, as `uvicorn.run` takes it
         pass
+    finally:
+        # the record log's last entries, for as long as a destination that
+        # stopped taking them is worth waiting for
+        handler.flush_record_log(_FLUSH_WAIT)
+
+
+_FLUSH_WAIT = 10.0
+"""How long a sidecar that stops waits for its record log's last entries to be written, in seconds."""
+
+
+def reserve_standard_output() -> TextIO:
+    """Keep the process's standard output for the record log alone, from now on.
+
+    The returned stream writes to what standard output was. Standard output itself is then standard error, so that anything else written there, as by `print()` in a sentinel's own code or by a library, at load or while judging, never comes between the record log's entries. Call it before the sentinel is loaded.
+    """
+    sys.stdout.flush()
+    kept = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    return kept
 
 
 class _GrpcServer(Protocol):

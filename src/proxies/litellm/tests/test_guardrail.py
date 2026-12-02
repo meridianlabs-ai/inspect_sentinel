@@ -777,6 +777,29 @@ def test_the_exchanges_id_goes_in_litellms_spend_logs_and_its_call_id_to_the_sid
     assert told["body"] == on.body
 
 
+@pytest.mark.parametrize("on", [_MESSAGES, _CHAT, _RESPONSES], ids=lambda on: on.format)
+def test_a_request_the_guardrail_refuses_itself_has_its_id_in_litellms_logs(
+    monkeypatch: pytest.MonkeyPatch, on: _On
+) -> None:
+    data: dict[str, Any] = {**_data(on), "extra_body": {"temperature": 2}}
+    data[on.notes]["spend_logs_metadata"] = {"inspect_sentinel_id": "a caller's own"}
+    # never asked: the request is refused before the sidecar is
+    guardrail = _make(monkeypatch, "http://127.0.0.1:9")
+
+    async def ask() -> None:
+        try:
+            await guardrail.async_pre_call_hook(_USER, None, data, on.call_type)
+        finally:
+            await guardrail.aclose()
+
+    with pytest.raises(HTTPException):
+        asyncio.run(ask())
+
+    # the guardrail's own id, which no caller set
+    stamped = data[on.notes]["spend_logs_metadata"]["inspect_sentinel_id"]
+    assert stamped != "a caller's own" and len(stamped) == 36
+
+
 @pytest.mark.parametrize(("on", "streamed"), _ROUTES)
 def test_calls_the_guardrail_makes_fit_the_schema_file(
     monkeypatch: pytest.MonkeyPatch, on: _On, streamed: bool
