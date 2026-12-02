@@ -41,8 +41,7 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
     external_processor_pb2 as pb,
 )
 from tests.sidecar._traffic import (
-    TOO_DEEP,
-    CantHoldAReply,
+    FailsAt,
     RecordingHandler,
     every_call_rule,
     holding,
@@ -651,11 +650,6 @@ class _Aborting(_Context):
         raise _Aborted(code, details)
 
 
-class _CantBeTold(Handler):
-    async def reply_not_judged(self, id: str, reason: Any) -> None:
-        raise RuntimeError("the handler broke")
-
-
 @protocol
 def cancelled_at(step: type[BeforeGenerate] | type[BeforeToolCall]) -> Protocol:
     """End the judging of each step of one kind as a task that is cancelled ends."""
@@ -669,23 +663,20 @@ def cancelled_at(step: type[BeforeGenerate] | type[BeforeToolCall]) -> Protocol:
     return decide
 
 
-_TOO_DEEP = pb.ProcessingRequest(
-    request_body=pb.HttpBody(body=TOO_DEEP, end_of_stream=True)
-)
 _WEATHER = _reply(message(weather("Paris")))
+_OVERLOADED = pb.ProcessingRequest(
+    response_headers=_headers({":status": "529", "content-type": "application/json"})
+)
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("handler", "messages", "answered"),
     [
-        # reading the model the request names fails
-        (lambda: Handler(weather_rule()), [_REQUEST[0], _TOO_DEEP], 1),
-        # the handler fails at the reply's headers
-        (lambda: CantHoldAReply(weather_rule()), [*_REQUEST, *_WEATHER], 2),
-        # a second body fails as the first case does, and so does telling the
-        # handler that the request it sent on has no reply
-        (lambda: _CantBeTold(weather_rule()), [*_REQUEST, _TOO_DEEP], 2),
+        (lambda: FailsAt("request"), _REQUEST, 1),
+        (lambda: FailsAt("reply_stream"), [*_REQUEST, *_WEATHER], 2),
+        # shown a provider's error, and again when told the error was cut off
+        (lambda: FailsAt("reply", "reply_not_judged"), [*_REQUEST, _OVERLOADED], 2),
         (lambda: Handler(cancelled_at(BeforeGenerate)), _REQUEST, 1),
         (lambda: Handler(cancelled_at(BeforeToolCall)), [*_REQUEST, *_WEATHER], 3),
     ],

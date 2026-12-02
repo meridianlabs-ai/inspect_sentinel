@@ -32,8 +32,7 @@ from tests.sidecar._envoy import IMAGE, Scripted, Stack, docker_missing, envoy_s
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
-    TOO_DEEP,
-    CantHoldAReply,
+    FailsAt,
     anthropic_recorded,
     every_call_rule,
     holding,
@@ -601,13 +600,9 @@ def test_unreadable_request_is_refused_before_the_provider_is_called(
 def test_request_the_shim_fails_on_is_refused_before_the_provider_is_called(
     stack: Stack,
 ) -> None:
-    stack.use(Handler(weather_rule()))
+    stack.use(FailsAt("request"))
 
-    answered = httpx.post(
-        f"{stack.url}/v1/messages",
-        content=TOO_DEEP,
-        headers={"content-type": "application/json"},
-    )
+    answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))
 
     # Envoy's own refusal, which has no body, where the shim's has one
     assert (answered.status_code, answered.content) == (500, b"")
@@ -615,7 +610,7 @@ def test_request_the_shim_fails_on_is_refused_before_the_provider_is_called(
 
 
 def test_reply_the_shim_fails_on_is_refused(stack: Stack) -> None:
-    stack.use(CantHoldAReply(weather_rule()))
+    stack.use(FailsAt("reply_stream"))
     _answer_with(stack, "anthropic", False)
 
     answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))

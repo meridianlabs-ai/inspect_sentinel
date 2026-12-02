@@ -323,12 +323,29 @@ class RecordingHandler(Handler):
         await super().error_body(id, body)
 
 
-class CantHoldAReply(Handler):
-    """A handler that fails when the proxy asks it to hold a reply, outside any judgment."""
+class FailsAt(Handler):
+    """A handler that raises as a proxy calls the methods named, before it gives the proxy anything to await, so that the failure is the proxy's own and not a judgment's."""
+
+    def __init__(self, *calls: str) -> None:
+        super().__init__(weather_rule())
+        self._breaks = calls
+
+    def _called(self, call: str) -> None:
+        if call in self._breaks:
+            raise RuntimeError(f"the handler broke at {call}")
+
+    def request(self, request: Request) -> Any:
+        self._called("request")
+        return super().request(request)
+
+    def reply(self, reply: Reply, *, released: bytes = b"") -> Any:
+        self._called("reply")
+        return super().reply(reply, released=released)
 
     def reply_stream(self, start: Any, **limits: Any) -> Any:
-        raise RuntimeError("the handler broke")
+        self._called("reply_stream")
+        return super().reply_stream(start, **limits)
 
-
-TOO_DEEP = b'{"model": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
-"""A request nested deeper than Python's JSON reader goes, so that reading it raises `RecursionError`."""
+    def reply_not_judged(self, id: str, reason: Any) -> Any:
+        self._called("reply_not_judged")
+        return super().reply_not_judged(id, reason)
