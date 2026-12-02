@@ -231,6 +231,11 @@ class Attempt:
     review_tries: dict[str, int] = field(default_factory=dict[str, int])
     """For each of `reviews`, by the question's id: the number of the try at which the question was asked, counted from 1. A later try of a paused model call reuses this attempt and adds none, so the try number can't be worked out from the attempt's position among the request's attempts."""
 
+    unshown: list[Review] = field(
+        default_factory=list[Review], repr=False, compare=False
+    )
+    """The questions of the attempt that `request_result` doesn't report: one whose entry waits to be written before it is shown, and one asked through a team's own channel. They are closed with the attempt, as its shown ones are, so the record log never has one open after the call's end."""
+
     published: bool = field(default=False, repr=False, compare=False)
     """Whether what the attempt came to was given out: answered to the proxy, or told to the eval. Under `fail_closed`, a record log that fails after that leaves it standing; one that fails before makes it `unlogged`."""
 

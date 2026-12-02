@@ -689,6 +689,15 @@ class Handler:
         """The id of the record log the handler writes, which every entry names, made when the handler was, or None if it writes none."""
         return self._entries.id if self._entries is not None else None
 
+    @property
+    def record_log_failed(self) -> bool:
+        """Whether the record log has failed and the handler refuses calls for it: a record log that lost an entry, under `fail_closed`. Nothing more of a reply goes out from then on, but what already has."""
+        return (
+            self._entries is not None
+            and self._entries.fallback == "fail_closed"
+            and self._entries.failed
+        )
+
     def flush_record_log(self, timeout: float | None = None) -> bool:
         """Wait, blocking this thread, until every entry of the record log made so far was written or lost, as before the sidecar stops.
 
@@ -807,9 +816,15 @@ class Handler:
             if operation is not None:
                 # This is a try of a model call a person was asked about. The sidecar
                 # doesn't judge it again.
+                # what a try is answered with is never the call's own result,
+                # which only the eval is handed
                 reattached = await self._reattach(operation, request, binding)
                 return await self._answered(
-                    operation.attempt.where, reattached, operation.attempt, request.id
+                    operation.attempt.where,
+                    reattached,
+                    operation.attempt,
+                    request.id,
+                    hands_over=False,
                 )
             attempt = await self._state.attempt(
                 signed.request_id, request.id, signed.sample.eval_id
@@ -1197,7 +1212,13 @@ class Handler:
         # question's, or one met once the log has failed, goes no further: not
         # to the provider, whatever a person answered. Learnt before anything
         # of the call is read below, as nothing may be awaited there.
-        logged = attempt.settled.is_set() or await self._was_logged(attempt.where)
+        if attempt.settled.is_set():
+            # a result not yet handed to the eval, whose entries were lost, is
+            # `unlogged` before a try is told the call has ended
+            await self._held_to_log(attempt)
+            logged = True
+        else:
+            logged = await self._was_logged(attempt.where)
         operation.tries += 1
         operation.last_heard = time.monotonic()
         if attempt.settled.is_set():
@@ -1797,7 +1818,7 @@ class Handler:
             with anyio.move_on_after(min(left, _RESULT_POLL)):
                 await latest.settled.wait()
         # nothing it came to is told before its entries are written
-        await self._publishable(latest)
+        await self._held_to_log(latest)
         records: list[Record] = []
         usage: dict[ModelUsed, ModelUsage] = {}
         for attempt in attempts:
@@ -1816,6 +1837,8 @@ class Handler:
         stages = reached(
             [attempt.tried for attempt in attempts], latest.tried, self._watched_stages
         )
+        # what the attempt came to is handed to the eval now
+        latest.published = latest.published or latest.settled.is_set()
         if operation is None:
             return RequestResult(latest, records, reviews, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
@@ -1868,7 +1891,7 @@ class Handler:
         attempt = operation.attempt
         # nothing it came to, nor a provider's error, is handed over before its
         # entries are written
-        await self._publishable(attempt)
+        await self._held_to_log(attempt)
         failure = operation.failure
         if (
             attempt.state == "awaiting_resend"
@@ -1884,6 +1907,8 @@ class Handler:
         reply = operation.reply
         if attempt.state != "decided" or attempt.outcome != "proceed" or reply is None:
             return _NOT_GOING_ON
+        # what the call came to is handed to the eval now
+        attempt.published = True
         return reply
 
     async def sample_result(
@@ -2023,7 +2048,12 @@ class Handler:
             if stop_cause != "expired":
                 # a call that expired had no open question to close
                 self._reviews.close(
-                    [r for r in attempt.reviews if r.resolution is None], stop_cause
+                    [
+                        r
+                        for r in (*attempt.reviews, *attempt.unshown)
+                        if r.resolution is None
+                    ],
+                    stop_cause,
                 )
             _settle_stopped(attempt)
             self._finish(attempt)
@@ -3140,7 +3170,16 @@ class Handler:
                 self._log_review, asked_where, try_number=try_number
             )
             self._log_review(asked_where, question.review, try_number=try_number)
-            if not await _submitted(self._was_logged(asked_where), question.review):
+            # closed with the call if it stops while the entry waits, before the
+            # call's own end is written
+            attempt.unshown.append(question.review)
+            try:
+                submitted = await _submitted(
+                    self._was_logged(asked_where), question.review
+                )
+            finally:
+                attempt.unshown.remove(question.review)
+            if not submitted:
                 # Under `fail_closed`, a question whose entry, or any entry of its
                 # call before it, was lost is never asked, so no answer to it can
                 # let the call go on. The exchange is refused as not judged.
@@ -3307,22 +3346,30 @@ class Handler:
         review = Review(uuid.uuid4().hex, stage(step), call, time.time())
         review.on_resolved = partial(self._log_review, where, channel=channel)
         self._log_review(where, review, channel=channel)
-        if not await _submitted(self._was_logged(where), review):
-            # under `fail_closed`, a question whose entry was lost isn't asked
-            raise RecordLogError(self._unlogged_message(where))
-        answers: list[HumanAnswer] = []
+        # closed with the call if it stops while the question is open, before
+        # the call's own end is written
+        unshown = held.attempt.unshown if held.attempt is not None else []
+        unshown.append(review)
         try:
-            yield answers.append
-        except BaseException:
-            review.cause = _cause_of_end()
-            review.resolve("cancelled")
-            raise
-        if answers:
-            review.decision, review.reason = answers[0].decision, answers[0].reason
-            review.answered = time.time()
-            review.resolve("answered")
-        else:
-            review.resolve("cancelled")
+            if not await _submitted(self._was_logged(where), review):
+                # under `fail_closed`, a question whose entry was lost isn't asked
+                raise RecordLogError(self._unlogged_message(where))
+            answers: list[HumanAnswer] = []
+            try:
+                yield answers.append
+            except BaseException:
+                if review.resolution is None:
+                    review.cause = _cause_of_end()
+                    review.resolve("cancelled")
+                raise
+            if answers:
+                review.decision, review.reason = answers[0].decision, answers[0].reason
+                review.answered = time.time()
+                review.resolve("answered")
+            else:
+                review.resolve("cancelled")
+        finally:
+            unshown.remove(review)
 
     async def _was_logged(self, where: Where | None) -> bool:
         # Whether a call goes on as far as the record log goes: always, unless
@@ -3339,14 +3386,18 @@ class Handler:
     def _unlogged_message(self, where: Where | None) -> str:
         log = self._entries.id if self._entries is not None else ""
         exchange = where.exchange if where is not None else ""
-        return f"An entry about the exchange {exchange!r} couldn't be written to the record log {log}, so the sidecar refused it."
+        if where is not None and where.logged.lost:
+            return f"An entry about the exchange {exchange!r} couldn't be written to the record log {log}, so the sidecar refused it."
+        return f"The record log {log} lost an entry before the exchange {exchange!r}, so the sidecar refuses every call until it restarts, this one included."
 
-    async def _publishable(self, attempt: Attempt) -> None:
+    async def _held_to_log(self, attempt: Attempt) -> None:
         # Under `fail_closed`, what an attempt came to, or a provider's error
-        # it waits after, is given out only once its entries are written and
-        # while the log hasn't failed. One given out before stands; one that
-        # can't be is made `unlogged`, which is then what is given out. An
-        # attempt still on its way gives out nothing, and its own steps wait.
+        # it waits after, is handed to the eval only once its entries are
+        # written and while the log hasn't failed: one that can't be is made
+        # `unlogged`, which is then what is handed over. What was handed over
+        # before stands, as does a decision that refuses the call. An attempt
+        # still on its way hands over nothing, and its own steps wait. Whoever
+        # hands the result over marks it so; nothing here does.
         failed_try = attempt.state == "awaiting_resend" and attempt.reason is not None
         if (
             attempt.published
@@ -3354,15 +3405,20 @@ class Handler:
             or not (attempt.settled.is_set() or failed_try)
         ):
             return
-        if await self._was_logged(attempt.where):
-            attempt.published = attempt.settled.is_set()
-        elif not attempt.published:
+        if not await self._was_logged(attempt.where):
             self._unlogged(attempt)
 
     def _unlogged(self, attempt: Attempt) -> None:
         # An eval's call an entry about which was lost, under `fail_closed`:
         # nothing of it goes on, and `request_result` says why, whatever it
-        # came to before.
+        # came to before. Except a result already handed to the eval, which
+        # stands, and a decision that refuses the call, a person's rejection
+        # among them, which is never undone: nothing of it goes on anyway.
+        # The loss is still told, and the log has still failed.
+        if attempt.published or (
+            attempt.state == "decided" and attempt.outcome in ("reject", "terminate")
+        ):
+            return
         settled = attempt.settled.is_set()
         attempt.unlogged()
         if settled:
@@ -3377,16 +3433,29 @@ class Handler:
         attempt: Attempt | None,
         held: str | None,
         tried: Tried | None = None,
+        *,
+        hands_over: bool = True,
     ) -> Answer:
         # What an exchange is answered with, once its entries are written. Under
         # `fail_closed`, an answer that lets anything go on, a provider's error
         # passed through included, is refused as not judged if an entry about
         # the call was lost. A refusal stands as it is, so that one a proxy
         # must make, as of a request whose header can't be proven, is never
-        # turned into an error that a proxy may let through.
+        # turned into an error that a proxy may let through. The answer hands
+        # the attempt's own result over where the exchange is the attempt's,
+        # and never where it is another try's, as a try that reattached is
+        # answered, whose answer says nothing of the call's result.
         if isinstance(answer, Refuse) or await self._was_logged(where):
-            if attempt is not None and attempt.settled.is_set():
+            if (
+                hands_over
+                and attempt is not None
+                and attempt.settled.is_set()
+                and answer not in _NOT_THE_RESULT
+            ):
                 attempt.published = True
+            return answer
+        if attempt is not None and attempt.published:
+            # the eval was handed the result while this waited, which stands
             return answer
         if attempt is not None:
             self._unlogged(attempt)
@@ -3592,12 +3661,17 @@ async def _submitted(logged: Awaitable[bool], review: Review) -> bool:
     try:
         submitted = await logged
     except BaseException:
-        review.cause = _cause_of_end()
-        review.resolve("cancelled")
+        if review.resolution is None:
+            review.cause = _cause_of_end()
+            review.resolve("cancelled")
         raise
     if not submitted:
         review.resolve("cancelled")
     return submitted
+
+
+_NOT_THE_RESULT = (_OVER, _OTHER_REQUEST, PENDING)
+"""Answers to a model call's try that say nothing of what the call came to."""
 
 
 def _cause_of_end() -> Cause:

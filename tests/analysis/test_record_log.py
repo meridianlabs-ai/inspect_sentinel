@@ -339,6 +339,13 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
         {**stage, "action": ["proceed"], "sequence": stage["sequence"]},
         {**record, "timestamp": 1e20, "sequence": record["sequence"]},
         {**record, "suspicion": "high", "sequence": record["sequence"]},
+        # a try of no call's, by a number that can't be one
+        {k: v for k, v in end.items() if not k.startswith(("eval", "request"))}
+        | {"try_id": [], "run": "opening:x", "sequence": first["sequence"]},
+        # a time too large to be a number of seconds
+        {**record, "completed": 10**400, "sequence": record["sequence"]},
+        # a version that isn't one
+        {**stage, "version": True, "sequence": stage["sequence"]},
     ]
     mixed = tmp_path / "mixed.log"
     mixed.write_text("\n".join([*map(json.dumps, broken), *lines]) + "\n")
@@ -348,4 +355,4 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
 
     assert _steps(read) == _steps(read_record_log(whole))
     [warned] = [r.getMessage() for r in caplog.records]
-    assert "4 lines of" in warned
+    assert "7 lines of" in warned

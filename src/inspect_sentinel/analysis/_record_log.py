@@ -203,11 +203,10 @@ def _is_whole(value: object) -> bool:
 
 
 def _is_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    # an integer of any size is finite, and is compared, never converted
+    if _is_whole(value):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 _LAST_TIME = 253402300799.0
@@ -253,8 +252,9 @@ def _problem(entry: dict[str, Any]) -> str | None:
     # why an entry can't be read, or None if it can
     if not _is_text(entry.get("record_log")) or not entry["record_log"]:
         return "one has no log id"
-    if entry.get("version") not in _VERSIONS:
-        return f"one is of version {entry.get('version')!r}, which this reader doesn't read"
+    version = entry.get("version")
+    if not _is_whole(version) or version not in _VERSIONS:
+        return f"one is of version {version!r}, which this reader doesn't read"
     sequence = entry.get("sequence")
     if not _is_whole(sequence) or cast("int", sequence) < 1:
         return "one has no number"
@@ -269,6 +269,8 @@ def _problem(entry: dict[str, Any]) -> str | None:
     wrong = _optional(_is_text, entry, "run", "conversation", "proxy_call_id")
     if wrong is not None:
         return f"a {kind} entry's {wrong} isn't text"
+    if _optional(_is_whole, entry, "try_id") is not None:
+        return f"a {kind} entry's try isn't a number"
     if entry.get("eval_id") is not None:
         if not all(_is_text(entry.get(n)) for n in ("eval_id", "sample_uuid")):
             return f"a {kind} entry names an eval and no sample"
@@ -561,8 +563,18 @@ def _time(seconds: Any) -> datetime | None:
 
 
 def _events(step: _Step, proxy_url: str) -> list[dict[str, Any]]:
-    events = [_event(e, proxy_url) for e in step.entries if e["type"] == "record"]
+    # The step's last stage entry says what it came to, for the whole step: a
+    # step the sidecar found it couldn't log after its root decided, as when
+    # the outcome was written too late, wasn't judged, and its root's decision
+    # took no effect. Its monitors' records stand, with their times, and every
+    # entry is still in the log.
     outcome = step.outcome
+    unjudged = outcome is not None and not outcome["judged"]
+    events = [
+        _event(e, proxy_url)
+        for e in step.entries
+        if e["type"] == "record" and not (unjudged and _root_decided(e))
+    ]
     if outcome is not None and not outcome["judged"]:
         # as Inspect writes a stage the sidecar didn't judge
         events.append(
@@ -592,6 +604,16 @@ def _events(step: _Step, proxy_url: str) -> list[dict[str, Any]]:
             _human_review(review) for review in latest.values()
         ]
     return events
+
+
+def _root_decided(entry: dict[str, Any]) -> bool:
+    # a record of what the step came to: its root's decision, or the root
+    # passed by for a final decision
+    return entry["path"] == "" and entry["status"] in (
+        "reported",
+        "superseded",
+        "bypassed",
+    )
 
 
 def _event(entry: dict[str, Any], proxy_url: str) -> dict[str, Any]:

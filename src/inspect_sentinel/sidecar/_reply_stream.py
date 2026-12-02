@@ -431,13 +431,17 @@ class ReplyStream:
             events.opening += [event for event, _ in ready]
             return
         out = [*events.opening, *(event for event, _ in ready)]
-        events.opening = []
         if events.check is not None:
             events.check.check(out)
         written = write_events(out)
-        events.released += written
-        self._sent = True
-        await self._out(Release(written))
+        if await self._out(Release(written), fresh=True):
+            events.opening = []
+            events.released += written
+        else:
+            # Under `fail_closed`, a record log that has failed lets no more
+            # of the reply go out as it arrives: the rest is held, and the
+            # judging that ends the turn refuses it.
+            events.holding = True
 
     async def _fail(self, refused: Refuse, unjudged: NotJudged | None = None) -> None:
         # a refusal, or a turn that wasn't judged: an HTTP error while nothing
@@ -472,30 +476,43 @@ class ReplyStream:
                 return
             await self._arrived.wait()
 
-    async def _out(self, output: Output, *, keepalive: float | None = None) -> None:
+    async def _out(
+        self, output: Output, *, keepalive: float | None = None, fresh: bool = False
+    ) -> bool:
+        # Whether the output was given to the proxy. Content that goes out as
+        # it arrives (`fresh`), and a keepalive that would send the status,
+        # aren't, once the record log has failed: checked as each is handed
+        # over, under the lock that orders what goes out.
         if not isinstance(output, Release):
             # the last output, after which nothing fed is wanted
             self._finish()
         if self._aborted:
-            return
+            return False
         async with self._sending:
             if keepalive is not None:
                 # wanted only while nothing else goes out, and the status goes
                 # with it
                 if self._closed() or anyio.current_time() - self._last_out < keepalive:
-                    return
+                    return False
+                if not self._sent and self._handler.record_log_failed:
+                    return False
+                self._sent = True
+            if fresh:
+                if self._handler.record_log_failed:
+                    return False
                 self._sent = True
             # only the delivery is cut short by an abort: a judgment never runs
             # inside this scope, so it goes on to the end
             with anyio.CancelScope() as self._delivering:
                 if self._aborted:
-                    return
+                    return False
                 try:
                     await self._send.send(output)
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     # the proxy stopped reading without saying so
                     pass
             self._last_out = anyio.current_time()
+            return True
 
     def _reply(self, body: bytes, *, body_follows: bool = False) -> Reply:
         start = self._start

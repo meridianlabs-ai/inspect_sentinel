@@ -4007,6 +4007,16 @@ def test_a_failure_of_a_request_the_sidecar_never_let_through_is_not_reported_to
             {"jsonrpc": "2.0", "id": 1, "error": {"code": -32004, "message": "No."}},
             id="no usable answer",
         ),
+        # a sidecar whose record log failed, under its `fail_closed`: the
+        # call has failed anyway, and LiteLLM's error stands, as documented
+        pytest.param(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32014, "message": "Not logged."},
+            },
+            id="the call couldn't be logged",
+        ),
     ],
 )
 @pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])

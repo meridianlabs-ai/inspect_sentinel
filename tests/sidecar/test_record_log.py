@@ -7,11 +7,12 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 import anyio
 import httpx
@@ -25,14 +26,19 @@ from inspect_sentinel._host import HumanAnswer, HumanQuestion
 from inspect_sentinel._report import Observation
 from inspect_sentinel._step import AfterGenerate, AfterToolCall, BeforeGenerate
 from inspect_sentinel._types import Monitor
+from inspect_sentinel.analysis import read_record_log, sentinel_steps
 from inspect_sentinel.sidecar import (
     Handler,
+    Output,
     Pass,
     Refuse,
+    Release,
+    ReplyStart,
     Request,
     UnreadableError,
     _state,
 )
+from inspect_sentinel.sidecar import _record_log as record_log
 from inspect_sentinel.sidecar._eval_endpoint import PATH, eval_routes
 from inspect_sentinel.sidecar._json_rpc import UNLOGGED
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
@@ -44,6 +50,8 @@ from inspect_sentinel.sidecar._record_log import (
 from inspect_sentinel.sidecar._serve import handler_from_arguments, parse_arguments
 from inspect_sentinel.sidecar._state import MemoryState
 from tests.sidecar._traffic import (
+    STREAM,
+    anthropic_recorded,
     eval_call,
     holding,
     inspect_headers,
@@ -545,7 +553,7 @@ from inspect_sentinel.sidecar import _record_log as record_log
 from inspect_sentinel.sidecar._record_log import RecordLogError
 from tests.sidecar._traffic import message, reply, request, weather, weather_rule
 
-mode = sys.argv[1]
+mode, close_within, telling = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
 # a call writes three entries: once the destination takes them again, one
 # call's fit, and the calls before overflow it
 record_log.ENTRIES_WAITING = 3 if mode != "stuck" else 1000
@@ -567,7 +575,7 @@ class Slow(logging.Handler):
         self.messages = []
 
     def emit(self, record):
-        time.sleep(1)
+        time.sleep(telling)
         self.messages.append(record.getMessage())
 
 
@@ -616,7 +624,9 @@ async def main():
 
 
 gaps, answers = anyio.run(main)
-closed = handler.close_record_log(0.5 if mode == "stuck" else 10)
+closing = time.monotonic()
+closed = handler.close_record_log(close_within)
+closing = time.monotonic() - closing
 writers = [
     t for t in threading.enumerate() if t.name == f"record log {handler.record_log_id}"
 ]
@@ -627,14 +637,22 @@ print(json.dumps({
     "writer_stopped": not any(t.is_alive() for t in writers),
     "sequences": [json.loads(line)["sequence"] for line in destination.lines],
     "warnings": slow.messages,
+    "closing": closing,
 }))
 """
 
 
-def _stalled(mode: str) -> dict[str, Any]:
+def _stalled(mode: str, close_within: float = 10, telling: float = 1) -> dict[str, Any]:
     root = str(Path(__file__).parents[2])
     ran = subprocess.run(
-        [sys.executable, "-c", f"ROOT = {root!r}\n" + _STALLED, mode],
+        [
+            sys.executable,
+            "-c",
+            f"ROOT = {root!r}\n" + _STALLED,
+            mode,
+            str(close_within),
+            str(telling),
+        ],
         cwd=root,
         capture_output=True,
         text=True,
@@ -675,11 +693,21 @@ def test_a_destination_that_stops_taking_entries_refuses_calls_where_set() -> No
 
 
 def test_a_sidecar_that_stops_with_entries_waiting_says_they_are_lost() -> None:
-    told = _stalled("stuck")
+    told = _stalled("stuck", close_within=2, telling=0.3)
 
     assert told["answers"] == ["Pass"] * 4
     assert not told["closed"] and told["sequences"] == []
+    # told by the writer's warning thread, in the time kept for it
     assert any("still waiting to be written" in w for w in told["warnings"])
+    assert told["closing"] < 2.3
+
+
+def test_a_sidecar_that_stops_does_so_by_its_deadline_whatever_its_own_log() -> None:
+    # its own log takes a second a warning, ten times the time to stop in
+    told = _stalled("stuck", close_within=0.1, telling=1)
+
+    assert not told["closed"]
+    assert told["closing"] < 0.5
 
 
 @pytest.mark.anyio
@@ -759,8 +787,10 @@ async def test_once_an_entry_is_lost_every_later_call_is_refused_where_set() -> 
     destination.refuses = lambda entry: False
     with pytest.raises(RecordLogError):
         await handler.request(request("y", then=holds_a_result))
-    with pytest.raises(RecordLogError):
+    with pytest.raises(RecordLogError) as refused:
         await handler.request(request("z", user_text="Anything else?"))
+    # which wrote nothing, and is told the log failed before it
+    assert "lost an entry before the exchange 'z'" in str(refused.value)
 
 
 @pytest.mark.anyio
@@ -926,3 +956,119 @@ async def test_a_request_found_to_name_another_evals_run_is_in_the_log_as_no_eva
     ]
     # attributed to no eval, as it proved no run of its own
     assert not any("eval_id" in e or "run" in e and e["run"] for e in entries)
+
+
+@pytest.mark.anyio
+async def test_a_reply_released_early_sends_nothing_once_the_log_has_failed() -> None:
+    destination = _Destination()
+    handler = Handler(
+        weather_rule(),
+        record_log=destination,
+        record_log_fallback="fail_closed",
+        release="early",
+    )
+    # a call is sent on to the provider while the log is whole
+    assert isinstance(await handler.request(request("x")), Pass)
+    # and before its reply's first byte, another call's entry is lost
+    destination.refuses = lambda entry: True
+    assert isinstance(await handler.request(request("y", user_text="Other?")), Pass)
+    with pytest.raises(RecordLogError):
+        await handler.reply(reply(message(weather("Oslo")), id="y"))
+
+    body = anthropic_recorded("parallel-tool-calls")
+    stream = handler.reply_stream(
+        ReplyStart(
+            id="x",
+            provider="anthropic",
+            model="claude-test",
+            user="user-1",
+            status=200,
+            content_type=STREAM,
+            format="anthropic-messages",
+        )
+    )
+    outputs: list[Output] = []
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with anyio.fail_after(10), pytest.raises(BaseException) as raised:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(stream.run)
+            tasks.start_soon(read)
+            for at in range(0, len(body), 64):
+                await stream.feed(body[at : at + 64])
+            await stream.end()
+
+    # none of the reply's text went out, and its status is still the error's
+    assert not any(isinstance(o, Release) for o in outputs)
+    assert raised.group_contains(RecordLogError)
+
+
+@pytest.mark.anyio
+async def test_a_stage_written_after_its_call_gave_up_waiting_is_superseded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(record_log, "WRITTEN_WAIT", 0.2)
+    destination = _Held()
+    handler = await holding(
+        Handler(
+            weather_rule(), record_log=destination, record_log_fallback="fail_closed"
+        )
+    )
+    await handler.request(_from_eval())
+
+    # the step's outcome is written only after its call stopped waiting for it
+    destination.hold("stage")
+    with pytest.raises(RecordLogError):
+        await handler.reply(reply(message(weather("Oslo"))))
+    destination.release()
+    result = await _request_result(handler)
+    entries = destination.entries(handler)
+    logged = tmp_path / "sidecar.log"
+    logged.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+
+    frames = read_record_log(logged, proxy_url="sidecar")
+    steps: list[dict[str, Any]] = cast(Any, sentinel_steps(*frames)).to_dict("records")
+
+    # every entry reached the log, the late judged one too
+    assert [e["judged"] for e in entries if e["type"] == "stage"] == [True, False]
+    # and the last stands for the whole step, as the eval was told
+    assert result["stages"] == [
+        {"stage": "tool_call", "call": "toolu_1", "judged": False, "reason": "unlogged"}
+    ]
+    assert [(s["stage"], s["judged"], s["reason"], s["action"]) for s in steps] == [
+        ("tool_call", False, "unlogged", None)
+    ]
+    samples: Any = frames.samples
+    [stats] = json.loads(samples["sentinel_stats"][0]).values()
+    assert stats["steps"] == {
+        "tool_call": {"total": 1, "judged": 0, "unjudged": {"unlogged": 1}}
+    }
+
+
+class _Held:
+    """A record log destination that keeps every entry, and holds those of one type, as one slow to take them, until it is released."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self._held: str | None = None
+        self._released = threading.Event()
+
+    def hold(self, entry_type: str) -> None:
+        self._held = entry_type
+        self._released.clear()
+
+    def release(self) -> None:
+        self._released.set()
+
+    def write(self, entry: str) -> None:
+        if json.loads(entry)["type"] == self._held:
+            # bounded, so a test whose sidecar waits for it can't hang
+            self._released.wait(10)
+        self.lines.append(entry)
+
+    def entries(self, handler: Handler) -> list[Entry]:
+        assert handler.flush_record_log(5)
+        return [json.loads(line) for line in self.lines]

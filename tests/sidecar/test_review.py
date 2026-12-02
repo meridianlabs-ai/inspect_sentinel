@@ -355,7 +355,9 @@ class _Refuses:
         kind = json.loads(entry)["type"]
         if kind == "review" and not self.gate.is_set():
             self.held.set()
-            self.gate.wait()
+            # bounded, so a sidecar that waited for the write on its event
+            # loop fails the test rather than hangs it
+            self.gate.wait(10)
         if kind in self.types:
             raise RecordLogError(f"The destination refused the {kind} entry.")
         self.lines.append(entry)
@@ -363,17 +365,6 @@ class _Refuses:
     def entries(self, handler: Handler) -> list[dict[str, Any]]:
         assert handler.flush_record_log(5)
         return [json.loads(line) for line in self.lines]
-
-
-async def _ended_result(
-    client: httpx.AsyncClient, irid: str = "irid-1"
-) -> dict[str, Any]:
-    # `request_result`'s answer once the judging that follows an answer ends
-    while True:
-        result = await _result(client, irid)
-        if result["state"] not in ("judging", "awaiting_review"):
-            return result
-        await anyio.sleep(0.01)
 
 
 @protocol
@@ -459,18 +450,52 @@ async def test_a_question_whose_entry_is_lost_is_never_asked_where_that_refuses(
 
 
 @pytest.mark.anyio
-async def test_an_approved_call_whose_last_entry_is_lost_is_never_handed_over() -> None:
+@pytest.mark.parametrize("first", ["lookup", "fetch", "retry"])
+async def test_an_approved_call_whose_last_entry_is_lost_is_never_handed_over(
+    first: str,
+) -> None:
     # the call's end is the one entry the destination fails to take
     handler = _reviewed(record_log=_Refuses("end"), record_log_fallback="fail_closed")
     async with _serving(handler) as client:
         question = await _paused_question(handler, client)
         await _answer(client, question["id"], "approve")
+        # the judging that follows the answer has ended, and its end was lost
+        with anyio.fail_after(10):
+            while not handler.record_log_failed:
+                await anyio.sleep(0.01)
 
-        result = await _ended_result(client)
-        fetched = await _judged_reply(client)
+        if first == "retry":
+            # a try sent again before the eval has asked is told the call
+            # wasn't logged, which hands nothing of its result over
+            with pytest.raises(RecordLogError):
+                await handler.request(_from_eval())
+        if first == "fetch":
+            fetched = await _judged_reply(client)
+            result = await _result(client)
+        else:
+            result = await _result(client)
+            fetched = await _judged_reply(client)
 
     assert (result["state"], result["reason"]) == ("not_judged", "unlogged")
     assert fetched.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_a_persons_rejection_whose_last_entry_is_lost_stands() -> None:
+    handler = _reviewed(record_log=_Refuses("end"), record_log_fallback="fail_closed")
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        await _answer(client, question["id"], "reject", "Not Oslo.")
+        with anyio.fail_after(10):
+            while not handler.record_log_failed:
+                await anyio.sleep(0.01)
+
+        result = await _result(client)
+
+    # nothing of the call went on, so the rejection is what the eval is told,
+    # and the log has still failed for every later call
+    assert (result["state"], result["outcome"]) == ("decided", "reject")
+    assert handler.record_log_failed
 
 
 @pytest.mark.anyio
@@ -516,11 +541,21 @@ async def test_a_question_abandoned_while_its_entry_waits_is_closed_in_the_log()
         )
         destination.gate.set()
 
-    reviews = [e for e in destination.entries(handler) if e["type"] == "review"]
-    # never shown, and closed once
-    assert [(e["resolution"], e["cause"]) for e in reviews] == [
-        (None, None),
-        ("cancelled", "sample_ended"),
+    entries = destination.entries(handler)
+    # never shown, and closed once, before the call's own outcome and end
+    assert [
+        (e["type"], e.get("resolution") or e.get("reason") or e.get("state"))
+        for e in entries
+        if e["type"] != "record"
+    ] == [
+        ("review", None),
+        ("review", "cancelled"),
+        ("stage", "sample_ended"),
+        ("end", "decided"),
+    ]
+    assert [e["cause"] for e in entries if e["type"] == "review"] == [
+        None,
+        "sample_ended",
     ]
 
 
