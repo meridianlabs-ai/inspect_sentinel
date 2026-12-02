@@ -9,6 +9,7 @@ import anyio
 
 from ._errors import error_event, not_judged, refusal_for
 from ._exchange import Refuse, Replace, Reply, succeeded
+from ._record_log import RecordLogError
 from ._release import (
     AnthropicTurn,
     ChatTurn,
@@ -155,6 +156,10 @@ class ReplyStream:
         # a refusal is written by, is never changed by a keepalive meanwhile
         self._sending = anyio.Lock()
         self._last_out = 0.0
+        # what the gate has handed the proxy (`hand_over`), and whether it
+        # has ended the reply
+        self._handed_any = False
+        self._withheld = False
 
     @property
     def start(self) -> ReplyStart:
@@ -201,6 +206,7 @@ class ReplyStream:
 
     async def abort(self) -> None:
         """Say that the client has gone, or that the proxy has stopped waiting. Nothing more is sent."""
+        self._handler.stream_closed(self._start.id)
         self._aborted = True
         self._arrived.set()
         self._drained.set()
@@ -254,6 +260,10 @@ class ReplyStream:
 
     async def _keep_alive(self, every: float) -> None:
         while not self._closed():
+            if not self._sent and self._handler.record_log_failed:
+                # Under `fail_closed`, a log that has failed lets no keepalive
+                # send the status, so none is made: the reply ends refused.
+                return
             wait = self._last_out + every - anyio.current_time()
             if wait > 0:
                 await anyio.sleep(wait)
@@ -431,17 +441,13 @@ class ReplyStream:
             events.opening += [event for event, _ in ready]
             return
         out = [*events.opening, *(event for event, _ in ready)]
+        events.opening = []
         if events.check is not None:
             events.check.check(out)
         written = write_events(out)
-        if await self._out(Release(written), fresh=True):
-            events.opening = []
-            events.released += written
-        else:
-            # Under `fail_closed`, a record log that has failed lets no more
-            # of the reply go out as it arrives: the rest is held, and the
-            # judging that ends the turn refuses it.
-            events.holding = True
+        events.released += written
+        self._sent = True
+        await self._out(Release(written))
 
     async def _fail(self, refused: Refuse, unjudged: NotJudged | None = None) -> None:
         # a refusal, or a turn that wasn't judged: an HTTP error while nothing
@@ -476,43 +482,72 @@ class ReplyStream:
                 return
             await self._arrived.wait()
 
-    async def _out(
-        self, output: Output, *, keepalive: float | None = None, fresh: bool = False
-    ) -> bool:
-        # Whether the output was given to the proxy. Content that goes out as
-        # it arrives (`fresh`), and a keepalive that would send the status,
-        # aren't, once the record log has failed: checked as each is handed
-        # over, under the lock that orders what goes out.
+    async def _out(self, output: Output, *, keepalive: float | None = None) -> None:
         if not isinstance(output, Release):
             # the last output, after which nothing fed is wanted
             self._finish()
         if self._aborted:
-            return False
+            return
         async with self._sending:
             if keepalive is not None:
                 # wanted only while nothing else goes out, and the status goes
                 # with it
                 if self._closed() or anyio.current_time() - self._last_out < keepalive:
-                    return False
-                if not self._sent and self._handler.record_log_failed:
-                    return False
-                self._sent = True
-            if fresh:
-                if self._handler.record_log_failed:
-                    return False
+                    return
                 self._sent = True
             # only the delivery is cut short by an abort: a judgment never runs
             # inside this scope, so it goes on to the end
             with anyio.CancelScope() as self._delivering:
                 if self._aborted:
-                    return False
+                    return
                 try:
                     await self._send.send(output)
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     # the proxy stopped reading without saying so
                     pass
             self._last_out = anyio.current_time()
-            return True
+
+    async def hand_over(self, output: Output) -> Output | RecordLogError | None:
+        """The gate, for each output as the proxy is actually handed it: call it once for each, in order, as it goes to the transport, and not for one handed over before and given again, as a cursor's replay is.
+
+        With the handler's record log healthy, under `fail_open`, or off, every output passes. Once the record log has failed under `fail_closed`, nothing new of the reply that lets its call go on passes: no bytes of it, nor a keepalive that would send its status. The first output the gate stops ends the reply, and the call is made `unlogged`. Refusals, error events and the reply's end pass, as do keepalives once something has gone out, which send nothing new.
+
+        Returns:
+            The output to hand over: `output` itself, or an error event in its place, which ends a reply some of which went out; a `RecordLogError` to raise as the reply's not being judged, where nothing went out yet, so the proxy refuses it as its own setting says; or None, for nothing more, as after the gate has ended the reply, or for a reply that can't be ended with an error event of its format.
+        """
+        if self._withheld:
+            return None
+        if isinstance(output, Release) and self._handler.record_log_failed:
+            if not (self._handed_any and output.data == KEEPALIVE):
+                return await self._withhold()
+        self._handed_any = True
+        if not isinstance(output, Release):
+            # its last output: what the call came to is handed over
+            self._handler.stream_handed(self._start.id)
+        return output
+
+    async def _withhold(self) -> RecordLogError | ErrorEvent | None:
+        # the gate stopped the reply: nothing more of it goes out, its call is
+        # made `unlogged`, and its proxy is told so
+        self._withheld = True
+        error = RecordLogError(
+            f"The record log has lost an entry, so the sidecar refused the reply {self._start.id!r}."
+        )
+        await self._handler.stream_withheld(self._start.id)
+        await self.abort()
+        if not self._handed_any:
+            return error
+        format = self._events.format
+        if not self._early or format is None:
+            return None
+        return ErrorEvent(
+            error_event(
+                format,
+                refusal_for(error, "reply", self._start.id, reply=True),
+                self._events.originals,
+            ),
+            "unlogged",
+        )
 
     def _reply(self, body: bytes, *, body_follows: bool = False) -> Reply:
         start = self._start

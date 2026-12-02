@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
-import logging
+import os
 import queue
+import select
 import sys
 import threading
 import time
@@ -19,8 +20,6 @@ from .._step import Step
 from .._times import FunctionTimes
 from ._host import ListRecorder, Record, Stage
 from ._review import Review
-
-logger = logging.getLogger(__name__)
 
 RECORD_LOG_VERSION = 1
 """The version of the record log's entries, which every entry carries as `version`."""
@@ -174,12 +173,17 @@ class EntryWriter:
         # entry written whose number is past every one lost in it, so an
         # older write that ends late doesn't end it.
         self._outage: tuple[int, int, int] | None = None
-        # what the sidecar's own log is to be told, and the thread that tells it
-        self._told: queue.Queue[tuple[str, tuple[object, ...]] | None] = queue.Queue(
+        # What the sidecar's own log is to be told, the thread that tells it,
+        # and how many warnings past what may wait weren't told. The stop and
+        # the last warning, of the entries lost as the writer stops, are kept
+        # apart from the bounded queue, so neither is ever dropped.
+        self._told: queue.Queue[tuple[str, tuple[object, ...]]] = queue.Queue(
             _TOLD_WAITING
         )
         self._teller: threading.Thread | None = None
         self._untold = 0
+        self._stopping = False
+        self._last: tuple[str, tuple[object, ...]] | None = None
 
     @property
     def failed(self) -> bool:
@@ -298,22 +302,17 @@ class EntryWriter:
 
         drained = self.flush(left(telling))
         with self._changed:
-            writer, teller = self._thread, self._teller
+            writer = self._thread
             if not drained:
-                self._tell(
+                self._last = (
                     "The record log %s stopped with %d entries still waiting to be written, which are lost: its last calls are missing.",
-                    self.id,
-                    self._unwritten,
+                    (self.id, self._unwritten),
                 )
-                teller = self._teller
             elif writer is not None:
                 # nothing waits, so there is room for the writer's stop
                 self._queue.put_nowait(None)
-            if teller is not None:
-                try:
-                    self._told.put_nowait(None)
-                except queue.Full:
-                    teller = None
+            self._stopping = True
+            teller = self._start_teller() if self._last is not None else self._teller
         if drained and writer is not None:
             writer.join(left())
         if teller is not None:
@@ -391,31 +390,90 @@ class EntryWriter:
         # A warning for the sidecar's own log, queued under the writer's lock,
         # so warnings are told in the order of what they tell, and sent by the
         # one thread of the writer's that tells them, never under the lock. A
-        # warning past what may wait is counted, and told with the next.
+        # warning past what may wait is counted, and the count told.
         try:
             self._told.put_nowait((message, args))
         except queue.Full:
             self._untold += 1
             return
+        self._start_teller()
+
+    def _start_teller(self) -> threading.Thread:
+        # the one thread that tells, started once, under the writer's lock
         if self._teller is None:
             self._teller = threading.Thread(
                 target=self._telling, name=f"record log {self.id} warnings", daemon=True
             )
             self._teller.start()
+        return self._teller
 
     def _telling(self) -> None:
-        while (told := self._told.get()) is not None:
-            message, args = told
+        # Each warning, then, once the writer stops, any it couldn't queue and
+        # the last. Told through a sink of the writer's own, never through
+        # `logging`, whose handlers' locks a blocked write would hold, and
+        # which the process takes as it exits.
+        while True:
+            try:
+                message, args = self._told.get(timeout=_TELL_POLL)
+            except queue.Empty:
+                with self._changed:
+                    if not self._stopping or not self._told.empty():
+                        continue
+                    untold, last = self._untold, self._last
+                    self._untold = 0
+                break
             with self._changed:
                 untold, self._untold = self._untold, 0
-            logger.warning(message, *args)
+            _say(message % args)
             if untold:
-                logger.warning(
-                    "The record log %s had %d more warnings that weren't told.",
-                    self.id,
-                    untold,
+                _say(
+                    f"The record log {self.id} had {untold} more warnings that weren't told."
                 )
+        if untold:
+            _say(
+                f"The record log {self.id} had {untold} more warnings that weren't told."
+            )
+        if last is not None:
+            _say(last[0] % last[1])
 
+
+def _say(message: str) -> None:
+    # One warning, on the process's standard error, written straight to its
+    # descriptor in pieces no larger than a pipe takes at once, each only once
+    # it can be taken without blocking, and given up after `SAY_WAIT`: a
+    # standard error that takes nothing never holds the writer, or the
+    # process's exit, up. Where whether it can be taken can't be told, as on
+    # Windows, it is written as it is.
+    data = memoryview(f"WARNING {__name__}: {message}\n".encode(errors="replace"))
+    deadline = time.monotonic() + SAY_WAIT
+    while data:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        try:
+            _, ready, _ = select.select([], [_STDERR], [], left)
+        except (OSError, ValueError):
+            ready = [_STDERR]
+        if not ready:
+            return
+        try:
+            written = os.write(_STDERR, data[:_PIECE])
+        except BlockingIOError:
+            continue
+        except OSError:
+            # standard error isn't open
+            return
+        data = data[written:]
+
+
+_STDERR = 2
+_PIECE = 512
+"""The most of a warning written at once: no more than any pipe takes whole."""
+
+SAY_WAIT = 1.0
+"""The longest the writer's warning thread spends on one warning, in seconds, after which it is given up."""
+
+_TELL_POLL = 0.05
 
 TELL_WAIT = 1.0
 """The part of a stopping writer's time, in seconds, that is kept for telling its warnings: at most half of it."""

@@ -506,10 +506,18 @@ _FLUSH_WAIT = 10.0
 def reserve_standard_output() -> TextIO:
     """Keep the process's standard output for the record log alone, from now on.
 
-    The returned stream writes to what standard output was. Standard output itself is then standard error, so that anything else written there, as by `print()` in a sentinel's own code or by a library, at load or while judging, never comes between the record log's entries. Call it before the sentinel is loaded.
+    The returned stream writes to what standard output was. Standard output itself is then standard error, so that anything else written there, as by `print()` in a sentinel's own code or by a library, at load or while judging, never comes between the record log's entries. Where standard error wasn't open, it is a discard, and so is standard output where standard error can't take its place. Call it before the sentinel is loaded.
 
     Where standard output wasn't open, as when the sidecar was started with it closed, the returned stream fails every write, so the record log finds it can't write each entry and each call is as `record_log_fallback` says, and standard output is standard error, so that the sidecar still starts.
     """
+    if sys.stderr is None:
+        # Standard error wasn't open: it is a discard, from its own descriptor
+        # on, which nothing reserved below can then be given.
+        nothing = os.open(os.devnull, os.O_WRONLY)
+        if nothing != _STDERR:
+            os.dup2(nothing, _STDERR)
+            os.close(nothing)
+        sys.stderr = os.fdopen(_STDERR, "w", encoding="utf-8")
     stdout = sys.stdout
     if stdout is None:
         sys.stdout = sys.stderr
@@ -522,12 +530,17 @@ def reserve_standard_output() -> TextIO:
         sys.stdout = sys.stderr
         return cast(TextIO, _Unavailable())
     try:
-        if sys.stderr is not None:
-            os.dup2(sys.stderr.fileno(), out)
+        os.dup2(sys.stderr.fileno(), out)
     except (OSError, ValueError):
-        # nothing else is kept off standard output
-        pass
+        # nothing else may reach the record log's stream, so what else is
+        # written to standard output is discarded
+        nothing = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nothing, out)
+        os.close(nothing)
     return kept
+
+
+_STDERR = 2
 
 
 class _Unavailable(io.TextIOBase):

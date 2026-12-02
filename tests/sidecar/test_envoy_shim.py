@@ -27,7 +27,7 @@ from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
-from inspect_sentinel.sidecar._record_log import StdoutRecordLog
+from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._serve import (
     parse_arguments,
 )
@@ -43,10 +43,13 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
 )
 from tests.sidecar._traffic import (
     RecordingHandler,
+    anthropic_recorded,
     every_call_rule,
     holding,
     inspect_headers,
     message,
+    reply,
+    request,
     weather,
     weather_rule,
 )
@@ -849,3 +852,60 @@ async def test_a_request_sent_on_whose_reply_never_began_is_recorded_as_cut_off(
     await answers.aclose()
 
     assert await _not_judged(handler) == ("not_judged", "cut_off")
+
+
+@pytest.mark.anyio
+async def test_envoy_is_handed_nothing_new_once_the_record_log_has_failed() -> None:
+    lost = False
+
+    class Destination:
+        def write(self, entry: str) -> None:
+            if lost:
+                raise RecordLogError("The destination refused the entry.")
+
+    handler = Handler(
+        weather_rule(),
+        record_log=Destination(),
+        record_log_fallback="fail_closed",
+        release="early",
+    )
+    shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
+    sent: asyncio.Queue[pb.ProcessingRequest | None] = asyncio.Queue()
+
+    async def messages() -> AsyncIterator[pb.ProcessingRequest]:
+        while (envoys := await sent.get()) is not None:
+            yield envoys
+
+    answers = shim.Process(messages(), cast(Any, _Context(_ANTHROPIC)))
+    body = anthropic_recorded("parallel-tool-calls")
+    with anyio.fail_after(10):
+        for envoys in _REQUEST:
+            await sent.put(envoys)
+        await anext(answers)
+        await anext(answers)
+        await sent.put(
+            pb.ProcessingRequest(
+                response_headers=_headers(
+                    {":status": "200", "content-type": "text/event-stream"}
+                )
+            )
+        )
+        await anext(answers)
+        # the reply's text arrives, and the shim has it ready for Envoy, which
+        # is slow to take it
+        await sent.put(
+            pb.ProcessingRequest(response_body=pb.HttpBody(body=body[:1150]))
+        )
+        await asyncio.sleep(0.2)
+        # meanwhile another call's entry is lost, and the log has failed
+        lost = True
+        assert isinstance(await handler.request(request("y", "Other?")), Pass)
+        with pytest.raises(RecordLogError):
+            await handler.reply(reply(message(weather("Oslo")), id="y"))
+
+        handed = await anext(answers)
+        await sent.put(None)
+
+    # Envoy is handed a refusal, with nothing of the reply's text
+    assert handed.WhichOneof("response") == "immediate_response"
+    assert handed.immediate_response.status.code == 500

@@ -220,6 +220,9 @@ class Question:
     review: Review = field(init=False)
     """The record of the question. The record is kept after the question itself is dropped."""
 
+    shown: bool = False
+    """Whether an eval was handed the question, to show a person. One that was is listed again as it was, whatever happens to the sidecar's record log after."""
+
     def __post_init__(self) -> None:
         self.review = Review(
             self.id,

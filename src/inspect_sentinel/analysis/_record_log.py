@@ -266,7 +266,9 @@ def _problem(entry: dict[str, Any]) -> str | None:
             return f"a {kind} entry has no {name}"
     if not _is_time(entry.get("time")):
         return f"a {kind} entry has no time"
-    wrong = _optional(_is_text, entry, "run", "conversation", "proxy_call_id")
+    wrong = _optional(
+        _is_text, entry, "run", "conversation", "proxy_call_id", "request_id"
+    )
     if wrong is not None:
         return f"a {kind} entry's {wrong} isn't text"
     if _optional(_is_whole, entry, "try_id") is not None:

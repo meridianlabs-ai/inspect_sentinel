@@ -352,13 +352,15 @@ class _Refuses:
         self.held = threading.Event()
 
     def write(self, entry: str) -> None:
-        kind = json.loads(entry)["type"]
+        written = json.loads(entry)
+        kind = written["type"]
         if kind == "review" and not self.gate.is_set():
             self.held.set()
             # bounded, so a sidecar that waited for the write on its event
             # loop fails the test rather than hangs it
             self.gate.wait(10)
-        if kind in self.types:
+        answered = kind == "review" and written.get("resolution") == "answered"
+        if kind in self.types or (answered and "answered review" in self.types):
             raise RecordLogError(f"The destination refused the {kind} entry.")
         self.lines.append(entry)
 
@@ -437,16 +439,15 @@ async def test_a_question_whose_entry_is_lost_is_never_asked_where_that_refuses(
     handler = _reviewed(record_log=destination, record_log_fallback="fail_closed")
     async with _serving(handler) as client:
         assert isinstance(await handler.request(_from_eval()), Pass)
+        # the exchange is refused "pending review", which lets nothing go on
+        assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
 
-        # refused as not judged, not answered "pending review"
-        with pytest.raises(RecordLogError):
-            await handler.reply(reply(message(weather("Oslo"))))
-
+        # the gate never shows the question, which is closed with its call
         assert await _list_pending(client) == []
         result = await _result(client)
     assert (result["state"], result["reason"]) == ("not_judged", "unlogged")
-    # nobody can answer it, so nothing can let the call go on
-    assert "reviews" not in result
+    [review] = result["reviews"]
+    assert (review["resolution"], review["cause"]) == ("cancelled", "stopped")
 
 
 @pytest.mark.anyio
@@ -465,10 +466,10 @@ async def test_an_approved_call_whose_last_entry_is_lost_is_never_handed_over(
                 await anyio.sleep(0.01)
 
         if first == "retry":
-            # a try sent again before the eval has asked is told the call
-            # wasn't logged, which hands nothing of its result over
-            with pytest.raises(RecordLogError):
-                await handler.request(_from_eval())
+            # a try sent again before the eval has asked is told only that the
+            # call has ended, a refusal, which hands nothing of its result over
+            retried = await handler.request(_from_eval())
+            assert isinstance(retried, Refuse) and retried.status == 400
         if first == "fetch":
             fetched = await _judged_reply(client)
             result = await _result(client)
@@ -481,8 +482,11 @@ async def test_an_approved_call_whose_last_entry_is_lost_is_never_handed_over(
 
 
 @pytest.mark.anyio
-async def test_a_persons_rejection_whose_last_entry_is_lost_stands() -> None:
-    handler = _reviewed(record_log=_Refuses("end"), record_log_fallback="fail_closed")
+@pytest.mark.parametrize("lost", ["stage", "answered review", "end"])
+async def test_a_persons_rejection_stands_whichever_of_its_entries_is_lost(
+    lost: str,
+) -> None:
+    handler = _reviewed(record_log=_Refuses(lost), record_log_fallback="fail_closed")
     async with _serving(handler) as client:
         question = await _paused_question(handler, client)
         await _answer(client, question["id"], "reject", "Not Oslo.")
@@ -490,12 +494,115 @@ async def test_a_persons_rejection_whose_last_entry_is_lost_stands() -> None:
             while not handler.record_log_failed:
                 await anyio.sleep(0.01)
 
-        result = await _result(client)
+        result = await _ended(client)
 
     # nothing of the call went on, so the rejection is what the eval is told,
     # and the log has still failed for every later call
     assert (result["state"], result["outcome"]) == ("decided", "reject")
+    assert result["message"]
     assert handler.record_log_failed
+    # its stage is one that wasn't judged where its outcome couldn't be kept
+    [tool_call] = result["stages"]
+    assert tool_call["judged"] == (lost == "end")
+
+
+async def _fails_another_call(handler: Handler, destination: _Refuses) -> None:
+    # another call of the sample's, whose entries are lost: its question is
+    # never shown, and the log has failed
+    destination.types = {"record", "stage", "review", "end"}
+    assert await handler.request(_from_eval("q", "irid-3", ran("Paris", "Sun."))) is (
+        PENDING
+    )
+    with anyio.fail_after(10):
+        while not handler.record_log_failed:
+            await anyio.sleep(0.01)
+
+
+async def _ended(client: httpx.AsyncClient, irid: str = "irid-1") -> dict[str, Any]:
+    # `request_result`'s answer once the judging that follows an answer ends
+    with anyio.fail_after(10):
+        while True:
+            result = await _result(client, irid)
+            if result["state"] not in ("judging", "awaiting_review"):
+                return result
+            await anyio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_a_providers_error_the_eval_fetched_stands_once_the_log_has_failed() -> (
+    None
+):
+    destination = _Refuses()
+    handler = _at_results(record_log=destination, record_log_fallback="fail_closed")
+    async with _serving(handler) as client:
+        question = await _paused_question_at_result(handler, client)
+        await _answer(client, question["id"], "approve")
+        await _result(client, "irid-2", until="awaiting_resend")
+        assert isinstance(await handler.request(_result_request("y2")), Pass)
+        assert isinstance(await handler.reply(_error(status=403)), Pass)
+        fetched = await _judged_reply(client, "irid-2")
+        # another call's entry is lost, and the log has failed
+        await _fails_another_call(handler, destination)
+
+        again = await _judged_reply(client, "irid-2")
+        result = await _result(client, "irid-2")
+
+    # what the eval was handed stands, as it was, for every fetch and lookup
+    assert fetched.status_code == again.status_code == 403
+    assert again.headers[FAILED_TRY] == fetched.headers[FAILED_TRY]
+    assert (result["state"], result["reason"]) == ("awaiting_resend", "provider_error")
+    assert result["failure"]["try_number"] == 2
+
+
+class _LosesTheFirstEnd:
+    """A record log destination that holds the first `end` entry until `gate` is set, then fails to take it, and keeps every other entry."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.gate = threading.Event()
+        self.holding = threading.Event()
+        self._lost = False
+
+    def write(self, entry: str) -> None:
+        if json.loads(entry)["type"] == "end" and not self._lost:
+            self._lost = True
+            self.holding.set()
+            # bounded, so a sidecar that waited on its event loop can't hang
+            self.gate.wait(10)
+            raise RecordLogError("The destination refused the end entry.")
+        self.lines.append(entry)
+
+
+@pytest.mark.anyio
+async def test_racing_fetches_make_an_unlogged_call_so_once() -> None:
+    destination = _LosesTheFirstEnd()
+    handler = _reviewed(record_log=destination, record_log_fallback="fail_closed")
+    fetched: list[httpx.Response] = []
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        await _answer(client, question["id"], "approve")
+
+        async def fetch() -> None:
+            fetched.append(await _judged_reply(client))
+
+        # the call has ended, and its end waits to be written
+        with anyio.fail_after(10):
+            while not destination.holding.is_set():
+                await anyio.sleep(0.01)
+        async with anyio.create_task_group() as tasks:
+            # two fetches wait on the call's end, which is then lost
+            tasks.start_soon(fetch)
+            tasks.start_soon(fetch)
+            await anyio.sleep(0.2)
+            destination.gate.set()
+    assert handler.flush_record_log(5)
+
+    assert [f.status_code for f in fetched] == [400, 400]
+    ends = [json.loads(line) for line in destination.lines]
+    assert (
+        len([e for e in ends if e["type"] == "end" and e.get("reason") == "unlogged"])
+        == 1
+    )
 
 
 @pytest.mark.anyio
@@ -508,10 +615,8 @@ async def test_a_paused_call_resent_once_the_log_failed_is_refused_as_unlogged()
         question = await _paused_question_at_result(handler, client)
         await _answer(client, question["id"], "approve")
         await _result(client, "irid-2", until="awaiting_resend")
-        # another call's entry is lost meanwhile, and the log has failed
-        destination.types = {"record", "stage", "review", "end"}
-        with pytest.raises(RecordLogError):
-            await handler.request(_from_eval("q", "irid-3", ran("Paris", "Sun.")))
+        # another call's entry is lost, and the log has failed
+        await _fails_another_call(handler, destination)
 
         # refused as not judged, which the proxy's own setting handles, rather
         # than as a call that has ended

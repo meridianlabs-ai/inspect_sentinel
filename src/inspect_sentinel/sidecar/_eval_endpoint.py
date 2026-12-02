@@ -961,7 +961,7 @@ async def _answered(
     if isinstance(given, ListPendingQuestionsParams):
         # a sidecar that keeps no token for the eval holds no question for it
         found = (
-            await handler.reviews.list_pending(
+            await handler.pending_questions(
                 given.eval_id, given.sample_uuid, given.wait
             )
             if holds

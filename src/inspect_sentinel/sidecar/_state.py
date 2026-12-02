@@ -76,7 +76,7 @@ class StageOutcome:
     """Whether the sentinel judged the step. An attempt keeps a step it began with this False until it is judged."""
 
     reason: str | None = None
-    """Why the step wasn't judged, in what `steps` gives. An attempt doesn't keep it: it is worked out from where the attempt stands, so it can't differ from that."""
+    """Why the step wasn't judged, in what `steps` gives. An attempt doesn't keep it, but for `unlogged`: it is worked out from where the attempt stands, so it can't differ from that. A step whose decision refused the call, and whose entries were lost under `fail_closed`, keeps `unlogged` here, as its call's refusal stands."""
 
     action: str | None = None
     """The action of the step's decision, where it was judged and a protocol decided."""
@@ -124,9 +124,9 @@ class Tried:
         """
         why = self.standing.unjudged
         steps = [
-            stage if stage.judged else replace(stage, reason=why)
+            stage if stage.judged else replace(stage, reason=stage.reason or why)
             for stage in self.stages
-            if stage.judged or why is not None
+            if stage.judged or why is not None or stage.reason is not None
         ]
         if why is not None and all(stage.judged for stage in self.stages):
             reached: Stage = (
@@ -237,6 +237,10 @@ class Attempt:
     """The questions of the attempt that `request_result` doesn't report: one whose entry waits to be written before it is shown, and one asked through a team's own channel. They are closed with the attempt, as its shown ones are, so the record log never has one open after the call's end."""
 
     published: bool = field(default=False, repr=False, compare=False)
+    handed_failures: set[int] = field(
+        default_factory=set[int], repr=False, compare=False
+    )
+    """The numbers of the tries whose provider failed that the eval was handed, by `request_result` or as the provider's error from the judged-reply path. A record log that fails after leaves each as it was handed over."""
     """Whether what the attempt came to was given out: answered to the proxy, or told to the eval. Under `fail_closed`, a record log that fails after that leaves it standing; one that fails before makes it `unlogged`."""
 
     where: Where | None = field(default=None, repr=False, compare=False)
@@ -309,21 +313,30 @@ class Attempt:
         return None
 
     def decide(self, outcome: Outcome, message: str | None = None) -> None:
-        """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
+        """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after. An attempt made `unlogged` stays so."""
+        if self.is_unlogged:
+            return
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
         self._settle()
 
     def not_judged(self, reason: NotJudged) -> None:
-        """Mark the attempt as one that judging ended without a decision for."""
+        """Mark the attempt as one that judging ended without a decision for. An attempt made `unlogged` stays so."""
+        if self.is_unlogged:
+            return
         self.state, self.reason = "not_judged", reason
         self._settle()
 
     def unlogged(self) -> None:
-        """Mark the attempt as not judged because an entry about it couldn't be written to the record log, whatever it came to before, as a sidecar that refuses such a call lets none of it go on."""
+        """Mark the attempt as not judged because an entry about it couldn't be written to the record log, whatever it came to before, as a sidecar that refuses such a call lets none of it go on. It stays so: nothing decided after changes it."""
         self.state, self.outcome, self.message = "not_judged", None, None
         self.reason = "unlogged"
         self._settle()
+
+    @property
+    def is_unlogged(self) -> bool:
+        """Whether the attempt was made `unlogged`."""
+        return self.state == "not_judged" and self.reason == "unlogged"
 
     def _settle(self) -> None:
         first = not self.settled.is_set()

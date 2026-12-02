@@ -902,3 +902,88 @@ def test_a_sidecar_started_with_standard_output_closed_serves_as_its_fallback_sa
     else:
         assert replied["error"]["code"] == UNLOGGED
     assert "Traceback" not in "".join(log)
+
+
+def test_a_sidecar_started_with_standard_error_closed_keeps_its_record_log_apart(
+    tmp_path: Path,
+) -> None:
+    # a sentinel whose code prints, as it is loaded and as it judges, where
+    # standard error, which would take what it prints, is closed
+    (tmp_path / "lets_all_through.py").write_text(_PRINTS)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    sidecar = (
+        "import lets_all_through\n"
+        "from inspect_sentinel.sidecar.__main__ import main\n"
+        "main()"
+    )
+    arguments = [
+        "--sentinel",
+        "lets_all_through",
+        "--port",
+        str(port),
+        "--record-log",
+        "stdout",
+    ]
+    launcher = (
+        "import os, sys\n"
+        "os.close(2)\n"
+        f"os.execv(sys.executable, [sys.executable, '-c', {sidecar!r}, *{arguments!r}])"
+    )
+    serving = subprocess.Popen(
+        [sys.executable, "-c", launcher],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        encoding="utf-8",
+        errors="replace",
+    )
+    endpoint = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                if httpx.get(f"{endpoint}/health", timeout=1).is_success:
+                    break
+            except httpx.HTTPError:
+                pass
+            assert time.monotonic() < deadline and serving.poll() is None
+            time.sleep(0.1)
+        for method, params in [
+            ("judge_request", {"body": json.loads(request("x").body)}),
+            (
+                "judge_reply",
+                {
+                    "status": 200,
+                    "content_type": "application/json",
+                    "body": base64.b64encode(message(weather("Oslo"))).decode(),
+                },
+            ),
+        ]:
+            answered = httpx.post(
+                f"{endpoint}/proxy/v1",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": {
+                        "id": "x",
+                        "provider": "anthropic",
+                        "model": "claude-test",
+                    }
+                    | params,
+                },
+                timeout=10,
+            )
+            assert answered.json()["result"]["action"] == "pass"
+        serving.send_signal(signal.SIGINT)
+        written, _ = serving.communicate(timeout=30)
+    finally:
+        if serving.poll() is None:
+            serving.kill()
+            serving.wait()
+
+    # every line of standard output is an entry, and what was printed is gone
+    entries = [json.loads(line) for line in written.splitlines()]
+    assert [e["type"] for e in entries] == ["record", "stage", "end"]
