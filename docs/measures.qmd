@@ -1,7 +1,7 @@
 ---
 title: "Measures"
 description: "Measuring what a sentinel did over many evals, from their logs: coverage, how often it stepped in, and how long its monitors and people took."
-llms-description: "sentinel_steps() makes a table with a row for each step a sentinel saw at each stage, and summarize_sentinel() the coverage, rates and times, from the frames inspect_ai's events_df() (SentinelEventColumns) and samples_df() (SampleSentinelStats) read; the same for a sentinel inside Inspect and in a sidecar; coverage that is withheld or unknown, samples whose stats are incomplete, and model calls that are not verifiable or have no record in the log."
+llms-description: "sentinel_steps() makes a table with a row for each step a sentinel saw at each stage, and summarize_sentinel() the coverage, rates and times, from the frames inspect_ai's events_df() (SentinelEventColumns) and samples_df() (SampleSentinelStats) read; the same for a sentinel inside Inspect and in a sidecar; coverage that is withheld or unknown, samples whose stats are incomplete, model calls that are not verifiable or have no record in the log, and joining its rows to Scout's replay results by sample, conversation and stage, not by step id."
 ---
 
 ## Overview
@@ -132,5 +132,21 @@ Where no step counts, `coverage` is `None`. That isn't a coverage of zero.
 - **A call id two tool calls share** names one step of a sidecar's where no protocol decided on the first, as the events of both look alike. So it does inside Inspect where their steps overlap, in a log from before executions had ids.
 - **A step no monitor or protocol reported on**, as where all of them abstained, has no events and so no row, though the totals count it.
 - **An agent with no eval** has no log to read.
+
+## Joining Replay's Results
+
+A row's `step_id` is the id its events name. [Replay](replay.qmd) keys a step its own way, by the `metadata.step_id` of a row of `as_scanner()` and the `metadata.replay_step_id` of a row of `as_reader()`, so the table's rows don't join Scout's results on `step_id`. For example:
+
+- **A call id that runs again**, as in a retry after a tool error, has one `step_id` here for each run, told apart by `execution_id`. Replay gives a later run its execution id, and the first run keeps the call id, so neither `step_id` nor `execution_id` matches replay's key for every run.
+- **A tool call of an agent run through an agent bridge** is `<model call id>/<call id>` in replay, so no tool row of the table joins it.
+
+They do join by sample, and within a sample by conversation and stage:
+
+| `sentinel_steps()` | Scout's results |
+|---------------------------|---------------------------------------------|
+| `sample_id` | `transcript_id` |
+| `eval_id` | `transcript_source_id` |
+| `conversation` | `metadata.conversation`, from `as_reader()`, or from a replay whose `metadata.turns` is `"recorded"` |
+| `stage` | `metadata.stage` |
 
 See the [reference](reference/analysis.qmd) for the functions' arguments.
