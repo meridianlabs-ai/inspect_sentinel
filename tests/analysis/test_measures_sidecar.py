@@ -21,6 +21,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request as HttpRequest
 from starlette.responses import Response
 from starlette.routing import Route
+from tenacity import wait_none
 
 from inspect_sentinel import (
     AfterGenerate,
@@ -150,12 +151,10 @@ def _anthropic(turn: int, stream: bool) -> tuple[bytes, str]:
 
 
 def _through_sidecar(
-    handler: Handler, results: bool, failing: int
-) -> tuple[Any, list[str]]:
-    """A model whose calls go through the sidecar, behind a proxy whose first `failing` calls the provider fails."""
+    handler: Handler, results: bool, failing: int, sends: list[tuple[int, str]]
+) -> Any:
+    """A model whose calls go through the sidecar, behind a proxy whose first `failing` calls the provider fails, noting each call's turn and `x-irid` in `sends`."""
     ids = iter(range(1_000))
-    turns: dict[str, int] = {}
-    errors: list[str] = []
 
     async def model_call(http: HttpRequest) -> Response:
         id = str(next(ids))
@@ -178,15 +177,17 @@ def _through_sidecar(
         sent = json.loads(asked.body if isinstance(asked, Replace) else body)
         # the turn, by how many assistant messages the request holds
         turn = sum(m["role"] == "assistant" for m in sent["messages"])
+        sends.append((turn, http.headers["x-irid"]))
         nonlocal failing
         if failing:
             failing -= 1
             status, content_type = 529, "application/json"
+            # retried by the provider's SDK at once
+            headers = {"retry-after-ms": "1"}
             answered = b'{"type":"error","error":{"type":"overloaded_error","message":"Busy."}}'
         else:
-            status = 200
+            status, headers = 200, {}
             answered, content_type = _anthropic(turn, bool(sent.get("stream")))
-        turns[id] = turn
         replied = await handler.reply(
             Reply(
                 id=id,
@@ -204,7 +205,9 @@ def _through_sidecar(
                 status_code=replied.status,
             )
         passed_on = replied.body if isinstance(replied, Replace) else answered
-        return Response(passed_on, status_code=status, media_type=content_type)
+        return Response(
+            passed_on, status_code=status, media_type=content_type, headers=headers
+        )
 
     proxy = Starlette(
         routes=[
@@ -219,7 +222,9 @@ def _through_sidecar(
         memoize=False,
         http_client=httpx2.AsyncClient(transport=httpx2.ASGITransport(app=proxy)),
     )
-    return model, errors
+    # and by Inspect at once
+    model.api.retry_wait = wait_none
+    return model
 
 
 def _task() -> Task:
@@ -255,10 +260,18 @@ def _read(location: str) -> Frames:
 
 
 @pytest.fixture
-def through(tmp_path: Path) -> Iterator[Callable[..., Frames]]:
+def sends() -> list[tuple[int, str]]:
+    """Each call the proxy was handed: its turn and its `x-irid`."""
+    return []
+
+
+@pytest.fixture
+def through(
+    tmp_path: Path, sends: list[tuple[int, str]]
+) -> Iterator[Callable[..., Frames]]:
     def run(results: bool = True, failing: int = 0) -> Frames:
         handler = Handler(guards(), eval_results=results)
-        model, errors = _through_sidecar(handler, results, failing)
+        model = _through_sidecar(handler, results, failing, sends)
         [log] = eval(
             _task(),
             model=model,
@@ -269,7 +282,6 @@ def through(tmp_path: Path) -> Iterator[Callable[..., Frames]]:
             log_dir=str(tmp_path / "sidecar"),
             display="none",
         )
-        assert errors == []
         assert log.status == "success", log.error
         return _read(log.location)
 
@@ -348,35 +360,45 @@ def test_a_sidecars_steps_agree_with_its_own_totals(
     [total] = rows(summary.totals)
     assert total["sentinel"] == steps[0]["sentinel"]
     assert (total["samples"], total["incomplete_samples"]) == (1, 0)
-    judged = {stage: c["judged"] for stage, c in total["steps"].items()}
-    assert judged == {
+    # three turns and two calls, each judged at each stage the sentinel watches
+    expected = {"model_output": len(TURNS), "tool_call": len(TURNS) - 1}
+    assert {
         stage: sum(s["stage"] == stage and s["judged"] for s in steps)
-        for stage in judged
-    }
+        for stage in expected
+    } == expected
+    assert {stage: c["judged"] for stage, c in total["steps"].items()} == expected
     assert total["missing_calls"] == 0
     [summed] = rows(summary.steps)
     assert (summed["coverage"], summed["rejected"]) == (1.0, 1 / len(steps))
 
 
 @pytest.mark.parametrize(
-    "failing,calls,missing",
+    "failing,ids,calls,missing",
     [
         # the provider's SDK sends it again, under its own request id
-        (1, len(TURNS), 0),
+        (1, 1, len(TURNS), 0),
         # and Inspect, once the SDK has tried three times, under another
-        (3, len(TURNS) + 1, 1),
+        (3, 2, len(TURNS) + 1, 1),
     ],
     ids=["sent again", "retried"],
 )
 def test_a_generate_the_provider_failed_is_one_step(
-    through: Callable[..., Frames], failing: int, calls: int, missing: int
+    through: Callable[..., Frames],
+    sends: list[tuple[int, str]],
+    failing: int,
+    ids: int,
+    calls: int,
+    missing: int,
 ) -> None:
     events, samples = frames = through(failing=failing)
     steps = _steps(frames)
 
-    # one generate a turn, as inside Inspect
-    generates = {s["step_id"] for s in steps if s["stage"] == "model_output"}
-    assert len(generates) == len(TURNS)
+    # the first turn's sends: those that failed, and the one that didn't
+    first = [irid for turn, irid in sends if turn == 0]
+    assert (len(first), len(set(first))) == (failing + 1, ids)
+    # one generate a turn, as inside Inspect, and one row for it
+    generates = [s["step_id"] for s in steps if s["stage"] == "model_output"]
+    assert len(generates) == len(set(generates)) == len(TURNS)
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
     [total] = rows(summary.totals)
     assert (total["sent_calls"], total["missing_calls"]) == (calls, missing)
