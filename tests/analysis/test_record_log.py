@@ -378,6 +378,15 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
         # a record of no eval's, whose call can't be one
         {k: v for k, v in record.items() if not k.startswith(("eval", "try"))}
         | {"request_id": [], "run": "opening:x", "sequence": record["sequence"]},
+        # a question whose try's number isn't one, which would make its try
+        # the one a person was asked about
+        {
+            **stage,
+            "type": "review",
+            "id": "q",
+            "try_number": "oops",
+            "sequence": stage["sequence"],
+        },
     ]
     mixed = tmp_path / "mixed.log"
     mixed.write_text("\n".join([*map(json.dumps, broken), *lines]) + "\n")
@@ -387,4 +396,4 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
 
     assert _steps(read) == _steps(read_record_log(whole))
     [warned] = [r.getMessage() for r in caplog.records]
-    assert "8 lines of" in warned
+    assert "9 lines of" in warned

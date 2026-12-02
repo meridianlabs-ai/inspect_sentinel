@@ -326,6 +326,12 @@ def _problem(entry: dict[str, Any]) -> str | None:
         ) or _optional(_is_time, entry, "asked", "answered", "resolved")
         if wrong is not None:
             return f"a review entry's {wrong} can't be read"
+        number = entry.get("try_number")
+        if number is not None and (
+            isinstance(number, bool) or not isinstance(number, int) or number < 1
+        ):
+            # which says a person was asked about the try, so it is read
+            return "a review entry's try_number isn't a try's number"
     return None
 
 
