@@ -123,6 +123,28 @@ async def test_a_steps_last_stage_entry_says_what_it_came_to(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+async def test_two_calls_of_one_reply_that_share_an_id_are_two_steps(
+    tmp_path: Path,
+) -> None:
+    out = io.StringIO()
+    handler = Handler(weather_rule("reject", "Tokyo"), record_log=StdoutRecordLog(out))
+    await handler.request(request("x"))
+    # a provider's reply whose two calls have one id
+    twice = message(weather("Oslo", id="toolu_1"), weather("Tokyo", id="toolu_1"))
+    await handler.reply(reply(twice))
+
+    frames = read_record_log(_written(handler, out, tmp_path / "a.log"))
+
+    # each is a step, as the sidecar judged and counts each
+    assert [(s["stage"], s["action"], s["judged"]) for s in _steps(frames)] == [
+        ("tool_call", "proceed", True),
+        ("tool_call", "reject", True),
+    ]
+    [stats] = json.loads(_rows(frames.samples)[0]["sentinel_stats"]).values()
+    assert stats["steps"]["tool_call"] == {"total": 2, "judged": 2, "unjudged": {}}
+
+
+@pytest.mark.anyio
 async def test_a_record_log_is_read_among_other_lines_and_other_logs(
     tmp_path: Path, caplog: Any
 ) -> None:
@@ -136,7 +158,8 @@ async def test_a_record_log_is_read_among_other_lines_and_other_logs(
     (alone / "first.log").write_text(out.getvalue())
     (alone / "second.log").write_text(other.getvalue())
     # the two logs interleaved on one stream with another program's lines, an
-    # entry read twice, one this reader doesn't read, and one that is broken
+    # entry read twice, one this reader doesn't read, one that is broken, one
+    # cut short, and a line nested deeper than a JSON decoder goes
     mixed = [
         "INFO: Started server process",
         '{"not": "an entry"}',
@@ -151,6 +174,8 @@ async def test_a_record_log_is_read_among_other_lines_and_other_logs(
         lines[0],
         *others[1:],
         "not json {",
+        lines[-1][: len(lines[-1]) // 2],
+        '{"a":' * 100_000,
     ]
     together = tmp_path / "together.log"
     together.write_text("\n".join(mixed) + "\n")
@@ -160,9 +185,9 @@ async def test_a_record_log_is_read_among_other_lines_and_other_logs(
 
     assert read == _steps(read_record_log(alone))
     assert {s["log"] for s in read} == {first.record_log_id, second.record_log_id}
-    # the two that name a record log and can't be read are said to be
+    # the three that name a record log and can't be read are said to be
     [warned] = [r.getMessage() for r in caplog.records]
-    assert "2 lines of" in warned
+    assert "3 lines of" in warned
 
 
 def test_a_record_log_of_no_entries_gives_no_rows(tmp_path: Path) -> None:

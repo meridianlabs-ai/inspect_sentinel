@@ -699,6 +699,8 @@ def eval_routes(
         try:
             asked = read_call(body)
             id = asked.id
+            if handler.record_log_failed:
+                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
             if not results and asked.method in _RESULTS:
                 raise RpcError(
                     METHOD_NOT_FOUND,
@@ -709,24 +711,35 @@ def eval_routes(
                     METHOD_NOT_FOUND,
                     f"This sidecar sends an eval no results, so it asks no person through an eval and does not serve the method {asked.method!r}.",
                 )
-            if handler.record_log_failed:
-                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
-            result = await _answer(handler, asked.method, asked.params, results)
-            if not await handler.record_log_written():
-                # the gate of `record_log_fallback: fail_closed`, as the
-                # answer leaves: an eval is told nothing once it has failed
-                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
+            response = answered(
+                id, await _answer(handler, asked.method, asked.params, results)
+            )
         except RpcError as ex:
-            return failed(id, ex)
-        return answered(id, result)
+            response = failed(id, ex)
+        if not await handler.record_log_written():
+            # The gate of `record_log_fallback: fail_closed`, as the answer
+            # leaves, an error as much as a result, since an error can say
+            # what a call came to: an eval is told nothing once it has failed.
+            return failed(id, RpcError(UNLOGGED, str(handler.record_log_failure())))
+        return response
 
     async def judged_reply(http: HttpRequest) -> Response:
-        # Every refusal uses a status that a provider's SDK doesn't retry by
-        # itself. So a fetch of a reply the sidecar doesn't hold fails once,
-        # and the eval then gets the call's state from `request_result`.
         refused = unauthorized(http)
         if refused is not None:
             return refused
+        if handler.record_log_failed:
+            return _unlogged(handler)
+        response = await fetched(http)
+        if not await handler.record_log_written():
+            # the gate of `record_log_fallback: fail_closed`, last, as the
+            # answer leaves, a refusal as much as a reply
+            return _unlogged(handler)
+        return response
+
+    async def fetched(http: HttpRequest) -> Response:
+        # Every refusal uses a status that a provider's SDK doesn't retry by
+        # itself. So a fetch of a reply the sidecar doesn't hold fails once,
+        # and the eval then gets the call's state from `request_result`.
         if not results:
             return JSONResponse(
                 {
@@ -734,8 +747,6 @@ def eval_routes(
                 },
                 status_code=404,
             )
-        if handler.record_log_failed:
-            return _unlogged(handler)
         # The headers alone decide the answer, so the sidecar refuses a
         # request before it reads any of the body.
         judged = await handler.judged_reply(
@@ -750,10 +761,6 @@ def eval_routes(
                 {"error": f"A request is at most {max_body_bytes} bytes."},
                 status_code=413,
             )
-        if not await handler.record_log_written():
-            # the gate of `record_log_fallback: fail_closed`, last, as the
-            # reply leaves
-            return _unlogged(handler)
         return _judged_reply_response(judged)
 
     return [

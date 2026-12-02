@@ -40,6 +40,7 @@ from ._proxy_streams import (
     REPLY_HEADERS,
     STREAM_EXPIRY,
     BeginReplyParams,
+    FinishedOutput,
     NextReleaseParams,
     NextReleaseResult,
     ReleaseOutput,
@@ -303,11 +304,15 @@ async def _judge(
 
 
 def _goes_on(result: BaseModel) -> bool:
-    # whether an answer lets anything of a call go on: a request or a reply
-    # passed on or replaced, or bytes of a reply stream to send. A refusal, an
-    # error event, a reply's end and a call that was only taken let nothing.
+    # Whether an answer lets anything of a call go on: a request or a reply
+    # passed on or replaced, or a reply stream's bytes to send, or its end,
+    # which lets a provider's error with no body through as it is. A refusal,
+    # an error event, and a call that was only taken let nothing.
     if isinstance(result, NextReleaseResult):
-        return any(isinstance(output, ReleaseOutput) for output in result.outputs)
+        return any(
+            isinstance(output, ReleaseOutput | FinishedOutput)
+            for output in result.outputs
+        )
     return not isinstance(result, RefuseResult | TakenResult)
 
 

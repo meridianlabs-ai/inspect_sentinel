@@ -161,6 +161,9 @@ def _entries(
                 entry = _entry_shaped(line)
                 if entry is None:
                     continue
+                if isinstance(entry, str):
+                    unreadable.append(entry)
+                    continue
                 problem = _problem(entry)
                 if problem is not None:
                     unreadable.append(problem)
@@ -181,17 +184,25 @@ def _entries(
     return [read[key] for key in sorted(read)]
 
 
-def _entry_shaped(line: str) -> dict[str, Any] | None:
-    # a line that says it is an entry of a record log, or None for any other
-    if not line.lstrip().startswith("{"):
+def _entry_shaped(line: str) -> dict[str, Any] | str | None:
+    # A line that says it is an entry of a record log; or what is wrong with
+    # one that begins as the sidecar begins an entry and isn't JSON, as a line
+    # cut short; or None for any other line.
+    begun = line.lstrip()
+    if not begun.startswith("{"):
         return None
     try:
         parsed: Any = json.loads(line)
-    except ValueError:
-        return None
+    except (ValueError, RecursionError):
+        # RecursionError: a line nested deeper than the decoder goes
+        return "a line isn't whole JSON" if begun.startswith(_BEGINS) else None
     if not isinstance(parsed, dict) or "record_log" not in parsed:
         return None
     return cast("dict[str, Any]", parsed)
+
+
+_BEGINS = '{"record_log"'
+"""How the sidecar begins each entry: its first field is the log's id."""
 
 
 def _is_text(value: object) -> bool:
@@ -379,14 +390,26 @@ class _Try:
             if replies
             else None
         )
-        order: list[tuple[str, str]] = []
-        held: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        # A step is named by its stage and id. A record written after a step
+        # was judged is of another step with that id, as two calls of one
+        # reply that share an id are: each is a step, as the sidecar counts it.
+        order: list[tuple[str, str, int]] = []
+        held: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        latest: dict[tuple[str, str], int] = {}
+        judged: set[tuple[str, str, int]] = set()
         for entry in self.entries:
             if entry["type"] == "end":
                 continue
             if entry["stage"] in _REPLY_STAGES and entry["exchange"] != reply_exchange:
                 continue
-            key = (entry["stage"], entry["step_id"])
+            named = (entry["stage"], entry["step_id"])
+            nth = latest.get(named, 0)
+            if entry["type"] == "record" and (*named, nth) in judged:
+                nth += 1
+            latest[named] = nth
+            key = (*named, nth)
+            if entry["type"] == "stage" and entry["judged"]:
+                judged.add(key)
             if key not in held:
                 order.append(key)
             held.setdefault(key, []).append(entry)

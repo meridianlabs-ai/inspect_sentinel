@@ -911,6 +911,8 @@ class Handler:
                 await self._state.forget_attempt(
                     signed.request_id, signed.sample.eval_id, attempt
                 )
+                # its end is the one written here, as no eval's
+                attempt.end_logged = True
                 self._close_unnamed(
                     Where(request.id, request.proxy_call_id),
                     Tried(),
@@ -1444,6 +1446,7 @@ class Handler:
                 raise
             finally:
                 self._judgings_in_progress.discard(judging)
+                self._log_settled(attempt)
                 _JUDGING.reset(current)
 
         async def run() -> None:
@@ -1497,6 +1500,7 @@ class Handler:
                 self._finish(attempt)
             finally:
                 self._judgings_in_progress.discard(judging)
+                self._log_settled(attempt)
                 judging.answerable.set()
 
         self._judgings_in_progress.add(judging)
@@ -1613,7 +1617,8 @@ class Handler:
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
         where = judging.attempt.where
         if self._entries is not None and where is not None:
-            # nor in what the record log has the call come to
+            # nor in what the record log has the call come to: the try's end
+            judging.attempt.end_logged = True
             self._entries.write("end", where, lambda: end_fields("discarded"))
 
     def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
@@ -3255,11 +3260,22 @@ class Handler:
         )
 
     def _log_settled(self, attempt: Attempt) -> None:
-        # An eval's attempt is settled: the steps it didn't judge, each step it
-        # judged having been written as it was, and how it ended.
+        # An eval's attempt has ended: the steps it didn't judge, each step it
+        # judged having been written as it was, and how it ended. Written
+        # once, when the attempt is settled and no judging of it still runs.
+        # So what a judging records as it unwinds, as a monitor stopped with
+        # its attempt does, comes before the attempt's end, and a try found to
+        # have reattached to another's call has the one end, `discarded`.
         where = attempt.where
-        if self._entries is None or where is None:
+        if (
+            self._entries is None
+            or where is None
+            or attempt.end_logged
+            or not attempt.settled.is_set()
+            or any(j.attempt is attempt for j in self._judgings_in_progress)
+        ):
             return
+        attempt.end_logged = True
         self._log_unjudged_steps(where, attempt.tried)
         operation = self._operation_of(attempt) is not None
         self._entries.write(

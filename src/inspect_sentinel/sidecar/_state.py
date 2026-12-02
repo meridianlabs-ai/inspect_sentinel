@@ -243,6 +243,9 @@ class Attempt:
     )
     """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
 
+    end_logged: bool = field(default=False, repr=False, compare=False)
+    """Whether the record log has the attempt's `end` entry, which it has once."""
+
     @property
     def stages(self) -> list[StageOutcome]:
         """Each step the attempt began, in order: judged, or begun and not judged."""

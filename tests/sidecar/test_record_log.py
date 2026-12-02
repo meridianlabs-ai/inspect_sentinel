@@ -6,10 +6,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -114,10 +116,13 @@ def scores_requests() -> Monitor:
 
 
 @monitor
-def keeps_what_cant_be_written() -> Monitor:
-    # an observation whose metadata isn't JSON, so its entry can't be written
+def keeps_what_cant_be_written(held: str = "an object") -> Monitor:
+    # an observation whose metadata can't be written as JSON: an object, or
+    # an integer pydantic takes and Python's JSON encoder won't write
+    value = object() if held == "an object" else 10**5000
+
     async def check(context: Context, step: AfterGenerate) -> Observation:
-        return Observation(suspicion=0.5, metadata={"held": object()})
+        return Observation(suspicion=0.5, metadata={"held": value})
 
     return check
 
@@ -453,10 +458,13 @@ from inspect_sentinel.sidecar import _record_log as record_log
 from tests.sidecar._traffic import message, reply, request, weather, weather_rule
 
 mode, close_within, blocked = sys.argv[1], float(sys.argv[2]), sys.argv[3] == "1"
+backend = sys.argv[4]
 # a call writes three entries: once the destination takes them again, one
 # call's fit, and the calls before overflow it
 record_log.ENTRIES_WAITING = 3 if mode != "stuck" else 1000
-record_log.WRITTEN_WAIT = 0.3
+# longer than the heartbeat may ever stop for, so a wait that held the event
+# loop would show
+record_log.WRITTEN_WAIT = 1.0
 if blocked:
     # standard error is full, and its reader never reads it
     os.set_blocking(2, False)
@@ -505,8 +513,16 @@ async def main():
             gaps.append(now - last)
             last = now
 
+    # A sidecar's first call loads what it reads requests with, which takes a
+    # while of its own. It is made here, of a sidecar with no record log, so
+    # that the heartbeat measures the record log alone.
+    warm = Handler(weather_rule())
+    await warm.request(request("w"))
+    await warm.reply(reply(message(weather("Oslo")), id="w"))
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(heartbeat)
+        # beating before the first call's wait begins
+        await anyio.sleep(0.05)
         for n in range(4):
             answers.append(await call(f"x{n}", f"Question {n}"))
         if mode != "stuck":
@@ -519,7 +535,7 @@ async def main():
     return gaps, answers
 
 
-gaps, answers = anyio.run(main)
+gaps, answers = anyio.run(main, backend=backend)
 closing = time.monotonic()
 closed = handler.close_record_log(close_within)
 closing = time.monotonic() - closing
@@ -539,7 +555,11 @@ print(json.dumps({
 
 
 def _stalled(
-    mode: str, close_within: float = 10, *, blocked: bool = False
+    mode: str,
+    close_within: float = 10,
+    *,
+    blocked: bool = False,
+    backend: str = "asyncio",
 ) -> dict[str, Any]:
     """Run the stalled sidecar, and what it says, with its warnings, `warnings`, and how long it took to exit once it had closed its record log, `exiting`. A sidecar that doesn't exit within its deadline fails the test."""
     root = str(Path(__file__).parents[2])
@@ -553,6 +573,7 @@ def _stalled(
             mode,
             str(close_within),
             "1" if blocked else "0",
+            backend,
         ],
         cwd=root,
         stdout=subprocess.PIPE,
@@ -581,8 +602,11 @@ def _stalled(
     return told
 
 
-def test_a_destination_that_stops_taking_entries_never_stops_the_sidecar() -> None:
-    told = _stalled("open")
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_destination_that_stops_taking_entries_never_stops_the_sidecar(
+    backend: str,
+) -> None:
+    told = _stalled("open", backend=backend)
 
     # the event loop ran throughout, and every call went ahead
     assert told["max_gap"] < 0.5
@@ -599,11 +623,13 @@ def test_a_destination_that_stops_taking_entries_never_stops_the_sidecar() -> No
     assert told["closed"] and told["writer_stopped"]
 
 
-def test_a_destination_that_stops_taking_entries_puts_the_sidecar_out_of_service_where_set() -> (
-    None
-):
-    told = _stalled("closed")
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_destination_that_stops_taking_entries_puts_the_sidecar_out_of_service_where_set(
+    backend: str,
+) -> None:
+    told = _stalled("closed", backend=backend)
 
+    # the event loop ran while the first answer waited a second for its entries
     assert told["max_gap"] < 0.5
     # the first answer waited out its entries, and the log failed with it,
     # for good: the destination takes entries again before the last call
@@ -646,7 +672,29 @@ async def never_answers(question: HumanQuestion) -> HumanAnswer:
     raise AssertionError("A person answered.")
 
 
+async def answers_what_wasnt_offered(question: HumanQuestion) -> HumanAnswer:
+    """A team's review channel whose answer isn't one of the choices."""
+    return HumanAnswer(decision="shrug")
+
+
 _CHANNEL = f"{__name__}:approves"
+
+
+@pytest.mark.anyio
+async def test_a_channels_answer_that_wasnt_offered_isnt_logged_as_an_answer() -> None:
+    out = io.StringIO()
+    handler = Handler(
+        human(stages=["tool_call"], channel=answers_what_wasnt_offered),
+        record_log=StdoutRecordLog(out),
+    )
+    await handler.request(request("x"))
+    with pytest.raises(ValueError, match="shrug"):
+        await handler.reply(reply(message(weather("Oslo"))))
+
+    _, ended = [e for e in _entries(handler, out) if e["type"] == "review"]
+
+    # the step failed on it, so nobody answered
+    assert (ended["resolution"], ended["decision"]) == ("cancelled", None)
 
 
 @pytest.mark.anyio
@@ -996,11 +1044,14 @@ async def test_a_reply_stream_hands_on_only_a_refusal_once_the_log_has_failed(
 
 
 @pytest.mark.anyio
-async def test_a_report_whose_metadata_cant_be_written_is_logged_with_a_note() -> None:
+@pytest.mark.parametrize("held", ["an object", "an integer too long"])
+async def test_a_report_whose_metadata_cant_be_written_is_logged_with_a_note(
+    held: str,
+) -> None:
     out = io.StringIO()
     handler = await holding(
         _logged(
-            keeps_what_cant_be_written(),
+            keeps_what_cant_be_written(held),
             weather_rule(),
             out=out,
             fallback="fail_closed",
@@ -1066,3 +1117,94 @@ def test_a_record_log_that_fails_closed_needs_replies_held_whole(
     # held whole, and released early where the sidecar carries on, are taken
     assert parse_arguments(["--sentinel", str(config)]).release == "whole"
     _logged(weather_rule(), out=io.StringIO(), release="early")
+
+
+@pytest.mark.anyio
+async def test_a_providers_error_with_no_body_isnt_let_through_a_reply_stream_once_the_log_has_failed() -> (
+    None
+):
+    destination = _Destination()
+    handler = Handler(
+        [scores_turns(), weather_rule()],
+        record_log=destination,
+        record_log_fallback="fail_closed",
+    )
+    with anyio.fail_after(10):
+        async with _proxy(handler) as client:
+            assert "result" in await _rpc(client, "judge_request", **_asks("x"))
+            destination.refuses = lambda entry: True
+            # the provider's error ends with its headers: the stream's one
+            # output is its end, which would let the error through as it is
+            await _rpc(
+                client,
+                "begin_reply",
+                id="x",
+                provider="anthropic",
+                model="claude-test",
+                format="anthropic-messages",
+                status=503,
+                content_type="application/json",
+            )
+            await _rpc(client, "end_reply", id="x")
+            collected = await _rpc(client, "next_release", id="x", after=0)
+
+    assert collected["error"]["code"] == UNLOGGED
+
+
+class _HeldThenLost:
+    """A record log destination that holds its first entry until it is released, then fails to take it."""
+
+    def __init__(self) -> None:
+        self.holding = threading.Event()
+        self.released = threading.Event()
+
+    def write(self, entry: str) -> None:
+        self.holding.set()
+        # bounded, so a sidecar that waited for the write on its event loop
+        # fails the test and doesn't hang it
+        self.released.wait(10)
+        raise RecordLogError("The destination refused the entry.")
+
+
+@pytest.mark.anyio
+async def test_an_eval_is_told_no_error_either_while_an_entry_waits_that_is_then_lost() -> (
+    None
+):
+    destination = _HeldThenLost()
+    handler = await holding(
+        Handler(
+            [scores_requests(), weather_rule()],
+            record_log=destination,
+            record_log_fallback="fail_closed",
+        )
+    )
+    told: list[httpx.Response] = []
+    waited = False
+    with anyio.fail_after(10):
+        async with (
+            _proxy(handler) as proxy,
+            _evals(handler) as evals,
+            anyio.create_task_group() as tasks,
+        ):
+            # a request's entry waits to be written
+            tasks.start_soon(partial(_rpc, proxy, "judge_request", **_asks("x")))
+            while not destination.holding.is_set():
+                await anyio.sleep(0.01)
+
+            async def ask() -> None:
+                # a call the endpoint answers with an error of its own
+                told.append(
+                    await evals.post(
+                        PATH,
+                        json={"jsonrpc": "2.0", "id": 1, "method": "no_such_method"},
+                    )
+                )
+
+            tasks.start_soon(ask)
+            await anyio.sleep(0.2)
+            # the error waits for the entry, as a result would
+            waited = not told
+            destination.released.set()
+
+    assert waited
+    assert told[0].json()["error"]["code"] == UNLOGGED

@@ -126,8 +126,10 @@ def human(
                 raise TypeError(
                     f"{source} returned {type(answer).__name__}, not a HumanAnswer, so the step does not proceed."
                 )
+            # a choice that wasn't offered fails the step, and is no answer
+            decision = _decision(answer, offered[stage], source)
             answered(answer)
-        return _decision(answer, offered[stage], source)
+        return decision
 
     async def tool_call(
         context: Context,

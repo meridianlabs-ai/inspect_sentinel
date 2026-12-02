@@ -651,6 +651,33 @@ async def test_a_question_cancelled_ends_in_the_record_log_before_its_stage() ->
         ("stage", "cancelled"),
         ("end", "cancelled"),
     ]
+    # and what its judging recorded as it was stopped comes before the call's
+    # end, which is the last of its entries
+    assert "cancelled" in [e["status"] for e in entries if e["type"] == "record"]
+    assert entries[-1]["type"] == "end"
+
+
+@pytest.mark.anyio
+async def test_a_try_that_joins_a_paused_call_has_one_end_in_the_record_log() -> None:
+    out = io.StringIO()
+    handler = _reviewed(record_log=StdoutRecordLog(out))
+    async with _serving(handler):
+        # two tries of one request reach the provider, and the first's reply
+        # makes the sentinel ask a person
+        assert isinstance(await handler.request(_from_eval("x")), Pass)
+        assert isinstance(await handler.request(_from_eval("x2")), Pass)
+        assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+        # the second's has nothing to ask about, and joins the paused call
+        text = message({"type": "text", "text": "Sunny."}, stop_reason="end_turn")
+        assert await handler.reply(reply(text, id="x2")) is PENDING
+
+    ends = [
+        e["state"]
+        for e in _logged(handler, out)
+        if e["type"] == "end" and e["exchange"] == "x2"
+    ]
+    # never as decided, which the sidecar handed to nobody
+    assert ends == ["discarded"]
 
 
 @pytest.mark.anyio
