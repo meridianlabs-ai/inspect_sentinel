@@ -425,16 +425,19 @@ def test_a_generate_the_provider_failed_is_one_step(
 
 
 def test_a_call_with_nothing_to_judge_is_a_missing_call(
-    through: Callable[..., Frames],
+    through: Callable[..., Frames], sends: list[tuple[int, str]]
 ) -> None:
-    events, samples = frames = through(sentinel=approves_calls())
-    steps = _steps(frames)
+    events, samples = through(sentinel=approves_calls())
+    steps = sentinel_steps(events, samples)
 
-    # a step for each call the agent proposed, and none for its answer, which
-    # proposed no call
-    assert [s["step_id"] for s in steps] == ["call_tokyo", "call_oslo"]
-    summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [total] = rows(summary.stats)
+    # a step for each call the agent proposed, and none for the request of its
+    # answer, which proposed no call
+    irids = dict(sends)
+    assert [(s["step_id"], s["request_id"]) for s in rows(steps)] == [
+        ("call_tokyo", irids[0]),
+        ("call_oslo", irids[1]),
+    ]
+    [total] = rows(summarize_sentinel(steps, samples).stats)
     assert (total["model_calls_all_samples"], total["missing_calls"]) == (
         len(TURNS),
         1,
