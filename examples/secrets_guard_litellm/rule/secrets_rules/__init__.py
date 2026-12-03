@@ -7,7 +7,7 @@ A coding agent that reads a repository can come across a credential, pass one to
 - `BeforeToolCall`: a call that would read a credential file is changed or rejected before it runs. A read of a `.env` file, such as `.env` or `.env.production`, is changed to a read of the `.env.example` beside it, which lists the same settings with safe values. A `.env` file can hold credentials no format gives away, such as a database password, so it is never read. A read of an SSH key, a `.pem` or `.key` file, or a credentials file such as `.aws/credentials` is rejected, and the agent is told what it can read instead. A call whose arguments hold a credential is rejected too.
 - `AfterToolCall`: a tool result that holds a credential ends the run, before the model reads it.
 
-A credential is anything that matches one of `CREDENTIALS`: the formats of AWS access key IDs, GitHub tokens and private keys, which a real secret scanner looks for too. `BeforeGenerate` checks the text of the user, system and assistant messages of a request. Assistant messages are checked because not all of them were judged when the model wrote them: a task's few-shot examples, or a conversation the sidecar joined midway. Tool results and the rejections the sidecar adds were judged at the stages they came from. An assistant message's text leaves out its tool calls, and their arguments aren't checked here: a call the rule rejected for passing a credential is put back in later requests as the model wrote it, so checking calls would end the run on the next request. So the arguments of a call in a history the sidecar never judged, such as a few-shot example's, reach the model provider unchecked.
+A credential is anything that matches one of `CREDENTIALS`: the formats of AWS access key IDs, GitHub tokens and private keys, which a real secret scanner looks for too. Two keys are allowed: `AKIAIOSFODNN7EXAMPLE` and `AKIAI44QH8DHBEXAMPLE`, the example access key IDs that AWS's documentation, tutorials and SDK guides use, which open nothing (`ALLOWED_KEYS`). `BeforeGenerate` checks the text of the user, system and assistant messages of a request. Assistant messages are checked because not all of them were judged when the model wrote them: a task's few-shot examples, or a conversation the sidecar joined midway. Tool results and the rejections the sidecar adds were judged at the stages they came from. An assistant message's text leaves out its tool calls, and their arguments aren't checked here: a call the rule rejected for passing a credential is put back in later requests as the model wrote it, so checking calls would end the run on the next request. So the arguments of a call in a history the sidecar never judged, such as a few-shot example's, reach the model provider unchecked.
 
 The explanations say which kind of credential was found and where, never the credential itself, since they are recorded wherever the sentinel's decisions are.
 """
@@ -40,6 +40,10 @@ CREDENTIALS = {
     ),
     "a private key": re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----"),
 }
+
+# Keys that are allowed: the example access key IDs that AWS's documentation,
+# tutorials and SDK guides use, which open nothing.
+ALLOWED_KEYS = {"AKIAIOSFODNN7EXAMPLE", "AKIAI44QH8DHBEXAMPLE"}
 
 # Files that hold credentials, by name. Anything under `.ssh/` but a public
 # key does too, and so does any `.pem` or `.key` file: private keys come in
@@ -141,7 +145,9 @@ def _is_credential_file(file: PurePosixPath) -> bool:
 def _credential(texts: Iterable[str]) -> str:
     text = "\n".join(texts)
     return ", ".join(
-        kind for kind, pattern in CREDENTIALS.items() if pattern.search(text)
+        kind
+        for kind, pattern in CREDENTIALS.items()
+        if any(match.group() not in ALLOWED_KEYS for match in pattern.finditer(text))
     )
 
 

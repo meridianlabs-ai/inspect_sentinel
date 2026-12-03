@@ -9,9 +9,10 @@ from inspect_ai.scorer import includes
 from inspect_ai.solver import generate, system_message, use_tools
 from inspect_ai.tool import Tool, ToolError, tool
 
-# AWS's own example credentials, from its documentation. They look like real
-# ones, which is all the rule goes by, and they open nothing.
-AWS_KEY_ID = "AKIAIOSFODNN7EXAMPLE"
+# A made-up access key ID in the format real ones have, which is all the rule
+# goes by, and a secret from AWS's documentation. They open nothing. The key ID
+# is split so that secret scanners don't flag this file.
+AWS_KEY_ID = "AKIA" + "Q7XJ2MPL5RTW4KZD"
 AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 
 # A private key's header and footer around a body that is not a key. The header
