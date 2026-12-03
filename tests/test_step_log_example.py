@@ -1,4 +1,4 @@
-"""The step_log example's monitor logs one line for each step, with no content from it, and abstains, so `observe_only` running it, as the example's `sentinel.yaml` does, never acts."""
+"""The step_log example's monitor logs one line for each step, with no content from it unless `content` is set, and abstains, so `observe_only` running it, as the example's `sentinel.yaml` does, never acts."""
 
 import importlib.util
 from dataclasses import replace
@@ -6,7 +6,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from inspect_ai.model import ChatMessageAssistant, ChatMessageUser, ModelOutput
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageTool,
+    ChatMessageUser,
+    ContentReasoning,
+    ContentText,
+    ModelOutput,
+)
 from inspect_ai.tool import ToolCall, ToolCallError
 
 from inspect_sentinel import Protocol, ProxyContext, Step, observe_only
@@ -37,6 +45,7 @@ def _load_monitor() -> Any:
 _MODULE = _load_monitor()
 # the sentinel in the example's sentinel.yaml
 _SENTINEL: Protocol = resolve_sentinel(observe_only(_MODULE.step_log()))
+_WITH_CONTENT: Protocol = resolve_sentinel(observe_only(_MODULE.step_log(content=True)))
 # the example only runs beside a proxy
 _PROXY = ProxyContext(
     provider="anthropic",
@@ -132,4 +141,82 @@ async def test_step_log_logs_each_stage_without_content(
     for part in [*present[1:], " provider=anthropic", " user=alice"]:
         assert part in message
     for part in [*absent, _SECRET]:
+        assert part not in message
+
+
+def _reasoned() -> Step:
+    message = ChatMessageAssistant(
+        content=[
+            ContentReasoning(reasoning="think\nit over"),
+            ContentReasoning(reasoning="sealed", redacted=True),
+            ContentText(text="the answer"),
+        ]
+    )
+    return replace(after_generate_step(), output=ModelOutput.from_message(message))
+
+
+# a request holds the whole conversation; only what follows the last reply is new
+_CONVERSATION = [
+    ChatMessageSystem(content="old system"),
+    ChatMessageUser(content="old question"),
+    ChatMessageAssistant(content="old reply"),
+    ChatMessageTool(content="tool output", tool_call_id="c1"),
+    ChatMessageUser(content="new\nquestion"),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("step", "present", "absent"),
+    [
+        (
+            replace(before_generate_step(), input=_CONVERSATION),
+            [" messages=5", ' input=[{"role": "user", "text": "new\\nquestion"}]'],
+            ["old ", "tool output"],
+        ),
+        (
+            replace(before_generate_step(), input=_CONVERSATION[:2]),
+            [
+                ' input=[{"role": "system", "text": "old system"}, '
+                '{"role": "user", "text": "old question"}]'
+            ],
+            [],
+        ),
+        (
+            _reasoned(),
+            [' text="the answer"', ' reasoning=["think\\nit over"]'],
+            ["sealed"],
+        ),
+        (_called(), [" tool_calls=read_file", f' text="{_SECRET}"'], [" reasoning="]),
+        (
+            before_tool_call("read_file", path=_SECRET, mode="r"),
+            [f' arguments={{"path": "{_SECRET}", "mode": "r"}}'],
+            [],
+        ),
+        (
+            after_tool_call("read_file", "line 1\nline 2", path="a"),
+            [" chars=13", ' result="line 1\\nline 2"'],
+            [" message="],
+        ),
+        (_failed(), [" error=timeout", f' message="{_SECRET}"'], [" result="]),
+        # nothing to say is left out
+        (replace(before_generate_step(), input=[]), ["BeforeGenerate "], [" input="]),
+    ],
+)
+async def test_step_log_logs_content_on_one_line_when_asked(
+    step: Step,
+    present: list[str],
+    absent: list[str],
+    captured: pytest.LogCaptureFixture,
+) -> None:
+    decision = await run_sentinel(
+        _WITH_CONTENT, replace(host_context(), proxy=_PROXY), step
+    )
+
+    assert decision is None
+    [record] = [r for r in captured.records if r.name == "step_log_monitors"]
+    message = record.getMessage()
+    for part in present:
+        assert part in message
+    for part in [*absent, "\n"]:
         assert part not in message

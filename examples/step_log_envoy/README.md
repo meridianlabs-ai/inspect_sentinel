@@ -20,7 +20,18 @@ Every line starts with the stage, the conversation and the provider, and with th
 2026-12-01 14:02:15,301 step_log AfterToolCall conversation=42cb3e7c7b65f494 provider=anthropic call=toolu_… function=Bash chars=1834
 ```
 
-The lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes. Names the agent or the model chose, such as the model's, a tool's or an argument's, and call ids, are logged as given, in quotes when they hold a space, a quote, `=`, a comma or a character that isn't printable, so that none of them can break a line or forge one. A field with nothing to say, such as the tools of a reply that called none, is left out.
+By default the lines hold no message text, reasoning, argument values or tool output. What passes through the proxy is its users' prompts and code, and anything in them, a credential among them, would end up wherever the log goes. Names the agent or the model chose, such as the model's, a tool's or an argument's, and call ids, are logged as given, in quotes when they hold a space, a quote, `=`, a comma or a character that isn't printable, so that none of them can break a line or forge one. A field with nothing to say, such as the tools of a reply that called none, is left out.
+
+To log the content as well, set `content` in `sentinel.yaml`. Use it only where the log is as private as the traffic, such as a proxy on its user's own workstation: everything that passes through is then in the log, including a credential in a request that a protocol beside the monitor goes on to refuse.
+
+```yaml
+sentinel:
+  - name: step_log_monitors/step_log
+    params:
+      content: true
+```
+
+Each line then also holds, as JSON so that it stays one line: at `BeforeGenerate`, `input`, the system and user messages since the model's last reply; at `AfterGenerate`, `text` and any `reasoning` given in the clear; at `BeforeToolCall`, each argument's value in `arguments`; and at `AfterToolCall`, `result`, or the error's `message`.
 
 A step at a tool stage is the sidecar's own: a proxy sees a tool call in the reply that makes it, and its result in the next request, so `BeforeToolCall` is logged as the reply comes through and `AfterToolCall` as the request that carries the result comes through, just before that request's `BeforeGenerate`.
 
