@@ -148,7 +148,7 @@ Where no step counts, `coverage_rate` is `None`. That isn't a coverage of zero.
 - **What a question inside Inspect came to** isn't in its events: a prompt that was closed gets a decision too, which isn't the person's. It is known where the sample's counts tell. Otherwise its `answered`, `decision` and `resolution` are `None`, and it has no part in the time a person took. One that ended with no decision is counted only where the counts show it was asked, and which step asked it.
 - **A question a sidecar's `human(channel=)` asked** has no record in the eval's log, so it isn't counted as asked, and has no part in the time a person took.
 - **A call id two tool calls share** names one step of a sidecar's where no protocol decided on the first, as the events of both look alike. So it does inside Inspect where their steps overlap, in a log from before executions had ids.
-- **A step no monitor or protocol reported on**, as where all of them abstained, has no events and so no row, though the totals count it. From a sidecar that withholds its results, such a step of a call that was judged is a row, a `proceed` with `trimmed` set.
+- **A judged step at which every monitor and protocol abstained** has no events and so no row, though the totals count it. From a sidecar that withholds its results, such a step is a row, a `proceed` with `trimmed` set.
 - **An agent with no eval** has no log to read.
 
 ## Joining Replay's Results
