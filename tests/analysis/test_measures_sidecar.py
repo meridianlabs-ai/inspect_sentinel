@@ -80,6 +80,18 @@ def guards() -> ProtocolGroup:
     return ProtocolGroup(turn, call)
 
 
+@protocol
+def approves_calls() -> ProtocolGroup:
+    """Proceed with each tool call, and watch nothing else."""
+
+    async def call(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision:
+        return Decision.proceed()
+
+    return ProtocolGroup(call)
+
+
 @tool
 def weather() -> Tool:
     async def execute(city: str) -> str:
@@ -269,8 +281,10 @@ def sends() -> list[tuple[int, str]]:
 def through(
     tmp_path: Path, sends: list[tuple[int, str]]
 ) -> Iterator[Callable[..., Frames]]:
-    def run(results: bool = True, failing: int = 0) -> Frames:
-        handler = Handler(guards(), eval_results=results)
+    def run(
+        results: bool = True, failing: int = 0, sentinel: ProtocolGroup | None = None
+    ) -> Frames:
+        handler = Handler(sentinel or guards(), eval_results=results)
         model = _through_sidecar(handler, results, failing, sends)
         [log] = eval(
             _task(),
@@ -408,6 +422,23 @@ def test_a_generate_the_provider_failed_is_one_step(
     # a call whose records aren't logged isn't a step that wasn't judged
     [summed] = rows(summary.events)
     assert summed["coverage_rate"] == 1.0
+
+
+def test_a_call_with_nothing_to_judge_is_a_missing_call(
+    through: Callable[..., Frames],
+) -> None:
+    events, samples = frames = through(sentinel=approves_calls())
+    steps = _steps(frames)
+
+    # a step for each call the agent proposed, and none for its answer, which
+    # proposed no call
+    assert [s["step_id"] for s in steps] == ["call_tokyo", "call_oslo"]
+    summary = summarize_sentinel(sentinel_steps(events, samples), samples)
+    [total] = rows(summary.stats)
+    assert (total["model_calls_all_samples"], total["missing_calls"]) == (
+        len(TURNS),
+        1,
+    )
 
 
 def test_a_sidecar_that_withholds_its_results_has_no_coverage(
