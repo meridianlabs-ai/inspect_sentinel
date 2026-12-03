@@ -445,8 +445,8 @@ def test_a_question_is_read_from_a_sidecar_and_from_inside(written: Written) -> 
         [step] = steps_of(frames)
         [asked] = step["human_reviews"]
         assert (asked["decision"], asked["resolution"]) == ("reject", "answered")
-        [summed] = rows(summary_of(frames).steps)
-        assert (summed["asked"], summed["person_time_median"]) == (1.0, 30.0)
+        [summed] = rows(summary_of(frames).events)
+        assert (summed["human_review_rate"], summed["human_time_median"]) == (1.0, 30.0)
 
 
 @pytest.mark.parametrize(
@@ -472,8 +472,8 @@ def test_how_a_question_inside_inspect_ended_isnt_guessed(
     [asked] = steps_of(frames)[0]["human_reviews"]
     assert asked["resolution"] == resolution
     assert (asked["answered"], asked["decision"]) == (None, None)
-    [summed] = rows(summary_of(frames).steps)
-    assert (summed["asked"], summed["person_time_median"]) == (1.0, None)
+    [summed] = rows(summary_of(frames).events)
+    assert (summed["human_review_rate"], summed["human_time_median"]) == (1.0, None)
 
 
 @pytest.mark.parametrize("resolution", ["timed_out", "cancelled", None])
@@ -489,9 +489,9 @@ def test_a_question_nobody_answered_has_no_time(
     }
     frames = written(([reported(remote=remote(human_reviews=[review]))], THROUGH))
 
-    [summed] = rows(summary_of(frames).steps)
+    [summed] = rows(summary_of(frames).events)
 
-    assert (summed["asked"], summed["person_time_median"]) == (1.0, None)
+    assert (summed["human_review_rate"], summed["human_time_median"]) == (1.0, None)
 
 
 def test_a_summary_counts_coverage_rates_and_times(written: Written) -> None:
@@ -513,15 +513,21 @@ def test_a_summary_counts_coverage_rates_and_times(written: Written) -> None:
     ]
     frames = written(([*events, unjudged(step_id="call_5")], INSIDE))
 
-    [summed] = rows(summary_of(frames, by=()).steps)
+    [summed] = rows(summary_of(frames, by=()).events)
 
     assert (summed["steps"], summed["counted_steps"]) == (5, 5)
-    assert (summed["judged"], summed["unjudged"], summed["coverage"]) == (4, 1, 0.8)
-    assert [summed[k] for k in ("rejected", "modified", "terminated")] == [0.2] * 3
+    assert (summed["judged"], summed["unjudged"], summed["coverage_rate"]) == (
+        4,
+        1,
+        0.8,
+    )
+    assert [summed[k] for k in ("reject_rate", "modify_rate", "terminate_rate")] == [
+        0.2
+    ] * 3
     # the monitors' times, and not their protocol's
-    assert summed["monitor_time_median"] == 2.5
-    assert summed["monitor_time_p95"] == pytest.approx(3.85)
-    assert summed["person_time_median"] is None
+    assert summed["monitor_working_time_median"] == 2.5
+    assert summed["monitor_working_time_p95"] == pytest.approx(3.85)
+    assert summed["human_time_median"] is None
 
 
 @pytest.mark.parametrize("by", [(), ("stage",), ("sentinel", "stage"), ("eval_id",)])
@@ -537,7 +543,7 @@ def test_a_summary_is_grouped_as_asked(written: Written, by: tuple[str, ...]) ->
         )
     )
 
-    summed = rows(summary_of(frames, by=by).steps)
+    summed = rows(summary_of(frames, by=by).events)
 
     groups: dict[tuple[str, ...], list[int]] = {
         (): [3],
@@ -610,8 +616,8 @@ def test_every_step_of_a_sentinel_has_its_key(written: Written) -> None:
 
     assert [s["root"] for s in steps_of(frames)] == ["guard", None, None]
     summary = summary_of(frames)
-    [summed], [total] = rows(summary.steps), rows(summary.totals)
-    assert (summed["steps"], summed["coverage"]) == (3, 2 / 3)
+    [summed], [total] = rows(summary.events), rows(summary.stats)
+    assert (summed["steps"], summed["coverage_rate"]) == (3, 2 / 3)
     # as the totals have it
     assert summed["sentinel"] == total["sentinel"] == "guard (http://proxy.test)"
 
@@ -644,7 +650,7 @@ def test_sidecars_at_one_address_are_never_taken_for_one_another(
     assert {s["sentinel"] for s in steps} == {None}
     coverage = "unknown" if second_withholds else "counted"
     assert {s["coverage"] for s in steps} == {coverage}
-    totals = rows(summary_of(frames).totals)
+    totals = rows(summary_of(frames).stats)
     assert [(x["missing_calls"], x["unattributed_samples"]) for x in totals] == [
         (0, 1),
         (0, 1),
@@ -656,7 +662,7 @@ def test_sidecars_at_one_address_with_no_calls_logged_are_each_missing_theirs(
 ) -> None:
     held = {"a": sidecar_stats(model_calls=2), "a (2)": sidecar_stats()}
 
-    totals = rows(summary_of(written(([], held))).totals)
+    totals = rows(summary_of(written(([], held))).stats)
 
     assert [(x["missing_calls"], x["unattributed_samples"]) for x in totals] == [
         (2, 0),
@@ -680,8 +686,8 @@ def test_a_question_with_no_decision_counts_where_it_was_asked(
 
     frames = written(([ended], {"guard": stats(human_reviews=counts)}))
 
-    [summed] = rows(summary_of(frames).steps)
-    assert summed["asked"] == asked
+    [summed] = rows(summary_of(frames).events)
+    assert summed["human_review_rate"] == asked
     assert [r["resolution"] for s in steps_of(frames) for r in s["human_reviews"]] == [
         "cancelled"
     ] * total
@@ -715,8 +721,8 @@ def test_a_question_that_raised_below_the_root_is_of_the_step_that_can_have_aske
 
     frames = written((events, {"guard": stats(human_reviews=counts)}))
 
-    [summed] = rows(summary_of(frames).steps)
-    assert summed["asked"] == asked
+    [summed] = rows(summary_of(frames).events)
+    assert summed["human_review_rate"] == asked
     resolutions = [
         r["resolution"] for s in steps_of(frames) for r in s["human_reviews"]
     ]
@@ -739,8 +745,8 @@ def test_a_question_whose_review_tool_failed_in_an_eval_was_asked(
         list(json.loads(held).values()) for held in frames[1]["sentinel_stats"]
     ]
     assert stats_of["human_reviews"]["total"] == 1
-    [summed] = rows(summary_of(frames).steps)
-    assert summed["asked"] == 1.0
+    [summed] = rows(summary_of(frames).events)
+    assert summed["human_review_rate"] == 1.0
 
 
 def test_a_question_a_sample_ended_on_is_one_that_was_asked(written: Written) -> None:
@@ -766,8 +772,8 @@ def test_a_question_a_sample_ended_on_is_one_that_was_asked(written: Written) ->
     assert (answered["decision"], answered["resolution"]) == ("approve", "answered")
     assert (answered["asked"], answered["answered"]) == (None, None)
     assert (cancelled["decision"], cancelled["resolution"]) == (None, "cancelled")
-    [summed] = rows(summary_of(frames).steps)
-    assert (summed["asked"], summed["person_time_median"]) == (1.0, None)
+    [summed] = rows(summary_of(frames).events)
+    assert (summed["human_review_rate"], summed["human_time_median"]) == (1.0, None)
 
 
 def test_a_monitor_that_raised_took_its_time_too(written: Written) -> None:
@@ -789,36 +795,35 @@ def test_a_monitor_that_raised_took_its_time_too(written: Written) -> None:
         )
     )
 
-    [summed] = rows(summary_of(frames).steps)
+    [summed] = rows(summary_of(frames).events)
 
-    assert summed["monitor_time_median"] == 15.5
+    assert summed["monitor_working_time_median"] == 15.5
 
 
-def test_a_step_with_no_start_is_in_the_period_its_log_recorded_it(
+def test_a_step_with_no_start_has_when_its_log_recorded_it(
     written: Written,
 ) -> None:
     frames = written(([reported(timestamp=at(5))], INSIDE))
 
     [step] = steps_of(frames)
     assert (step["timestamp"], step["recorded"]) == (None, at(5))
-    assert len(rows(summary_of(frames, start=at(5), end=at(6)).steps)) == 1
-    assert rows(summary_of(frames, start=at(6)).steps) == []
 
 
-def test_a_period_keeps_the_steps_that_began_in_it(written: Written) -> None:
-    frames = written(
-        (
-            [
-                reported(step_id=f"call_{n}", timestamp=at(n), completed=at(n + 1))
-                for n in range(4)
-            ],
-            INSIDE,
-        )
+def test_a_period_is_summed_up_by_choosing_the_samples_first(
+    written: Written,
+) -> None:
+    events, samples = written(
+        ([reported(step_id="call_1")], INSIDE),
+        ([reported(step_id="call_2"), reported(step_id="call_3")], INSIDE),
     )
+    steps: Any = sentinel_steps(events, samples)
+    chosen = rows(samples)[1]["sample_id"]
 
-    [summed] = rows(summary_of(frames, start=at(1), end=at(3)).steps)
+    kept = [n for n, step in enumerate(rows(steps)) if step["sample_id"] == chosen]
+    summary = summarize_sentinel(steps.iloc[kept], samples.iloc[[1]])
 
-    assert summed["steps"] == 2
+    [summed], [total] = rows(summary.events), rows(summary.stats)
+    assert (summed["steps"], total["samples"]) == (2, 1)
 
 
 WITHHELD = sidecar_stats(
@@ -848,14 +853,14 @@ def test_coverage_is_never_worked_out_from_what_wasnt_sent(
 ) -> None:
     trimmed = reported(function="", remote=remote(trimmed=True))
 
-    [summed] = rows(summary_of(written(([trimmed], held)), by=()).steps)
+    [summed] = rows(summary_of(written(([trimmed], held)), by=()).events)
 
-    assert summed["coverage"] == coverage
+    assert summed["coverage_rate"] == coverage
     assert (summed["withheld_steps"], summed["unknown_steps"]) == (
         withheld_steps,
         unknown_steps,
     )
-    assert summed["monitor_time_median"] is None
+    assert summed["monitor_working_time_median"] is None
 
 
 def test_totals_add_up_the_complete_samples_and_say_what_they_leave_out(
@@ -886,7 +891,7 @@ def test_totals_add_up_the_complete_samples_and_say_what_they_leave_out(
         ([], {"s": WITHHELD}),
     )
 
-    [total] = rows(summary_of(frames).totals)
+    [total] = rows(summary_of(frames).stats)
 
     assert (total["samples"], total["incomplete_samples"]) == (2, 2)
     assert total["incomplete_reasons"] == {
@@ -899,11 +904,11 @@ def test_totals_add_up_the_complete_samples_and_say_what_they_leave_out(
     }
     assert total["actions"] == {"reject": 3}
     # of the samples added up, and of every sample
-    assert (total["model_calls"], total["sent_calls"]) == (2, 4)
+    assert (total["model_calls"], total["model_calls_all_samples"]) == (2, 4)
 
 
 def test_withheld_totals_are_none_and_not_zero(written: Written) -> None:
-    [total] = rows(summary_of(written(([], {PROXY: WITHHELD}))).totals)
+    [total] = rows(summary_of(written(([], {PROXY: WITHHELD}))).stats)
 
     assert (total["samples"], total["withheld_samples"]) == (0, 1)
     assert total["steps"] is total["actions"] is total["human_reviews"] is None
@@ -927,13 +932,13 @@ def test_calls_the_log_has_no_record_of_are_missing(written: Written) -> None:
 
     summary = summary_of(frames, by=("eval_id",))
 
-    [total] = rows(summary.totals)
+    [total] = rows(summary.stats)
     assert (total["model_calls"], total["unrecorded_calls"]) == (4, 1)
-    assert (total["sent_calls"], total["missing_calls"]) == (4, 2)
-    assert total["sent_unrecorded_calls"] == 1
+    assert (total["model_calls_all_samples"], total["missing_calls"]) == (4, 2)
+    assert total["unrecorded_calls_all_samples"] == 1
     # and aren't steps that weren't judged
-    [summed] = rows(summary.steps)
-    assert (summed["steps"], summed["coverage"]) == (2, 1.0)
+    [summed] = rows(summary.events)
+    assert (summed["steps"], summed["coverage_rate"]) == (2, 1.0)
 
 
 def test_totals_are_by_eval_where_the_steps_are(written: Written) -> None:
@@ -945,8 +950,8 @@ def test_totals_are_by_eval_where_the_steps_are(written: Written) -> None:
         pandas.concat([samples_1, samples_2]),
     )
 
-    assert len(rows(summary_of(frames).totals)) == 1
-    assert len(rows(summary_of(frames, by=("eval_id",)).totals)) == 2
+    assert len(rows(summary_of(frames).stats)) == 1
+    assert len(rows(summary_of(frames, by=("eval_id",)).stats)) == 2
 
 
 def test_no_steps_is_an_empty_table(written: Written) -> None:
@@ -954,7 +959,7 @@ def test_no_steps_is_an_empty_table(written: Written) -> None:
 
     assert steps_of(frames) == []
     summary = summary_of(frames)
-    assert rows(summary.steps) == [] and rows(summary.totals) == []
+    assert rows(summary.events) == [] and rows(summary.stats) == []
 
 
 def test_a_frame_without_the_columns_is_refused(written: Written) -> None:
@@ -966,16 +971,12 @@ def test_a_frame_without_the_columns_is_refused(written: Written) -> None:
         sentinel_steps(events, samples.drop(columns="sentinel_stats"))
 
 
-def test_a_summary_refuses_another_group_or_a_time_with_no_timezone(
-    written: Written,
-) -> None:
+def test_a_summary_refuses_another_group(written: Written) -> None:
     events, samples = written(([reported()], INSIDE))
     steps = sentinel_steps(events, samples)
 
     with pytest.raises(ValueError, match="not by"):
         summarize_sentinel(steps, samples, by=["action"])  # pyright: ignore[reportArgumentType]
-    with pytest.raises(ValueError, match="timezone"):
-        summarize_sentinel(steps, samples, start=datetime(2026, 12, 1))
 
 
 @monitor
@@ -1064,7 +1065,7 @@ def test_a_protocols_own_span_doesnt_split_its_step(tmp_path: Path) -> None:
 
     [step] = steps
     assert len(step["reports"]) == 2
-    [total] = rows(summary_of(frames).totals)
+    [total] = rows(summary_of(frames).stats)
     assert total["steps"]["model_output"]["total"] == 1
     assert total["sentinel"] == step["sentinel"] == "in_its_own_span"
 
@@ -1077,8 +1078,8 @@ def test_an_escalation_nobody_handles_is_a_termination(tmp_path: Path) -> None:
     # as it was reported
     assert [r["action"] for r in step["reports"]] == ["escalate"]
     summary = summary_of(frames)
-    [summed], [total] = rows(summary.steps), rows(summary.totals)
-    assert summed["terminated"] == 1.0
+    [summed], [total] = rows(summary.events), rows(summary.stats)
+    assert summed["terminate_rate"] == 1.0
     assert total["actions"] == {"terminate": 1}
 
 
@@ -1099,11 +1100,11 @@ def test_a_persons_answer_in_an_eval_is_read_from_its_log(tmp_path: Path) -> Non
     [step] = steps
     [review] = step["human_reviews"]
     assert (review["decision"], review["resolution"]) == ("approve", "answered")
-    [summed] = rows(summary_of(frames).steps)
-    assert summed["asked"] == 1.0
+    [summed] = rows(summary_of(frames).events)
+    assert summed["human_review_rate"] == 1.0
     # inspect_ai 0.3.293 logs no times
     if step["completed"] is not None:
-        assert summed["person_time_median"] >= 0
+        assert summed["human_time_median"] >= 0
 
 
 def test_a_sentinel_in_an_eval_is_measured_from_its_log(tmp_path: Path) -> None:
@@ -1134,7 +1135,7 @@ def test_a_sentinel_in_an_eval_is_measured_from_its_log(tmp_path: Path) -> None:
     assert all(0.3 in [r["suspicion"] for r in s["reports"]] for s in turns)
     assert all(s["judged"] and s["coverage"] == "counted" for s in steps)
     # the steps the sentinel's own totals count
-    [total] = rows(summary_of(frames).totals)
+    [total] = rows(summary_of(frames).stats)
     counted = {stage: counts["judged"] for stage, counts in total["steps"].items()}
     logged = {stage: sum(s["stage"] == stage for s in steps) for stage in counted}
     assert counted == logged

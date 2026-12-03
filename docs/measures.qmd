@@ -40,14 +40,14 @@ samples = samples_df("./logs", columns=SampleSentinelStats) # <2>
 steps = sentinel_steps(events, samples) # <3>
 summary = summarize_sentinel(steps, samples, by=["sentinel", "stage"]) # <4>
 
-print(summary.steps[["sentinel", "stage", "steps", "coverage", "rejected", "asked"]])
-print(summary.totals[["sentinel", "samples", "incomplete_samples", "steps"]])
+print(summary.events[["sentinel", "stage", "steps", "coverage_rate", "reject_rate", "human_review_rate"]])
+print(summary.stats[["sentinel", "samples", "incomplete_samples", "steps"]])
 ```
 
 1. Every sentinel event in the logs, with its times. This reads the samples' events, so it takes a while over many logs.
 2. Each sample's `sentinel_stats`, from its summary, without loading the sample.
 3. One row for each step at each stage.
-4. The measures for each sentinel at each stage. `by` takes any of `"sentinel"`, `"stage"` and `"eval_id"`, and an empty list gives one row. `start` and `end` keep only the steps in a period.
+4. The measures for each sentinel at each stage. `by` takes any of `"sentinel"`, `"stage"` and `"eval_id"`, and an empty list gives one row.
 
 Run it with Python:
 
@@ -78,19 +78,19 @@ A step is a model call or a tool call, at one stage. At the generate stages a ro
 
 ### Summary
 
-`summary.steps` has a row for each group:
+`summary.events`, read from the sentinel events, has a row for each group:
 
 | Column | Description |
 |---------------------------|---------------------------------------------|
 | `steps` | The steps in the group. |
-| `counted_steps`, `judged`, `unjudged` | The steps that count towards coverage, and how many of them were judged and not. |
-| `coverage` | `judged` out of `counted_steps`. `None` where no step counts. |
+| `counted_steps`, `judged`, `unjudged` | The steps that count towards coverage, and how many of them were judged and not. `unjudged` is a count here, where `sentinel_stats` gives it by reason. |
+| `coverage_rate` | `judged` out of `counted_steps`. `None` where no step counts. |
 | `withheld_steps`, `unknown_steps` | The steps that don't count, and why. |
-| `rejected`, `modified`, `terminated`, `asked` | The share of all the group's steps that the sentinel rejected, changed, ended the run at, or asked a person about. |
-| `monitor_time_median`, `monitor_time_p95` | The median and the 95th percentile of the time a monitor took, in seconds, one that raised included. |
-| `person_time_median`, `person_time_p95` | The same for the time a person took to answer, over the questions that were answered. |
+| `reject_rate`, `modify_rate`, `terminate_rate`, `human_review_rate` | The share of all the group's steps that the sentinel rejected, changed, ended the run at, or asked a person about. |
+| `monitor_working_time_median`, `monitor_working_time_p95` | The median and the 95th percentile of a monitor's working time, in seconds, a person's wait taken out and one that raised included. |
+| `human_time_median`, `human_time_p95` | The same for the time a person took to answer, over the questions that were answered. |
 
-`summary.totals` has a row for each key of the samples' `sentinel_stats` (for each eval, where `by` has `"eval_id"`), with the counts the sentinel kept itself:
+`summary.stats`, read from the samples' `sentinel_stats`, has a row for each key of the samples' `sentinel_stats` (for each eval, where `by` has `"eval_id"`), with the counts the sentinel kept itself:
 
 | Column | Description |
 |---------------------------|---------------------------------------------|
@@ -100,10 +100,28 @@ A step is a model call or a tool call, at one stage. At the generate stages a ro
 | `withheld_samples`, `unknown_samples` | The samples through a sidecar that withheld its results, and through one that didn't say. |
 | `steps`, `actions`, `human_reviews` | Over the samples added up: the steps at each stage, judged and not, the decisions by action, and the questions asked of a person. |
 | `model_calls`, `unrecorded_calls` | Over the samples added up: the model calls Inspect sent through the sidecar, and those that are not verifiable, as the sidecar keeps no record of them. |
-| `sent_calls`, `sent_unrecorded_calls`, `missing_calls` | Over every sample: the model calls Inspect sent through the sidecar, those that are not verifiable, and how many more were sent than the log has records for. |
+| `model_calls_all_samples`, `unrecorded_calls_all_samples`, `missing_calls` | Over every sample, complete or not: the model calls Inspect sent through the sidecar, those that are not verifiable, and how many more were sent than the log has records for. |
 | `unattributed_samples` | The samples `missing_calls` leaves out, as several sidecars at one address can't be told apart in them. |
 
-The two frames are reported side by side and never added together. A sidecar's totals count a model call by its `x-irid`, so a generate Inspect retried is several, where the table has one row for it. Totals have no times, so they cover every sample in `samples`, whatever `start` and `end` are. A step whose start the log doesn't have is in the period it was recorded in.
+The two frames are reported side by side and never added together. A sidecar's totals count a model call by its `x-irid`, so a generate Inspect retried is several, where the table has one row for it.
+
+### A Period
+
+`summarize_sentinel()` sums up everything it is given. To sum up a period, filter both frames the same way before the call, so that `events` and `stats` cover the same samples. `stats` has no times, so choose the samples by a column you trust for the period, such as when their eval was created, and keep the steps of those samples:
+
+``` python
+from datetime import datetime, timezone
+
+from inspect_ai.analysis import evals_df
+
+evals = evals_df("./logs")
+since = datetime(2026, 11, 1, tzinfo=timezone.utc)
+samples = samples[samples["eval_id"].isin(evals.loc[evals["created"] >= since, "eval_id"])]
+steps = steps[steps["sample_id"].isin(samples["sample_id"])]
+summary = summarize_sentinel(steps, samples)
+```
+
+Don't filter the steps by their own times as well (`timestamp`, or `recorded` where the log doesn't have when a step began). A sample whose steps are left out is still in `stats`, so `events` and `stats` would cover different steps, and a sidecar's call none of whose steps is kept would be counted in `missing_calls`.
 
 ## Reading the Measures
 
@@ -114,7 +132,7 @@ Coverage is the share of the steps a sentinel judged, out of the steps that reac
 - **Withheld.** A sidecar started with `--no-eval-results` sends an eval its decisions alone, with no step that wasn't judged and no times. Its decisions are rows of the table, with `trimmed` set, and don't count towards coverage.
 - **Unknown.** An older sidecar doesn't say whether it withholds its results, and a log from before Inspect recorded which steps weren't judged can't say of any step that it was. Their steps don't count either.
 
-Where no step counts, `coverage` is `None`. That isn't a coverage of zero.
+Where no step counts, `coverage_rate` is `None`. That isn't a coverage of zero.
 
 ### Data That Is Missing
 

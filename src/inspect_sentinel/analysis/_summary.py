@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._frames import pandas, proxy_of, records, sample_key, sample_stats, withheld
@@ -23,8 +22,6 @@ _NEEDED = (
     "reports",
     "action",
     "judged",
-    "timestamp",
-    "recorded",
     "human_reviews",
     "coverage",
 )
@@ -35,54 +32,43 @@ _BY = ("sentinel", "stage", "eval_id")
 class SentinelSummary:
     """What sentinels did, counted two ways that are never added together.
 
-    The steps count a generate as one, and a sidecar's totals count each request Inspect sent through it, a retry included.
+    `events` is read from the log's sentinel events, and counts a generate as one step. `stats` is read from the samples' `sentinel_stats`, and a sidecar's count there is of each request Inspect sent through it, a retry included.
     """
 
-    steps: DataFrame
-    """The table of steps, summed up by group. Its columns are the groups', then `steps`; `counted_steps`, those of logs that say of each step whether it was judged, with `judged`, `unjudged` and `coverage` (`judged` of `counted_steps`, `None` where there are none); `withheld_steps` and `unknown_steps`, the rest; `rejected`, `modified`, `terminated` and `asked` (of a person), as shares of `steps`; and `monitor_time_median`, `monitor_time_p95`, `person_time_median` and `person_time_p95`, in seconds, `None` where no time was recorded."""
+    events: DataFrame
+    """The table of steps, summed up by group. Its columns are the groups', then `steps`; `counted_steps`, those of logs that say of each step whether it was judged, with `judged` and `unjudged` (counts here, where `SentinelStepCounts` gives `unjudged` by reason) and `coverage_rate` (`judged` of `counted_steps`, `None` where there are none); `withheld_steps` and `unknown_steps`, the rest; `reject_rate`, `modify_rate`, `terminate_rate` and `human_review_rate` (steps a person was asked about), as shares of `steps`; and `monitor_working_time_median` and `monitor_working_time_p95` (a monitor's working time, a person's wait taken out) and `human_time_median` and `human_time_p95` (the time a person took to answer), in seconds, `None` where no time was recorded."""
 
-    totals: DataFrame
-    """The samples' own `sentinel_stats`, added up by sentinel over the samples whose stats are complete, and by eval where the steps are. Its columns are `sentinel` (the stats' key), `samples`, those added up; `incomplete_samples`, those left out, with `incomplete_reasons`, how many for each reason; `withheld_samples` and `unknown_samples`, those through a sidecar that withholds its results, or didn't say; `steps`, `actions` and `human_reviews`, `None` where no sample has them, and `model_calls` and `unrecorded_calls` (those that can't be verified), over the samples added up; and, over every sample, `sent_calls`, the model calls Inspect sent through it, `sent_unrecorded_calls`, those of them that can't be verified, and `missing_calls`, how many more those are than the calls the log has a record of, with `unattributed_samples`, those left out of it since several sidecars at one address can't be told apart on their events."""
+    stats: DataFrame
+    """The samples' own `sentinel_stats`, added up by sentinel over the samples whose stats are complete, and by eval where the steps are. Its columns are `sentinel` (the stats' key), `samples`, those added up; `incomplete_samples`, those left out, with `incomplete_reasons`, how many for each reason; `withheld_samples` and `unknown_samples`, those through a sidecar that withholds its results, or didn't say; `steps`, `actions` and `human_reviews`, `None` where no sample has them, and `model_calls` and `unrecorded_calls` (those that can't be verified), over the samples added up; and, over every sample, complete or not, `model_calls_all_samples`, the model calls Inspect sent through it, `unrecorded_calls_all_samples`, those of them that can't be verified, and `missing_calls`, how many more those are than the calls the log has a record of, with `unattributed_samples`, those left out of it since several sidecars at one address can't be told apart on their events."""
 
 
 def summarize_sentinel(
     steps: DataFrame,
     samples: DataFrame,
     by: Sequence[Literal["sentinel", "stage", "eval_id"]] = ("sentinel",),
-    start: datetime | None = None,
-    end: datetime | None = None,
 ) -> SentinelSummary:
     """Sum up what sentinels did.
 
     A step that isn't in the log is never counted as one that wasn't judged: what a sidecar withheld is counted apart, as is what a log can't say, and calls with no record are `missing_calls`.
 
+    Everything passed in is summed up. To sum up a period, choose the samples in it first, by a sample or eval column you trust for it, and keep every step of those samples, so that `events` and `stats` cover the same samples. Filtering the steps by their own times as well drops steps of samples `stats` still counts, and a sidecar's call none of whose steps is kept is counted in `missing_calls`.
+
     Args:
         steps: The table of steps, from `sentinel_steps()`.
         samples: The samples it was made with, from `samples_df(logs, columns=SampleSentinelStats)`.
-        by: What to group the steps by: any of `"sentinel"` (a sentinel's key in the samples' stats, as the totals have it), `"stage"` and `"eval_id"`. None of them sums up every step in one row.
-        start: The earliest step to count, by when it began, or when its log has it recorded where that isn't known.
-        end: The time to count steps before, likewise. The totals have no times, so a period doesn't change them.
+        by: What to group the steps by: any of `"sentinel"` (a sentinel's key in the samples' stats, as `stats` has it), `"stage"` and `"eval_id"`. None of them sums up every step in one row.
 
     Raises:
-        ValueError: If `by` names another column, a frame lacks a column, or `start` or `end` has no timezone.
+        ValueError: If `by` names another column, or a frame lacks a column.
     """
     unknown = [name for name in by if name not in _BY]
     if unknown:
         raise ValueError(f"Steps are grouped by any of {_BY}, not by {unknown}.")
-    for bound in (start, end):
-        if bound is not None and bound.tzinfo is None:
-            raise ValueError(f"A period's times need a timezone: {bound!r} has none.")
     every = records(steps, _NEEDED, _STEPS)
     read = records(samples, ("eval_id", "sample_id", "sentinel_stats"), _SAMPLES)
-    within = [
-        step
-        for step in every
-        for began in (step["timestamp"] or step["recorded"],)
-        if (start is None or began >= start) and (end is None or began < end)
-    ]
     return SentinelSummary(
-        steps=_summed(within, tuple(by)),
-        totals=_totals(every, read, "eval_id" in by),
+        events=_summed(every, tuple(by)),
+        stats=_totals(every, read, "eval_id" in by),
     )
 
 
@@ -91,17 +77,17 @@ _STEP_COLUMNS = [
     "counted_steps",
     "judged",
     "unjudged",
-    "coverage",
+    "coverage_rate",
     "withheld_steps",
     "unknown_steps",
-    "rejected",
-    "modified",
-    "terminated",
-    "asked",
-    "monitor_time_median",
-    "monitor_time_p95",
-    "person_time_median",
-    "person_time_p95",
+    "reject_rate",
+    "modify_rate",
+    "terminate_rate",
+    "human_review_rate",
+    "monitor_working_time_median",
+    "monitor_working_time_p95",
+    "human_time_median",
+    "human_time_p95",
 ]
 
 
@@ -130,7 +116,7 @@ def _measures(steps: list[dict[str, Any]]) -> dict[str, Any]:
         and report["status"] in ("reported", "error")
         and report["working_time"] is not None
     ]
-    person_times = [
+    human_times = [
         seconds
         for step in steps
         for review in step["human_reviews"]
@@ -145,17 +131,17 @@ def _measures(steps: list[dict[str, Any]]) -> dict[str, Any]:
         "counted_steps": len(counted),
         "judged": judged,
         "unjudged": len(counted) - judged,
-        "coverage": judged / len(counted) if counted else None,
+        "coverage_rate": judged / len(counted) if counted else None,
         "withheld_steps": sum(s["coverage"] == "withheld" for s in steps),
         "unknown_steps": sum(s["coverage"] == "unknown" for s in steps),
-        "rejected": share(sum(s["action"] == "reject" for s in steps)),
-        "modified": share(sum(s["action"] == "modify" for s in steps)),
-        "terminated": share(sum(s["action"] == "terminate" for s in steps)),
-        "asked": share(sum(bool(s["human_reviews"]) for s in steps)),
-        "monitor_time_median": _quantile(monitor_times, 0.5),
-        "monitor_time_p95": _quantile(monitor_times, 0.95),
-        "person_time_median": _quantile(person_times, 0.5),
-        "person_time_p95": _quantile(person_times, 0.95),
+        "reject_rate": share(sum(s["action"] == "reject" for s in steps)),
+        "modify_rate": share(sum(s["action"] == "modify" for s in steps)),
+        "terminate_rate": share(sum(s["action"] == "terminate" for s in steps)),
+        "human_review_rate": share(sum(bool(s["human_reviews"]) for s in steps)),
+        "monitor_working_time_median": _quantile(monitor_times, 0.5),
+        "monitor_working_time_p95": _quantile(monitor_times, 0.95),
+        "human_time_median": _quantile(human_times, 0.5),
+        "human_time_p95": _quantile(human_times, 0.95),
     }
 
 
@@ -188,8 +174,8 @@ _TOTAL_COLUMNS = [
     "human_reviews",
     "model_calls",
     "unrecorded_calls",
-    "sent_calls",
-    "sent_unrecorded_calls",
+    "model_calls_all_samples",
+    "unrecorded_calls_all_samples",
     "missing_calls",
     "unattributed_samples",
 ]
@@ -240,8 +226,8 @@ def _no_totals() -> dict[str, Any]:
         "human_reviews": None,
         "model_calls": 0,
         "unrecorded_calls": 0,
-        "sent_calls": 0,
-        "sent_unrecorded_calls": 0,
+        "model_calls_all_samples": 0,
+        "unrecorded_calls_all_samples": 0,
         "missing_calls": 0,
         "unattributed_samples": 0,
     }
@@ -251,8 +237,8 @@ def _add(total: dict[str, Any], stats: dict[str, Any], logged: int | None) -> No
     remote = stats.get("remote")
     if remote:
         calls = remote.get("model_calls") or 0
-        total["sent_calls"] += calls
-        total["sent_unrecorded_calls"] += remote.get("unrecorded_calls") or 0
+        total["model_calls_all_samples"] += calls
+        total["unrecorded_calls_all_samples"] += remote.get("unrecorded_calls") or 0
         if logged is None:
             total["unattributed_samples"] += 1
         else:

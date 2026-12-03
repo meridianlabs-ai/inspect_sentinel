@@ -357,7 +357,7 @@ def test_a_sidecars_steps_agree_with_its_own_totals(
     steps = _steps(frames)
 
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [total] = rows(summary.totals)
+    [total] = rows(summary.stats)
     assert total["sentinel"] == steps[0]["sentinel"]
     assert (total["samples"], total["incomplete_samples"]) == (1, 0)
     # three turns and two calls, each judged at each stage the sentinel watches
@@ -368,8 +368,8 @@ def test_a_sidecars_steps_agree_with_its_own_totals(
     } == expected
     assert {stage: c["judged"] for stage, c in total["steps"].items()} == expected
     assert total["missing_calls"] == 0
-    [summed] = rows(summary.steps)
-    assert (summed["coverage"], summed["rejected"]) == (1.0, 1 / len(steps))
+    [summed] = rows(summary.events)
+    assert (summed["coverage_rate"], summed["reject_rate"]) == (1.0, 1 / len(steps))
 
 
 @pytest.mark.parametrize(
@@ -400,11 +400,14 @@ def test_a_generate_the_provider_failed_is_one_step(
     generates = [s["step_id"] for s in steps if s["stage"] == "model_output"]
     assert len(generates) == len(set(generates)) == len(TURNS)
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [total] = rows(summary.totals)
-    assert (total["sent_calls"], total["missing_calls"]) == (calls, missing)
+    [total] = rows(summary.stats)
+    assert (total["model_calls_all_samples"], total["missing_calls"]) == (
+        calls,
+        missing,
+    )
     # a call whose records aren't logged isn't a step that wasn't judged
-    [summed] = rows(summary.steps)
-    assert summed["coverage"] == 1.0
+    [summed] = rows(summary.events)
+    assert summed["coverage_rate"] == 1.0
 
 
 def test_a_sidecar_that_withholds_its_results_has_no_coverage(
@@ -416,7 +419,10 @@ def test_a_sidecar_that_withholds_its_results_has_no_coverage(
     assert steps and all(s["trimmed"] for s in steps)
     assert {s["coverage"] for s in steps} == {"withheld"}
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [summed] = rows(summary.steps)
-    assert summed["coverage"] is None and summed["monitor_time_median"] is None
-    [total] = rows(summary.totals)
+    [summed] = rows(summary.events)
+    assert (
+        summed["coverage_rate"] is None
+        and summed["monitor_working_time_median"] is None
+    )
+    [total] = rows(summary.stats)
     assert (total["withheld_samples"], total["steps"]) == (1, None)
