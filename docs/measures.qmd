@@ -11,7 +11,7 @@ Once a sentinel runs over many evals, you need to say how much oversight it give
 1.  `sentinel_steps()` gives a table with a row for each step a sentinel saw.
 2.  `summarize_sentinel()` gives the measures over that table, and the sentinel's own totals beside them.
 
-Both work the same way for a sentinel inside Inspect and for one in a sidecar. Both take data frames that Inspect's [`events_df()` and `samples_df()`](https://inspect.aisi.org.uk/dataframe.html) read, with the `SentinelEventColumns` and `SampleSentinelStats` columns. Those columns need an inspect_ai release after 0.3.293 ([inspect_ai#6893](https://github.com/UKGovernmentBEIS/inspect_ai/pull/6893)).
+Both work the same way for a sentinel inside Inspect and for one in a sidecar. Both take data frames that Inspect's [`events_df()` and `samples_df()`](https://inspect.aisi.org.uk/dataframe.html) read, with the `SentinelEventColumns` and `SampleSentinelStats` columns. Those columns need inspect_ai 0.3.295 or later ([inspect_ai#6893](https://github.com/UKGovernmentBEIS/inspect_ai/pull/6893)).
 
 To measure how good a monitor is, rather than what it did, see [Replay](replay.qmd).
 
