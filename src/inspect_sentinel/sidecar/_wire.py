@@ -18,6 +18,8 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCall, ToolCallError, ToolChoice, ToolInfo
 from pydantic import JsonValue
 
+from ._json import ARGUMENTS_DEPTH, MAX_DEPTH, TooDeepError, deeper_than, read_json
+
 Format: TypeAlias = Literal["anthropic-messages", "openai-chat", "openai-responses"]
 """Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API."""
 
@@ -151,6 +153,13 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
         if call.parse_error is not None:
             raise UnreadableError(
                 f"The {what} holds a call to {call.function} whose arguments can't be read."
+            )
+        # the model writes them, as fragments of a stream too, which no body's
+        # depth covers, and they are walked once read, as inspect_ai's viewer
+        # walks them
+        if deeper_than(call.arguments, ARGUMENTS_DEPTH):
+            raise UnreadableError(
+                f"The {what} holds a call to {call.function} whose arguments are nested more than {ARGUMENTS_DEPTH} deep."
             )
 
 
@@ -930,7 +939,9 @@ def _blocks(value: object) -> list[dict[str, Any]]:
 
 def json_object(body: bytes, what: str) -> dict[str, Any]:
     try:
-        parsed: object = json.loads(body)
+        parsed: object = read_json(body)
+    except TooDeepError as ex:
+        raise UnreadableError(f"The {what} body is {ex}.") from ex
     except ValueError as ex:
         raise UnreadableError(f"The {what} body is not JSON.") from ex
     if not isinstance(parsed, dict):
@@ -947,6 +958,8 @@ class StreamEvent:
     """The event's data, or None if it has none that is a JSON object, as for OpenAI's `[DONE]`."""
     changed: bool = False
     """Whether `data` was changed, so that the event is written out again."""
+    too_deep: bool = False
+    """Whether its data nests too deeply to read, so that `data` is None though it may be a JSON object."""
 
 
 # a line end, kept by the split
@@ -984,13 +997,19 @@ def stream_event(lines: list[tuple[str, str]]) -> StreamEvent:
     payload = "\n".join(
         line[5:].lstrip(" ") for line, _ in lines if line.startswith("data:")
     )
+    too_deep = False
     try:
-        data: object = json.loads(payload) if payload else None
+        data: object = read_json(payload) if payload else None
+    except TooDeepError:
+        # not read here, and judged, or skipped, as the SDK reads the stream
+        data, too_deep = None, True
     except ValueError:
         # OpenAI's chat stream ends with an event that is not JSON
         data = None
     return StreamEvent(
-        lines, cast("dict[str, Any]", data) if isinstance(data, dict) else None
+        lines,
+        cast("dict[str, Any]", data) if isinstance(data, dict) else None,
+        too_deep=too_deep,
     )
 
 
@@ -1151,9 +1170,20 @@ def sdk_events(
         raise UnreadableError(
             "The reply stream holds an event that is not JSON."
         ) from ex
+    except RecursionError:
+        # the SDK parses each event with json.loads, which gives up far
+        # deeper than `MAX_DEPTH`
+        raise UnreadableError(
+            f"The reply stream holds an event nested more than {MAX_DEPTH} deep."
+        ) from None
     if not all(isinstance(event, dict) for event in events):
         raise UnreadableError(
             "The reply stream holds an event that is not a JSON object."
+        )
+    # the SDK reads each event as JSON itself, at any depth
+    if any(deeper_than(event) for event in events):
+        raise UnreadableError(
+            f"The reply stream holds an event nested more than {MAX_DEPTH} deep."
         )
     return cast("list[dict[str, Any]]", events)
 
@@ -1186,7 +1216,9 @@ def stream_events(body: bytes) -> Iterator[dict[str, Any]]:
         if not data or data == "[DONE]":
             continue
         try:
-            event: object = json.loads(data)
+            event: object = read_json(data)
+        except TooDeepError as ex:
+            raise UnreadableError(f"The reply stream holds an event {ex}.") from ex
         except ValueError as ex:
             raise UnreadableError(
                 "The reply stream holds an event that is not JSON."

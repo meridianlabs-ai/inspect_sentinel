@@ -19,6 +19,7 @@ from inspect_ai.model import (
 )
 
 from ._inspect_ai import is_assistant_item
+from ._json import read_json
 from ._wire import (
     Edits,
     Spliced,
@@ -868,7 +869,7 @@ def _parsed(arguments: object) -> object:
     # arguments as JSON says them, so that two writings of the same are equal
     if isinstance(arguments, str):
         try:
-            return json.loads(arguments)
+            return read_json(arguments)
         except ValueError:
             return arguments
     return arguments
