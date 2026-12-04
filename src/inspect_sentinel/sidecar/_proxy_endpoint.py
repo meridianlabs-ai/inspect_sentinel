@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -188,6 +188,7 @@ def proxy_app(
     poll_seconds: float = POLL_SECONDS,
     stream_expiry: float = STREAM_EXPIRY,
     max_pending_bytes: int = PENDING_BYTES,
+    health_notice: Callable[[], str | None] | None = None,
 ) -> Starlette:
     """An ASGI app that answers proxies: the sidecar's endpoint for them.
 
@@ -205,6 +206,7 @@ def proxy_app(
         poll_seconds: How long `next_release` waits for output before answering that none is ready yet.
         stream_expiry: How long a reply stream is kept once no call has named it, after which it is aborted.
         max_pending_bytes: How much of a reply stream's output may wait for the proxy hook to collect it, after which `reply_chunk` waits.
+        health_notice: What the health check tells an operator besides `ok`, as `health_route()` takes it.
     """
     streams = ReplyStreams(
         handler,
@@ -242,7 +244,7 @@ def proxy_app(
         return answered(id, result)
 
     return Starlette(
-        routes=[Route(PATH, call, methods=["POST"]), health_route()],
+        routes=[Route(PATH, call, methods=["POST"]), health_route(health_notice)],
         lifespan=lifespan,
     )
 

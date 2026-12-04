@@ -59,7 +59,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.14"]
+        # 3.15 is the first Python whose ssl can restrict a server's key
+        # exchange groups (SSLContext.set_groups), which post-quantum-only TLS
+        # on the sidecar's ports relies on
+        python-version: ["3.11", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
