@@ -353,23 +353,50 @@ def _trusted_form(pem: str, line_end: str = "\n") -> str:
     return text.replace("\n", line_end)
 
 
-@pytest.mark.parametrize("line_end", ["\n", "\r\r\n"], ids=["LF", "CR CR LF"])
-def test_the_served_certificate_in_openssls_trusted_form_is_warned_of(
-    issued: _Issued, tmp_path: Path, line_end: str
+@pytest.mark.parametrize(
+    "chain",
+    ["trusted", "trusted CR CR LF", "commented"],
+    ids=[
+        "in OpenSSL's trusted form",
+        "in the trusted form with CR CR LF",
+        "with a line that looks like a boundary",
+    ],
+)
+def test_a_certificate_the_sidecar_cant_read_as_plain_pem_is_refused(
+    issued: _Issued, tmp_path: Path, chain: str
 ) -> None:
-    # a certificate about to expire, then a plain CA far from it, which is all
-    # a reading of the file by cryptography would see
+    leaf = (issued.first / SIDECAR_CERT).read_text()
+    ca = (issued.first / CA_FILE).read_text()
+    text = {
+        # OpenSSL would serve the leaf, which cryptography doesn't read
+        "trusted": _trusted_form(leaf) + ca,
+        "trusted CR CR LF": _trusted_form(leaf, "\r\r\n") + ca,
+        "commented": leaf
+        + "-----BEGIN TRUSTED CERTIFICATE----- was the original header\n"
+        + ca,
+    }[chain]
+    file = tmp_path / "chain.crt"
+    file.write_text(text)
+
+    with pytest.raises(ValueError, match="plain PEM"):
+        read_tls(str(file), str(issued.first / SIDECAR_KEY), None)
+
+
+def test_an_intermediate_about_to_expire_is_warned_of(
+    issued: _Issued, tmp_path: Path
+) -> None:
     soon = _make(tmp_path / "soon", days=5)
     chain = tmp_path / "chain.crt"
     chain.write_text(
-        _trusted_form((soon / SIDECAR_CERT).read_text(), line_end)
-        + (issued.first / CA_FILE).read_text()
+        (issued.first / SIDECAR_CERT).read_text() + (soon / CA_FILE).read_text()
     )
 
-    warning = _tls_of(chain, soon / SIDECAR_KEY, None).warning()
+    served = _tls_of(chain, issued.first / SIDECAR_KEY, None)
 
-    assert warning is not None
-    assert "in 4 days" in warning
+    assert served.warning() is not None
+    assert f"The TLS certificate in {chain} expires at" in (served.warning() or "")
+    # what is served is what was read: the certificate and its chain
+    assert served.cert_chain.count(b"-----BEGIN CERTIFICATE-----") == 2
 
 
 def test_a_ca_in_openssls_trusted_form_is_trusted_and_warned_of(
@@ -387,6 +414,27 @@ def test_a_ca_in_openssls_trusted_form_is_trusted_and_warned_of(
     assert f"The TLS certificate in {cas} expires at" in warning
 
 
+def test_the_envoy_shim_trusts_a_ca_in_openssls_trusted_form(
+    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cas = tmp_path / "cas.crt"
+    cas.write_text(_trusted_form((issued.first / CA_FILE).read_text()))
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=(issued.first / CA_FILE).read_bytes(),
+        private_key=(issued.first / ENVOY_KEY).read_bytes(),
+        certificate_chain=(issued.first / ENVOY_CERT).read_bytes(),
+    )
+
+    with (
+        _sidecar(
+            _tls_of(issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, cas),
+            monkeypatch,
+        ) as ports,
+        grpc.secure_channel(f"localhost:{ports.shim}", credentials) as channel,
+    ):
+        grpc.channel_ready_future(channel).result(timeout=5)
+
+
 def _tls_of(cert: Path, key: Path, client_ca: Path | None) -> ServerTls:
     served = read_tls(str(cert), str(key), str(client_ca) if client_ca else None)
     assert served is not None
@@ -399,7 +447,7 @@ def _tls_of(cert: Path, key: Path, client_ca: Path | None) -> ServerTls:
         ("first", None, None, "--tls-cert and --tls-key are given together"),
         (None, "first", None, "--tls-cert and --tls-key are given together"),
         (None, None, "first", "needs --tls-cert and --tls-key"),
-        ("first", "second", None, "not a certificate and its private key"),
+        ("first", "second", None, "is not, in PEM, the private key"),
         ("first", "first", "missing", "can't be read"),
         ("first", "first", "key", "doesn't hold CA certificates"),
         ("first", "first", "leaf", "not a CA's"),

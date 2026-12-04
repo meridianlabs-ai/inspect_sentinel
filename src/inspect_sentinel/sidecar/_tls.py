@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ssl
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
 
 EXPIRY_WARNING = timedelta(days=30)
 """How long before a certificate expires the sidecar starts to warn of it."""
@@ -13,12 +15,23 @@ EXPIRY_WARNING = timedelta(days=30)
 
 @dataclass(frozen=True)
 class ServerTls:
-    """The certificate the sidecar serves on its ports, and the CAs a proxy's client certificate is checked against, read once at startup."""
+    """The certificate the sidecar serves on its ports, and the CAs a proxy's client certificate is checked against, read once at startup.
+
+    Each file is read once. What was read is written again as plain PEM, to `cert_file` and `client_ca_file` for uvicorn and to `cert_chain` and `client_ca_certs` for gRPC, so that every port serves and trusts exactly the certificates whose expiry is checked.
+    """
 
     cert: Path
+    """The certificate as the operator named it."""
+
     key: Path
     client_ca: Path | None
-    """The CAs a client certificate must be signed by, on the ports proxies call; None asks for no client certificate."""
+    """The CAs a client certificate must be signed by, on the ports proxies call, as the operator named them; None asks for no client certificate."""
+
+    cert_file: Path
+    """The certificate and its chain as read, in plain PEM."""
+
+    client_ca_file: Path | None
+    """The CAs as read, in plain PEM."""
 
     cert_chain: bytes
     private_key: bytes
@@ -29,6 +42,9 @@ class ServerTls:
 
     expiring: Path
     """The file that holds the certificate that expires first."""
+
+    folder: tempfile.TemporaryDirectory[str] = field(repr=False, compare=False)
+    """Where `cert_file` and `client_ca_file` are, removed once this is."""
 
     def warning(self, now: datetime | None = None) -> str | None:
         """What to tell an operator of the certificate that expires first, or None while it is further off than `EXPIRY_WARNING`."""
@@ -71,56 +87,70 @@ def read_tls(
         raise ValueError("--tls-cert and --tls-key are given together.")
     cert_path, key_path = Path(cert), Path(key)
     ca_path = Path(client_ca) if client_ca is not None else None
-    cert_chain = _read(cert_path, "--tls-cert")
+    chain = _certificates(_read(cert_path, "--tls-cert"))
+    if not chain:
+        raise ValueError(
+            f"--tls-cert {cert} holds no certificates the sidecar can read: it takes plain PEM (BEGIN CERTIFICATE), the certificate first, then any intermediate certificates."
+        )
     private_key = _read(key_path, "--tls-key")
-    ca_certs = _read(ca_path, "--tls-client-ca") if ca_path is not None else None
-    # what Python's ssl and gRPC will make of them, checked before either listens
+    folder = tempfile.TemporaryDirectory(prefix="inspect-sentinel-tls-")
+    cert_chain = b"".join(
+        certificate.public_bytes(Encoding.PEM) for certificate in chain
+    )
+    cert_file = Path(folder.name) / "cert.pem"
+    cert_file.write_bytes(cert_chain)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         # an encrypted key would otherwise be asked for its password, now on
         # a console nobody watches, and later by uvicorn
-        context.load_cert_chain(cert_path, key_path, password=_no_password)
+        context.load_cert_chain(cert_file, key_path, password=_no_password)
     except _EncryptedKeyError:
         raise ValueError(
             f"--tls-key {key} is encrypted, and the sidecar takes an unencrypted key."
         ) from None
     except ssl.SSLError as ex:
         raise ValueError(
-            f"--tls-cert {cert} and --tls-key {key} are not a certificate and its private key, in PEM: {ex}"
+            f"--tls-key {key} is not, in PEM, the private key of the first certificate in --tls-cert {cert}, read as plain PEM (BEGIN CERTIFICATE): {ex}"
         ) from None
-    # Expiry dates are read from what OpenSSL itself loaded, rather than from
-    # a second reading of the files, which could see other certificates: the
-    # served certificate from a handshake, and the CAs from the trust store.
-    read = [(cert_path, _served(context))]
-    # the chain after it, which OpenSSL reads as plain PEM alone, as cryptography does
-    read += [(cert_path, certificate) for certificate in _certificates(cert_chain)]
+    read = [(cert_path, certificate) for certificate in chain]
+    ca_file: Path | None = None
+    ca_certs: bytes | None = None
     if ca_path is not None:
-        cas = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        _read(ca_path, "--tls-client-ca")
+        store = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         try:
-            cas.load_verify_locations(ca_path)
+            store.load_verify_locations(ca_path)
         except ssl.SSLError as ex:
             raise ValueError(
                 f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM: {ex}"
             ) from None
-        loaded = cas.cert_store_stats()["x509"]
         # OpenSSL lists only the certificates it would take as CAs: one with
         # the CA constraint, and allowed to sign certificates
-        trusted = cas.get_ca_certs(binary_form=True)
-        if not trusted or len(trusted) != loaded:
+        trusted = store.get_ca_certs(binary_form=True)
+        if not trusted or len(trusted) != store.cert_store_stats()["x509"]:
             raise ValueError(
                 f"--tls-client-ca {client_ca} holds a certificate that is not a CA's: it holds the CAs a client certificate is signed by, not the client certificate."
             )
-        read += [(ca_path, x509.load_der_x509_certificate(der)) for der in trusted]
+        cas = [x509.load_der_x509_certificate(der) for der in trusted]
+        ca_certs = b"".join(
+            certificate.public_bytes(Encoding.PEM) for certificate in cas
+        )
+        ca_file = Path(folder.name) / "client_ca.pem"
+        ca_file.write_bytes(ca_certs)
+        read += [(ca_path, certificate) for certificate in cas]
     expiring, first = min(read, key=lambda each: each[1].not_valid_after_utc)
     return ServerTls(
         cert=cert_path,
         key=key_path,
         client_ca=ca_path,
+        cert_file=cert_file,
+        client_ca_file=ca_file,
         cert_chain=cert_chain,
         private_key=private_key,
         client_ca_certs=ca_certs,
         expires=first.not_valid_after_utc,
         expiring=expiring,
+        folder=folder,
     )
 
 
@@ -140,35 +170,10 @@ def _no_password() -> str:
 
 
 def _certificates(pem: bytes) -> list[x509.Certificate]:
-    # every certificate in the file, which ssl has already found well formed
     try:
         return x509.load_pem_x509_certificates(pem)
     except ValueError:
         return []
-
-
-def _served(context: ssl.SSLContext) -> x509.Certificate:
-    # the certificate a client is shown, from a handshake held in memory
-    client_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    client_context.check_hostname = False
-    client_context.verify_mode = ssl.CERT_NONE
-    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
-    client = client_context.wrap_bio(to_client, to_server)
-    server = context.wrap_bio(to_server, to_client, server_side=True)
-    # a TLS 1.3 handshake takes two flights each way; a few more are spare
-    for _ in range(8):
-        try:
-            client.do_handshake()
-            break
-        except ssl.SSLWantReadError:
-            pass
-        try:
-            server.do_handshake()
-        except ssl.SSLWantReadError:
-            pass
-    served = client.getpeercert(binary_form=True)
-    assert served is not None
-    return x509.load_der_x509_certificate(served)
 
 
 def _duration(left: timedelta) -> str:

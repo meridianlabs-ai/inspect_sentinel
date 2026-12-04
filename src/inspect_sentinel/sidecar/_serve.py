@@ -560,9 +560,9 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
         listener.app,
         host=host,
         port=listener.port,
-        ssl_certfile=tls.cert,
+        ssl_certfile=tls.cert_file,
         ssl_keyfile=tls.key,
-        ssl_ca_certs=str(tls.client_ca) if mutual else None,
+        ssl_ca_certs=str(tls.client_ca_file) if mutual else None,
         ssl_cert_reqs=ssl.CERT_REQUIRED if mutual else ssl.CERT_NONE,
     )
 
