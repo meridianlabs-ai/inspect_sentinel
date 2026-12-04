@@ -26,7 +26,7 @@ from starlette.applications import Starlette
 
 from inspect_sentinel.sidecar import Answer, Handler, Reply, Request
 from inspect_sentinel.sidecar._eval_endpoint import eval_routes
-from inspect_sentinel.sidecar._tls import read_tls
+from inspect_sentinel.sidecar._tls import CIPHERS, read_tls
 from inspect_sentinel.sidecar.certs import (
     CA_FILE,
     ENVOY_CERT,
@@ -314,6 +314,7 @@ def envoy_stack(
             ssl_keyfile=served.key if served else None,
             ssl_ca_certs=str(served.client_ca_file) if served else None,
             ssl_cert_reqs=ssl.CERT_REQUIRED if served else ssl.CERT_NONE,
+            ssl_ciphers=CIPHERS,
         )
         if served is not None:
             # as the sidecar holds its context to `post_quantum`

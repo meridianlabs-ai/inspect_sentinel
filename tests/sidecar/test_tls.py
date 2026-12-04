@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import signal
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Generator, Iterator
@@ -58,8 +60,9 @@ from tests.sidecar._traffic import weather_rule
 from tests.sidecar.test_envoy import _answer_with, _body, _path
 from tests.sidecar.test_serve import _RULE
 
+# what the sidecar's certificates carry: where this process reaches it, and
+# where Envoy in Docker does
 _NAMES = ["localhost", "127.0.0.1", "host.docker.internal"]
-"""What the sidecar's certificates carry: where this process reaches it, and where Envoy in Docker does."""
 
 _TOKEN = "a-token-of-the-endpoint-for-evals"
 
@@ -129,7 +132,9 @@ def _sidecar(
     monkeypatch: pytest.MonkeyPatch,
     log: logging.Handler | None = None,
 ) -> Generator[_Ports]:
-    """Serve the sidecar as `serve()` does, with the endpoint for evals and the health check on ports of their own, and the Envoy shim, with `log` taking what the sidecar logs."""
+    # the sidecar as `serve()` serves it, with the endpoint for evals and the
+    # health check on ports of their own, and the Envoy shim, with `log`
+    # taking what the sidecar logs
     monkeypatch.setenv(TOKEN_VARIABLE, _TOKEN)
     parser = argparse.ArgumentParser()
     add_arguments(parser)
@@ -329,7 +334,11 @@ def test_a_certificate_about_to_expire_is_warned_of_in_the_log_and_the_health_ch
     assert "in 4 days" in warned[0]
     # a probe still passes, since a restart wouldn't renew the certificate
     assert answered.status_code == 200
-    assert answered.text == f"ok\n{warned[0]}\n"
+    assert answered.text.startswith(
+        "ok\nA TLS certificate the sidecar serves or trusts expires at "
+    )
+    # anyone who reaches /health reads it, so it names no file
+    assert str(soon) not in answered.text
 
 
 def test_a_trusted_ca_about_to_expire_is_warned_of(
@@ -345,13 +354,57 @@ def test_a_trusted_ca_about_to_expire_is_warned_of(
     # the CAs are read at startup: a new one needs a restart
     assert "Restart the sidecar" in warning
     assert served.warning(datetime.now(timezone.utc) - timedelta(days=30)) is None
-    assert "expired at" in (
-        served.warning(datetime.now(timezone.utc) + timedelta(days=6)) or ""
-    )
+    expired = served.warning(datetime.now(timezone.utc) + timedelta(days=6)) or ""
+    assert "expired at" in expired
+    assert "now" in expired
+    assert "before then" not in expired
 
 
 def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None:
     assert _tls(issued.first, issued.trusted).warning() is None
+
+
+def test_the_private_key_is_never_shown(issued: _Issued) -> None:
+    served = _tls(issued.first, None)
+
+    assert served.private_key.decode() not in repr(served)
+    assert "PRIVATE KEY" not in repr(served)
+
+
+def test_tls_without_a_writable_temporary_folder_is_a_clear_error(
+    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # as in a container whose root file system is read only
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "not-there"))
+
+    with pytest.raises(ValueError, match="TMPDIR"):
+        _tls(issued.first, None)
+
+
+def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
+    issued: _Issued, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handshake(ciphers: str | None) -> bool:
+        context = ssl.create_default_context(cafile=issued.first / CA_FILE)
+        context.load_cert_chain(issued.first / ENVOY_CERT, issued.first / ENVOY_KEY)
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+        if ciphers is not None:
+            context.set_ciphers(ciphers)
+        try:
+            with (
+                socket.create_connection(("127.0.0.1", ports.proxy), timeout=5) as raw,
+                context.wrap_socket(raw, server_hostname="localhost"),
+            ):
+                return True
+        except ssl.SSLError:
+            return False
+
+    with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:
+        default = handshake(None)
+        sha1 = handshake("ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA")
+
+    assert default
+    assert not sha1
 
 
 def _trusted_form(pem: str, line_end: str = "\n") -> str:
@@ -613,6 +666,54 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
         assert made.signature_hash_algorithm.name == "sha384"
 
 
+@pytest.mark.parametrize(
+    ("given", "error"),
+    [
+        (["--days", "100000000"], "--days is from 1 to"),
+        (["--days", "0"], "--days is from 1 to"),
+    ],
+    ids=["too many days", "no days"],
+)
+def test_the_command_refuses_days_it_cant_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], given: list[str], error: str
+) -> None:
+    with pytest.raises(SystemExit):
+        make_certificates([str(tmp_path / "made"), *given])
+
+    assert error in capsys.readouterr().err
+
+
+def test_the_command_reports_a_folder_it_cant_make(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    a_file = tmp_path / "a-file"
+    a_file.write_text("")
+
+    with pytest.raises(SystemExit):
+        make_certificates([str(a_file)])
+
+    assert "error:" in capsys.readouterr().err
+
+
+def test_the_command_leaves_nothing_behind_when_a_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_open = os.open
+
+    def full_disk(path: Any, flags: int, mode: int = 0o777) -> int:
+        if str(path).endswith(SIDECAR_KEY):
+            raise OSError(28, "No space left on device")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", full_disk)
+
+    with pytest.raises(SystemExit):
+        make_certificates([str(tmp_path / "made")])
+
+    assert "No space left on device" in capsys.readouterr().err
+    assert list((tmp_path / "made").iterdir()) == []
+
+
 def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
     tmp_path: Path,
 ) -> None:
@@ -730,7 +831,9 @@ _GROUPS = pytest.mark.skipif(
 def _negotiated(
     port: int, groups: str, folder: Path, *, tls12: bool = False
 ) -> str | None:
-    """The key exchange group a client offering only `groups` gets from a port, with `folder`'s CA and Envoy's client certificate, or None if it is refused."""
+    # the key exchange group a client offering only `groups` gets from a
+    # port, with `folder`'s CA and Envoy's client certificate, or None if it
+    # is refused
     context = ssl.create_default_context(cafile=folder / CA_FILE)
     context.load_cert_chain(folder / ENVOY_CERT, folder / ENVOY_KEY)
     set_groups: Any = getattr(context, "set_groups")  # noqa: B009 Python 3.15's

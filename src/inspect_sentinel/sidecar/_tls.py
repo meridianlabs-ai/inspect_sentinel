@@ -18,6 +18,9 @@ PostQuantum = Literal["preferred", "required"]
 POST_QUANTUM_GROUPS = ("X25519MLKEM768", "MLKEM1024")
 """The key exchange groups `required` takes: ML-KEM-768 with X25519, a post-quantum/traditional (PQ/T) hybrid, and ML-KEM-1024 alone."""
 
+CIPHERS = "@SECLEVEL=2:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:!aNULL:!eNULL:!aDSS:!SHA1:!AESCCM"
+"""The TLS 1.2 cipher suites the sidecar serves: Python's own default, which older uvicorn releases, within the `sidecar` extra's floor, replaced with `TLSv1`, a list with SHA-1 suites, unless told otherwise. TLS 1.3's suites are OpenSSL's."""
+
 EXPIRY_WARNING = timedelta(days=30)
 """How long before a certificate expires the sidecar starts to warn of it."""
 
@@ -43,7 +46,7 @@ class ServerTls:
     """The CAs as read, in plain PEM."""
 
     cert_chain: bytes
-    private_key: bytes
+    private_key: bytes = field(repr=False)
     client_ca_certs: bytes | None
 
     expires: datetime
@@ -76,14 +79,26 @@ class ServerTls:
             return None
         at = self.expires.isoformat(timespec="seconds")
         if left <= timedelta(0):
-            when = f"expired at {at}"
-        else:
-            when = f"expires at {at}, in {_duration(left)}"
+            return (
+                f"The TLS certificate in {self.expiring} expired at {at}. "
+                "Restart the sidecar with a new one now: "
+                "it reads its certificates only at startup, and a restart drops the runs it holds."
+            )
         return (
-            f"The TLS certificate in {self.expiring} {when}. "
+            f"The TLS certificate in {self.expiring} expires at {at}, in {_duration(left)}. "
             "Restart the sidecar with a new one before then, while no eval is running: "
-            "the sidecar reads its certificates only at startup, and a restart drops the runs it holds."
+            "it reads its certificates only at startup, and a restart drops the runs it holds."
         )
+
+    def notice(self, now: datetime | None = None) -> str | None:
+        """`warning()` as the health check gives it, which anyone who reaches it reads: when, without which file, or None while the expiry is further off than `EXPIRY_WARNING`."""
+        now = now or datetime.now(timezone.utc)
+        left = self.expires - now
+        if left > EXPIRY_WARNING:
+            return None
+        at = self.expires.isoformat(timespec="seconds")
+        verb = "expired" if left <= timedelta(0) else "expires"
+        return f"A TLS certificate the sidecar serves or trusts {verb} at {at}: its log says which, and what to do."
 
 
 def read_tls(
@@ -123,12 +138,15 @@ def read_tls(
             f"--tls-cert {cert} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes the certificate first, then any intermediate certificates, each in plain PEM."
         )
     private_key = _read(key_path, "--tls-key")
-    folder = tempfile.TemporaryDirectory(prefix="inspect-sentinel-tls-")
     cert_chain = b"".join(
         certificate.public_bytes(Encoding.PEM) for certificate in chain
     )
-    cert_file = Path(folder.name) / "cert.pem"
-    cert_file.write_bytes(cert_chain)
+    try:
+        folder = tempfile.TemporaryDirectory(prefix="inspect-sentinel-tls-")
+        cert_file = Path(folder.name) / "cert.pem"
+        cert_file.write_bytes(cert_chain)
+    except OSError as ex:
+        raise ValueError(_no_folder(ex)) from None
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         # an encrypted key would otherwise be asked for its password, now on
@@ -168,7 +186,10 @@ def read_tls(
             certificate.public_bytes(Encoding.PEM) for certificate in cas
         )
         ca_file = Path(folder.name) / "client_ca.pem"
-        ca_file.write_bytes(ca_certs)
+        try:
+            ca_file.write_bytes(ca_certs)
+        except OSError as ex:
+            raise ValueError(_no_folder(ex)) from None
         read += [(ca_path, certificate) for certificate in cas]
     expiring, first = min(read, key=lambda each: each[1].not_valid_after_utc)
     return ServerTls(
@@ -236,8 +257,15 @@ def _skipped(path: Path, read: list[x509.Certificate]) -> bool | None:
     return store.cert_store_stats()["x509"] > len(distinct)
 
 
+# the other labels OpenSSL reads a certificate under
 _CERTIFICATE_LABELS = (b"TRUSTED CERTIFICATE", b"X509 CERTIFICATE")
-"""The other labels OpenSSL reads a certificate under."""
+
+
+def _no_folder(ex: OSError) -> str:
+    return (
+        f"The sidecar writes the certificates it read to a temporary folder, which its TLS ports serve, and can't: {ex}. "
+        "Give it a writable one, such as a tmpfs at /tmp, or name one in TMPDIR."
+    )
 
 
 def _other_certificate_blocks(pem: bytes) -> bool:

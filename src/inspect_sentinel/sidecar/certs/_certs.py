@@ -18,8 +18,12 @@ from . import CA_FILE, ENVOY_CERT, ENVOY_KEY, SIDECAR_CERT, SIDECAR_KEY
 DAYS = 365
 """How many days the certificates are valid for, by default."""
 
+# the names the sidecar's certificate carries when none is given: the sidecar
+# run beside Envoy
 _NAMES = ("localhost", "127.0.0.1")
-"""The names the sidecar's certificate carries when none is given: the sidecar run beside Envoy."""
+
+# about a hundred years, past which a certificate's dates overflow
+_MAX_DAYS = 36500
 
 _ENVOY_NAME = "envoy"
 
@@ -50,15 +54,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         help=f"How many days the CA and the certificates are valid for. {DAYS} by default. The sidecar warns of the expiry of its own certificate and the CAs it trusts 30 days before.",
     )
     arguments = parser.parse_args(argv)
-    if arguments.days < 1:
-        parser.error("--days is at least 1.")
+    if not 1 <= arguments.days <= _MAX_DAYS:
+        parser.error(f"--days is from 1 to {_MAX_DAYS}.")
     try:
         written = write_certificates(
             Path(arguments.folder),
             names=arguments.name or list(_NAMES),
             days=arguments.days,
         )
-    except ValueError as ex:
+    except (ValueError, OSError) as ex:
         parser.error(str(ex))
     for path in written:
         sys.stdout.write(f"{path}\n")
@@ -77,6 +81,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
 
     Raises:
         ValueError: If one of the files is in `folder` already.
+        OSError: If `folder` can't be made or a file can't be written. The files written before it are removed, so that the command can be run again.
     """
     files = [CA_FILE, SIDECAR_CERT, SIDECAR_KEY, ENVOY_CERT, ENVOY_KEY]
     there = [name for name in files if (folder / name).exists()]
@@ -140,13 +145,22 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
         end,
     )
     folder.mkdir(parents=True, exist_ok=True)
-    written = [
-        _write(folder / CA_FILE, _pem(ca), private=False),
-        _write(folder / SIDECAR_CERT, _pem(sidecar), private=False),
-        _write(folder / SIDECAR_KEY, _key_pem(sidecar_key), private=True),
-        _write(folder / ENVOY_CERT, _pem(envoy), private=False),
-        _write(folder / ENVOY_KEY, _key_pem(envoy_key), private=True),
+    contents = [
+        (CA_FILE, _pem(ca), False),
+        (SIDECAR_CERT, _pem(sidecar), False),
+        (SIDECAR_KEY, _key_pem(sidecar_key), True),
+        (ENVOY_CERT, _pem(envoy), False),
+        (ENVOY_KEY, _key_pem(envoy_key), True),
     ]
+    written: list[Path] = []
+    try:
+        for name, content, private in contents:
+            written.append(_write(folder / name, content, private=private))
+    except OSError:
+        # none half made: a folder that holds some of them is refused next time
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise
     return written
 
 

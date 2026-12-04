@@ -28,7 +28,7 @@ from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_f
 from ._reply_stream import KEEPALIVE_SECONDS
 from ._sign import TIMESTAMP_WINDOW
 from ._state import RUN_EXPIRY, MemoryState
-from ._tls import ServerTls, read_tls
+from ._tls import CIPHERS, ServerTls, read_tls
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -490,7 +490,7 @@ def apps(
     Raises:
         ValueError: If the endpoint for evals has a port of its own, and no token is set for it.
     """
-    notice = tls.warning if tls is not None else None
+    notice = tls.notice if tls is not None else None
     proxy = proxy_app(
         handler, max_body_bytes=arguments.max_body_bytes, health_notice=notice
     )
@@ -583,6 +583,7 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
         ssl_keyfile=tls.key,
         ssl_ca_certs=str(tls.client_ca_file) if mutual else None,
         ssl_cert_reqs=ssl.CERT_REQUIRED if mutual else ssl.CERT_NONE,
+        ssl_ciphers=CIPHERS,
     )
     # uvicorn makes the context when it loads, and loads only once, so the
     # key exchange is held to `post_quantum` on the context it serves with
@@ -680,8 +681,9 @@ async def _serve_all(
                 await envoy.stop(_SHIM_GRACE)
 
 
+# how often the sidecar checks whether its certificates are about to expire,
+# in seconds
 _EXPIRY_CHECK = 24 * 60 * 60.0
-"""How often the sidecar checks whether its certificates are about to expire, in seconds."""
 
 
 async def _warn_of_expiry(tls: ServerTls) -> None:
