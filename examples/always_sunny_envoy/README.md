@@ -61,7 +61,7 @@ Between each pair of parts:
 
 | From | To | How it is kept safe |
 |------|----|---------------------|
-| Envoy | the provider | TLS, with the provider's certificate checked against the system's trusted certificates |
+| Envoy | the provider | TLS 1.3, with the provider's certificate checked against the system's trusted certificates, and post-quantum key exchange (`X25519MLKEM768`) |
 | the agent | Envoy | plain HTTP in this stack, where only your own machine reaches Envoy. Elsewhere, put Envoy where only the agents it serves can reach it, or add Envoy's own TLS and authentication |
 | Envoy | the sidecar | plain HTTP and gRPC inside the stack, where nothing but Envoy reaches the sidecar: no port of the sidecar's is published |
 

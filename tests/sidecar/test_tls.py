@@ -862,13 +862,12 @@ def test_envoy_offers_and_takes_the_key_exchange_post_quantum_says(
     assert params(listener) == (groups, listener_versions)
     for name in ("sentinel_shim", "sentinel_sidecar"):
         assert params(clusters[name]["transport_socket"]) == (groups, sidecar_versions)
-    # the providers are left to Envoy's own defaults
-    assert (
-        "tls_params"
-        not in clusters["anthropic"]["transport_socket"]["typed_config"][
-            "common_tls_context"
-        ]
-    )
+    # a provider over TLS 1.3 alone, with the same key exchange
+    for name in ("anthropic", "openai"):
+        assert params(clusters[name]["transport_socket"]) == (
+            groups,
+            ("TLSv1_3", "TLSv1_3"),
+        )
 
 
 _MISSING = docker_missing()

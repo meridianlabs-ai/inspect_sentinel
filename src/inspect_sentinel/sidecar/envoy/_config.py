@@ -85,7 +85,9 @@ def envoy_config(
 
     Envoy's own listener is plain HTTP unless `listener_cert` is given. With it, Envoy serves TLS 1.2 or later, with HTTP/2 or HTTP/1.1 as the client chooses, and requires a client certificate from an agent only if `listener_client_ca` is given. Nothing else controls who can reach Envoy: put it where only the agents it serves can, or add Envoy's own authentication.
 
-    Over TLS, to the sidecar and on the listener, key exchange with a post-quantum component is preferred: Envoy offers the hybrid `X25519MLKEM768` first, and also takes X25519 and P-256 (`PREFERRED_GROUPS`). With `post_quantum="required"`, Envoy uses TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024` (`REQUIRED_GROUPS`), and refuses traditional key exchange. It governs the connections that use TLS: one left plain, as to a sidecar beside Envoy, stays plain. Envoy's connections to the providers are left to Envoy's defaults under either.
+    Over TLS, to the sidecar and on the listener, key exchange with a post-quantum component is preferred: Envoy offers the hybrid `X25519MLKEM768` first, and also takes X25519 and P-256 (`PREFERRED_GROUPS`). With `post_quantum="required"`, Envoy uses TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024` (`REQUIRED_GROUPS`), and refuses traditional key exchange. It governs the connections that use TLS: one left plain, as to a sidecar beside Envoy, stays plain.
+
+    A provider reached over TLS is reached over TLS 1.3, which Anthropic's and OpenAI's APIs take, with the same key exchange: the hybrid first under `preferred`, and the post-quantum groups alone under `required`, which a provider without ML-KEM then refuses.
 
     Every file is named as it is in Envoy's file system, and read by Envoy when it starts.
 
@@ -257,7 +259,10 @@ def envoy_config(
             **_endpoint(_SIDECAR_CLUSTER, sidecar_host, sidecar_port),
             **(sidecar_tls.transport_socket() if sidecar_tls else {}),
         },
-        *(provider.cluster(max_body_bytes, ca_file) for provider in providers.values()),
+        *(
+            provider.cluster(max_body_bytes, ca_file, post_quantum)
+            for provider in providers.values()
+        ),
     ]
     return {
         # Envoy warns at startup when nothing limits its connections
@@ -332,7 +337,12 @@ class _Provider:
         self.tls = parts.scheme == "https"
         self.port = parts.port or (443 if self.tls else 80)
 
-    def cluster(self, max_body_bytes: int, ca_file: str) -> dict[str, Any]:
+    def cluster(
+        self,
+        max_body_bytes: int,
+        ca_file: str,
+        post_quantum: Literal["preferred", "required"],
+    ) -> dict[str, Any]:
         cluster: dict[str, Any] = {
             "name": self.name,
             **_endpoint(self.name, self.host, self.port),
@@ -358,12 +368,15 @@ class _Provider:
                     # Envoy checks a provider's certificate only when told
                     # what to trust and which name it must carry
                     "common_tls_context": {
+                        # the providers' APIs take TLS 1.3, and the hybrid
+                        # post-quantum key exchange
+                        "tls_params": _tls_params(post_quantum, minimum="TLSv1_3"),
                         "validation_context": {
                             "trusted_ca": {"filename": ca_file},
                             "match_typed_subject_alt_names": [
                                 {"san_type": "DNS", "matcher": {"exact": self.host}}
                             ],
-                        }
+                        },
                     },
                 },
             }
@@ -434,7 +447,9 @@ class _SidecarTls:
         return {"transport_socket": {"name": _TLS_SOCKET, "typed_config": context}}
 
 
-def _tls_params(post_quantum: Literal["preferred", "required"]) -> dict[str, Any]:
+def _tls_params(
+    post_quantum: Literal["preferred", "required"], minimum: str = "TLSv1_2"
+) -> dict[str, Any]:
     # Envoy's client side stops at TLS 1.2 unless told otherwise
     if post_quantum == "required":
         return {
@@ -443,7 +458,7 @@ def _tls_params(post_quantum: Literal["preferred", "required"]) -> dict[str, Any
             "ecdh_curves": list(REQUIRED_GROUPS),
         }
     return {
-        "tls_minimum_protocol_version": "TLSv1_2",
+        "tls_minimum_protocol_version": minimum,
         "tls_maximum_protocol_version": "TLSv1_3",
         "ecdh_curves": list(PREFERRED_GROUPS),
     }
