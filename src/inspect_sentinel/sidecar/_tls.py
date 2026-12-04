@@ -135,8 +135,8 @@ def _read(path: Path, option: str) -> bytes:
         raise ValueError(f"{option} {path} can't be read: {ex}") from None
 
 
-_TRUSTED = re.compile(rb"^-----BEGIN TRUSTED CERTIFICATE-----", re.MULTILINE)
-"""Where a block in OpenSSL's TRUSTED CERTIFICATE form starts: at a line's start, as PEM's boundaries do, so a comment that names it is not one."""
+_TRUSTED = re.compile(rb"^-----BEGIN TRUSTED CERTIFICATE-----[ \t]*\r?$", re.MULTILINE)
+"""A block in OpenSSL's TRUSTED CERTIFICATE form starts: a line of its boundary alone, as PEM writes it, so a comment that names it is not one."""
 
 
 class _EncryptedKeyError(Exception):

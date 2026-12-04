@@ -353,6 +353,7 @@ def test_a_certificate_with_a_comment_naming_the_trusted_form_is_served(
     commented.write_text(
         (issued.first / SIDECAR_CERT).read_text()
         + "converted from -----BEGIN TRUSTED CERTIFICATE-----\n"
+        + "-----BEGIN TRUSTED CERTIFICATE----- was the original header\n"
     )
 
     served = read_tls(str(commented), str(issued.first / SIDECAR_KEY), None)
