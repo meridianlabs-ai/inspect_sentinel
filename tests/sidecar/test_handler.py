@@ -262,6 +262,27 @@ async def test_a_reply_nested_too_deeply_is_unreadable(
 
 
 @pytest.mark.anyio
+async def test_a_stream_its_sdk_cant_parse_for_depth_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Python's own parser gives up at a depth that differs by version, so the
+    # failure is brought about here rather than by a body deep enough for it
+    import anthropic._streaming
+
+    def too_deep(self: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(anthropic._streaming.ServerSentEvent, "json", too_deep)
+    handler = Handler(weather_rule())
+    await handler.request(request())
+
+    with pytest.raises(UnreadableError, match="The reply stream holds an event nested"):
+        await handler.reply(
+            reply(anthropic_recorded("single-tool-call"), content_type=STREAM)
+        )
+
+
+@pytest.mark.anyio
 async def test_a_call_as_deep_as_is_read_is_judged_and_its_rejection_told() -> None:
     handler = Handler(weather_rule())
     await handler.request(request("a"))

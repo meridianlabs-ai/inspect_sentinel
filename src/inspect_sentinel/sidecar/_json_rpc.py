@@ -56,9 +56,10 @@ def read_call(body: bytes) -> Call:
         RpcError: If the body is not JSON, or is not one request.
     """
     try:
-        # a call and its params are two levels around a model's request or
-        # reply, which the handler reads up to `MAX_DEPTH` and refuses as
-        # unreadable past it
+        # A call and its params are two levels around a model's request or
+        # reply, so every body the handler reads up to `MAX_DEPTH` reaches it.
+        # A body deeper still makes the call one that can't be parsed, whose
+        # request the sidecar never sees.
         parsed: object = read_json(body, MAX_DEPTH + 2)
     except TooDeepError as ex:
         raise RpcError(PARSE_ERROR, f"The body is {ex}.") from None
