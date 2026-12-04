@@ -361,8 +361,8 @@ class _SidecarTls:
     def transport_socket(self, alpn: list[str] | None = None) -> dict[str, Any]:
         try:
             # compared as Envoy writes a certificate's address: `::1`, not
-            # `0:0:0:0:0:0:0:1`
-            name = str(ipaddress.ip_address(self.name))
+            # `0:0:0:0:0:0:0:1`, and without a zone, which no certificate holds
+            name = str(ipaddress.ip_address(self.name.partition("%")[0]))
             address = True
         except ValueError:
             name = self.name

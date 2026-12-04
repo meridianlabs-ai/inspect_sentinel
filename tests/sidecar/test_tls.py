@@ -26,7 +26,9 @@ import httpx
 import pytest
 import uvicorn
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._eval_endpoint import INFO_PATH, PATH, TOKEN_VARIABLE
@@ -354,7 +356,9 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
         ("first", "first", "missing", "can't be read"),
         ("first", "first", "key", "doesn't hold CA certificates"),
         ("first", "first", "leaf", "not a CA's"),
+        ("first", "first", "unsigning", "not a CA's"),
         ("first", "encrypted", None, "is encrypted"),
+        ("trusted", "first", None, "no certificate in plain PEM"),
     ],
     ids=[
         "a certificate alone",
@@ -364,7 +368,9 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
         "a file that isn't there",
         "a key for CAs",
         "a client certificate for CAs",
+        "a CA that may not sign certificates",
         "an encrypted key",
+        "OpenSSL's trusted certificate form",
     ],
 )
 def test_tls_settings_that_cant_be_served(
@@ -382,6 +388,17 @@ def test_tls_settings_that_cant_be_served(
             return str(issued.first / ENVOY_CERT)
         if folder == "encrypted":
             return str(_encrypted(issued.first / SIDECAR_KEY, tmp_path))
+        if folder == "unsigning":
+            return str(_unsigning_ca(tmp_path))
+        if folder == "trusted":
+            # OpenSSL reads it as the certificate it holds; cryptography doesn't
+            trusted = tmp_path / "trusted.crt"
+            trusted.write_text(
+                (issued.first / SIDECAR_CERT)
+                .read_text()
+                .replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----")
+            )
+            return str(trusted)
         if folder == "missing":
             return str(issued.first / "missing.crt")
         if folder == "key":
@@ -407,6 +424,42 @@ def _encrypted(key: Path, folder: Path) -> Path:
         )
     )
     return encrypted
+
+
+def _unsigning_ca(folder: Path) -> Path:
+    # a CA by its basic constraints, whose key usage forbids signing
+    # certificates, so that OpenSSL never takes it as one
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "unsigning CA")])
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    written = folder / "unsigning.crt"
+    written.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    return written
 
 
 def test_the_tls_stanza_names_files_beside_the_configuration(tmp_path: Path) -> None:
@@ -505,8 +558,12 @@ def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
 
 @pytest.mark.parametrize(
     ("host", "written"),
-    [("10.0.0.5", "10.0.0.5"), ("0:0:0:0:0:0:0:1", "::1")],
-    ids=["IPv4", "IPv6 written out"],
+    [
+        ("10.0.0.5", "10.0.0.5"),
+        ("0:0:0:0:0:0:0:1", "::1"),
+        ("fe80::1%eth0", "fe80::1"),
+    ],
+    ids=["IPv4", "IPv6 written out", "IPv6 with a zone"],
 )
 def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address(
     host: str, written: str
@@ -557,7 +614,9 @@ def test_a_model_call_is_judged_through_envoy_over_mutual_tls(
     )
 
     assert answered.status_code == 200
-    assert answered.content != sent
+    assert all(city in sent for city in (b"Paris", b"Tokyo", b"Lima"))
+    assert b"Tokyo" not in answered.content
+    assert b"Paris" in answered.content
     assert b"Lima" in answered.content
 
 

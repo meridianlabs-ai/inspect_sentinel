@@ -95,7 +95,13 @@ def read_tls(
             raise ValueError(
                 f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM: {ex}"
             ) from None
-    read = [(cert_path, certificate) for certificate in _certificates(cert_chain)]
+    served = _certificates(cert_chain)
+    if not served:
+        # such as OpenSSL's TRUSTED CERTIFICATE, whose expiry couldn't be read
+        raise ValueError(
+            f"--tls-cert {cert} holds no certificate in plain PEM (BEGIN CERTIFICATE)."
+        )
+    read = [(cert_path, certificate) for certificate in served]
     if ca_path is not None and ca_certs is not None:
         cas = _certificates(ca_certs)
         if not cas or not all(_is_ca(certificate) for certificate in cas):
@@ -146,7 +152,14 @@ def _is_ca(certificate: x509.Certificate) -> bool:
         )
     except x509.ExtensionNotFound:
         return False
-    return constraints.value.ca
+    if not constraints.value.ca:
+        return False
+    try:
+        usage = certificate.extensions.get_extension_for_class(x509.KeyUsage)
+    except x509.ExtensionNotFound:
+        return True
+    # OpenSSL takes no CA that may not sign certificates
+    return usage.value.key_cert_sign
 
 
 def _duration(left: timedelta) -> str:
