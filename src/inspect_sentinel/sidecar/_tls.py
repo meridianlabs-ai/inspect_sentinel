@@ -77,7 +77,13 @@ def read_tls(
     # what Python's ssl and gRPC will make of them, checked before either listens
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
-        context.load_cert_chain(cert_path, key_path)
+        # an encrypted key would otherwise be asked for its password, now on
+        # a console nobody watches, and later by uvicorn
+        context.load_cert_chain(cert_path, key_path, password=_no_password)
+    except _EncryptedKeyError:
+        raise ValueError(
+            f"--tls-key {key} is encrypted, and the sidecar takes an unencrypted key."
+        ) from None
     except ssl.SSLError as ex:
         raise ValueError(
             f"--tls-cert {cert} and --tls-key {key} are not a certificate and its private key, in PEM: {ex}"
@@ -91,7 +97,12 @@ def read_tls(
             ) from None
     read = [(cert_path, certificate) for certificate in _certificates(cert_chain)]
     if ca_path is not None and ca_certs is not None:
-        read += [(ca_path, certificate) for certificate in _certificates(ca_certs)]
+        cas = _certificates(ca_certs)
+        if not cas or not all(_is_ca(certificate) for certificate in cas):
+            raise ValueError(
+                f"--tls-client-ca {client_ca} holds a certificate that is not a CA's: it holds the CAs a client certificate is signed by, not the client certificate."
+            )
+        read += [(ca_path, certificate) for certificate in cas]
     expiring, first = min(read, key=lambda each: each[1].not_valid_after_utc)
     return ServerTls(
         cert=cert_path,
@@ -112,9 +123,30 @@ def _read(path: Path, option: str) -> bytes:
         raise ValueError(f"{option} {path} can't be read: {ex}") from None
 
 
+class _EncryptedKeyError(Exception):
+    pass
+
+
+def _no_password() -> str:
+    raise _EncryptedKeyError()
+
+
 def _certificates(pem: bytes) -> list[x509.Certificate]:
     # every certificate in the file, which ssl has already found well formed
-    return x509.load_pem_x509_certificates(pem)
+    try:
+        return x509.load_pem_x509_certificates(pem)
+    except ValueError:
+        return []
+
+
+def _is_ca(certificate: x509.Certificate) -> bool:
+    try:
+        constraints = certificate.extensions.get_extension_for_class(
+            x509.BasicConstraints
+        )
+    except x509.ExtensionNotFound:
+        return False
+    return constraints.value.ca
 
 
 def _duration(left: timedelta) -> str:

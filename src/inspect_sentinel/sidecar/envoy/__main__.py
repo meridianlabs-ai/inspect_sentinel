@@ -114,7 +114,24 @@ def main() -> None:
         help="Require a client certificate signed by one of the CAs in this file of every agent that calls Envoy. Needs --listener-cert.",
     )
     arguments = parser.parse_args()
-    folder = PurePosixPath(arguments.sidecar_tls) if arguments.sidecar_tls else None
+    for option in (
+        "sidecar_tls",
+        "sidecar_ca",
+        "sidecar_client_cert",
+        "sidecar_client_key",
+        "sidecar_name",
+        "listener_cert",
+        "listener_key",
+        "listener_client_ca",
+    ):
+        # an empty value, as from an unset variable, would turn TLS off
+        if getattr(arguments, option) == "":
+            parser.error(f"--{option.replace('_', '-')} is empty.")
+    folder = (
+        PurePosixPath(arguments.sidecar_tls)
+        if arguments.sidecar_tls is not None
+        else None
+    )
     try:
         sys.stdout.write(
             envoy_yaml(

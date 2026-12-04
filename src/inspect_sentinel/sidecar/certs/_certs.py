@@ -121,7 +121,14 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
         .sign(ca_key, hashes.SHA256())
     )
     sidecar_key, sidecar = _issued(
-        ca, ca_key, names[0], names, ExtendedKeyUsageOID.SERVER_AUTH, start, end
+        ca,
+        ca_key,
+        # a host name may be longer than a common name may be
+        "inspect_sentinel sidecar",
+        names,
+        ExtendedKeyUsageOID.SERVER_AUTH,
+        start,
+        end,
     )
     envoy_key, envoy = _issued(
         ca,

@@ -676,7 +676,7 @@ def envoy_server(
 ) -> grpc.aio.Server:
     """A gRPC server for Envoy's `ext_proc` filter, which puts what Envoy hands over to a handler.
 
-    It listens without TLS, as Envoy's cluster for the sidecar is set up by `envoy_config()`: the sidecar is reached only from Envoy. Start it with `await server.start()`, in an asyncio event loop.
+    It listens without TLS, for a sidecar that only Envoy reaches. The sidecar's command serves the shim over TLS when it is given a certificate (`--tls-cert`). Start it with `await server.start()`, in an asyncio event loop.
 
     Args:
         handler: Judges each request and each reply.
@@ -684,7 +684,6 @@ def envoy_server(
         port: The port to listen on.
         max_body_bytes: The largest request or reply the shim holds. gRPC's own limit, 4 MiB, is raised to fit it, since Envoy sends a request's body in one message.
         headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name.
-        tls: The certificate to serve, and the CAs Envoy's client certificate must be signed by, or None to serve plain gRPC.
     """
     return bind_envoy_server(
         handler, host=host, port=port, max_body_bytes=max_body_bytes, headers=headers

@@ -360,9 +360,12 @@ class _SidecarTls:
 
     def transport_socket(self, alpn: list[str] | None = None) -> dict[str, Any]:
         try:
-            ipaddress.ip_address(self.name)
+            # compared as Envoy writes a certificate's address: `::1`, not
+            # `0:0:0:0:0:0:0:1`
+            name = str(ipaddress.ip_address(self.name))
             address = True
         except ValueError:
+            name = self.name
             address = False
         common: dict[str, Any] = {
             # Envoy checks the sidecar's certificate only when told what to
@@ -372,7 +375,7 @@ class _SidecarTls:
                 "match_typed_subject_alt_names": [
                     {
                         "san_type": "IP_ADDRESS" if address else "DNS",
-                        "matcher": {"exact": self.name},
+                        "matcher": {"exact": name},
                     }
                 ],
             }

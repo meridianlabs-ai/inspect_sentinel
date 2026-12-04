@@ -25,6 +25,8 @@ import grpc
 import httpx
 import pytest
 import uvicorn
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._eval_endpoint import INFO_PATH, PATH, TOKEN_VARIABLE
@@ -351,6 +353,8 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
         ("first", "second", None, "not a certificate and its private key"),
         ("first", "first", "missing", "can't be read"),
         ("first", "first", "key", "doesn't hold CA certificates"),
+        ("first", "first", "leaf", "not a CA's"),
+        ("first", "encrypted", None, "is encrypted"),
     ],
     ids=[
         "a certificate alone",
@@ -359,10 +363,13 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
         "another certificate's key",
         "a file that isn't there",
         "a key for CAs",
+        "a client certificate for CAs",
+        "an encrypted key",
     ],
 )
 def test_tls_settings_that_cant_be_served(
     issued: _Issued,
+    tmp_path: Path,
     cert: str | None,
     key: str | None,
     client_ca: str | None,
@@ -371,6 +378,10 @@ def test_tls_settings_that_cant_be_served(
     def file(folder: str | None, name: str) -> str | None:
         if folder is None:
             return None
+        if folder == "leaf":
+            return str(issued.first / ENVOY_CERT)
+        if folder == "encrypted":
+            return str(_encrypted(issued.first / SIDECAR_KEY, tmp_path))
         if folder == "missing":
             return str(issued.first / "missing.crt")
         if folder == "key":
@@ -383,6 +394,19 @@ def test_tls_settings_that_cant_be_served(
             file(key, SIDECAR_KEY),
             file(client_ca, CA_FILE),
         )
+
+
+def _encrypted(key: Path, folder: Path) -> Path:
+    loaded = serialization.load_pem_private_key(key.read_bytes(), password=None)
+    encrypted = folder / "encrypted.key"
+    encrypted.write_bytes(
+        loaded.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(b"secret"),
+        )
+    )
+    return encrypted
 
 
 def test_the_tls_stanza_names_files_beside_the_configuration(tmp_path: Path) -> None:
@@ -416,14 +440,27 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
     assert sorted(Path(path).name for path in written) == sorted(
         [CA_FILE, SIDECAR_CERT, SIDECAR_KEY, ENVOY_CERT, ENVOY_KEY]
     )
-    assert {path.name: path.stat().st_mode & 0o777 for path in folder.iterdir()} == {
-        CA_FILE: 0o644,
-        SIDECAR_CERT: 0o644,
-        SIDECAR_KEY: 0o600,
-        ENVOY_CERT: 0o644,
-        ENVOY_KEY: 0o600,
-    }
+    # a key is its owner's alone, whatever the umask lets certificates be
+    assert {
+        path.name: path.stat().st_mode & 0o077
+        for path in folder.iterdir()
+        if path.name in (SIDECAR_KEY, ENVOY_KEY)
+    } == {SIDECAR_KEY: 0, ENVOY_KEY: 0}
     assert "already holds" in capsys.readouterr().err
+
+
+def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
+    tmp_path: Path,
+) -> None:
+    long = f"{'a' * 60}.sidecar.example"
+    make_certificates([str(tmp_path / "long"), "--name", long])
+
+    issued = x509.load_pem_x509_certificate(
+        (tmp_path / "long" / SIDECAR_CERT).read_bytes()
+    )
+
+    names = issued.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    assert names.value.get_values_for_type(x509.DNSName) == [long]
 
 
 @pytest.mark.parametrize(
@@ -453,8 +490,28 @@ def test_envoy_tls_settings_that_cant_be_written(
         envoy_config(**settings)  # type: ignore[arg-type] # each a file's path
 
 
-def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address() -> None:
-    config = envoy_config(sidecar_host="10.0.0.5", sidecar_ca="/tls/ca.crt")
+@pytest.mark.parametrize("option", ["--sidecar-tls", "--sidecar-ca"])
+def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
+    generated = subprocess.run(
+        [sys.executable, "-m", "inspect_sentinel.sidecar.envoy", option, ""],
+        capture_output=True,
+        text=True,
+    )
+
+    assert generated.returncode == 2
+    assert f"{option} is empty" in generated.stderr
+    assert generated.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("host", "written"),
+    [("10.0.0.5", "10.0.0.5"), ("0:0:0:0:0:0:0:1", "::1")],
+    ids=["IPv4", "IPv6 written out"],
+)
+def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address(
+    host: str, written: str
+) -> None:
+    config = envoy_config(sidecar_host=host, sidecar_ca="/tls/ca.crt")
 
     clusters = {
         cluster["name"]: cluster for cluster in config["static_resources"]["clusters"]
@@ -463,7 +520,7 @@ def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address() -> None
         context = clusters[name]["transport_socket"]["typed_config"]
         validation = context["common_tls_context"]["validation_context"]
         assert validation["match_typed_subject_alt_names"] == [
-            {"san_type": "IP_ADDRESS", "matcher": {"exact": "10.0.0.5"}}
+            {"san_type": "IP_ADDRESS", "matcher": {"exact": written}}
         ]
         # an address is never sent as SNI, and no client certificate was given
         assert "sni" not in context
@@ -488,7 +545,9 @@ def tls_stack(issued: _Issued) -> Iterator[Stack]:
 def test_a_model_call_is_judged_through_envoy_over_mutual_tls(
     tls_stack: Stack, stream: bool
 ) -> None:
-    tls_stack.use(Handler(weather_rule(city="Oslo")))
+    # the reply calls get_weather for Paris, Tokyo and Lima, and the sentinel
+    # rejects Tokyo, so the reply reaches the client only through the shim
+    tls_stack.use(Handler(weather_rule()))
     sent = _answer_with(tls_stack, "anthropic", stream)
 
     answered = httpx.post(
@@ -498,7 +557,8 @@ def test_a_model_call_is_judged_through_envoy_over_mutual_tls(
     )
 
     assert answered.status_code == 200
-    assert answered.content == sent
+    assert answered.content != sent
+    assert b"Lima" in answered.content
 
 
 @_envoy
