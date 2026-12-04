@@ -59,7 +59,7 @@ def summarize_sentinel(
         by: What to group the steps by: any of `"sentinel"` (a sentinel's key in the samples' stats, as `stats` has it), `"stage"` and `"eval_id"`. None of them sums up every step in one row.
 
     Raises:
-        ValueError: If `by` names another column, or a frame lacks a column.
+        ValueError: If `by` names another column, or a frame with rows lacks a column.
     """
     unknown = [name for name in by if name not in _BY]
     if unknown:
