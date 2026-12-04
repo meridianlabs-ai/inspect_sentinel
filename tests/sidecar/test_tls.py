@@ -9,6 +9,7 @@ import argparse
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -409,6 +410,29 @@ def test_a_trusted_ca_about_to_expire_is_warned_of(
 
 def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None:
     assert _tls(issued.first, issued.trusted).warning() is None
+
+
+@pytest.mark.skipif(
+    shutil.which("openssl") is None, reason="makes the key with the openssl command"
+)
+def test_a_key_only_openssl_reads_is_taken(tmp_path: Path) -> None:
+    # a three-prime RSA key, which OpenSSL serves and cryptography can't read
+    key, cert = tmp_path / "three-prime.key", tmp_path / "three-prime.crt"
+    subprocess.run(
+        ["openssl", "genrsa", "-primes", "3", "-out", str(key), "2048"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            *("openssl", "req", "-x509", "-key", str(key), "-out", str(cert)),
+            *("-days", "1", "-subj", "/CN=localhost"),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    assert read_tls(str(cert), str(key), None) is not None
 
 
 def test_the_private_key_is_never_shown(issued: _Issued) -> None:

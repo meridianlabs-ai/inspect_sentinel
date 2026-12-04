@@ -28,7 +28,7 @@ from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_f
 from ._reply_stream import KEEPALIVE_SECONDS
 from ._sign import TIMESTAMP_WINDOW
 from ._state import RUN_EXPIRY, MemoryState
-from ._tls import CIPHERS, ServerTls, read_tls
+from ._tls import ServerTls, read_tls
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -582,7 +582,9 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
         ssl_certfile=tls.cert,
         ssl_keyfile=tls.key,
         ssl_cert_reqs=ssl.CERT_REQUIRED if cas is not None else ssl.CERT_NONE,
-        ssl_ciphers=CIPHERS,
+        # None keeps the TLS 1.2 suites Python's ssl starts with, its own or
+        # the system's policy, where older uvicorn releases set "TLSv1"
+        ssl_ciphers=None,
     )
     # uvicorn makes the context when it loads, and loads only once, so the
     # context it serves with is given the CAs as they were checked, rather

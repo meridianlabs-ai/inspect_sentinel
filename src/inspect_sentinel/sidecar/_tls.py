@@ -18,9 +18,6 @@ PostQuantum = Literal["preferred", "required"]
 POST_QUANTUM_GROUPS = ("X25519MLKEM768", "MLKEM1024")
 """The key exchange groups `required` takes: ML-KEM-768 with X25519, a post-quantum/traditional (PQ/T) hybrid, and ML-KEM-1024 alone."""
 
-CIPHERS = "@SECLEVEL=2:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:!aNULL:!eNULL:!aDSS:!SHA1:!AESCCM"
-"""The TLS 1.2 cipher suites the sidecar serves: Python's own default, which older uvicorn releases, within the `sidecar` extra's floor, replaced with `TLSv1`, a list with SHA-1 suites, unless told otherwise. TLS 1.3's suites are OpenSSL's."""
-
 EXPIRY_WARNING = timedelta(days=30)
 """How long before a certificate expires the sidecar starts to warn of it."""
 
@@ -146,7 +143,7 @@ def read_tls(
         raise ValueError(
             f"--tls-key {key} is not, in PEM, the private key of the first certificate in --tls-cert {cert}: {ex}"
         ) from None
-    if not _pair(chain[0], private_key):
+    if _pair(chain[0], private_key) is False:
         # the files were checked above; the shim is given the bytes read
         raise ValueError(
             f"--tls-key {key} is not the private key of the first certificate in --tls-cert {cert}, as they were read."
@@ -207,12 +204,14 @@ def _set_groups(context: ssl.SSLContext, groups: tuple[str, ...]) -> None:
         ) from None
 
 
-def _pair(certificate: x509.Certificate, key_pem: bytes) -> bool:
-    # whether the key read belongs to the certificate read
+def _pair(certificate: x509.Certificate, key_pem: bytes) -> bool | None:
+    # whether the key read belongs to the certificate read, or None for a key
+    # cryptography can't read that OpenSSL can, such as a three-prime RSA key,
+    # which OpenSSL's check of the files covers alone
     try:
         key = serialization.load_pem_private_key(key_pem, password=None)
     except (ValueError, TypeError, UnsupportedAlgorithm):
-        return False
+        return None
     spki = serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
     return key.public_key().public_bytes(
         *spki
