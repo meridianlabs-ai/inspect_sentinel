@@ -26,7 +26,7 @@ EXPIRY_WARNING = timedelta(days=30)
 class ServerTls:
     """The certificate the sidecar serves on its ports, and the CAs a proxy's client certificate is checked against, read at startup.
 
-    The certificates are read at startup, and what was read is written again as plain PEM, to `cert_file` and `client_ca_file` for uvicorn and to `cert_chain` and `client_ca_certs` for gRPC, so that every port serves and trusts exactly the certificates whose expiry is checked.
+    The certificates are read at startup, and what was read is written again as plain PEM, to `cert_file` and `client_ca_file` for uvicorn and to `cert_chain` and `client_ca_certs` for gRPC, so that every TLS port serves, and every port that asks for a client certificate trusts, exactly the certificates whose expiry is checked.
     """
 
     cert: Path
