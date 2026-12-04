@@ -774,7 +774,7 @@ class ShimServer(NamedTuple):
 def check_credentials(tls: ServerTls) -> None:
     """Check that gRPC can serve the certificate and key, which the HTTP ports may take and gRPC's BoringSSL not, such as a three-prime RSA, Ed448 or Brainpool key.
 
-    gRPC finds out only when the shim binds, and reports it as a failure to bind, so the credentials are tried first on a server of their own, on a port the system chooses. A plain port is bound on it first: where even that fails, as under a sandbox that lets the sidecar bind only its own ports, nothing is concluded, and the shim's own bind reports what it finds.
+    gRPC finds out only when the shim binds, and reports it as a failure to bind, so the credentials are tried first on a server of their own, on a port the system chooses. Where that fails, a plain port is tried on another: only if it binds are the credentials to blame. Where neither binds, as under a sandbox that lets the sidecar bind only its own ports or with no port left to choose, nothing is concluded, and the shim's own bind reports what it finds.
 
     Args:
         tls: The certificate and key the shim is to serve.
@@ -782,25 +782,30 @@ def check_credentials(tls: ServerTls) -> None:
     Raises:
         ValueError: If gRPC can't serve them.
     """
+    if _binds(grpc.ssl_server_credentials([(tls.private_key, tls.cert_chain)])):
+        return
+    if not _binds(None):
+        return
+    raise ValueError(
+        f"--tls-cert {tls.cert} and --tls-key {tls.key} are a certificate and key the Envoy shim's gRPC can't serve, such as a three-prime RSA, Ed448 or Brainpool key. "
+        "With --envoy-port, give the sidecar a P-256 or P-384 key, or an RSA key, as `python -m inspect_sentinel.sidecar.certs` and `openssl genrsa` make."
+    )
+
+
+def _binds(credentials: grpc.ServerCredentials | None) -> bool:
+    # whether a server of its own binds a port the system chooses, with these
+    # credentials or plainly; it is stopped, and the port freed, either way
     probe = grpc.server(ThreadPoolExecutor(max_workers=1))
     try:
-        try:
+        if credentials is None:
             probe.add_insecure_port("127.0.0.1:0")
-        except RuntimeError:
-            # the probe can't bind at all, so its secure bind would say
-            # nothing of the credentials
-            return
-        probe.add_secure_port(
-            "127.0.0.1:0",
-            grpc.ssl_server_credentials([(tls.private_key, tls.cert_chain)]),
-        )
+        else:
+            probe.add_secure_port("127.0.0.1:0", credentials)
     except RuntimeError:
-        raise ValueError(
-            f"--tls-cert {tls.cert} and --tls-key {tls.key} are a certificate and key the Envoy shim's gRPC can't serve, such as a three-prime RSA, Ed448 or Brainpool key. "
-            "With --envoy-port, give the sidecar a P-256 or P-384 key, or an RSA key, as `python -m inspect_sentinel.sidecar.certs` and `openssl genrsa` make."
-        ) from None
+        return False
     finally:
         probe.stop(None)
+    return True
 
 
 def bind_envoy_server(
