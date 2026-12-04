@@ -104,7 +104,10 @@ jobs:
           actions-cache: none
       # The environment of `make test-litellm` and `make check-litellm`: the
       # guardrail, the matrix LiteLLM and the test tools, with no cooldown, as
-      # the Makefile has it.
+      # the Makefile has it. opentelemetry-api is capped below 1.46, which made
+      # get_logger()'s arguments after the name keyword-only while FastAPI
+      # 0.165.1 passes them by position, so LiteLLM's proxy fails on every
+      # request (#320).
       - name: Install the guardrail's environment
         uses: meridianlabs-ai/actions/install-python-dependencies@379d22d3de5afc85e1005ad069250ed3969f05e2 # main
         with:
@@ -124,6 +127,7 @@ jobs:
             httpx
             anthropic>=2
             pyright
+            opentelemetry-api<1.46
       - name: Run the guardrail's tests
         working-directory: src/proxies/litellm
         run: |

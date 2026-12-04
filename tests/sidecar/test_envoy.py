@@ -32,6 +32,7 @@ from tests.sidecar._envoy import IMAGE, Scripted, Stack, docker_missing, envoy_s
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
+    FailsAt,
     anthropic_recorded,
     every_call_rule,
     holding,
@@ -594,6 +595,29 @@ def test_unreadable_request_is_refused_before_the_provider_is_called(
         "The request couldn't be read, so it was not judged."
     )
     assert stack.provider.received == []
+
+
+def test_request_the_shim_fails_on_is_refused_before_the_provider_is_called(
+    stack: Stack,
+) -> None:
+    stack.use(FailsAt("request"))
+
+    answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))
+
+    # Envoy's own refusal, which has no body, where the shim's has one
+    assert (answered.status_code, answered.content) == (500, b"")
+    assert stack.provider.received == []
+
+
+def test_reply_the_shim_fails_on_is_refused(stack: Stack) -> None:
+    stack.use(FailsAt("reply_stream"))
+    _answer_with(stack, "anthropic", False)
+
+    answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))
+
+    assert (answered.status_code, answered.content) == (500, b"")
+    # the request was judged and sent on, so it is the reply that failed
+    assert len(stack.provider.received) == 1
 
 
 @protocol

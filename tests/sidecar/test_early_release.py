@@ -1,3 +1,4 @@
+import contextlib
 import json
 import re
 from dataclasses import replace
@@ -29,6 +30,7 @@ from inspect_sentinel.sidecar import (
 )
 from inspect_sentinel.sidecar._errors import JudgingTimeoutError
 from inspect_sentinel.sidecar._handler import RequestResult
+from inspect_sentinel.sidecar._json import MAX_DEPTH
 from inspect_sentinel.sidecar._reply_stream import KEEPALIVE
 from inspect_sentinel.sidecar._wire import Format, UnreadableError
 from tests.sidecar._traffic import (
@@ -453,6 +455,63 @@ async def test_a_stream_that_stops_short_after_content_went_out_fails_in_the_str
 
     assert isinstance(outputs[0], Release) and isinstance(outputs[-1], ErrorEvent)
     assert b"couldn't be read" in outputs[-1].data
+    assert await _result(handler) == ("not_judged", "unreadable")
+
+
+@pytest.mark.anyio
+async def test_a_first_event_nested_too_deeply_is_refused_before_anything_goes_out() -> (
+    None
+):
+    # Without a format, the first event's data says which API the stream is
+    # in, and an event with none, as OpenAI's last, is filler, which goes out
+    # with the next text released. One nested too deeply to read isn't filler.
+    asked, reply = _exchange("chat", inspect=True)
+    handler = await holding(Handler(noting([], "reject", "Cairo"), release="early"))
+    await handler.request(asked)
+    stream = handler.reply_stream(replace(_start(reply), format=None))
+    deep = b"data: " + b"[" * (MAX_DEPTH + 1) + b"]" * (MAX_DEPTH + 1) + b"\n\n"
+    # text, which is released as it arrives, and what was ahead of it with it
+    chunks = [{"role": "assistant", "content": "Sunny"}, {"content": " in Paris."}, {}]
+    text = b"".join(
+        b"data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": None if delta else "stop",
+                    }
+                ],
+            }
+        ).encode()
+        + b"\n\n"
+        for delta in chunks
+    )
+    outputs: list[Output] = []
+    raised: list[UnreadableError] = []
+
+    async def read() -> None:
+        try:
+            async for output in stream:
+                outputs.append(output)
+        except UnreadableError as ex:
+            raised.append(ex)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            with contextlib.suppress(UnreadableError):
+                for part in (deep, text, b"data: [DONE]\n\n"):
+                    await stream.feed(part)
+                await stream.end()
+
+    assert outputs == [] and raised
     assert await _result(handler) == ("not_judged", "unreadable")
 
 

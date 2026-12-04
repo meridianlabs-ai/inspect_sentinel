@@ -180,9 +180,11 @@ class Switched:
     def __init__(self) -> None:
         self.handler: Handler | None = None
 
-    async def request(self, request: Request) -> Answer:
+    def request(self, request: Request) -> Awaitable[Answer]:
+        # handed on as it is called, so that a handler that raises before it
+        # gives anything to await does so here too
         assert self.handler is not None
-        return await self.handler.request(request)
+        return self.handler.request(request)
 
     async def reply(self, reply: Reply) -> Answer:
         assert self.handler is not None
