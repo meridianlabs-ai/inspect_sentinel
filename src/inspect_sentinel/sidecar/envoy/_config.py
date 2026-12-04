@@ -85,7 +85,7 @@ def envoy_config(
 
     Envoy's own listener is plain HTTP unless `listener_cert` is given. With it, Envoy serves TLS 1.2 or later, with HTTP/2 or HTTP/1.1 as the client chooses, and requires a client certificate from an agent only if `listener_client_ca` is given. Nothing else controls who can reach Envoy: put it where only the agents it serves can, or add Envoy's own authentication.
 
-    Over TLS, to the sidecar and on the listener, key exchange with a post-quantum component is preferred: Envoy offers the hybrid `X25519MLKEM768` first, and also takes X25519 and P-256 (`PREFERRED_GROUPS`). With `post_quantum="required"`, Envoy uses TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024` (`REQUIRED_GROUPS`), and refuses traditional key exchange. Envoy's connections to the providers are left to Envoy's defaults under either.
+    Over TLS, to the sidecar and on the listener, key exchange with a post-quantum component is preferred: Envoy offers the hybrid `X25519MLKEM768` first, and also takes X25519 and P-256 (`PREFERRED_GROUPS`). With `post_quantum="required"`, Envoy uses TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024` (`REQUIRED_GROUPS`), and refuses traditional key exchange. It governs the connections that use TLS: one left plain, as to a sidecar beside Envoy, stays plain. Envoy's connections to the providers are left to Envoy's defaults under either.
 
     Every file is named as it is in Envoy's file system, and read by Envoy when it starts.
 
@@ -127,6 +127,10 @@ def envoy_config(
     if listener_client_ca is not None and listener_cert is None:
         raise ValueError(
             "Requiring a client certificate of an agent needs the listener's own certificate."
+        )
+    if post_quantum not in ("preferred", "required"):
+        raise ValueError(
+            f"post_quantum is preferred or required, not {post_quantum!r}."
         )
     if post_quantum == "required" and sidecar_ca is None and listener_cert is None:
         raise ValueError(
@@ -398,7 +402,7 @@ class _SidecarTls:
             name = str(given).partition("%")[0]
             address = True
         common: dict[str, Any] = {
-            "tls_params": _tls_params(self.post_quantum, upstream=True),
+            "tls_params": _tls_params(self.post_quantum),
             # Envoy checks the sidecar's certificate only when told what to
             # trust and which name it must carry
             "validation_context": {
@@ -430,9 +434,7 @@ class _SidecarTls:
         return {"transport_socket": {"name": _TLS_SOCKET, "typed_config": context}}
 
 
-def _tls_params(
-    post_quantum: Literal["preferred", "required"], *, upstream: bool
-) -> dict[str, Any]:
+def _tls_params(post_quantum: Literal["preferred", "required"]) -> dict[str, Any]:
     # Envoy's client side stops at TLS 1.2 unless told otherwise
     if post_quantum == "required":
         return {
@@ -441,8 +443,7 @@ def _tls_params(
             "ecdh_curves": list(REQUIRED_GROUPS),
         }
     return {
-        # the sidecar serves TLS 1.3 whatever its Python; an agent may not
-        "tls_minimum_protocol_version": "TLSv1_3" if upstream else "TLSv1_2",
+        "tls_minimum_protocol_version": "TLSv1_2",
         "tls_maximum_protocol_version": "TLSv1_3",
         "ecdh_curves": list(PREFERRED_GROUPS),
     }
@@ -455,7 +456,7 @@ def _listener_tls(
     post_quantum: Literal["preferred", "required"],
 ) -> dict[str, Any]:
     common: dict[str, Any] = {
-        "tls_params": _tls_params(post_quantum, upstream=False),
+        "tls_params": _tls_params(post_quantum),
         "alpn_protocols": ["h2", "http/1.1"],
         "tls_certificates": [
             {"certificate_chain": {"filename": cert}, "private_key": {"filename": key}}

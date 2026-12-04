@@ -627,9 +627,13 @@ def _envoy_shim(
         await shim.server.start()
         # beside uvicorn's line for each endpoint, which says where it listens,
         # and so the port the system chose for port 0
-        logging.getLogger("uvicorn.error").info(
-            "Envoy shim running on %s", shim.address
-        )
+        log = logging.getLogger("uvicorn.error")
+        log.info("Envoy shim running on %s", shim.address)
+        if tls is not None and tls.post_quantum == "required":
+            log.warning(
+                "The Envoy shim can't refuse traditional key exchange itself, as gRPC can't restrict it: "
+                "it takes what Envoy offers, so Envoy's configuration must be written with --post-quantum required."
+            )
         return shim.server
 
     return start_shim

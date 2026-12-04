@@ -639,6 +639,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
         ({"listener_cert": "envoy.crt"}, "with its key"),
         ({"listener_client_ca": "ca.crt"}, "needs the listener's own certificate"),
         ({"post_quantum": "required"}, "applies to TLS"),
+        ({"post_quantum": "require"}, "preferred or required"),
     ],
     ids=[
         "a client certificate without its key",
@@ -647,6 +648,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
         "a listener's certificate without its key",
         "a listener's CA without its certificate",
         "post-quantum key exchange required without TLS",
+        "a policy that isn't one",
     ],
 )
 def test_envoy_tls_settings_that_cant_be_written(
@@ -698,8 +700,8 @@ def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address(
 
 
 _GROUPS = pytest.mark.skipif(
-    not hasattr(ssl.SSLContext, "set_groups"),
-    reason="restricting key exchange groups needs Python 3.15's ssl",
+    not hasattr(ssl.SSLContext, "set_groups") or ssl.OPENSSL_VERSION_INFO < (3, 5),
+    reason="restricting key exchange groups needs Python 3.15's ssl, and ML-KEM OpenSSL 3.5",
 )
 
 
@@ -809,7 +811,7 @@ def test_requiring_post_quantum_key_exchange_of_the_envoy_shim_needs_envoys_cert
             "preferred",
             ["X25519MLKEM768", "X25519", "P-256", "P-384"],
             ("TLSv1_2", "TLSv1_3"),
-            ("TLSv1_3", "TLSv1_3"),
+            ("TLSv1_2", "TLSv1_3"),
         ),
         (
             "required",
@@ -941,6 +943,11 @@ def test_envoys_listener_prefers_post_quantum_key_exchange_and_takes_traditional
 
     assert _negotiated(port, "X25519MLKEM768:X25519", issued.first) == "X25519MLKEM768"
     assert _negotiated(port, "X25519", issued.first) is not None
+    # the client that a listener requiring post-quantum key exchange refuses
+    assert (
+        _negotiated(port, "X25519MLKEM768:X25519:P-384", issued.first, tls12=True)
+        is not None
+    )
 
 
 @pytest.fixture(scope="module")
@@ -987,7 +994,11 @@ def test_envoys_listener_refuses_traditional_key_exchange_when_post_quantum_is_r
     assert _negotiated(port, "X25519MLKEM768", issued.first) == "X25519MLKEM768"
     assert _negotiated(port, "MLKEM1024", issued.first) == "MLKEM1024"
     assert _negotiated(port, "X25519:P-256:P-384", issued.first) is None
-    assert _negotiated(port, "X25519MLKEM768:X25519", issued.first, tls12=True) is None
+    # P-384 too, which a TLS 1.2 client needs to take the P-384 certificate
+    assert (
+        _negotiated(port, "X25519MLKEM768:X25519:P-384", issued.first, tls12=True)
+        is None
+    )
 
 
 _RUNNING = re.compile(r"Uvicorn running on (https?)://\S*:(\d+)")
