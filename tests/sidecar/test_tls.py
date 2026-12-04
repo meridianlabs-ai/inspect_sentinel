@@ -447,9 +447,7 @@ def test_a_key_only_openssl_reads_is_taken_where_it_can_be_served(
         _envoy_shim(Handler(weather_rule()), arguments, served)
 
 
-def test_a_key_grpc_cant_serve_is_refused_by_option_with_the_envoy_shim(
-    tmp_path: Path,
-) -> None:
+def _ed448(tmp_path: Path) -> ServerTls:
     # an Ed448 key, which cryptography reads and OpenSSL serves, and gRPC's
     # BoringSSL doesn't
     key = ed448.Ed448PrivateKey.generate()
@@ -476,6 +474,13 @@ def test_a_key_grpc_cant_serve_is_refused_by_option_with_the_envoy_shim(
     )
     served = read_tls(str(cert), str(key_file), None)
     assert served is not None
+    return served
+
+
+def test_a_key_grpc_cant_serve_is_refused_by_option_with_the_envoy_shim(
+    tmp_path: Path,
+) -> None:
+    served = _ed448(tmp_path)
     parser = argparse.ArgumentParser()
     add_arguments(parser)
     arguments = parser.parse_args(["--sentinel", "weather_rule", "--envoy-port", "0"])
@@ -484,6 +489,32 @@ def test_a_key_grpc_cant_serve_is_refused_by_option_with_the_envoy_shim(
         ValueError, match="--tls-key .* the Envoy shim's gRPC can't serve"
     ):
         _envoy_shim(Handler(weather_rule()), arguments, served)
+
+
+def test_a_probe_that_cant_bind_at_all_blames_no_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # as under a sandbox that lets the sidecar bind only its own ports: the
+    # probe's port is refused whatever the credentials
+    from inspect_sentinel.sidecar.envoy import _shim
+
+    class _NoBinding:
+        def add_insecure_port(self, address: str) -> int:
+            raise RuntimeError(f"Failed to bind to address {address}")
+
+        def add_secure_port(self, address: str, credentials: object) -> int:
+            raise RuntimeError(f"Failed to bind to address {address}")
+
+        def stop(self, grace: float | None) -> None:
+            pass
+
+    def no_binding(*_: object) -> _NoBinding:
+        return _NoBinding()
+
+    monkeypatch.setattr(grpc, "server", no_binding)
+
+    # an Ed448 key gRPC can't serve, which a probe that can't bind can't tell
+    _shim.check_credentials(_ed448(tmp_path))
 
 
 def test_a_key_grpc_serves_passes_the_envoy_shims_check(issued: _Issued) -> None:

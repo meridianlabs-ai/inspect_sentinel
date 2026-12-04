@@ -774,7 +774,7 @@ class ShimServer(NamedTuple):
 def check_credentials(tls: ServerTls) -> None:
     """Check that gRPC can serve the certificate and key, which the HTTP ports may take and gRPC's BoringSSL not, such as a three-prime RSA, Ed448 or Brainpool key.
 
-    gRPC finds out only when the shim binds, and reports it as a failure to bind, so the credentials are tried first on a server of their own, on a port the system chooses, which fails only for them.
+    gRPC finds out only when the shim binds, and reports it as a failure to bind, so the credentials are tried first on a server of their own, on a port the system chooses. A plain port is bound on it first: where even that fails, as under a sandbox that lets the sidecar bind only its own ports, nothing is concluded, and the shim's own bind reports what it finds.
 
     Args:
         tls: The certificate and key the shim is to serve.
@@ -784,6 +784,12 @@ def check_credentials(tls: ServerTls) -> None:
     """
     probe = grpc.server(ThreadPoolExecutor(max_workers=1))
     try:
+        try:
+            probe.add_insecure_port("127.0.0.1:0")
+        except RuntimeError:
+            # the probe can't bind at all, so its secure bind would say
+            # nothing of the credentials
+            return
         probe.add_secure_port(
             "127.0.0.1:0",
             grpc.ssl_server_credentials([(tls.private_key, tls.cert_chain)]),
