@@ -239,6 +239,35 @@ def test_a_plain_client_is_refused(mutual: _Ports) -> None:
         httpx.get(f"http://127.0.0.1:{mutual.proxy}/health", timeout=10)
 
 
+def test_the_cas_as_read_are_trusted_even_if_their_file_is_replaced(
+    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cas = tmp_path / "cas.crt"
+    cas.write_bytes((issued.first / CA_FILE).read_bytes())
+    served = _tls(issued.first, cas)
+    # replaced after it was read and checked, as before the ports start
+    cas.write_bytes((issued.other / CA_FILE).read_bytes())
+
+    with _sidecar(served, monkeypatch) as ports:
+        with _client(
+            issued.first / CA_FILE,
+            issued.first,
+            base_url=f"https://localhost:{ports.proxy}",
+        ) as client:
+            trusted = client.get("/health")
+        with (
+            _client(
+                issued.first / CA_FILE,
+                issued.other,
+                base_url=f"https://localhost:{ports.proxy}",
+            ) as client,
+            pytest.raises(httpx.TransportError),
+        ):
+            client.get("/health")
+
+    assert trusted.text == "ok"
+
+
 def test_the_endpoint_for_evals_asks_for_its_token_and_no_certificate(
     issued: _Issued, mutual: _Ports
 ) -> None:

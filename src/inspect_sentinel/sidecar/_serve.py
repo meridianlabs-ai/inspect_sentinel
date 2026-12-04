@@ -574,14 +574,14 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
 def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Config:
     if tls is None or not listener.tls:
         return uvicorn.Config(listener.app, host=host, port=listener.port)
-    mutual = listener.client_certificate and tls.client_ca is not None
+    cas = tls.client_ca_certs if listener.client_certificate else None
     config = uvicorn.Config(
         listener.app,
         host=host,
         port=listener.port,
         ssl_certfile=tls.cert,
         ssl_keyfile=tls.key,
-        ssl_cert_reqs=ssl.CERT_REQUIRED if mutual else ssl.CERT_NONE,
+        ssl_cert_reqs=ssl.CERT_REQUIRED if cas is not None else ssl.CERT_NONE,
         ssl_ciphers=CIPHERS,
     )
     # uvicorn makes the context when it loads, and loads only once, so the
@@ -589,9 +589,8 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
     # than reading their file again, and held to `post_quantum`
     config.load()
     assert config.ssl is not None
-    if mutual:
-        assert tls.client_ca_certs is not None
-        config.ssl.load_verify_locations(cadata=tls.client_ca_certs.decode("ascii"))
+    if cas is not None:
+        config.ssl.load_verify_locations(cadata=cas.decode("ascii"))
     tls.restrict(config.ssl)
     return config
 

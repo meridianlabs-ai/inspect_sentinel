@@ -28,7 +28,7 @@ EXPIRY_WARNING = timedelta(days=30)
 class ServerTls:
     """The certificate the sidecar serves on its ports, and the CAs a proxy's client certificate is checked against, read at startup.
 
-    A file is taken only if OpenSSL finds no certificate in it that the plain PEM reading here skipped. Every port trusts the CAs as read, in `client_ca_certs`. The Envoy shim serves the certificate as read, in `cert_chain`; the HTTP ports read its file themselves at startup, which holds the same certificates unless the file is replaced while the sidecar starts.
+    A file is taken only if OpenSSL finds no certificate in it that the plain PEM reading here skipped. Every port that asks for a client certificate trusts the CAs as read, in `client_ca_certs`. The Envoy shim serves the certificate as read, in `cert_chain`; the HTTP ports read its file themselves at startup, which holds the same certificates unless the file is replaced while the sidecar starts.
     """
 
     cert: Path
@@ -222,8 +222,9 @@ def _skipped(
     # Whether OpenSSL finds certificates in the file that the plain PEM
     # reading of `pem` skipped, such as one in its TRUSTED CERTIFICATE form,
     # or None if OpenSSL finds none. OpenSSL keeps one copy of a certificate
-    # given twice, so only distinct ones are counted. Read from the file,
-    # since only OpenSSL's reading of a file takes the TRUSTED form.
+    # given twice, so only distinct ones are counted. OpenSSL counts the file
+    # again, since only its reading of a file takes the TRUSTED form; a file
+    # replaced in between is the startup window the docs describe.
     store = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         store.load_verify_locations(path)
