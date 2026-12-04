@@ -6,6 +6,7 @@ import os
 import ssl
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -549,7 +550,7 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         arguments: Parsed arguments that `add_arguments` defined.
 
     Raises:
-        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed, or the TLS options are incomplete or name files that don't hold a certificate, its key and CAs.
+        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
     """
     _quiet_health_checks()
     tls = read_tls(
@@ -564,17 +565,18 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
             for listener in apps(handler, arguments, tls)
         ]
         shim = _envoy_shim(handler, arguments, tls)
-    except BaseException:
-        # a sidecar that won't start leaves no copy of its certificates behind
+        try:
+            anyio.run(_serve_all, servers, shim, handler, tls)
+        except KeyboardInterrupt:
+            # a server that stops for Ctrl-C raises it again once it has
+            # stopped, and stopping is what was asked, as `uvicorn.run` takes it
+            pass
+    finally:
+        # the copy of the certificates goes when the sidecar stops, however
+        # it stops, and a copy that can't be removed hides no error
         if tls is not None:
-            tls.folder.cleanup()
-        raise
-    try:
-        anyio.run(_serve_all, servers, shim, handler, tls)
-    except KeyboardInterrupt:
-        # a server that stops for Ctrl-C raises it again once it has stopped,
-        # and stopping is what was asked, as `uvicorn.run` takes it
-        pass
+            with suppress(OSError):
+                tls.folder.cleanup()
 
 
 def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Config:

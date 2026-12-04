@@ -402,6 +402,10 @@ def test_a_sidecar_that_fails_to_start_after_reading_its_certificates_leaves_non
         ]
     )
 
+    # serve() quiets the access log's health checks, for the process
+    access = logging.getLogger("uvicorn.access")
+    monkeypatch.setattr(access, "filters", list(access.filters))
+
     with pytest.raises(ValueError, match=TOKEN_VARIABLE):
         serve(Handler(weather_rule()), arguments)
 
@@ -433,8 +437,8 @@ def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
                 context.wrap_socket(raw, server_hostname="localhost"),
             ):
                 return True
-        # a refused handshake, and nothing else, as the server may reset
-        except (ssl.SSLError, ConnectionResetError):
+        # a refused handshake, however the server ends it, and nothing else
+        except (ssl.SSLError, ConnectionError):
             return False
 
     with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:

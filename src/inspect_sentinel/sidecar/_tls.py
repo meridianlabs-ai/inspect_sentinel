@@ -3,6 +3,7 @@ from __future__ import annotations
 import platform
 import ssl
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -142,10 +143,7 @@ def read_tls(
         certificate.public_bytes(Encoding.PEM) for certificate in chain
     )
     try:
-        # a folder that can't be removed never hides the error that removes it
-        folder = tempfile.TemporaryDirectory(
-            prefix="inspect-sentinel-tls-", ignore_cleanup_errors=True
-        )
+        folder = tempfile.TemporaryDirectory(prefix="inspect-sentinel-tls-")
     except OSError as ex:
         raise ValueError(_no_folder(ex)) from None
     try:
@@ -214,8 +212,10 @@ def read_tls(
             folder=folder,
         )
     except BaseException:
-        # a sidecar that won't start leaves no copy of its certificates behind
-        folder.cleanup()
+        # a sidecar that won't start leaves no copy of its certificates
+        # behind, and a copy that can't be removed hides no error
+        with suppress(OSError):
+            folder.cleanup()
         raise
 
 

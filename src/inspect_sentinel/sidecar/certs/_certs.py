@@ -5,6 +5,7 @@ import ipaddress
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -155,7 +156,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
     written: list[Path] = []
     try:
         for name, content, private in contents:
-            written.append(_write(folder / name, content, private=private))
+            _write(folder / name, content, private=private, made=written)
     except BaseException:
         # none half made, as when Ctrl-C stops it: a folder that holds some of
         # them is refused next time
@@ -231,23 +232,20 @@ def _key_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
     )
 
 
-def _write(path: Path, content: bytes, *, private: bool) -> Path:
-    # a key is readable by its owner alone from the moment it exists
+def _write(path: Path, content: bytes, *, private: bool, made: list[Path]) -> None:
+    # a key is readable by its owner alone from the moment it exists; the
+    # file is in `made` from then too, so whoever made it removes it on any
+    # failure after, a full disk while writing included
     descriptor = os.open(
         path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o644
     )
+    made.append(path)
     try:
         file = os.fdopen(descriptor, "wb")
     except BaseException:
-        os.close(descriptor)
-        path.unlink(missing_ok=True)
+        # fdopen may have closed it already
+        with suppress(OSError):
+            os.close(descriptor)
         raise
-    try:
-        with file:
-            file.write(content)
-    except BaseException:
-        # this file, which this call made, and no other: a full disk shows
-        # here, after the file exists
-        path.unlink(missing_ok=True)
-        raise
-    return path
+    with file:
+        file.write(content)
