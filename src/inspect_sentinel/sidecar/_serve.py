@@ -581,14 +581,17 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
         port=listener.port,
         ssl_certfile=tls.cert,
         ssl_keyfile=tls.key,
-        ssl_ca_certs=str(tls.client_ca) if mutual else None,
         ssl_cert_reqs=ssl.CERT_REQUIRED if mutual else ssl.CERT_NONE,
         ssl_ciphers=CIPHERS,
     )
     # uvicorn makes the context when it loads, and loads only once, so the
-    # key exchange is held to `post_quantum` on the context it serves with
+    # context it serves with is given the CAs as they were checked, rather
+    # than reading their file again, and held to `post_quantum`
     config.load()
     assert config.ssl is not None
+    if mutual:
+        assert tls.client_ca_certs is not None
+        config.ssl.load_verify_locations(cadata=tls.client_ca_certs.decode("ascii"))
     tls.restrict(config.ssl)
     return config
 

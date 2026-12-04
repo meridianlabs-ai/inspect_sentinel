@@ -28,7 +28,7 @@ EXPIRY_WARNING = timedelta(days=30)
 class ServerTls:
     """The certificate the sidecar serves on its ports, and the CAs a proxy's client certificate is checked against, read at startup.
 
-    A file is taken only if OpenSSL finds no certificate in it that the plain PEM reading here skipped, so the HTTP ports, which read the files themselves, serve and trust exactly the certificates whose expiry is checked. The Envoy shim is given them as read, in `cert_chain` and `client_ca_certs`.
+    A file is taken only if OpenSSL finds no certificate in it that the plain PEM reading here skipped. Every port trusts the CAs as read, in `client_ca_certs`. The Envoy shim serves the certificate as read, in `cert_chain`; the HTTP ports read its file themselves at startup, which holds the same certificates unless the file is replaced while the sidecar starts.
     """
 
     cert: Path
@@ -122,8 +122,9 @@ def read_tls(
         raise ValueError("--tls-cert and --tls-key are given together.")
     cert_path, key_path = Path(cert), Path(key)
     ca_path = Path(client_ca) if client_ca is not None else None
-    chain = _certificates(_read(cert_path, "--tls-cert"))
-    if not chain or _skipped(cert_path, chain) is not False:
+    pem = _read(cert_path, "--tls-cert")
+    chain = _certificates(pem)
+    if not chain or _skipped(cert_path, pem, chain, "--tls-cert") is not False:
         raise ValueError(
             f"--tls-cert {cert} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes the certificate first, then any intermediate certificates, each in plain PEM."
         )
@@ -149,8 +150,9 @@ def read_tls(
     read = [(cert_path, certificate) for certificate in chain]
     ca_certs: bytes | None = None
     if ca_path is not None:
-        cas = _certificates(_read(ca_path, "--tls-client-ca"))
-        skipped = _skipped(ca_path, cas)
+        ca_pem = _read(ca_path, "--tls-client-ca")
+        cas = _certificates(ca_pem)
+        skipped = _skipped(ca_path, ca_pem, cas, "--tls-client-ca")
         if skipped is None:
             raise ValueError(
                 f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM."
@@ -214,17 +216,22 @@ def _no_password() -> str:
     raise _EncryptedKeyError()
 
 
-def _skipped(path: Path, read: list[x509.Certificate]) -> bool | None:
+def _skipped(
+    path: Path, pem: bytes, read: list[x509.Certificate], option: str
+) -> bool | None:
     # Whether OpenSSL finds certificates in the file that the plain PEM
-    # reading skipped, such as one in its TRUSTED CERTIFICATE form, or None
-    # if OpenSSL finds none. OpenSSL keeps one copy of a certificate given
-    # twice, so only distinct ones are counted.
+    # reading of `pem` skipped, such as one in its TRUSTED CERTIFICATE form,
+    # or None if OpenSSL finds none. OpenSSL keeps one copy of a certificate
+    # given twice, so only distinct ones are counted. Read from the file,
+    # since only OpenSSL's reading of a file takes the TRUSTED form.
     store = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         store.load_verify_locations(path)
     except ssl.SSLError:
         return None
-    if _other_certificate_blocks(path.read_bytes()):
+    except OSError as ex:
+        raise ValueError(f"{option} {path} can't be read: {ex}") from None
+    if _other_certificate_blocks(pem):
         # also where the same certificate follows in plain PEM, which the
         # count below can't see, as OpenSSL keeps one copy of it
         return True

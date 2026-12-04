@@ -312,7 +312,6 @@ def envoy_stack(
             log_level="warning",
             ssl_certfile=served.cert if served else None,
             ssl_keyfile=served.key if served else None,
-            ssl_ca_certs=str(served.client_ca) if served else None,
             ssl_cert_reqs=ssl.CERT_REQUIRED if served else ssl.CERT_NONE,
             ssl_ciphers=CIPHERS,
         )
@@ -320,6 +319,10 @@ def envoy_stack(
             # as the sidecar holds its context to `post_quantum`
             config.load()
             assert config.ssl is not None
+            assert served.client_ca_certs is not None
+            config.ssl.load_verify_locations(
+                cadata=served.client_ca_certs.decode("ascii")
+            )
             served.restrict(config.ssl)
         sidecar = uvicorn.Server(config)
         serving = asyncio.ensure_future(sidecar.serve())
