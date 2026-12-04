@@ -583,7 +583,8 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
         ssl_keyfile=tls.key,
         ssl_cert_reqs=ssl.CERT_REQUIRED if cas is not None else ssl.CERT_NONE,
         # None keeps the TLS 1.2 suites Python's ssl starts with, its own or
-        # the system's policy, where older uvicorn releases set "TLSv1"
+        # the system's policy, which `restrict` narrows, where older uvicorn
+        # releases set "TLSv1"
         ssl_ciphers=None,
     )
     # uvicorn makes the context when it loads, and loads only once, so the

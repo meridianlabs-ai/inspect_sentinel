@@ -435,6 +435,25 @@ def test_a_key_only_openssl_reads_is_taken(tmp_path: Path) -> None:
     assert read_tls(str(cert), str(key), None) is not None
 
 
+@pytest.mark.parametrize("policy", ["DEFAULT", "ALL", "ECDHE+AESGCM"])
+def test_tls_1_2_keeps_only_forward_secret_suites_without_sha_1(
+    issued: _Issued, policy: str
+) -> None:
+    # as a Python that takes OpenSSL's own list, a looser one, and a stricter
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.set_ciphers(policy)
+    before = {suite["name"] for suite in context.get_ciphers()}
+
+    _tls(issued.first, None).restrict(context)
+
+    after = [suite for suite in context.get_ciphers() if suite["protocol"] != "TLSv1.3"]
+    assert after
+    assert all(suite["kea"] in ("kx-ecdhe", "kx-dhe") for suite in after)
+    assert all(suite["digest"] != "sha1" for suite in after)
+    # only taken away from: a stricter policy stays as it was
+    assert {suite["name"] for suite in after} <= before
+
+
 def test_the_private_key_is_never_shown(issued: _Issued) -> None:
     served = _tls(issued.first, None)
 

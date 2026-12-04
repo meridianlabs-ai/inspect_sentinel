@@ -50,11 +50,25 @@ class ServerTls:
     """Whether key exchange with a post-quantum component is preferred or required."""
 
     def restrict(self, context: ssl.SSLContext) -> None:
-        """Hold `context` to the key exchange `post_quantum` requires: under `required`, TLS 1.3 and `POST_QUANTUM_GROUPS` alone. Under `preferred`, OpenSSL's own defaults, which put a PQ/T hybrid first from OpenSSL 3.5.
+        """Hold `context` to the TLS the sidecar serves.
+
+        Its TLS 1.2 suites are those the runtime allows, its own or its system's policy, less any without forward secrecy or with a SHA-1 MAC; TLS 1.2 is off if none is left. Its key exchange is what `post_quantum` requires: under `required`, TLS 1.3 and `POST_QUANTUM_GROUPS` alone; under `preferred`, OpenSSL's own defaults, which put a PQ/T hybrid first from OpenSSL 3.5.
 
         Args:
             context: A server context the certificate is loaded into.
         """
+        # only taken away from, so that a stricter policy stays as strict
+        kept = [
+            suite["name"]
+            for suite in context.get_ciphers()
+            if suite["protocol"] != "TLSv1.3"
+            and suite["kea"] in ("kx-ecdhe", "kx-dhe")
+            and suite["digest"] != "sha1"
+        ]
+        if kept:
+            context.set_ciphers(":".join(kept))
+        else:
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
         if self.post_quantum == "required":
             context.minimum_version = ssl.TLSVersion.TLSv1_3
             _set_groups(context, POST_QUANTUM_GROUPS)
