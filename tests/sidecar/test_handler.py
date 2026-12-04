@@ -262,6 +262,31 @@ async def test_a_reply_nested_too_deeply_is_unreadable(
 
 
 @pytest.mark.anyio
+async def test_an_event_the_sdk_skips_is_not_refused_for_its_depth() -> None:
+    # Anthropic's SDK skips a ping whatever its data, so the reply the client
+    # reads, and the one judged, is the reply without it. Rejecting one call
+    # of three rewrites the reply event by event, the ping among them.
+    recorded = anthropic_recorded("parallel-tool-calls")
+    first_block = b"event: content_block_start"
+    assert first_block in recorded
+    ping = (
+        b'event: ping\ndata: {"type": "ping", "x": '
+        + _nested(MAX_DEPTH).encode()
+        + b"}\n\n"
+    )
+    handler = Handler(weather_rule())
+    await handler.request(request())
+
+    answer = await handler.reply(
+        reply(recorded.replace(first_block, ping + first_block, 1), content_type=STREAM)
+    )
+
+    # the other two calls go on, and the ping with them, as it came
+    assert isinstance(answer, Replace)
+    assert ping in answer.body
+
+
+@pytest.mark.anyio
 async def test_a_stream_its_sdk_cant_parse_for_depth_is_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

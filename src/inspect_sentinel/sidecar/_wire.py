@@ -958,6 +958,8 @@ class StreamEvent:
     """The event's data, or None if it has none that is a JSON object, as for OpenAI's `[DONE]`."""
     changed: bool = False
     """Whether `data` was changed, so that the event is written out again."""
+    too_deep: bool = False
+    """Whether its data nests too deeply to read, so that `data` is None though it may be a JSON object."""
 
 
 # a line end, kept by the split
@@ -968,7 +970,7 @@ def written_events(body: bytes) -> list[StreamEvent]:
     """A reply stream's events as they were written, so that the events left unchanged go out again byte for byte.
 
     Raises:
-        UnreadableError: If the stream is not UTF-8, or holds an event nested too deeply to read.
+        UnreadableError: If the stream is not UTF-8.
     """
     try:
         text = body.decode("utf-8")
@@ -991,25 +993,23 @@ def written_events(body: bytes) -> list[StreamEvent]:
 
 
 def stream_event(lines: list[tuple[str, str]]) -> StreamEvent:
-    """An event of a reply stream from its lines, each with the line end after it.
-
-    Raises:
-        UnreadableError: If its data nests too deeply to read.
-    """
+    """An event of a reply stream from its lines, each with the line end after it."""
     payload = "\n".join(
         line[5:].lstrip(" ") for line, _ in lines if line.startswith("data:")
     )
+    too_deep = False
     try:
         data: object = read_json(payload) if payload else None
-    except TooDeepError as ex:
-        # not an event without data, which goes out with what follows it in a
-        # reply released early, before the reply is judged
-        raise UnreadableError(f"The reply stream holds an event {ex}.") from ex
+    except TooDeepError:
+        # not read here, and judged, or skipped, as the SDK reads the stream
+        data, too_deep = None, True
     except ValueError:
         # OpenAI's chat stream ends with an event that is not JSON
         data = None
     return StreamEvent(
-        lines, cast("dict[str, Any]", data) if isinstance(data, dict) else None
+        lines,
+        cast("dict[str, Any]", data) if isinstance(data, dict) else None,
+        too_deep=too_deep,
     )
 
 
