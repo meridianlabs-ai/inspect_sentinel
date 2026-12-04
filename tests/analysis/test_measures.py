@@ -46,43 +46,12 @@ analysis: Any = importlib.import_module("inspect_ai.analysis")
 PROXY = "http://proxy.test"
 STARTED = datetime(2026, 12, 1, 9, 0, 0, tzinfo=timezone.utc)
 
-_REMOTE = ("proxy_url", "request_id", "trimmed", "human_reviews")
-_FIELDS = (
-    "factory",
-    "path",
-    "function",
-    "step_id",
-    "execution_id",
-    "conversation",
-    "stage",
-    "kind",
-    "status",
-    "suspicion",
-    "action",
-    "audit",
-    "reason",
-)
-# inspect_ai's own columns, or the same ones until a release has them
 EVENT_COLUMNS: list[Any] = [
     *analysis.EventInfo,
     *analysis.EventTiming,
-    *getattr(
-        analysis,
-        "SentinelEventColumns",
-        [
-            *(analysis.EventColumn(f"sentinel_event_{f}", path=f) for f in _FIELDS),
-            *(
-                analysis.EventColumn(f"sentinel_event_remote_{f}", path=f"remote.{f}")
-                for f in _REMOTE
-            ),
-        ],
-    ),
+    *analysis.SentinelEventColumns,
 ]
-SAMPLE_COLUMNS: list[Any] = getattr(
-    analysis,
-    "SampleSentinelStats",
-    [analysis.SampleColumn("sentinel_stats", path="sentinel_stats")],
-)
+SAMPLE_COLUMNS: list[Any] = analysis.SampleSentinelStats
 
 
 def at(seconds: float) -> datetime:
@@ -192,13 +161,9 @@ def read(logs: str) -> Frames:
     def is_sentinel(event: Event) -> bool:
         return event.event == "sentinel"
 
-    # inspect_ai 0.3.293 raises for a filter that no event passes
-    try:
-        events = analysis.events_df(
-            logs, columns=EVENT_COLUMNS, filter=is_sentinel, quiet=True
-        )
-    except KeyError:
-        events = pandas.DataFrame()
+    events = analysis.events_df(
+        logs, columns=EVENT_COLUMNS, filter=is_sentinel, quiet=True
+    )
     return events, analysis.samples_df(logs, columns=SAMPLE_COLUMNS, quiet=True)
 
 
@@ -1102,9 +1067,7 @@ def test_a_persons_answer_in_an_eval_is_read_from_its_log(tmp_path: Path) -> Non
     assert (review["decision"], review["resolution"]) == ("approve", "answered")
     [summed] = rows(summary_of(frames).events)
     assert summed["human_review_rate"] == 1.0
-    # inspect_ai 0.3.293 logs no times
-    if step["completed"] is not None:
-        assert summed["human_time_median"] >= 0
+    assert summed["human_time_median"] >= 0
 
 
 def test_a_sentinel_in_an_eval_is_measured_from_its_log(tmp_path: Path) -> None:

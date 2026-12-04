@@ -1,6 +1,6 @@
 """The measures of evals run through the real sentinel sidecar, against the same sentinel inside Inspect.
 
-The sidecar is `inspect_sentinel`'s own handler and its endpoint for evals, behind a stand-in for a model proxy, as inspect_ai's own tests run it. They need an inspect_ai whose sidecar client fills the log's fields (inspect_ai#6881) and whose data frames read them (inspect_ai#6893), and skip without it.
+The sidecar is `inspect_sentinel`'s own handler and its endpoint for evals, behind a stand-in for a model proxy, as inspect_ai's own tests run it.
 """
 
 import importlib
@@ -43,11 +43,6 @@ from inspect_sentinel.sidecar._eval_endpoint import eval_routes
 Row = dict[str, Any]
 # the data frames are untyped here
 analysis: Any = importlib.import_module("inspect_ai.analysis")
-
-pytestmark = pytest.mark.skipif(
-    not hasattr(analysis, "SentinelEventColumns"),
-    reason="needs an inspect_ai whose data frames read a sentinel's fields",
-)
 
 BASE_URL = "http://proxy.test"
 
