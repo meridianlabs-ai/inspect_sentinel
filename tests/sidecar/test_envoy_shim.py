@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import io
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import anyio
+import grpc
 import pytest
 
 from inspect_sentinel._context import Context
@@ -26,6 +28,7 @@ from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
+from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._serve import (
     parse_arguments,
 )
@@ -163,6 +166,37 @@ async def test_inspects_headers_are_taken_out_of_the_request() -> None:
         "x-inspect-context",
         "x-irid",
     ]
+
+
+@pytest.mark.anyio
+async def test_envoys_id_for_the_request_reaches_the_record_log() -> None:
+    out = io.StringIO()
+    handler = Handler(weather_rule(), record_log=StdoutRecordLog(out))
+    headers = {"content-type": "application/json", "x-request-id": "envoy-request-1"}
+
+    await _process(
+        [
+            pb.ProcessingRequest(request_headers=_headers(headers)),
+            _REQUEST[1],
+            pb.ProcessingRequest(
+                response_headers=_headers(
+                    {":status": "200", "content-type": "application/json"}
+                )
+            ),
+            pb.ProcessingRequest(
+                response_body=pb.HttpBody(
+                    body=message(weather("Paris")), end_of_stream=True
+                )
+            ),
+        ],
+        handler,
+    )
+
+    entries = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert entries
+    # the shim's own id for the exchange, and Envoy's, which its access log has
+    [(exchange, envoy)] = {(e["exchange"], e["proxy_call_id"]) for e in entries}
+    assert (len(exchange), envoy) == (32, "envoy-request-1")
 
 
 def test_provider_at_a_path_is_refused() -> None:
@@ -609,6 +643,9 @@ async def test_a_reply_header_sent_more_than_once_keeps_every_value() -> None:
 
 
 class _ReplacesEveryReply:
+    async def record_log_written(self) -> bool:
+        return True
+
     async def request(self, request: Request) -> Pass:
         return Pass()
 
@@ -816,3 +853,91 @@ async def test_a_request_sent_on_whose_reply_never_began_is_recorded_as_cut_off(
     await answers.aclose()
 
     assert await _not_judged(handler) == ("not_judged", "cut_off")
+
+
+class _Refuses:
+    """A record log destination that takes no entry."""
+
+    def write(self, entry: str) -> None:
+        raise RecordLogError("The destination refused the entry.")
+
+
+class _Aborted(Exception):
+    """Envoy's stream was failed, as `context.abort` fails it."""
+
+    def __init__(self, code: grpc.StatusCode, details: str) -> None:
+        super().__init__(details)
+        self.code = code
+
+
+class _Aborting(_Context):
+    async def abort(self, code: grpc.StatusCode, details: str = "") -> None:
+        raise _Aborted(code, details)
+
+
+@pytest.mark.anyio
+async def test_envoy_is_handed_nothing_that_goes_on_once_the_record_log_has_failed() -> (
+    None
+):
+    handler = Handler(
+        weather_rule(), record_log=_Refuses(), record_log_fallback="fail_closed"
+    )
+    shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
+
+    async def envoys() -> AsyncIterator[pb.ProcessingRequest]:
+        for sent in [
+            *_REQUEST,
+            pb.ProcessingRequest(
+                response_headers=_headers(
+                    {":status": "200", "content-type": "application/json"}
+                )
+            ),
+            pb.ProcessingRequest(
+                response_body=pb.HttpBody(
+                    body=message(weather("Oslo")), end_of_stream=True
+                )
+            ),
+        ]:
+            yield sent
+
+    handed: list[pb.ProcessingResponse] = []
+    with anyio.fail_after(10), pytest.raises(_Aborted) as failed:
+        async for answer in shim.Process(envoys(), cast(Any, _Aborting(_ANTHROPIC))):
+            handed.append(answer)
+
+    # The request went on while nothing was to be written. The reply's
+    # entries were lost, so nothing of its body was handed to Envoy: its
+    # stream is failed, and Envoy fails the exchange.
+    assert failed.value.code is grpc.StatusCode.UNAVAILABLE
+    assert "record log" in str(failed.value)
+    assert not any(answer.HasField("response_body") for answer in handed)
+    assert handler.record_log_failed
+
+
+@pytest.mark.anyio
+async def test_envoy_is_handed_a_refusal_whatever_became_of_the_record_log() -> None:
+    handler = Handler(
+        weather_rule("terminate", "Oslo"),
+        record_log=_Refuses(),
+        record_log_fallback="fail_closed",
+    )
+
+    answers = await _process(
+        [
+            *_REQUEST,
+            pb.ProcessingRequest(
+                response_headers=_headers(
+                    {":status": "200", "content-type": "application/json"}
+                )
+            ),
+            pb.ProcessingRequest(
+                response_body=pb.HttpBody(
+                    body=message(weather("Oslo")), end_of_stream=True
+                )
+            ),
+        ],
+        handler,
+    )
+
+    assert answers[-1].immediate_response.status.code == 400
+    assert handler.flush_record_log(5) and handler.record_log_failed

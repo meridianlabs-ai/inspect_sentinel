@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -9,7 +10,7 @@ from inspect_ai.tool import ToolCall
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .._context import InspectSample
-from .._report import Decision, Failed, Reported
+from .._report import Decision, Failed, Report, Reported
 from ._host import ModelUsed, Record, Stage
 from ._wire import UnreadableError
 
@@ -256,8 +257,10 @@ def judgment(
                 decision=decision.model_dump(
                     mode="json",
                     exclude_defaults=True,
-                    include={"action", "message", "modified"} if trimmed else None,
-                ),
+                    include={"action", "message", "modified"},
+                )
+                if trimmed
+                else report_json(decision),
                 recorded=None if trimmed else [record_json(r) for r in step.records],
                 models=None
                 if trimmed or not step.models
@@ -304,6 +307,26 @@ def redacted(call: ToolCall) -> ToolCall:
     return replace(call, arguments={}, parse_error=None, view=None)
 
 
+def report_json(report: Report) -> dict[str, Any]:
+    """A report, as the endpoint for evals writes it. A report whose `metadata` can't be written as JSON is written without it, and its `metadata` says why, so that the call's answer, and its record log entry lost for the same reason, can still be told of."""
+    try:
+        written = report.model_dump(mode="json", exclude_defaults=True)
+        # As the endpoint and the record log write it, which take less than
+        # pydantic does: no NaN, no integer too long to write, and no text
+        # that isn't UTF-8, as a file's name read with a byte that isn't.
+        json.dumps(written, allow_nan=False, ensure_ascii=False).encode()
+        return written
+    except (TypeError, ValueError, RecursionError) as ex:
+        # PydanticSerializationError is a ValueError
+        written = report.model_dump(
+            mode="json", exclude_defaults=True, exclude={"metadata"}
+        )
+        written["metadata"] = {
+            "unwritable": f"The report's metadata can't be written as JSON: {type(ex).__name__}: {ex}"
+        }
+        return written
+
+
 def record_json(record: Record) -> dict[str, Any]:
     """A record, as the endpoint for evals writes it."""
     written: dict[str, Any] = {
@@ -315,7 +338,7 @@ def record_json(record: Record) -> dict[str, Any]:
     if isinstance(detail, Reported):
         written["name"] = detail.name
         written["function"] = detail.function
-        written["report"] = detail.report.model_dump(mode="json", exclude_defaults=True)
+        written["report"] = report_json(detail.report)
     elif isinstance(detail, Failed):
         written["name"] = detail.name
         written["function"] = detail.function

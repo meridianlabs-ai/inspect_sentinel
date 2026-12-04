@@ -82,6 +82,18 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         pump = asyncio.ensure_future(exchange.read(request_iterator))
         try:
             while (response := await exchange.next()) is not None:
+                if (
+                    response.WhichOneof("response") != "immediate_response"
+                    and not await self._handler.record_log_written()
+                ):
+                    # The gate of `record_log_fallback: fail_closed`, as each
+                    # answer leaves: once the record log has failed, only a
+                    # refusal is handed on. Envoy is told the stream failed,
+                    # and fails the exchange as its `failure_mode_allow` says.
+                    await context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        str(self._handler.record_log_failure()),
+                    )
                 yield response
         finally:
             pump.cancel()
@@ -164,6 +176,9 @@ class _Exchange:
         )
         self._provider = given.get(PROVIDER_METADATA, "")
         self._id = uuid.uuid4().hex
+        # Envoy's own id for the request, which its access log can record, for
+        # the sidecar's record log
+        self._envoy_request_id: str | None = None
         self._headers: dict[str, str] = {}
         self._model = ""
         self._status = 0
@@ -299,6 +314,7 @@ class _Exchange:
         self._headers = {
             name: value for name, value in received.items() if name in self._shown
         }
+        self._envoy_request_id = received.get("x-request-id")
         self._request_encoding = received.get("content-encoding", "identity").lower()
         # Inspect's headers are the sidecar's, and never reach the provider
         answer = pb.ProcessingResponse(
@@ -348,6 +364,7 @@ class _Exchange:
             user=None,
             body=body,
             headers=self._headers,
+            proxy_call_id=self._envoy_request_id,
         )
         answer = await self._judge(
             self._handler.request(request), "request", reply=False

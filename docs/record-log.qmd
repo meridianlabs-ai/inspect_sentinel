@@ -1,0 +1,182 @@
+---
+title: "Record Log"
+description: "A sentinel sidecar's record of what its sentinel did with every call, written as each thing happens, for agents with no eval as much as for evals."
+llms-description: "The sentinel sidecar's record log (--record-log stdout, or record_log: stdout in the server stanza): one JSON line per record a monitor or protocol made, per stage outcome of a call, and per question for a person, written as each happens; every entry carries the log's id, a sequence number from 1, the sentinel, the run, the proxy's id for the exchange and, for an eval's call, the eval, sample and x-irid. record_log_fallback (fail_open by default, or fail_closed) says what the sidecar does once an entry can't be written: carry on, or go out of service until it restarts. How to keep it from being rewritten, how to match it to LiteLLM's and Envoy's own logs (inspect_sentinel_id in LiteLLM's spend_logs_metadata, Envoy's x-request-id), how to read it into sentinel_steps() and summarize_sentinel() with read_record_log(), and what it holds that an eval's log (.eval) and the proxy's own log don't: what the sentinel did on calls with no eval, what --no-eval-results withholds, a team channel's questions and every try of a call; Envoy's access log keeps no request or reply bodies in its default format, and the Envoy configuration the sidecar writes has no access log."
+---
+
+## Overview
+
+A sentinel in a sidecar keeps what it decided about each model call in memory for a while, so that an eval can ask for it and write it into the eval's own log. An agent with no eval has no log of its own, so without more, what the sentinel decided about its calls is kept nowhere, and a sidecar restart loses it.
+
+The record log is the sidecar's own record. The sidecar writes an entry as each thing happens, to a destination outside itself:
+
+-   each record a monitor or protocol made, with when it ran and how long it took;
+-   each stage's outcome for a call: whether the sentinel judged the step, and if not, why;
+-   each question the sentinel asked a person, through the eval or through a team's own channel, as it was asked and again as it ended;
+-   how each call ended, or, for an eval's call, each try of it.
+
+An entry leaves the sidecar when it is made, not when the call or the run ends. Every call has its entries, an eval's and an agent's with no eval alike, and every try of a call, an earlier attempt at a sample too. What the sidecar keeps in memory is then a copy, for the endpoint evals ask.
+
+### Three Logs
+
+Three logs hold what happens to a call that goes through a sidecar. Each is kept by someone else, for someone else:
+
+| Log | Kept by, for | What it holds |
+|---------------------|---------------------|---------------------------------|
+| The eval's log (`.eval`) | Inspect, for whoever runs the eval | The whole sample: its messages, model calls and scores, and what the sentinel did with each call, which Inspect asks the sidecar for as each call ends. Read it in Inspect's log viewer or with Scout, and sum it up with the [measures](measures.qmd). |
+| The record log | The sidecar, for whoever runs the sidecar | What the sentinel did with every call, written as each thing happens. Not the requests or replies. |
+| The proxy's log | The proxy, for whoever runs the proxy | The requests and replies, where the proxy keeps them. Not what the sentinel did. |
+
+Of what the sentinel did, only the record log has:
+
+-   **Calls with no eval**, such as an agent's sent through the proxy. The proxy's log can have their traffic, and no eval's log has them at all.
+-   **What an eval isn't sent.** A sidecar started with `--no-eval-results` sends an eval what it acts on: each call's outcome, a trimmed judgment where the call was decided, and how long the judging took and what the judge models' calls cost. Such an eval isn't sent the sentinel's questions for a person either: the sidecar answers them with caution, as it does for a run no eval names. The record log still has every record a monitor or protocol made in full, each stage's outcome, and when each ran.
+-   **Questions asked through a team's own channel** (`human(channel=...)`), which an eval is never told of.
+-   **Every try of a call.** An eval's log leaves out the records of an attempt Inspect retried and of a call that ended not judged. The record log has each try, and how it ended.
+-   **What an eval never asked for**, as for a sample cancelled before it was scored, which has no totals in its eval's log. Its totals can be counted from the record log's entries.
+
+Each entry also carries the proxy's ids for its call, which match it to the proxy's log ([Matching the Proxy's Log](#matching-the-proxys-log)).
+
+The record log never has the traffic. The eval's log has the conversation and the model's output as Inspect sent and received them, and the scores, which no other log has. The proxy's log has the requests and replies only where the proxy keeps them: LiteLLM keeps them in its spend logs when told to, and Envoy's access log, in its default format, keeps no request or reply bodies, so a deployment behind Envoy that needs the traffic kept needs something of its own for it.
+
+None of the three has the prompts and answers of the models a sidecar's monitors called: the record log has each monitor's record, not the calls it made.
+
+## Turning It On
+
+The record log is off unless the sidecar's configuration names a destination, so that a deployment doesn't start printing entries it didn't ask for. In the `server` stanza of the sidecar's configuration file:
+
+``` yaml
+sentinel:
+  name: security_rules/block_exfiltration
+server:
+  record_log: stdout
+  record_log_fallback: fail_open
+```
+
+Or on the command line, `--record-log stdout` and `--record-log-fallback fail_open`.
+
+`stdout`, the one destination so far, writes each entry as a line of JSON on the sidecar's standard output, flushed as it is written. Started with `python -m inspect_sentinel.sidecar`, the sidecar keeps standard output for the entries alone before it loads the sentinel: anything else written there from then on, uvicorn's access log, which uvicorn otherwise writes to standard output, and whatever the sentinel's own code prints as it loads or judges, goes to standard error. Every entry also names its log, in `record_log`, so a log system that merges the two streams can still tell an entry from any other line. A sidecar started with standard output closed still starts: standard output is then standard error, and the record log can write no entry, so each call is as `record_log_fallback` says. To write the log to a file while testing, redirect standard output.
+
+The sidecar writes the entries on a thread of its own, in the order they were made, so a destination that stops taking them, as standard output does once its reader stops reading, never holds up the sidecar: its health checks, its answers to evals and its judging go on. At most 10,000 entries wait to be written; one made while that many wait is lost, as one the destination failed to take is ([Missing Entries](#missing-entries)). What the sidecar warns of the record log is written by another thread of its own, straight to standard error rather than through Python's `logging`, a line at a time, and given up after a second where standard error takes nothing, so a standard error that is slow or full holds up nothing either, the sidecar's exit included. A sidecar that stops waits up to ten seconds in all: for the entries still waiting, and, in the last of that time, to warn of those it couldn't write, so a log whose last calls are missing never reads as whole, and a standard error that doesn't take the warning never holds the sidecar up.
+
+## What an Entry Holds
+
+Every entry has:
+
+| Field | Description |
+|---------------------------|---------------------------------------------|
+| `record_log` | The log's id, made afresh each time the sidecar starts. |
+| `version` | The version of the entry's format, `1`. |
+| `sequence` | The entry's number in its log, from 1. |
+| `time` | When the entry was made, in seconds since the epoch. |
+| `type` | `record`, `stage`, `review` or `end`. |
+| `sentinel` | The name of the sentinel the sidecar runs. |
+| `run`, `conversation` | The sidecar's names for the call's run and conversation. |
+| `exchange` | The proxy's id for the exchange, which its hook sent the sidecar as `id`. |
+| `proxy_call_id` | The proxy's own id for the call, where its hook sent one. |
+| `eval_id`, `task`, `sample_id`, `epoch`, `sample_uuid`, `attempt`, `attempt_number`, `request_id` | For an eval's call, the sample its `x-inspect-context` named and the call's `x-irid`. Left out for any other call. |
+| `try_id` | For an eval's call, which try of it the entry is about: a number the sidecar gives each try as it begins, which orders a call's tries as `request_result` does. |
+| `stage`, `step_id` | For every entry but an `end`, the step: `step_id` is the tool call's id at a tool stage, and at a generate stage the call's `x-irid`, or the proxy's id for the exchange where there is none. |
+
+A `record` entry has the fields of the record, under the names an Inspect `SentinelEvent` gives them: `factory`, `path`, `function`, `kind`, `status`, and those of its report, such as `suspicion`, `action`, `message`, `explanation` and `metadata`, with `error` for a function that raised. `timestamp` and `completed` say when its monitor or protocol started and ended on the step, in seconds since the epoch, and `working_time` how long it took, less any time it waited for a person. They are the times `request_result` gives an eval.
+
+A `stage` entry has `judged`, whether the sentinel judged the step, the `reason` it didn't where it didn't, as `request_result` gives one, and the `action` the step's decision took where it was judged and a protocol decided.
+
+A `review` entry has the question's `id`, the `try_number` of the call's try that asked, when it was `asked`, and once known the `decision`, the `reason` and when it was `answered`, the `resolution`, the `cause` of a cancelled one, and when it was `resolved`. A question has an entry as it is asked, written before anyone can be shown it, and another the moment it ends, wherever it is ended from. A question `human(channel=...)` asks through a team's own review tool has the `channel` by name, and no `try_number`. Such a question is in the record log alone: an eval is never told of it, so it stays private from an eval sent no results.
+
+An `end` entry says how a call ended, or, for an eval's call, one try of it: its `state`, `decided` with the `outcome`, `not_judged` with the `reason`, or `discarded` for a try `request_result` doesn't report, as one that reattached to a call paused for a person; and `operation` for the try a call paused for a person is, which `request_result` reports whatever tries came after it. An `end` is written once, when the call or try has ended and its judging is over, so it comes after everything its judging recorded, and a try that joined another's paused call has the one end, `discarded`. A call or try with no `end` entry hasn't ended, or its end was lost: a call still open when the sidecar stops, as one a person is being asked about, has none. A call paused for a person is one try, however many times it is sent: its tries that reattach to it, the provider's tries that failed and its resends share the call's `end`, and have none of their own, though a provider's try that failed has the stage it left unjudged under its own `exchange`. A request refused at once as one that names no call the sidecar keeps has an `end` of its own only where it was first seen.
+
+Here is a lookup of Tokyo that a rule rejected, for an eval's call, and the call's end:
+
+``` json
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 3, "time": 1796227399.830324, "type": "record", "sentinel": "concurrent", "run": "sample:sample_123", "conversation": "sample_123/attempt_1/997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "proxy_call_id": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d", "eval_id": "eval_789", "task": "philadelphia", "sample_id": 1, "epoch": 2, "sample_uuid": "sample_123", "attempt": "attempt_1", "attempt_number": 1, "request_id": "irid-1", "try_id": 1, "stage": "tool_call", "step_id": "toolu_1", "factory": "weather_rule", "path": "weather_rule", "kind": "decision", "status": "reported", "function": "decide", "action": "reject", "explanation": "lookup of Tokyo", "message": "Tokyo is not allowed.", "timestamp": 1796227399.830259, "completed": 1796227399.830297, "working_time": 3.8e-05}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 5, "time": 1796227399.830423, "type": "stage", "sentinel": "concurrent", "run": "sample:sample_123", "conversation": "sample_123/attempt_1/997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "proxy_call_id": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d", "eval_id": "eval_789", "task": "philadelphia", "sample_id": 1, "epoch": 2, "sample_uuid": "sample_123", "attempt": "attempt_1", "attempt_number": 1, "request_id": "irid-1", "try_id": 1, "stage": "tool_call", "step_id": "toolu_1", "judged": true, "action": "reject"}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 6, "time": 1796227399.830502, "type": "end", "sentinel": "concurrent", "run": "sample:sample_123", "conversation": "sample_123/attempt_1/997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "proxy_call_id": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d", "eval_id": "eval_789", "task": "philadelphia", "sample_id": 1, "epoch": 2, "sample_uuid": "sample_123", "attempt": "attempt_1", "attempt_number": 1, "request_id": "irid-1", "try_id": 1, "state": "decided", "outcome": "reject"}
+```
+
+## Missing Entries
+
+Entries are numbered from 1 in each log, so a reader can see that one is missing: a gap in a log's numbers is an entry lost. A new `record_log` id is a restart of the sidecar, whose own state starts afresh too.
+
+An entry the sidecar can't write, because standard output was closed or its reader went away, or because 10,000 entries were already waiting, keeps its number and is lost. The sidecar warns of the first entry lost, and again once an entry numbered after every one lost is written, saying how many were lost and their numbers. Once a line has left the sidecar, the sidecar can't see what becomes of it. A line the log system loses later leaves a gap all the same.
+
+A monitor's report whose `metadata` can't be written as JSON loses nothing. Its entry is written with a note in the metadata's place, and an eval is told of it the same way.
+
+`record_log_fallback` says what the sidecar does once an entry is lost:
+
+-   `fail_open`, the default, carries on without the entry. An agent shouldn't stop because its log broke, and the gap in the numbers shows what was lost.
+-   `fail_closed` puts the sidecar out of service until it restarts.
+
+The choice and its values follow the LiteLLM guardrail's `unreachable_fallback`. The default goes the other way from the sidecar's own, which fails closed, since a broken log doesn't make a call any less judged.
+
+### Failing Closed
+
+Under `fail_closed`, each answer that lets a request or a reply go on waits, as it leaves the sidecar, for every entry made so far to be written, for at most 10 seconds. The first entry lost, or not written in that time, fails the record log, and it stays failed whatever its destination does after. From then on:
+
+-   **A proxy** is answered that the call wasn't judged, with the error `unlogged`, wherever the answer would have let a request or a reply go on. A proxy hook refuses such a call unless its operator chose to let calls that weren't judged through, so `fail_closed` refuses calls only behind a proxy set to refuse them, as LiteLLM's `unreachable_fallback: fail_closed` is, its default.
+-   **Envoy** has the exchange's stream failed, and fails the exchange, as the configuration the sidecar writes for it says to.
+-   **An eval** is told nothing more: every call to the endpoint for evals is answered with the error `unlogged`, and its samples fail as they do when a sidecar goes away.
+-   **A refusal is still given**, as it is: a rejection, the end of a run, a request that can't be proven. It lets nothing go on.
+-   **The health check answers 503**, so that whatever runs the sidecar restarts it. A restart is the only way back. It begins a new log, and the sidecar's own state afresh.
+
+`fail_closed` needs replies held whole, which is the default (`release: whole`). Text released early has gone out before its entries are written, so a sidecar asked for `fail_closed` and `release: early` doesn't start.
+
+What `fail_closed` doesn't do:
+
+-   An answer given before the log failed stands.
+-   A call decided just before the log failed, whose answer was then stopped, is in the log as it was decided. The sidecar's own log, on standard error, says when the record log failed.
+-   Behind LiteLLM, a call its provider failed reaches its caller with LiteLLM's own error, whatever the sidecar says of it.
+
+## Keeping It From Being Rewritten
+
+The sidecar can add entries and has no way to change or delete one. Keeping what was written from being rewritten is the operator's to set up, in the log system that takes the entries:
+
+-   **Standard output.** Have the container runtime or process supervisor ship the sidecar's standard output to storage that neither the sidecar's process nor the agents it watches can change or delete: a log service they hold no credentials for, or a bucket with write-once retention, such as S3 Object Lock. A log file on the sidecar's own host, which its process could open, is not a record that can't be rewritten.
+
+Writing to write-once cloud storage directly is planned as another destination.
+
+## Matching the Proxy's Log
+
+Keep the proxy's own log of requests and replies where it has one: the record log doesn't copy the traffic. Each entry holds the proxy's id for the exchange, `exchange`, and where the proxy's hook sent one, the proxy's own id for the call, `proxy_call_id`.
+
+**Behind LiteLLM.** The guardrail makes a fresh id for each exchange on a route it judges, since a caller can set LiteLLM's call id. It writes that id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, replacing any value a caller set there, before anything else, so a request the guardrail refuses itself carries it too, and sends LiteLLM's call id as `proxy_call_id`. A call on a route the guardrail doesn't judge has no `inspect_sentinel_id`, and no entry. So a reader matches an entry's `exchange` to `inspect_sentinel_id` in the metadata of LiteLLM's logging callbacks (the standard logging payload) or of its spend-log rows, or its `proxy_call_id` to LiteLLM's call id. A successful call's spend-log row is filed under the provider's reply id, not LiteLLM's call id, so there `inspect_sentinel_id` is what matches. A call refused on `/v1/messages` has no `inspect_sentinel_id` in its spend-log row, as LiteLLM builds a refused call's row from `metadata` alone; its logging callbacks still carry it.
+
+**Behind Envoy.** The shim makes its own id for each exchange, `exchange`, which Envoy's logs don't have, and sends Envoy's `x-request-id` as `proxy_call_id`. The configuration the sidecar writes for Envoy has no access log: add one that records `%REQ(X-REQUEST-ID)%`, and match on it. Envoy makes the id for a request from outside, and keeps the one a trusted internal caller sent. Envoy's access log, in its default format, has a request's line, status and times, not its body or its reply's, so this matches an entry to what Envoy logged of the call, not to its traffic.
+
+## Reading It
+
+`read_record_log()` in `inspect_sentinel.analysis` reads record log files into the two data frames that `sentinel_steps()` and `summarize_sentinel()` take, so an agent with no eval gets the same [measures](measures.qmd) as an eval, and so does a deployment that withholds results from its evals with `--no-eval-results`:
+
+```{.python filename="measure_log.py"}
+from inspect_sentinel.analysis import (
+    read_record_log,
+    sentinel_steps,
+    summarize_sentinel,
+)
+
+events, samples = read_record_log("./sidecar-logs") # <1>
+steps = sentinel_steps(events, samples)
+summary = summarize_sentinel(steps, samples, by=["sentinel", "stage"])
+
+print(summary.steps[["sentinel", "stage", "steps", "coverage", "rejected", "asked"]])
+```
+
+1. A file, a folder of files, or a list of them, holding one log or several, interleaved or not. A line that isn't an entry, such as another program's on the same stream, is passed over, and so is an entry read twice. A line that names a record log and can't be read, as one of a version this reader doesn't know, or one missing a field it needs, or with a field it can't read, such as a time past the year 9999, is passed over with a warning, before it can take the number of a real entry.
+
+For an eval's calls, the rows are those its log would have, with the same times. Of a call's tries, they are those of the try `request_result` reports, as the `end` entries say which, with the results of tools an earlier try judged, which are judged once. A call paused for a person can have several replies, as when the provider is called again after a try failed: its reply's rows are those of the one exchange the call ended at, taken whole, as `request_result` keeps only that reply. A step is named by its stage and its id, so two calls of one reply that share an id, which no provider's reply should have, are one step in the sample's totals read from the record log, where the sidecar's own totals count two; the table of steps can still have a row for each, where each had a decision of its own. A step's last `stage` entry says what it came to, for the whole step: one that wasn't judged though its root had decided, as when its sample ended while it was judged, is a row that wasn't judged, without its root's decision, which took no effect; its monitors' records stand. Every entry is still in the log. They differ in what each names alone:
+
+-   **A generate is named by its call's `x-irid`.** The sidecar never learns Inspect's own id for a generate. So a generate Inspect retried under a new `x-irid` is two rows, where the eval's log has one.
+-   **A conversation is named as the sidecar names it**, and `log` is the record log's id.
+-   **`proxy_url` is what you pass**, as a record log doesn't know the address its proxy is reached at.
+
+An agent with no eval is counted less exactly. Its calls carry no `x-irid`, so each generate is named by the proxy's id for its exchange, and a call its client sent again is a step of its own. Its rows have `eval_id` `None`, and the sidecar's name for its run as `sample_id`.
+
+The record log holds more than an eval's log does:
+
+-   **Every attempt at a sample**, where an eval's log holds the latest. So its counts for a sample retried under `retry_on_error` include the attempts that were replaced.
+-   **The steps judged on a call that then failed**, as one whose provider failed after its request was judged. Inspect logs only the records of a call's judgment, which such a call has none of, so its log has a row for the stage that wasn't judged alone. The record log has a row for the request it judged too, as the sidecar's own totals count it.
+-   **Questions asked through a team's channel**, which an eval is never told of.
+
+The samples frame says what the log can't vouch for. `missing_entries` is how many entries the numbers of the sample's log show are missing, and `unfinished_calls` how many of the sample's calls have no `end` entry for the try reported. Where either isn't 0, the sample's stats are not `complete`, so its counts are left out of the totals with the reason, and its steps' coverage is `"unknown"`, counted apart from the steps that were or weren't judged. A monitor's time still counts where its record was read. A log that ends after a call's last entry, with whole calls lost after it, can't be told from one that is whole.
+
+The totals count an eval's calls by `x-irid`, as Inspect counts the calls it sent. A run no eval names has no `x-irid`, so its calls aren't counted there: its `sent_calls` and `missing_calls` are 0.

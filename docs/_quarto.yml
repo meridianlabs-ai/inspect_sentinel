@@ -42,6 +42,8 @@ inspect-docs:
       contents:
         - href: configuration.qmd
         - href: approval.qmd
+        - href: measures.qmd
+        - href: record-log.qmd
     - text: Development
       contents:
         - href: replay.qmd

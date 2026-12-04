@@ -19,6 +19,7 @@ from .._context import EvalContext, ProxyContext
 from ._exchange import Refuse, Request
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
+from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
@@ -229,6 +230,28 @@ class Attempt:
     review_tries: dict[str, int] = field(default_factory=dict[str, int])
     """For each of `reviews`, by the question's id: the number of the try at which the question was asked, counted from 1. A later try of a paused model call reuses this attempt and adds none, so the try number can't be worked out from the attempt's position among the request's attempts."""
 
+    unshown: list[Review] = field(
+        default_factory=list[Review], repr=False, compare=False
+    )
+    """The questions of the attempt that `request_result` doesn't report: those asked through a team's own channel. They are closed with the attempt, as its own questions are, so the record log never has one open after the call's end."""
+
+    where: Where | None = field(default=None, repr=False, compare=False)
+    """The call, as the record log's entries name it, where the handler writes a record log."""
+
+    on_settled: Callable[[Attempt], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
+
+    end_logged: bool = field(default=False, repr=False, compare=False)
+    """Whether the record log has the attempt's `end` entry, which it has once."""
+
+    judgings: int = field(default=0, repr=False, compare=False)
+    """How many judgings of the attempt run now, in this process. Its `end` entry waits for them."""
+
+    paused: bool = field(default=False, repr=False, compare=False)
+    """Whether the attempt is one a person was asked about, the try `request_result` reports for its call whatever tries came after. Kept here for its `end` entry, which may be written once the sample has ended and the handler has let the call go."""
+
     @property
     def stages(self) -> list[StageOutcome]:
         """Each step the attempt began, in order: judged, or begun and not judged."""
@@ -294,12 +317,18 @@ class Attempt:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
-        self.settled.set()
+        self._settle()
 
     def not_judged(self, reason: NotJudged) -> None:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
+        self._settle()
+
+    def _settle(self) -> None:
+        first = not self.settled.is_set()
         self.settled.set()
+        if first and self.on_settled is not None:
+            self.on_settled(self)
 
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
@@ -499,6 +528,10 @@ class Held:
     """For an eval's request, a digest that identifies the request. A request sent again under the same `x-irid` must have the same digest to count as a try of the same model call."""
     message_keys: tuple[str, ...] = ()
     """Each of the request's messages as the model is sent it (`sent_keys`): what a question before a generate compares, and what `Conversation.sent_to` counts once the request goes to the provider."""
+    where: Where = field(default_factory=lambda: Where(""))
+    """The call, as the record log's entries name it. For a model call paused for a person, it moves to each try the proxy passes on."""
+    tried: Tried = field(default_factory=Tried)
+    """The steps the request and its reply reached: the attempt's, for an eval's request, and the exchange's own otherwise, from which the record log's entries for the steps it didn't judge are written."""
 
     @property
     def sent(self) -> int:

@@ -351,6 +351,46 @@ async def channel_wait() -> AsyncGenerator[None]:
             yield
 
 
+# What a host that keeps its own record of the questions human() asks
+# through a channel sets around run_sentinel: the sidecar, for its record log.
+# human() enters it as it asks a channel, and calls what it gives with the
+# answer; leaving it otherwise is the question's end with no answer, as when
+# the channel raised or the wait was cancelled.
+ChannelQuestions: TypeAlias = Callable[
+    [HumanQuestion, str],
+    AbstractAsyncContextManager[Callable[[HumanAnswer], None]],
+]
+
+_channel_questions: ContextVar[ChannelQuestions | None] = ContextVar(
+    "inspect_sentinel_channel_questions", default=None
+)
+
+
+@contextmanager
+def recording_channel_questions(record: ChannelQuestions) -> Generator[None]:
+    token = _channel_questions.set(record)
+    try:
+        yield
+    finally:
+        _channel_questions.reset(token)
+
+
+def _not_recorded(answer: HumanAnswer) -> None:
+    pass
+
+
+@asynccontextmanager
+async def channel_question(
+    question: HumanQuestion, channel: str
+) -> AsyncGenerator[Callable[[HumanAnswer], None]]:
+    record = _channel_questions.get()
+    if record is None:
+        yield _not_recorded
+        return
+    async with record(question, channel) as answered:
+        yield answered
+
+
 @runtime_checkable
 class Recorder(TypingProtocol):
     """Where the runner records every report. Runner-facing; authors never call it."""

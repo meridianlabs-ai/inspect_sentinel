@@ -19,7 +19,7 @@ import math
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
@@ -122,6 +122,11 @@ class Review:
     resolved: float | None = None
     """When the wait ended, in seconds since the epoch."""
 
+    on_resolved: Callable[[Review], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Called once, as the wait ends, wherever it is ended from, as the handler writes the question's entry in the record log."""
+
     def resolve(
         self, resolution: Literal["answered", "timed_out", "cancelled"]
     ) -> None:
@@ -130,6 +135,8 @@ class Review:
             self.resolution, self.resolved = resolution, time.time()
             if resolution == "cancelled" and self.cause is None:
                 self.cause = "stopped"
+            if self.on_resolved is not None:
+                self.on_resolved(self)
 
 
 @dataclass(frozen=True)

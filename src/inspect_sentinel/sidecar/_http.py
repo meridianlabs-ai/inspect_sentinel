@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from starlette.requests import Request as HttpRequest
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
@@ -52,13 +54,18 @@ async def discard_within(http: HttpRequest, limit: int) -> bool:
     return True
 
 
-def health_route() -> Route:
+def health_route(out_of_service: Callable[[], bool] | None = None) -> Route:
     """A route that answers `ok` to a GET of `HEALTH_PATH`, for whatever restarts the sidecar to probe.
 
-    It asks for no credential and checks nothing: the sentinel is loaded before the sidecar listens, so an answer means the sidecar is ready, and a sentinel that blocks the process stops the answer too.
+    It asks for no credential. The sentinel is loaded before the sidecar listens, so an answer means the sidecar is ready, and a sentinel that blocks the process stops the answer too.
+
+    Args:
+        out_of_service: Whether the sidecar has put itself out of service, as one whose record log failed under `record_log_fallback: fail_closed` has. The route then answers 503, so that the sidecar is restarted. If None, the route checks nothing.
     """
 
     async def health(http: HttpRequest) -> PlainTextResponse:
+        if out_of_service is not None and out_of_service():
+            return PlainTextResponse("out of service", status_code=503)
         return PlainTextResponse("ok")
 
     return Route(HEALTH_PATH, health, methods=["GET"])
