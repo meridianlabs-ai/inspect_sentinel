@@ -117,7 +117,7 @@ def main() -> None:
         "--post-quantum",
         choices=["preferred", "required"],
         default="preferred",
-        help="Whether TLS key exchange with a post-quantum component is preferred or required, to the sidecar and on the listener. preferred, the default, offers the hybrid X25519MLKEM768 first and also takes X25519 and P-256. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange, on whichever of the two uses TLS; a plain one stays plain. Give the sidecar --tls-post-quantum required and --tls-client-ca to match.",
+        help="Whether TLS key exchange with a post-quantum component is preferred or required, to the sidecar and on the listener. preferred, the default, offers the hybrid X25519MLKEM768 first and also takes X25519 and P-256. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange, on whichever of the two uses TLS; a plain one stays plain. Where Envoy reaches the sidecar over TLS (--sidecar-tls or --sidecar-ca), give the sidecar --tls-post-quantum required and --tls-client-ca to match.",
     )
     arguments = parser.parse_args()
     for option in (

@@ -632,7 +632,8 @@ def _envoy_shim(
         if tls is not None and tls.post_quantum == "required":
             log.warning(
                 "The Envoy shim can't refuse traditional key exchange itself, as gRPC can't restrict it: "
-                "it takes what Envoy offers, so Envoy's configuration must be written with --post-quantum required."
+                "it takes what a client with a certificate from --tls-client-ca offers, so give one only to Envoy, "
+                "and write Envoy's configuration with --post-quantum required."
             )
         return shim.server
 

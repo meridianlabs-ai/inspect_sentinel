@@ -699,9 +699,24 @@ def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address(
         assert "tls_certificates" not in context["common_tls_context"]
 
 
+def _has_post_quantum_groups() -> bool:
+    # Python 3.15's ssl, which can restrict the groups, over an OpenSSL that
+    # has ML-KEM: from 3.5, unless it was built without it
+    set_groups: Any = getattr(
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), "set_groups", None
+    )
+    if set_groups is None:
+        return False
+    try:
+        set_groups("X25519MLKEM768:MLKEM1024")
+    except ssl.SSLError:
+        return False
+    return True
+
+
 _GROUPS = pytest.mark.skipif(
-    not hasattr(ssl.SSLContext, "set_groups") or ssl.OPENSSL_VERSION_INFO < (3, 5),
-    reason="restricting key exchange groups needs Python 3.15's ssl, and ML-KEM OpenSSL 3.5",
+    not _has_post_quantum_groups(),
+    reason="restricting key exchange to ML-KEM needs Python 3.15's ssl and an OpenSSL with ML-KEM",
 )
 
 
