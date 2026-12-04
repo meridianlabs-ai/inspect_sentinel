@@ -10,7 +10,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@21aedd149692f720edb43544f84556f168461b59 # main
+    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@379d22d3de5afc85e1005ad069250ed3969f05e2 # main
     with:
       # Publish runs in publish.yaml on the `release` event, behind its own
       # environment gate, and posts the approval ping from there so the ping
