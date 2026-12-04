@@ -431,15 +431,21 @@ def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
         context.maximum_version = ssl.TLSVersion.TLSv1_2
         if ciphers is not None:
             context.set_ciphers(ciphers)
+        # connected outside the try, so that a port nothing listens on fails
+        raw = socket.create_connection(("127.0.0.1", ports.proxy), timeout=5)
         try:
-            with (
-                socket.create_connection(("127.0.0.1", ports.proxy), timeout=5) as raw,
-                context.wrap_socket(raw, server_hostname="localhost"),
-            ):
+            with context.wrap_socket(raw, server_hostname="localhost"):
                 return True
         # a refused handshake, however the server ends it, and nothing else
-        except (ssl.SSLError, ConnectionError):
+        except (
+            ssl.SSLError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+        ):
             return False
+        finally:
+            raw.close()
 
     with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:
         default = handshake(None)
@@ -1243,6 +1249,9 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
     issued: _Issued, tmp_path: Path
 ) -> None:
     (tmp_path / "lets_all_through.py").write_text(_RULE)
+    # where the sidecar keeps its copy of the certificates while it serves
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
     serving = subprocess.Popen(
         [
             sys.executable,
@@ -1256,6 +1265,7 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
             *("--tls-client-ca", str(issued.trusted)),
         ],
         cwd=tmp_path,
+        env=os.environ | {"TMPDIR": str(temporary)},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         encoding="utf-8",
@@ -1280,6 +1290,7 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
         ) as client:
             served = client.get("/health")
         probed = httpx.get(f"http://127.0.0.1:{ports['http']}/health", timeout=10)
+        kept = [path.name for path in temporary.iterdir()]
         serving.send_signal(signal.SIGINT)
         serving.wait(timeout=30)
     finally:
@@ -1289,3 +1300,6 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
 
     assert (served.text, probed.text) == ("ok", "ok")
     assert serving.returncode == 0
+    # the copy is there while it serves, and gone once it stops
+    assert len(kept) == 1
+    assert list(temporary.iterdir()) == []

@@ -6,7 +6,6 @@ import os
 import ssl
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -572,11 +571,19 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
             # stopped, and stopping is what was asked, as `uvicorn.run` takes it
             pass
     finally:
-        # the copy of the certificates goes when the sidecar stops, however
-        # it stops, and a copy that can't be removed hides no error
+        # The copy of the certificates goes when the sidecar stops on Ctrl-C
+        # or fails to start. On SIGTERM, uvicorn restores the default handler
+        # and raises the signal again, which ends the process first; the copy
+        # holds no private key, which uvicorn reads from its own path.
         if tls is not None:
-            with suppress(OSError):
+            try:
                 tls.folder.cleanup()
+            except OSError as ex:
+                logging.getLogger("uvicorn.error").warning(
+                    "The copy of the TLS certificates in %s couldn't be removed: %s",
+                    tls.folder.name,
+                    ex,
+                )
 
 
 def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Config:
