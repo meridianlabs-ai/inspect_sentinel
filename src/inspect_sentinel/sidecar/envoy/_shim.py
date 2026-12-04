@@ -190,6 +190,8 @@ class _Exchange:
         self._error_handover: asyncio.Future[Answer] | None = None
         self._declared_length = False
         self._request_encoding = "identity"
+        # the handler has been handed the reply, or told it won't be, so that
+        # `close` tells it nothing more
         self._replied = False
         self._passing = False
         # the reply, judged as it arrives, and whether its body ends at trailers
@@ -311,8 +313,12 @@ class _Exchange:
         if self._stream is not None:
             await self._stream.abort()
         elif self._forwarded and not self._replied:
+            # the reply never reached the handler: Envoy stopped waiting, or
+            # the shim failed before handing it over
             self._replied = True
-            await self._handler.reply_not_judged(self._id, "cut_off")
+            await self._handler.reply_not_judged(
+                self._id, "error" if self.failed else "cut_off"
+            )
 
     async def _answer(self, answer: pb.ProcessingResponse) -> None:
         await self._answers.put(answer)
@@ -439,8 +445,6 @@ class _Exchange:
     async def _response_headers(
         self, headers: pb.HttpHeaders
     ) -> list[pb.ProcessingResponse]:
-        # the reply has begun, and is answered from here on
-        self._replied = True
         received = _read(headers.headers)
         self._status = int(received.get(":status", "0") or 0)
         self._content_type = received.get("content-type", "")
@@ -455,6 +459,7 @@ class _Exchange:
         if encoding != "identity":
             # Envoy's route asks the provider for an uncompressed reply, so a
             # compressed one is a provider that didn't listen
+            self._replied = True
             await self._handler.reply_not_judged(self._id, "unreadable")
             return [
                 self._refuse(
@@ -478,6 +483,7 @@ class _Exchange:
                 ),
                 max_held_bytes=self._max_body_bytes,
             )
+            self._replied = True
             # the stream's judging outlives Envoy's stream, as a judgment does
             self._spawn(self._stream.run())
             self._delivery = asyncio.ensure_future(self._deliver(self._stream))
@@ -488,6 +494,7 @@ class _Exchange:
             ]
         # a reply without a body, which the handler is still shown, so that
         # it lets go of the request
+        self._replied = True
         answer = await self._judge(
             self._handler.reply(self._reply_of(b"")), "reply", reply=True
         )

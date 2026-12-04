@@ -710,26 +710,53 @@ async def test_exchange_the_shim_fails_on_ends_with_an_error(
     messages: list[pb.ProcessingRequest],
     answered: int,
 ) -> None:
+    answers, code = await _failed(handler(), messages)
+
+    # A stream that ends without an error tells Envoy to go on without the
+    # shim, which would send on, unjudged, what the shim failed on. Envoy
+    # refuses the client itself when the stream ends with one.
+    assert code is grpc.StatusCode.INTERNAL
+    # nothing was answered about the part that failed
+    kinds = ["request_headers", "request_body", "response_headers"]
+    assert [answer.WhichOneof("response") for answer in answers] == kinds[:answered]
+
+
+async def _failed(
+    handler: Handler, messages: list[pb.ProcessingRequest]
+) -> tuple[list[pb.ProcessingResponse], grpc.StatusCode]:
+    # what the shim answered before it ended the stream with an error, and
+    # the error's code
     async def sent() -> AsyncIterator[pb.ProcessingRequest]:
         for each in messages:
             yield each
         # Envoy sends nothing more, and doesn't end its side, while it waits
         await asyncio.Event().wait()
 
-    shim = EnvoyShim(handler(), max_body_bytes=1024 * 1024)
+    shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
     answers: list[pb.ProcessingResponse] = []
     # an exchange that never ends would leave Envoy waiting, as it would the test
     with anyio.fail_after(10), pytest.raises(_Aborted) as failed:
         async for answer in shim.Process(sent(), cast(Any, _Aborting(_ANTHROPIC))):
             answers.append(answer)
+    return answers, failed.value.code
 
-    # A stream that ends without an error tells Envoy to go on without the
-    # shim, which would send on, unjudged, what the shim failed on. Envoy
-    # refuses the client itself when the stream ends with one.
-    assert failed.value.code is grpc.StatusCode.INTERNAL
-    # nothing was answered about the part that failed
-    kinds = ["request_headers", "request_body", "response_headers"]
-    assert [answer.WhichOneof("response") for answer in answers] == kinds[:answered]
+
+@pytest.mark.anyio
+async def test_reply_the_shim_fails_to_hand_over_tells_the_eval_it_wasnt_judged() -> (
+    None
+):
+    handler = await holding(FailsAt("reply_stream"))
+    sent = [
+        _from_inspect(),
+        pb.ProcessingRequest(request_body=pb.HttpBody(body=_BODY, end_of_stream=True)),
+        *_WEATHER,
+    ]
+
+    await _failed(handler, sent)
+
+    # the client is refused by Envoy, and the eval isn't left waiting for a
+    # judgment of a reply the handler was never handed
+    assert await _not_judged(handler) == ("not_judged", "error")
 
 
 def _ipv6_loopback() -> bool:
