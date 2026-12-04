@@ -355,12 +355,13 @@ def _trusted_form(pem: str, line_end: str = "\n") -> str:
 
 @pytest.mark.parametrize(
     "chain",
-    ["trusted", "trusted CR CR LF", "commented", "renewed"],
+    ["trusted", "trusted CR CR LF", "commented", "renewed", "masked"],
     ids=[
         "in OpenSSL's trusted form",
         "in the trusted form with CR CR LF",
         "with a line that looks like a boundary",
         "in the trusted form before a renewal with the same key",
+        "in the trusted form, then a renewal and the same certificate in plain PEM",
     ],
 )
 def test_a_certificate_the_sidecar_cant_read_as_plain_pem_is_refused(
@@ -377,6 +378,8 @@ def test_a_certificate_the_sidecar_cant_read_as_plain_pem_is_refused(
         + ca,
         # the plain reading would serve the second, which OpenSSL wouldn't
         "renewed": _trusted_form(leaf) + _renewed(issued.first, tmp_path),
+        # OpenSSL keeps one copy of the leaf, so the two readings count alike
+        "masked": _trusted_form(leaf) + _renewed(issued.first, tmp_path) + leaf,
     }[chain]
     file = tmp_path / "chain.crt"
     file.write_text(text)
@@ -406,11 +409,10 @@ def test_a_ca_in_openssls_trusted_form_is_refused(
     issued: _Issued, tmp_path: Path
 ) -> None:
     # the form can limit what a CA is trusted for, which plain PEM can't say
+    ca = (issued.first / CA_FILE).read_text()
     cas = tmp_path / "cas.crt"
-    cas.write_text(
-        (issued.second / CA_FILE).read_text()
-        + _trusted_form((issued.first / CA_FILE).read_text())
-    )
+    # then the same CA in plain PEM, of which OpenSSL keeps one copy
+    cas.write_text((issued.second / CA_FILE).read_text() + _trusted_form(ca) + ca)
 
     with pytest.raises(ValueError, match="plain PEM"):
         _tls_of(issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, cas)

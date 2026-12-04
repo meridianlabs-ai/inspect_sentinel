@@ -180,8 +180,27 @@ def _skipped(path: Path, read: list[x509.Certificate]) -> bool | None:
         store.load_verify_locations(path)
     except ssl.SSLError:
         return None
+    if _other_certificate_blocks(path.read_bytes()):
+        # also where the same certificate follows in plain PEM, which the
+        # count below can't see, as OpenSSL keeps one copy of it
+        return True
     distinct = {certificate.fingerprint(hashes.SHA256()) for certificate in read}
     return store.cert_store_stats()["x509"] > len(distinct)
+
+
+_CERTIFICATE_LABELS = (b"TRUSTED CERTIFICATE", b"X509 CERTIFICATE")
+"""The other labels OpenSSL reads a certificate under."""
+
+
+def _other_certificate_blocks(pem: bytes) -> bool:
+    # A boundary as OpenSSL finds one: a whole line, whatever whitespace or
+    # carriage returns end it, so a comment that names a label is not one.
+    for line in pem.split(b"\n"):
+        line = line.rstrip(b" \t\r\f\v")
+        if line.startswith(b"-----BEGIN ") and line.endswith(b"-----"):
+            if line[len(b"-----BEGIN ") : -len(b"-----")] in _CERTIFICATE_LABELS:
+                return True
+    return False
 
 
 def _is_ca(certificate: x509.Certificate) -> bool:
