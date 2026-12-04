@@ -263,17 +263,25 @@ async def _not_judged(handler: Handler) -> tuple[str, str | None]:
 
 
 @pytest.mark.anyio
-async def test_compressed_request_is_refused_and_the_eval_told_it_wasnt_judged() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ("headers", "body"),
+    [
+        ({"content-encoding": "gzip"}, b"\x1f\x8b compressed"),
+        # deep enough to have crashed reading it, and refused the same on
+        # every Python, whose own limits differ
+        ({}, b'{"model": "claude-test", "x": ' + b"[" * 2000 + b"]" * 2000 + b"}"),
+    ],
+    ids=["compressed", "nested too deeply"],
+)
+async def test_unreadable_request_is_refused_and_the_eval_told_it_wasnt_judged(
+    headers: dict[str, str], body: bytes
+) -> None:
     handler = await holding(Handler(weather_rule()))
     answers = await _process(
         [
-            _from_inspect(**{"content-encoding": "gzip"}),
+            _from_inspect(**headers),
             pb.ProcessingRequest(
-                request_body=pb.HttpBody(
-                    body=b"\x1f\x8b compressed", end_of_stream=True
-                )
+                request_body=pb.HttpBody(body=body, end_of_stream=True)
             ),
         ],
         handler,

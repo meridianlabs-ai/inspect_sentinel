@@ -29,6 +29,7 @@ from inspect_sentinel.sidecar import (
     _handler,
     read_reply,
 )
+from inspect_sentinel.sidecar._json import MAX_DEPTH
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
@@ -141,6 +142,81 @@ async def test_unreadable_reply_in_a_success_status_is_not_passed() -> None:
 
     with pytest.raises(UnreadableError):
         await handler.reply(reply(b"not a message", status=201))
+
+
+def _nested(depth: int) -> str:
+    # JSON whose lists nest `depth` deep, written out, since json.dumps can't
+    # write the deepest of them
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("depth", "judged"),
+    [(MAX_DEPTH, True), (MAX_DEPTH + 1, False), (100_000, False)],
+    ids=["as deep as is read", "one deeper", "deeper than Python parses JSON"],
+)
+async def test_a_request_is_read_only_as_deep_as_the_limit(
+    depth: int, judged: bool
+) -> None:
+    # a body nested `depth` deep, the object around it included
+    body = (
+        '{"messages": [{"role": "user", "content": "Weather?"}], "metadata": '
+        + _nested(depth - 1)
+        + "}"
+    )
+    handler = Handler(weather_rule())
+
+    if judged:
+        assert await handler.request(replace(request(), body=body.encode())) == Pass()
+    else:
+        # refused as unreadable on every Python, not where its stack runs out
+        with pytest.raises(UnreadableError, match=f"nested more than {MAX_DEPTH} deep"):
+            await handler.request(replace(request(), body=body.encode()))
+
+
+def _deep_input() -> bytes:
+    # a model's call whose input nests past the limit, which reading it as
+    # inspect_ai's viewer does would otherwise crash
+    call = weather("Paris")
+    call["input"] = {"location": "Paris", "x": json.loads(_nested(MAX_DEPTH))}
+    return message(call)
+
+
+def _deep_input_streamed() -> bytes:
+    # the same, streamed: each event is shallow, and the input nests deep only
+    # once its fragments are joined
+    recorded = anthropic_recorded("single-tool-call")
+    fragment = b'"partial_json":"{\\"locat"'
+    assert fragment in recorded
+    deep = b'"partial_json":"{\\"x\\": ' + _nested(MAX_DEPTH).encode() + b', \\"locat"'
+    return recorded.replace(fragment, deep)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body", "content_type", "says"),
+    [
+        (_deep_input(), JSON, "The reply body is nested"),
+        (_deep_input_streamed(), STREAM, "whose arguments are nested"),
+        (
+            b'event: message_start\ndata: {"type": "message_start", "x": '
+            + _nested(MAX_DEPTH).encode()
+            + b"}\n\n",
+            STREAM,
+            "The reply stream holds an event nested",
+        ),
+    ],
+    ids=["a call's input", "a call's input, streamed", "a streamed event"],
+)
+async def test_a_reply_nested_too_deeply_is_unreadable(
+    body: bytes, content_type: str, says: str
+) -> None:
+    handler = Handler(weather_rule())
+    await handler.request(request())
+
+    with pytest.raises(UnreadableError, match=says):
+        await handler.reply(reply(body, content_type=content_type))
 
 
 @pytest.mark.anyio

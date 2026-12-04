@@ -12,6 +12,7 @@ from typing import Any, cast
 
 from inspect_ai.model import ChatMessage
 
+from ._json import read_json
 from ._state import Conversation, Sent
 
 # Not sent to the model: the id, source and metadata, and the model an
@@ -228,7 +229,7 @@ def _strings(body: bytes) -> frozenset[str]:
                 collect(item)
 
     try:
-        collect(json.loads(body))
+        collect(read_json(body))
     except ValueError:
         pass
     return frozenset(found)

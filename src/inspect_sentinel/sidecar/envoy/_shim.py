@@ -12,6 +12,7 @@ import grpc
 from .._errors import bounded, error_body, refusal_for
 from .._exchange import Answer, Pass, Refuse, Replace, Reply, Request, succeeded
 from .._handler import Handler
+from .._json import read_json
 from .._reply_stream import (
     ERROR_BODY_BYTES,
     ErrorEvent,
@@ -719,7 +720,7 @@ def _model(body: bytes) -> str:
     # the model the request names, as the proxy would name it; a body that
     # can't be read names none, and the handler says why it can't be read
     try:
-        parsed: object = json.loads(body)
+        parsed: object = read_json(body)
     except ValueError:
         return ""
     if isinstance(parsed, dict):
