@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import ssl
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -89,32 +88,29 @@ def read_tls(
         raise ValueError(
             f"--tls-cert {cert} and --tls-key {key} are not a certificate and its private key, in PEM: {ex}"
         ) from None
+    # Expiry dates are read from what OpenSSL itself loaded, rather than from
+    # a second reading of the files, which could see other certificates: the
+    # served certificate from a handshake, and the CAs from the trust store.
+    read = [(cert_path, _served(context))]
+    # the chain after it, which OpenSSL reads as plain PEM alone, as cryptography does
+    read += [(cert_path, certificate) for certificate in _certificates(cert_chain)]
     if ca_path is not None:
+        cas = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         try:
-            context.load_verify_locations(ca_path)
+            cas.load_verify_locations(ca_path)
         except ssl.SSLError as ex:
             raise ValueError(
                 f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM: {ex}"
             ) from None
-    # OpenSSL also reads its TRUSTED CERTIFICATE form, which cryptography
-    # skips, so a certificate's expiry could go unread
-    for option, path, pem in (
-        ("--tls-cert", cert, cert_chain),
-        ("--tls-client-ca", client_ca, ca_certs),
-    ):
-        if pem is not None and _TRUSTED.search(pem):
-            raise ValueError(
-                f"{option} {path} holds a certificate in OpenSSL's TRUSTED CERTIFICATE form; write each as plain PEM (BEGIN CERTIFICATE)."
-            )
-    served = _certificates(cert_chain)
-    read = [(cert_path, certificate) for certificate in served]
-    if ca_path is not None and ca_certs is not None:
-        cas = _certificates(ca_certs)
-        if not cas or not all(_is_ca(certificate) for certificate in cas):
+        loaded = cas.cert_store_stats()["x509"]
+        # OpenSSL lists only the certificates it would take as CAs: one with
+        # the CA constraint, and allowed to sign certificates
+        trusted = cas.get_ca_certs(binary_form=True)
+        if not trusted or len(trusted) != loaded:
             raise ValueError(
                 f"--tls-client-ca {client_ca} holds a certificate that is not a CA's: it holds the CAs a client certificate is signed by, not the client certificate."
             )
-        read += [(ca_path, certificate) for certificate in cas]
+        read += [(ca_path, x509.load_der_x509_certificate(der)) for der in trusted]
     expiring, first = min(read, key=lambda each: each[1].not_valid_after_utc)
     return ServerTls(
         cert=cert_path,
@@ -135,10 +131,6 @@ def _read(path: Path, option: str) -> bytes:
         raise ValueError(f"{option} {path} can't be read: {ex}") from None
 
 
-_TRUSTED = re.compile(rb"^-----BEGIN TRUSTED CERTIFICATE-----[ \t]*\r?$", re.MULTILINE)
-"""A block in OpenSSL's TRUSTED CERTIFICATE form starts: a line of its boundary alone, as PEM writes it, so a comment that names it is not one."""
-
-
 class _EncryptedKeyError(Exception):
     pass
 
@@ -155,21 +147,28 @@ def _certificates(pem: bytes) -> list[x509.Certificate]:
         return []
 
 
-def _is_ca(certificate: x509.Certificate) -> bool:
-    try:
-        constraints = certificate.extensions.get_extension_for_class(
-            x509.BasicConstraints
-        )
-    except x509.ExtensionNotFound:
-        return False
-    if not constraints.value.ca:
-        return False
-    try:
-        usage = certificate.extensions.get_extension_for_class(x509.KeyUsage)
-    except x509.ExtensionNotFound:
-        return True
-    # OpenSSL takes no CA that may not sign certificates
-    return usage.value.key_cert_sign
+def _served(context: ssl.SSLContext) -> x509.Certificate:
+    # the certificate a client is shown, from a handshake held in memory
+    client_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_context.check_hostname = False
+    client_context.verify_mode = ssl.CERT_NONE
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    client = client_context.wrap_bio(to_client, to_server)
+    server = context.wrap_bio(to_server, to_client, server_side=True)
+    # a TLS 1.3 handshake takes two flights each way; a few more are spare
+    for _ in range(8):
+        try:
+            client.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            pass
+        try:
+            server.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+    served = client.getpeercert(binary_form=True)
+    assert served is not None
+    return x509.load_der_x509_certificate(served)
 
 
 def _duration(left: timedelta) -> str:

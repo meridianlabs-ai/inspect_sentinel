@@ -346,20 +346,51 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
     assert _tls(issued.first, issued.trusted).warning() is None
 
 
-def test_a_certificate_with_a_comment_naming_the_trusted_form_is_served(
-    issued: _Issued, tmp_path: Path
+def _trusted_form(pem: str, line_end: str = "\n") -> str:
+    # OpenSSL's TRUSTED CERTIFICATE form of a certificate, which OpenSSL reads
+    # as the certificate it holds, and cryptography doesn't read at all
+    text = pem.replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----")
+    return text.replace("\n", line_end)
+
+
+@pytest.mark.parametrize("line_end", ["\n", "\r\r\n"], ids=["LF", "CR CR LF"])
+def test_the_served_certificate_in_openssls_trusted_form_is_warned_of(
+    issued: _Issued, tmp_path: Path, line_end: str
 ) -> None:
-    commented = tmp_path / "commented.crt"
-    commented.write_text(
-        (issued.first / SIDECAR_CERT).read_text()
-        + "converted from -----BEGIN TRUSTED CERTIFICATE-----\n"
-        + "-----BEGIN TRUSTED CERTIFICATE----- was the original header\n"
+    # a certificate about to expire, then a plain CA far from it, which is all
+    # a reading of the file by cryptography would see
+    soon = _make(tmp_path / "soon", days=5)
+    chain = tmp_path / "chain.crt"
+    chain.write_text(
+        _trusted_form((soon / SIDECAR_CERT).read_text(), line_end)
+        + (issued.first / CA_FILE).read_text()
     )
 
-    served = read_tls(str(commented), str(issued.first / SIDECAR_KEY), None)
+    warning = _tls_of(chain, soon / SIDECAR_KEY, None).warning()
 
+    assert warning is not None
+    assert "in 4 days" in warning
+
+
+def test_a_ca_in_openssls_trusted_form_is_trusted_and_warned_of(
+    issued: _Issued, tmp_path: Path
+) -> None:
+    soon = _make(tmp_path / "soon", days=5)
+    cas = tmp_path / "cas.crt"
+    cas.write_text(_trusted_form((soon / CA_FILE).read_text()))
+
+    warning = _tls_of(
+        issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, cas
+    ).warning()
+
+    assert warning is not None
+    assert f"The TLS certificate in {cas} expires at" in warning
+
+
+def _tls_of(cert: Path, key: Path, client_ca: Path | None) -> ServerTls:
+    served = read_tls(str(cert), str(key), str(client_ca) if client_ca else None)
     assert served is not None
-    assert served.warning() is None
+    return served
 
 
 @pytest.mark.parametrize(
@@ -374,9 +405,6 @@ def test_a_certificate_with_a_comment_naming_the_trusted_form_is_served(
         ("first", "first", "leaf", "not a CA's"),
         ("first", "first", "unsigning", "not a CA's"),
         ("first", "encrypted", None, "is encrypted"),
-        ("trusted", "first", None, "TRUSTED CERTIFICATE form"),
-        ("trusted chain", "first", None, "TRUSTED CERTIFICATE form"),
-        ("first", "first", "trusted", "TRUSTED CERTIFICATE form"),
     ],
     ids=[
         "a certificate alone",
@@ -388,9 +416,6 @@ def test_a_certificate_with_a_comment_naming_the_trusted_form_is_served(
         "a client certificate for CAs",
         "a CA that may not sign certificates",
         "an encrypted key",
-        "OpenSSL's trusted certificate form",
-        "a trusted certificate before its issuer",
-        "a CA in OpenSSL's trusted certificate form",
     ],
 )
 def test_tls_settings_that_cant_be_served(
@@ -410,18 +435,6 @@ def test_tls_settings_that_cant_be_served(
             return str(_encrypted(issued.first / SIDECAR_KEY, tmp_path))
         if folder == "unsigning":
             return str(_unsigning_ca(tmp_path))
-        if folder in ("trusted", "trusted chain"):
-            # OpenSSL reads it as the certificate it holds; cryptography
-            # doesn't, and would read only the plain issuer after it
-            source = issued.first / (CA_FILE if name == CA_FILE else SIDECAR_CERT)
-            text = source.read_text().replace(
-                "CERTIFICATE-----", "TRUSTED CERTIFICATE-----"
-            )
-            if folder == "trusted chain":
-                text += (issued.first / CA_FILE).read_text()
-            trusted = tmp_path / "trusted.crt"
-            trusted.write_text(text)
-            return str(trusted)
         if folder == "missing":
             return str(issued.first / "missing.crt")
         if folder == "key":
