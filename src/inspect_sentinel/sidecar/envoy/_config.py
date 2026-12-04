@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -49,6 +50,13 @@ def envoy_config(
     message_timeout: float = MESSAGE_TIMEOUT,
     ca_file: str = CA_FILE,
     eval_endpoint: bool = True,
+    sidecar_ca: str | None = None,
+    sidecar_client_cert: str | None = None,
+    sidecar_client_key: str | None = None,
+    sidecar_name: str | None = None,
+    listener_cert: str | None = None,
+    listener_key: str | None = None,
+    listener_client_ca: str | None = None,
 ) -> dict[str, Any]:
     """Envoy's configuration for a model proxy with the sidecar behind it.
 
@@ -66,7 +74,11 @@ def envoy_config(
     - A sidecar that can't be reached refuses the request, rather than letting it through unjudged.
     - A provider reached over TLS has its certificate checked, against `ca_file`, for the provider's host name. Envoy checks none by default.
 
-    Nothing controls who can reach Envoy: put it where only the agents it serves can, or add Envoy's own authentication.
+    Envoy reaches the sidecar over plain HTTP and gRPC, for a sidecar that runs beside it, unless `sidecar_ca` is given: Envoy then reaches both of the sidecar's ports over TLS, checks the sidecar's certificate against `sidecar_ca` and for `sidecar_name`, and presents its own client certificate if it has one, as the sidecar's `--tls-client-ca` requires. The shim's port is reached over HTTP/2, which TLS negotiates as `h2`.
+
+    Envoy's own listener is plain HTTP unless `listener_cert` is given. With it, Envoy serves TLS 1.2 or later, with HTTP/2 or HTTP/1.1 as the client chooses, and requires a client certificate from an agent only if `listener_client_ca` is given. Nothing else controls who can reach Envoy: put it where only the agents it serves can, or add Envoy's own authentication.
+
+    Every file is named as it is in Envoy's file system, and read by Envoy when it starts.
 
     Args:
         port: The port Envoy listens on, on every address.
@@ -79,14 +91,43 @@ def envoy_config(
         message_timeout: How long Envoy waits for the shim to judge a request, in seconds, at most an hour. A request that takes longer is answered with a 504, and the sentinel still decides.
         ca_file: The certificates Envoy trusts a provider's to be signed by, in Envoy's file system. Envoy's image keeps the system's at the default.
         eval_endpoint: Whether Envoy routes `/sentinel/` to the sidecar's endpoint for evals, on `sidecar_port`. Leave it out when the sidecar serves that endpoint on a port of its own (`--eval-port`), which an eval reaches directly rather than through Envoy; `/sentinel/` is then answered with a 404.
+        sidecar_ca: The CAs the sidecar's certificate is checked against, to reach the sidecar over TLS, or None to reach it over plain HTTP and gRPC.
+        sidecar_client_cert: Envoy's client certificate, which it presents to the sidecar, with `sidecar_client_key`. Needs `sidecar_ca`.
+        sidecar_client_key: The private key of `sidecar_client_cert`.
+        sidecar_name: The host name or IP address the sidecar's certificate must carry, which Envoy also sends as SNI if it is a name. `sidecar_host` if not given.
+        listener_cert: The certificate Envoy serves its listener with, to serve TLS, with `listener_key`.
+        listener_key: The private key of `listener_cert`.
+        listener_client_ca: The CAs a client certificate must be signed by, to require one of every agent. Needs `listener_cert`.
 
     Raises:
-        ValueError: If a provider's URL has a path, or no host, or `message_timeout` is more than an hour.
+        ValueError: If a provider's URL has a path, or no host, `message_timeout` is more than an hour, a certificate is given without its key, or a TLS setting is given without the one it needs.
     """
     if not 0 < message_timeout <= MESSAGE_TIMEOUT:
         raise ValueError(
             f"Envoy waits at most {MESSAGE_TIMEOUT:g} seconds for a message, not {message_timeout:g}."
         )
+    if (sidecar_client_cert is None) != (sidecar_client_key is None):
+        raise ValueError("Envoy's client certificate is given with its key.")
+    if sidecar_ca is None and (sidecar_client_cert is not None or sidecar_name):
+        raise ValueError(
+            "A client certificate, or the name the sidecar's certificate carries, needs the CA the sidecar's certificate is checked against."
+        )
+    if (listener_cert is None) != (listener_key is None):
+        raise ValueError("The listener's certificate is given with its key.")
+    if listener_client_ca is not None and listener_cert is None:
+        raise ValueError(
+            "Requiring a client certificate of an agent needs the listener's own certificate."
+        )
+    sidecar_tls = (
+        _SidecarTls(
+            sidecar_ca,
+            sidecar_client_cert,
+            sidecar_client_key,
+            sidecar_name or sidecar_host,
+        )
+        if sidecar_ca is not None
+        else None
+    )
     providers = {
         name: _Provider(name, url)
         for name, url in (("anthropic", anthropic), ("openai", openai))
@@ -190,10 +231,12 @@ def envoy_config(
             "circuit_breakers": {
                 "thresholds": [{"max_requests": 65536, "max_pending_requests": 65536}]
             },
+            **(sidecar_tls.transport_socket(["h2"]) if sidecar_tls else {}),
         },
         {
             "name": _SIDECAR_CLUSTER,
             **_endpoint(_SIDECAR_CLUSTER, sidecar_host, sidecar_port),
+            **(sidecar_tls.transport_socket() if sidecar_tls else {}),
         },
         *(provider.cluster(max_body_bytes, ca_file) for provider in providers.values()),
     ]
@@ -225,7 +268,15 @@ def envoy_config(
                                     "name": "envoy.filters.network.http_connection_manager",
                                     "typed_config": connection_manager,
                                 }
-                            ]
+                            ],
+                            **(
+                                _listener_tls(
+                                    listener_cert, listener_key, listener_client_ca
+                                )
+                                if listener_cert is not None
+                                and listener_key is not None
+                                else {}
+                            ),
                         }
                     ],
                 }
@@ -295,6 +346,72 @@ class _Provider:
                 },
             }
         return cluster
+
+
+_TLS_SOCKET = "envoy.transport_sockets.tls"
+
+
+class _SidecarTls:
+    def __init__(self, ca: str, cert: str | None, key: str | None, name: str) -> None:
+        self.ca = ca
+        self.cert = cert
+        self.key = key
+        self.name = name
+
+    def transport_socket(self, alpn: list[str] | None = None) -> dict[str, Any]:
+        try:
+            ipaddress.ip_address(self.name)
+            address = True
+        except ValueError:
+            address = False
+        common: dict[str, Any] = {
+            # Envoy checks the sidecar's certificate only when told what to
+            # trust and which name it must carry
+            "validation_context": {
+                "trusted_ca": {"filename": self.ca},
+                "match_typed_subject_alt_names": [
+                    {
+                        "san_type": "IP_ADDRESS" if address else "DNS",
+                        "matcher": {"exact": self.name},
+                    }
+                ],
+            }
+        }
+        if self.cert is not None and self.key is not None:
+            common["tls_certificates"] = [
+                {
+                    "certificate_chain": {"filename": self.cert},
+                    "private_key": {"filename": self.key},
+                }
+            ]
+        if alpn:
+            common["alpn_protocols"] = alpn
+        context: dict[str, Any] = {
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+            "common_tls_context": common,
+        }
+        if not address:
+            # an IP address is never sent as SNI
+            context["sni"] = self.name
+        return {"transport_socket": {"name": _TLS_SOCKET, "typed_config": context}}
+
+
+def _listener_tls(cert: str, key: str, client_ca: str | None) -> dict[str, Any]:
+    common: dict[str, Any] = {
+        "tls_params": {"tls_minimum_protocol_version": "TLSv1_2"},
+        "alpn_protocols": ["h2", "http/1.1"],
+        "tls_certificates": [
+            {"certificate_chain": {"filename": cert}, "private_key": {"filename": key}}
+        ],
+    }
+    context: dict[str, Any] = {
+        "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+        "common_tls_context": common,
+    }
+    if client_ca is not None:
+        common["validation_context"] = {"trusted_ca": {"filename": client_ca}}
+        context["require_client_certificate"] = True
+    return {"transport_socket": {"name": _TLS_SOCKET, "typed_config": context}}
 
 
 def _to_provider(

@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import ssl
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from cryptography import x509
+
+EXPIRY_WARNING = timedelta(days=30)
+"""How long before a certificate expires the sidecar starts to warn of it."""
+
+
+@dataclass(frozen=True)
+class ServerTls:
+    """The certificate the sidecar serves on its ports, and the CAs a proxy's client certificate is checked against, read once at startup."""
+
+    cert: Path
+    key: Path
+    client_ca: Path | None
+    """The CAs a client certificate must be signed by, on the ports proxies call; None asks for no client certificate."""
+
+    cert_chain: bytes
+    private_key: bytes
+    client_ca_certs: bytes | None
+
+    expires: datetime
+    """When the first of the certificates read expires: the one served, any in its chain, or a CA in `client_ca`."""
+
+    expiring: Path
+    """The file that holds the certificate that expires first."""
+
+    def warning(self, now: datetime | None = None) -> str | None:
+        """What to tell an operator of the certificate that expires first, or None while it is further off than `EXPIRY_WARNING`."""
+        now = now or datetime.now(timezone.utc)
+        left = self.expires - now
+        if left > EXPIRY_WARNING:
+            return None
+        at = self.expires.isoformat(timespec="seconds")
+        if left <= timedelta(0):
+            when = f"expired at {at}"
+        else:
+            when = f"expires at {at}, in {_duration(left)}"
+        return (
+            f"The TLS certificate in {self.expiring} {when}. "
+            "Restart the sidecar with a new one before then, while no eval is running: "
+            "the sidecar reads its certificates only at startup, and a restart drops the runs it holds."
+        )
+
+
+def read_tls(
+    cert: str | None, key: str | None, client_ca: str | None
+) -> ServerTls | None:
+    """Read the sidecar's certificate, its key and the CAs for client certificates, or None if none is given.
+
+    Args:
+        cert: A PEM file of the certificate to serve, and any intermediate certificates after it.
+        key: A PEM file of the certificate's private key.
+        client_ca: A PEM file of one or more CAs a proxy's client certificate must be signed by, or None to ask for none.
+
+    Raises:
+        ValueError: If only one of `cert` and `key` is given, `client_ca` is given without them, or a file can't be read or doesn't hold what it should.
+    """
+    if cert is None and key is None:
+        if client_ca is not None:
+            raise ValueError(
+                "--tls-client-ca asks proxies for a client certificate over TLS, and needs --tls-cert and --tls-key."
+            )
+        return None
+    if cert is None or key is None:
+        raise ValueError("--tls-cert and --tls-key are given together.")
+    cert_path, key_path = Path(cert), Path(key)
+    ca_path = Path(client_ca) if client_ca is not None else None
+    cert_chain = _read(cert_path, "--tls-cert")
+    private_key = _read(key_path, "--tls-key")
+    ca_certs = _read(ca_path, "--tls-client-ca") if ca_path is not None else None
+    # what Python's ssl and gRPC will make of them, checked before either listens
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(cert_path, key_path)
+    except ssl.SSLError as ex:
+        raise ValueError(
+            f"--tls-cert {cert} and --tls-key {key} are not a certificate and its private key, in PEM: {ex}"
+        ) from None
+    if ca_path is not None:
+        try:
+            context.load_verify_locations(ca_path)
+        except ssl.SSLError as ex:
+            raise ValueError(
+                f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM: {ex}"
+            ) from None
+    read = [(cert_path, certificate) for certificate in _certificates(cert_chain)]
+    if ca_path is not None and ca_certs is not None:
+        read += [(ca_path, certificate) for certificate in _certificates(ca_certs)]
+    expiring, first = min(read, key=lambda each: each[1].not_valid_after_utc)
+    return ServerTls(
+        cert=cert_path,
+        key=key_path,
+        client_ca=ca_path,
+        cert_chain=cert_chain,
+        private_key=private_key,
+        client_ca_certs=ca_certs,
+        expires=first.not_valid_after_utc,
+        expiring=expiring,
+    )
+
+
+def _read(path: Path, option: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as ex:
+        raise ValueError(f"{option} {path} can't be read: {ex}") from None
+
+
+def _certificates(pem: bytes) -> list[x509.Certificate]:
+    # every certificate in the file, which ssl has already found well formed
+    return x509.load_pem_x509_certificates(pem)
+
+
+def _duration(left: timedelta) -> str:
+    if left >= timedelta(days=2):
+        return f"{left.days} days"
+    hours = max(1, round(left.total_seconds() / 3600))
+    return f"{hours} hour{'s' if hours != 1 else ''}"

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from starlette.requests import Request as HttpRequest
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
@@ -52,13 +54,17 @@ async def discard_within(http: HttpRequest, limit: int) -> bool:
     return True
 
 
-def health_route() -> Route:
+def health_route(notice: Callable[[], str | None] | None = None) -> Route:
     """A route that answers `ok` to a GET of `HEALTH_PATH`, for whatever restarts the sidecar to probe.
 
     It asks for no credential and checks nothing: the sentinel is loaded before the sidecar listens, so an answer means the sidecar is ready, and a sentinel that blocks the process stops the answer too.
+
+    Args:
+        notice: What an operator should be told, such as that a certificate is about to expire, which follows `ok` on a line of its own. The status stays 200, since a restart wouldn't help.
     """
 
     async def health(http: HttpRequest) -> PlainTextResponse:
-        return PlainTextResponse("ok")
+        told = notice() if notice is not None else None
+        return PlainTextResponse("ok" if told is None else f"ok\n{told}\n")
 
     return Route(HEALTH_PATH, health, methods=["GET"])

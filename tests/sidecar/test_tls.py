@@ -1,0 +1,582 @@
+"""TLS on the sidecar's ports, client certificates from the proxies that call it, and the certificates `python -m inspect_sentinel.sidecar.certs` makes.
+
+The sidecar's servers run in this process, with certificates the command makes for each test module. The tests through a real Envoy need Docker, and are skipped without it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import re
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import anyio
+import grpc
+import httpx
+import pytest
+import uvicorn
+
+from inspect_sentinel.sidecar import Handler
+from inspect_sentinel.sidecar._eval_endpoint import INFO_PATH, PATH, TOKEN_VARIABLE
+from inspect_sentinel.sidecar._serve import (
+    _config,
+    _serve_all,
+    add_arguments,
+    apps,
+    parse_arguments,
+)
+from inspect_sentinel.sidecar._tls import ServerTls, read_tls
+from inspect_sentinel.sidecar.certs import (
+    CA_FILE,
+    ENVOY_CERT,
+    ENVOY_KEY,
+    SIDECAR_CERT,
+    SIDECAR_KEY,
+)
+from inspect_sentinel.sidecar.certs._certs import main as make_certificates
+from inspect_sentinel.sidecar.envoy import envoy_config
+from inspect_sentinel.sidecar.envoy._shim import bind_envoy_server
+from tests.sidecar._envoy import Stack, docker_missing, envoy_stack
+from tests.sidecar._traffic import weather_rule
+from tests.sidecar.test_envoy import _answer_with, _body, _path
+from tests.sidecar.test_serve import _RULE
+
+_NAMES = ["localhost", "127.0.0.1", "host.docker.internal"]
+"""What the sidecar's certificates carry: where this process reaches it, and where Envoy in Docker does."""
+
+_TOKEN = "a-token-of-the-endpoint-for-evals"
+
+
+@dataclass(frozen=True)
+class _Issued:
+    first: Path
+    """The CA the sidecar's certificate is from, with a client certificate of its own."""
+
+    second: Path
+    """Another CA the sidecar trusts, as while moving to a new one."""
+
+    other: Path
+    """A CA the sidecar doesn't trust."""
+
+    trusted: Path
+    """`first`'s and `second`'s CAs, in one file."""
+
+
+@pytest.fixture(scope="module")
+def issued(tmp_path_factory: pytest.TempPathFactory) -> _Issued:
+    base = tmp_path_factory.mktemp("certificates")
+    for name in ("first", "second", "other"):
+        _make(base / name)
+    trusted = base / "trusted.crt"
+    trusted.write_bytes(
+        (base / "first" / CA_FILE).read_bytes()
+        + (base / "second" / CA_FILE).read_bytes()
+    )
+    return _Issued(base / "first", base / "second", base / "other", trusted)
+
+
+def _make(folder: Path, days: int | None = None) -> Path:
+    names = [option for name in _NAMES for option in ("--name", name)]
+    make_certificates(
+        [str(folder), *names, *(["--days", str(days)] if days is not None else [])]
+    )
+    return folder
+
+
+def _tls(folder: Path, client_ca: Path | None) -> ServerTls:
+    served = read_tls(
+        str(folder / SIDECAR_CERT),
+        str(folder / SIDECAR_KEY),
+        str(client_ca) if client_ca is not None else None,
+    )
+    assert served is not None
+    return served
+
+
+@dataclass(frozen=True)
+class _Ports:
+    proxy: int
+    eval: int
+    health: int
+    shim: int
+
+
+@contextmanager
+def _sidecar(
+    tls: ServerTls | None,
+    monkeypatch: pytest.MonkeyPatch,
+    log: logging.Handler | None = None,
+) -> Generator[_Ports]:
+    """Serve the sidecar as `serve()` does, with the endpoint for evals and the health check on ports of their own, and the Envoy shim, with `log` taking what the sidecar logs."""
+    monkeypatch.setenv(TOKEN_VARIABLE, _TOKEN)
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    arguments = parser.parse_args(
+        [
+            "--sentinel",
+            "weather_rule",
+            *("--port", "0", "--eval-port", "0", "--health-port", "0"),
+        ]
+    )
+    handler = Handler(weather_rule())
+    listeners = apps(handler, arguments, tls)
+    servers = [
+        uvicorn.Server(_config(listener, "127.0.0.1", tls)) for listener in listeners
+    ]
+    shim_port: list[int] = []
+    # added once uvicorn has configured its logging, which drops a handler
+    # added before
+    logger = logging.getLogger("uvicorn.error")
+    if log is not None:
+        logger.addHandler(log)
+
+    async def serve() -> None:
+        shim = bind_envoy_server(
+            handler, host="127.0.0.1", port=0, max_body_bytes=1024 * 1024, tls=tls
+        )
+        await shim.server.start()
+        shim_port.append(shim.port)
+        try:
+            await _serve_all(servers, handler=handler, tls=tls)
+        finally:
+            await shim.server.stop(0)
+
+    thread = threading.Thread(target=anyio.run, args=(serve,), daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not (all(server.started for server in servers) and shim_port):
+            assert time.monotonic() < deadline, "the sidecar didn't start"
+            time.sleep(0.01)
+        proxy, evals, health = (
+            server.servers[0].sockets[0].getsockname()[1] for server in servers
+        )
+        yield _Ports(proxy, evals, health, shim_port[0])
+    finally:
+        for server in servers:
+            server.should_exit = True
+        thread.join(30)
+        if log is not None:
+            logger.removeHandler(log)
+
+
+def _client(
+    ca: Path, certificate: Path | None = None, *, base_url: str
+) -> httpx.Client:
+    context = ssl.create_default_context(cafile=ca)
+    if certificate is not None:
+        context.load_cert_chain(certificate / ENVOY_CERT, certificate / ENVOY_KEY)
+    return httpx.Client(base_url=base_url, verify=context, timeout=10)
+
+
+@pytest.fixture
+def mutual(issued: _Issued, monkeypatch: pytest.MonkeyPatch) -> Generator[_Ports]:
+    """A sidecar serving `first`'s certificate, requiring a client certificate from either `first`'s CA or `second`'s."""
+    with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:
+        yield ports
+
+
+@pytest.mark.parametrize("ca", ["first", "second"])
+def test_a_proxy_with_a_certificate_from_a_trusted_ca_is_served(
+    issued: _Issued, mutual: _Ports, ca: str
+) -> None:
+    with _client(
+        issued.first / CA_FILE,
+        getattr(issued, ca),
+        base_url=f"https://localhost:{mutual.proxy}",
+    ) as client:
+        answered = client.post("/proxy/v1", content=b"{}")
+
+    # the call is read, and answered as JSON-RPC
+    assert answered.status_code == 200
+    assert answered.json()["jsonrpc"] == "2.0"
+
+
+@pytest.mark.parametrize("ca", [None, "other"], ids=["no certificate", "another CA"])
+def test_a_client_without_a_certificate_from_a_trusted_ca_is_refused(
+    issued: _Issued, mutual: _Ports, ca: str | None
+) -> None:
+    certificate = getattr(issued, ca) if ca is not None else None
+    with (
+        _client(
+            issued.first / CA_FILE,
+            certificate,
+            base_url=f"https://localhost:{mutual.proxy}",
+        ) as client,
+        pytest.raises(httpx.TransportError),
+    ):
+        client.get("/health")
+
+
+def test_a_plain_client_is_refused(mutual: _Ports) -> None:
+    with pytest.raises(httpx.TransportError):
+        httpx.get(f"http://127.0.0.1:{mutual.proxy}/health", timeout=10)
+
+
+def test_the_endpoint_for_evals_asks_for_its_token_and_no_certificate(
+    issued: _Issued, mutual: _Ports
+) -> None:
+    with _client(
+        issued.first / CA_FILE, base_url=f"https://localhost:{mutual.eval}"
+    ) as client:
+        without = client.post(PATH, content=b"{}")
+        presented = client.post(
+            PATH, content=b"{}", headers={"authorization": f"Bearer {_TOKEN}"}
+        )
+        info = client.get(INFO_PATH)
+
+    assert without.status_code == 401
+    assert presented.status_code == 200
+    assert presented.json()["jsonrpc"] == "2.0"
+    assert info.status_code == 200
+
+
+def test_the_health_port_answers_in_plain_http(mutual: _Ports) -> None:
+    answered = httpx.get(f"http://127.0.0.1:{mutual.health}/health", timeout=10)
+
+    assert answered.status_code == 200
+    assert answered.text == "ok"
+
+
+@pytest.mark.parametrize(
+    "ca", ["first", "second", None, "other"], ids=["first", "second", "none", "other"]
+)
+def test_the_envoy_shim_requires_a_certificate_from_a_trusted_ca(
+    issued: _Issued, mutual: _Ports, ca: str | None
+) -> None:
+    certificate = getattr(issued, ca) if ca is not None else None
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=(issued.first / CA_FILE).read_bytes(),
+        private_key=(certificate / ENVOY_KEY).read_bytes() if certificate else None,
+        certificate_chain=(certificate / ENVOY_CERT).read_bytes()
+        if certificate
+        else None,
+    )
+    with grpc.secure_channel(f"localhost:{mutual.shim}", credentials) as channel:
+        ready = grpc.channel_ready_future(channel)
+        try:
+            ready.result(timeout=5 if ca in ("first", "second") else 2)
+            connected = True
+        except grpc.FutureTimeoutError:
+            connected = False
+
+    assert connected == (ca in ("first", "second"))
+
+
+def test_without_a_client_ca_every_port_serves_tls_and_asks_for_no_certificate(
+    issued: _Issued, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        _sidecar(_tls(issued.first, None), monkeypatch) as ports,
+        _client(
+            issued.first / CA_FILE, base_url=f"https://localhost:{ports.proxy}"
+        ) as client,
+    ):
+        answered = client.get("/health")
+        channel = grpc.secure_channel(
+            f"localhost:{ports.shim}",
+            grpc.ssl_channel_credentials((issued.first / CA_FILE).read_bytes()),
+        )
+        with channel:
+            grpc.channel_ready_future(channel).result(timeout=5)
+
+    assert answered.text == "ok"
+
+
+class _Lines(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lines: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(record.getMessage())
+
+
+def test_a_certificate_about_to_expire_is_warned_of_in_the_log_and_the_health_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    soon = _make(tmp_path / "soon", days=5)
+    lines = _Lines()
+
+    with _sidecar(_tls(soon, soon / CA_FILE), monkeypatch, lines) as ports:
+        answered = httpx.get(f"http://127.0.0.1:{ports.health}/health", timeout=10)
+
+    warned = [line for line in lines.lines if "expires at" in line]
+    assert len(warned) == 1
+    assert str(soon / SIDECAR_CERT) in warned[0]
+    assert "in 4 days" in warned[0]
+    # a probe still passes, since a restart wouldn't renew the certificate
+    assert answered.status_code == 200
+    assert answered.text == f"ok\n{warned[0]}\n"
+
+
+def test_a_trusted_ca_about_to_expire_is_warned_of(
+    issued: _Issued, tmp_path: Path
+) -> None:
+    soon = _make(tmp_path / "soon", days=5)
+    served = _tls(issued.first, soon / CA_FILE)
+
+    warning = served.warning()
+
+    assert warning is not None
+    assert f"The TLS certificate in {soon / CA_FILE} expires at" in warning
+    # the CAs are read at startup: a new one needs a restart
+    assert "Restart the sidecar" in warning
+    assert served.warning(datetime.now(timezone.utc) - timedelta(days=30)) is None
+    assert "expired at" in (
+        served.warning(datetime.now(timezone.utc) + timedelta(days=6)) or ""
+    )
+
+
+def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None:
+    assert _tls(issued.first, issued.trusted).warning() is None
+
+
+@pytest.mark.parametrize(
+    ("cert", "key", "client_ca", "error"),
+    [
+        ("first", None, None, "--tls-cert and --tls-key are given together"),
+        (None, "first", None, "--tls-cert and --tls-key are given together"),
+        (None, None, "first", "needs --tls-cert and --tls-key"),
+        ("first", "second", None, "not a certificate and its private key"),
+        ("first", "first", "missing", "can't be read"),
+        ("first", "first", "key", "doesn't hold CA certificates"),
+    ],
+    ids=[
+        "a certificate alone",
+        "a key alone",
+        "CAs alone",
+        "another certificate's key",
+        "a file that isn't there",
+        "a key for CAs",
+    ],
+)
+def test_tls_settings_that_cant_be_served(
+    issued: _Issued,
+    cert: str | None,
+    key: str | None,
+    client_ca: str | None,
+    error: str,
+) -> None:
+    def file(folder: str | None, name: str) -> str | None:
+        if folder is None:
+            return None
+        if folder == "missing":
+            return str(issued.first / "missing.crt")
+        if folder == "key":
+            return str(issued.first / SIDECAR_KEY)
+        return str(getattr(issued, folder) / name)
+
+    with pytest.raises(ValueError, match=error):
+        read_tls(
+            file(cert, SIDECAR_CERT),
+            file(key, SIDECAR_KEY),
+            file(client_ca, CA_FILE),
+        )
+
+
+def test_the_tls_stanza_names_files_beside_the_configuration(tmp_path: Path) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        "sentinel:\n  name: weather_rule\n"
+        "server:\n  health_port: 9003\n"
+        "  tls:\n    cert: tls/sidecar.crt\n    key: tls/sidecar.key\n"
+        "    client_ca: /etc/ca.crt\n"
+    )
+
+    arguments = parse_arguments(["--sentinel", str(config), "--tls-key", "given.key"])
+
+    folder = tmp_path.resolve()
+    assert arguments.tls_cert == str(folder / "tls" / "sidecar.crt")
+    # an option given wins over the stanza
+    assert arguments.tls_key == "given.key"
+    assert arguments.tls_client_ca == "/etc/ca.crt"
+    assert arguments.health_port == 9003
+
+
+def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = _make(tmp_path / "made")
+    written = capsys.readouterr().out.split()
+
+    with pytest.raises(SystemExit):
+        _make(folder)
+
+    assert sorted(Path(path).name for path in written) == sorted(
+        [CA_FILE, SIDECAR_CERT, SIDECAR_KEY, ENVOY_CERT, ENVOY_KEY]
+    )
+    assert {path.name: path.stat().st_mode & 0o777 for path in folder.iterdir()} == {
+        CA_FILE: 0o644,
+        SIDECAR_CERT: 0o644,
+        SIDECAR_KEY: 0o600,
+        ENVOY_CERT: 0o644,
+        ENVOY_KEY: 0o600,
+    }
+    assert "already holds" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"sidecar_ca": "ca.crt", "sidecar_client_cert": "envoy.crt"}, "with its key"),
+        (
+            {"sidecar_client_cert": "envoy.crt", "sidecar_client_key": "envoy.key"},
+            "needs the CA",
+        ),
+        ({"sidecar_name": "sidecar"}, "needs the CA"),
+        ({"listener_cert": "envoy.crt"}, "with its key"),
+        ({"listener_client_ca": "ca.crt"}, "needs the listener's own certificate"),
+    ],
+    ids=[
+        "a client certificate without its key",
+        "a client certificate without the sidecar's CA",
+        "the sidecar's name without its CA",
+        "a listener's certificate without its key",
+        "a listener's CA without its certificate",
+    ],
+)
+def test_envoy_tls_settings_that_cant_be_written(
+    settings: dict[str, str], error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        envoy_config(**settings)  # type: ignore[arg-type] # each a file's path
+
+
+def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address() -> None:
+    config = envoy_config(sidecar_host="10.0.0.5", sidecar_ca="/tls/ca.crt")
+
+    clusters = {
+        cluster["name"]: cluster for cluster in config["static_resources"]["clusters"]
+    }
+    for name in ("sentinel_shim", "sentinel_sidecar"):
+        context = clusters[name]["transport_socket"]["typed_config"]
+        validation = context["common_tls_context"]["validation_context"]
+        assert validation["match_typed_subject_alt_names"] == [
+            {"san_type": "IP_ADDRESS", "matcher": {"exact": "10.0.0.5"}}
+        ]
+        # an address is never sent as SNI, and no client certificate was given
+        assert "sni" not in context
+        assert "tls_certificates" not in context["common_tls_context"]
+
+
+_MISSING = docker_missing()
+
+_envoy = pytest.mark.skipif(
+    _MISSING is not None, reason=f"Envoy runs in Docker, and {_MISSING}"
+)
+
+
+@pytest.fixture(scope="module")
+def tls_stack(issued: _Issued) -> Iterator[Stack]:
+    with envoy_stack(tls=issued.first) as started:
+        yield started
+
+
+@_envoy
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+def test_a_model_call_is_judged_through_envoy_over_mutual_tls(
+    tls_stack: Stack, stream: bool
+) -> None:
+    tls_stack.use(Handler(weather_rule(city="Oslo")))
+    sent = _answer_with(tls_stack, "anthropic", stream)
+
+    answered = httpx.post(
+        f"{tls_stack.url}{_path('anthropic')}",
+        json=_body("anthropic", stream),
+        verify=tls_stack.verify or True,
+    )
+
+    assert answered.status_code == 200
+    assert answered.content == sent
+
+
+@_envoy
+def test_the_endpoint_for_evals_is_reached_through_envoy_over_mutual_tls(
+    tls_stack: Stack,
+) -> None:
+    tls_stack.use(Handler(weather_rule()))
+
+    answered = httpx.get(
+        f"{tls_stack.url}/sentinel/info", verify=tls_stack.verify or True
+    )
+
+    assert answered.status_code == 200
+
+
+@_envoy
+def test_envoys_listener_requires_a_client_certificate_when_told_to(
+    tls_stack: Stack, issued: _Issued
+) -> None:
+    tls_stack.use(Handler(weather_rule()))
+
+    with pytest.raises(httpx.TransportError):
+        httpx.get(
+            f"{tls_stack.url}/sentinel/info",
+            verify=ssl.create_default_context(cafile=issued.first / CA_FILE),
+        )
+
+
+_RUNNING = re.compile(r"Uvicorn running on (https?)://\S*:(\d+)")
+
+
+def test_the_sidecar_serves_tls_as_its_command_line_says(
+    issued: _Issued, tmp_path: Path
+) -> None:
+    (tmp_path / "lets_all_through.py").write_text(_RULE)
+    serving = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import lets_all_through\n"
+            "from inspect_sentinel.sidecar.__main__ import main\n"
+            "main()",
+            *("--sentinel", "lets_all_through", "--port", "0", "--health-port", "0"),
+            *("--tls-cert", str(issued.first / SIDECAR_CERT)),
+            *("--tls-key", str(issued.first / SIDECAR_KEY)),
+            *("--tls-client-ca", str(issued.trusted)),
+        ],
+        cwd=tmp_path,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    )
+    ports: dict[str, int] = {}
+    log: list[str] = []
+    try:
+        assert serving.stderr is not None
+        for line in serving.stderr:
+            log.append(line)
+            running = _RUNNING.search(line)
+            if running is not None:
+                ports[running[1]] = int(running[2])
+            if len(ports) == 2:
+                break
+        assert set(ports) == {"http", "https"}, "".join(log)
+        with _client(
+            issued.first / CA_FILE,
+            issued.second,
+            base_url=f"https://localhost:{ports['https']}",
+        ) as client:
+            served = client.get("/health")
+        probed = httpx.get(f"http://127.0.0.1:{ports['http']}/health", timeout=10)
+        serving.send_signal(signal.SIGINT)
+        serving.wait(timeout=30)
+    finally:
+        if serving.poll() is None:
+            serving.kill()
+            serving.wait()
+
+    assert (served.text, probed.text) == ("ok", "ok")
+    assert serving.returncode == 0

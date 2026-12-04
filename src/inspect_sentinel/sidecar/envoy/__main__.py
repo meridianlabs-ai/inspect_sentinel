@@ -2,7 +2,9 @@
 
 import argparse
 import sys
+from pathlib import PurePosixPath
 
+from .. import certs
 from .._exchange import MAX_BODY_BYTES
 from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
 
@@ -71,7 +73,48 @@ def main() -> None:
         action="store_true",
         help="Route no /sentinel/ to the sidecar, whose endpoint for evals has a port of its own (its --eval-port), which an eval reaches directly.",
     )
+    parser.add_argument(
+        "--sidecar-tls",
+        metavar="FOLDER",
+        help=f"Reach the sidecar over TLS, with the files `python -m inspect_sentinel.sidecar.certs` makes in FOLDER, in Envoy's file system: {certs.CA_FILE}, the CA the sidecar's certificate is checked against, and {certs.ENVOY_CERT} and {certs.ENVOY_KEY}, Envoy's client certificate and key. The options below name each file instead.",
+    )
+    parser.add_argument(
+        "--sidecar-ca",
+        metavar="PATH",
+        help="Reach the sidecar over TLS, checking its certificate against the CAs in this file, in Envoy's file system.",
+    )
+    parser.add_argument(
+        "--sidecar-client-cert",
+        metavar="PATH",
+        help="The client certificate Envoy presents to the sidecar, for its --tls-client-ca, in Envoy's file system.",
+    )
+    parser.add_argument(
+        "--sidecar-client-key",
+        metavar="PATH",
+        help="The private key of --sidecar-client-cert, in Envoy's file system.",
+    )
+    parser.add_argument(
+        "--sidecar-name",
+        metavar="NAME",
+        help="The host name or IP address the sidecar's certificate must carry, if not --sidecar-host.",
+    )
+    parser.add_argument(
+        "--listener-cert",
+        metavar="PATH",
+        help="Serve TLS 1.2 or later on Envoy's own port, with this certificate, in Envoy's file system. Needs --listener-key.",
+    )
+    parser.add_argument(
+        "--listener-key",
+        metavar="PATH",
+        help="The private key of --listener-cert, in Envoy's file system.",
+    )
+    parser.add_argument(
+        "--listener-client-ca",
+        metavar="PATH",
+        help="Require a client certificate signed by one of the CAs in this file of every agent that calls Envoy. Needs --listener-cert.",
+    )
     arguments = parser.parse_args()
+    folder = PurePosixPath(arguments.sidecar_tls) if arguments.sidecar_tls else None
     try:
         sys.stdout.write(
             envoy_yaml(
@@ -85,10 +128,23 @@ def main() -> None:
                 message_timeout=arguments.message_timeout,
                 ca_file=arguments.ca_file,
                 eval_endpoint=not arguments.no_eval_endpoint,
+                sidecar_ca=arguments.sidecar_ca or _in(folder, certs.CA_FILE),
+                sidecar_client_cert=arguments.sidecar_client_cert
+                or _in(folder, certs.ENVOY_CERT),
+                sidecar_client_key=arguments.sidecar_client_key
+                or _in(folder, certs.ENVOY_KEY),
+                sidecar_name=arguments.sidecar_name,
+                listener_cert=arguments.listener_cert,
+                listener_key=arguments.listener_key,
+                listener_client_ca=arguments.listener_client_ca,
             )
         )
     except ValueError as ex:
         parser.error(str(ex))
+
+
+def _in(folder: PurePosixPath | None, name: str) -> str | None:
+    return str(folder / name) if folder is not None else None
 
 
 main()

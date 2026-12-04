@@ -19,6 +19,7 @@ from .._reply_stream import (
     ReplyStart,
     ReplyStream,
 )
+from .._tls import ServerTls
 from .._wire import Format
 from ._metadata import FORMAT_METADATA, INSPECT_HEADERS, PROVIDER_METADATA
 from ._proto.envoy.config.core.v3 import base_pb2 as core
@@ -683,6 +684,7 @@ def envoy_server(
         port: The port to listen on.
         max_body_bytes: The largest request or reply the shim holds. gRPC's own limit, 4 MiB, is raised to fit it, since Envoy sends a request's body in one message.
         headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name.
+        tls: The certificate to serve, and the CAs Envoy's client certificate must be signed by, or None to serve plain gRPC.
     """
     return bind_envoy_server(
         handler, host=host, port=port, max_body_bytes=max_body_bytes, headers=headers
@@ -705,6 +707,7 @@ def bind_envoy_server(
     port: int,
     max_body_bytes: int,
     headers: Collection[str] = (),
+    tls: ServerTls | None = None,
 ) -> ShimServer:
     """`envoy_server()`'s server, with the port it bound, which is the one the system chose when `port` is 0.
 
@@ -714,6 +717,7 @@ def bind_envoy_server(
         port: The port to listen on, or 0 for one the system chooses.
         max_body_bytes: The largest request or reply the shim holds. gRPC's own limit, 4 MiB, is raised to fit it, since Envoy sends a request's body in one message.
         headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name.
+        tls: The certificate to serve, and the CAs Envoy's client certificate must be signed by, or None to serve plain gRPC.
     """
     limit = max_body_bytes + _MESSAGE_OVERHEAD
     server = grpc.aio.server(
@@ -727,5 +731,13 @@ def bind_envoy_server(
     )
     # gRPC takes an IPv6 address in brackets, where uvicorn takes it bare
     bound = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    port = server.add_insecure_port(f"{bound}:{port}")
+    if tls is None:
+        port = server.add_insecure_port(f"{bound}:{port}")
+    else:
+        credentials = grpc.ssl_server_credentials(
+            [(tls.private_key, tls.cert_chain)],
+            root_certificates=tls.client_ca_certs,
+            require_client_auth=tls.client_ca_certs is not None,
+        )
+        port = server.add_secure_port(f"{bound}:{port}", credentials)
     return ShimServer(server, address=f"{bound}:{port}", port=port)
