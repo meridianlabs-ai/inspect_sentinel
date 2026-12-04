@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import ssl
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -101,7 +102,7 @@ def read_tls(
         ("--tls-cert", cert, cert_chain),
         ("--tls-client-ca", client_ca, ca_certs),
     ):
-        if pem is not None and b"-----BEGIN TRUSTED CERTIFICATE-----" in pem:
+        if pem is not None and _TRUSTED.search(pem):
             raise ValueError(
                 f"{option} {path} holds a certificate in OpenSSL's TRUSTED CERTIFICATE form; write each as plain PEM (BEGIN CERTIFICATE)."
             )
@@ -132,6 +133,10 @@ def _read(path: Path, option: str) -> bytes:
         return path.read_bytes()
     except OSError as ex:
         raise ValueError(f"{option} {path} can't be read: {ex}") from None
+
+
+_TRUSTED = re.compile(rb"^-----BEGIN TRUSTED CERTIFICATE-----", re.MULTILINE)
+"""Where a block in OpenSSL's TRUSTED CERTIFICATE form starts: at a line's start, as PEM's boundaries do, so a comment that names it is not one."""
 
 
 class _EncryptedKeyError(Exception):

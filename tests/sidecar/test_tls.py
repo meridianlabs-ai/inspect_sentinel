@@ -346,6 +346,21 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
     assert _tls(issued.first, issued.trusted).warning() is None
 
 
+def test_a_certificate_with_a_comment_naming_the_trusted_form_is_served(
+    issued: _Issued, tmp_path: Path
+) -> None:
+    commented = tmp_path / "commented.crt"
+    commented.write_text(
+        (issued.first / SIDECAR_CERT).read_text()
+        + "converted from -----BEGIN TRUSTED CERTIFICATE-----\n"
+    )
+
+    served = read_tls(str(commented), str(issued.first / SIDECAR_KEY), None)
+
+    assert served is not None
+    assert served.warning() is None
+
+
 @pytest.mark.parametrize(
     ("cert", "key", "client_ca", "error"),
     [
