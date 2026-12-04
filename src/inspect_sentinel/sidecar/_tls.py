@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.serialization import Encoding
 
 EXPIRY_WARNING = timedelta(days=30)
@@ -88,9 +89,9 @@ def read_tls(
     cert_path, key_path = Path(cert), Path(key)
     ca_path = Path(client_ca) if client_ca is not None else None
     chain = _certificates(_read(cert_path, "--tls-cert"))
-    if not chain:
+    if not chain or _skipped(cert_path, chain) is not False:
         raise ValueError(
-            f"--tls-cert {cert} holds no certificates the sidecar can read: it takes plain PEM (BEGIN CERTIFICATE), the certificate first, then any intermediate certificates."
+            f"--tls-cert {cert} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes the certificate first, then any intermediate certificates, each in plain PEM."
         )
     private_key = _read(key_path, "--tls-key")
     folder = tempfile.TemporaryDirectory(prefix="inspect-sentinel-tls-")
@@ -116,22 +117,22 @@ def read_tls(
     ca_file: Path | None = None
     ca_certs: bytes | None = None
     if ca_path is not None:
-        _read(ca_path, "--tls-client-ca")
-        store = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        try:
-            store.load_verify_locations(ca_path)
-        except ssl.SSLError as ex:
+        cas = _certificates(_read(ca_path, "--tls-client-ca"))
+        skipped = _skipped(ca_path, cas)
+        if skipped is None:
             raise ValueError(
-                f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM: {ex}"
-            ) from None
-        # OpenSSL lists only the certificates it would take as CAs: one with
-        # the CA constraint, and allowed to sign certificates
-        trusted = store.get_ca_certs(binary_form=True)
-        if not trusted or len(trusted) != store.cert_store_stats()["x509"]:
+                f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM."
+            )
+        if not cas or skipped:
+            # OpenSSL's TRUSTED CERTIFICATE form can limit what a CA is
+            # trusted for, which plain PEM can't say, so it isn't taken
+            raise ValueError(
+                f"--tls-client-ca {client_ca} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes each CA in plain PEM."
+            )
+        if not all(_is_ca(certificate) for certificate in cas):
             raise ValueError(
                 f"--tls-client-ca {client_ca} holds a certificate that is not a CA's: it holds the CAs a client certificate is signed by, not the client certificate."
             )
-        cas = [x509.load_der_x509_certificate(der) for der in trusted]
         ca_certs = b"".join(
             certificate.public_bytes(Encoding.PEM) for certificate in cas
         )
@@ -167,6 +168,30 @@ class _EncryptedKeyError(Exception):
 
 def _no_password() -> str:
     raise _EncryptedKeyError()
+
+
+def _skipped(path: Path, read: list[x509.Certificate]) -> bool | None:
+    # Whether OpenSSL finds certificates in the file that the plain PEM
+    # reading skipped, such as one in its TRUSTED CERTIFICATE form, or None
+    # if OpenSSL finds none. OpenSSL keeps one copy of a certificate given
+    # twice, so only distinct ones are counted.
+    store = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        store.load_verify_locations(path)
+    except ssl.SSLError:
+        return None
+    distinct = {certificate.fingerprint(hashes.SHA256()) for certificate in read}
+    return store.cert_store_stats()["x509"] > len(distinct)
+
+
+def _is_ca(certificate: x509.Certificate) -> bool:
+    # as OpenSSL takes a CA: with the CA constraint, and allowed to sign
+    # certificates
+    store = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    store.load_verify_locations(
+        cadata=certificate.public_bytes(Encoding.PEM).decode("ascii")
+    )
+    return len(store.get_ca_certs()) == 1
 
 
 def _certificates(pem: bytes) -> list[x509.Certificate]:

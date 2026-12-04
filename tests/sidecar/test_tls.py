@@ -355,11 +355,12 @@ def _trusted_form(pem: str, line_end: str = "\n") -> str:
 
 @pytest.mark.parametrize(
     "chain",
-    ["trusted", "trusted CR CR LF", "commented"],
+    ["trusted", "trusted CR CR LF", "commented", "renewed"],
     ids=[
         "in OpenSSL's trusted form",
         "in the trusted form with CR CR LF",
         "with a line that looks like a boundary",
+        "in the trusted form before a renewal with the same key",
     ],
 )
 def test_a_certificate_the_sidecar_cant_read_as_plain_pem_is_refused(
@@ -374,6 +375,8 @@ def test_a_certificate_the_sidecar_cant_read_as_plain_pem_is_refused(
         "commented": leaf
         + "-----BEGIN TRUSTED CERTIFICATE----- was the original header\n"
         + ca,
+        # the plain reading would serve the second, which OpenSSL wouldn't
+        "renewed": _trusted_form(leaf) + _renewed(issued.first, tmp_path),
     }[chain]
     file = tmp_path / "chain.crt"
     file.write_text(text)
@@ -399,40 +402,40 @@ def test_an_intermediate_about_to_expire_is_warned_of(
     assert served.cert_chain.count(b"-----BEGIN CERTIFICATE-----") == 2
 
 
-def test_a_ca_in_openssls_trusted_form_is_trusted_and_warned_of(
+def test_a_ca_in_openssls_trusted_form_is_refused(
     issued: _Issued, tmp_path: Path
 ) -> None:
-    soon = _make(tmp_path / "soon", days=5)
+    # the form can limit what a CA is trusted for, which plain PEM can't say
     cas = tmp_path / "cas.crt"
-    cas.write_text(_trusted_form((soon / CA_FILE).read_text()))
-
-    warning = _tls_of(
-        issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, cas
-    ).warning()
-
-    assert warning is not None
-    assert f"The TLS certificate in {cas} expires at" in warning
-
-
-def test_the_envoy_shim_trusts_a_ca_in_openssls_trusted_form(
-    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cas = tmp_path / "cas.crt"
-    cas.write_text(_trusted_form((issued.first / CA_FILE).read_text()))
-    credentials = grpc.ssl_channel_credentials(
-        root_certificates=(issued.first / CA_FILE).read_bytes(),
-        private_key=(issued.first / ENVOY_KEY).read_bytes(),
-        certificate_chain=(issued.first / ENVOY_CERT).read_bytes(),
+    cas.write_text(
+        (issued.second / CA_FILE).read_text()
+        + _trusted_form((issued.first / CA_FILE).read_text())
     )
 
-    with (
-        _sidecar(
-            _tls_of(issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, cas),
-            monkeypatch,
-        ) as ports,
-        grpc.secure_channel(f"localhost:{ports.shim}", credentials) as channel,
-    ):
-        grpc.channel_ready_future(channel).result(timeout=5)
+    with pytest.raises(ValueError, match="plain PEM"):
+        _tls_of(issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, cas)
+
+
+def _renewed(folder: Path, tmp_path: Path) -> str:
+    # the sidecar's certificate issued again for the same key, by its own CA
+    # made anew, as a renewal is
+    original = x509.load_pem_x509_certificate((folder / SIDECAR_CERT).read_bytes())
+    key = serialization.load_pem_private_key(
+        (folder / SIDECAR_KEY).read_bytes(), password=None
+    )
+    assert isinstance(key, ec.EllipticCurvePrivateKey)
+    now = datetime.now(timezone.utc)
+    renewed = (
+        x509.CertificateBuilder()
+        .subject_name(original.subject)
+        .issuer_name(original.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=400))
+        .sign(key, hashes.SHA256())
+    )
+    return renewed.public_bytes(serialization.Encoding.PEM).decode()
 
 
 def _tls_of(cert: Path, key: Path, client_ca: Path | None) -> ServerTls:
