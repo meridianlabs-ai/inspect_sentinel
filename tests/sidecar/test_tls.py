@@ -264,8 +264,27 @@ def test_the_cas_as_read_are_trusted_even_if_their_file_is_replaced(
             pytest.raises(httpx.TransportError),
         ):
             client.get("/health")
+        shim = {
+            name: _shim_connects(ports.shim, issued.first, getattr(issued, name))
+            for name in ("first", "other")
+        }
 
     assert trusted.text == "ok"
+    assert shim == {"first": True, "other": False}
+
+
+def _shim_connects(port: int, ca: Path, certificate: Path) -> bool:
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=(ca / CA_FILE).read_bytes(),
+        private_key=(certificate / ENVOY_KEY).read_bytes(),
+        certificate_chain=(certificate / ENVOY_CERT).read_bytes(),
+    )
+    with grpc.secure_channel(f"localhost:{port}", credentials) as channel:
+        try:
+            grpc.channel_ready_future(channel).result(timeout=3)
+            return True
+        except grpc.FutureTimeoutError:
+            return False
 
 
 def test_the_endpoint_for_evals_asks_for_its_token_and_no_certificate(

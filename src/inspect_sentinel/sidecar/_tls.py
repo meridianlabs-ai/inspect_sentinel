@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.serialization import Encoding
 
 PostQuantum = Literal["preferred", "required"]
@@ -145,6 +146,11 @@ def read_tls(
         raise ValueError(
             f"--tls-key {key} is not, in PEM, the private key of the first certificate in --tls-cert {cert}: {ex}"
         ) from None
+    if not _pair(chain[0], private_key):
+        # the files were checked above; the shim is given the bytes read
+        raise ValueError(
+            f"--tls-key {key} is not the private key of the first certificate in --tls-cert {cert}, as they were read."
+        )
     if post_quantum == "required":
         _set_groups(context, POST_QUANTUM_GROUPS)
     read = [(cert_path, certificate) for certificate in chain]
@@ -201,6 +207,18 @@ def _set_groups(context: ssl.SSLContext, groups: tuple[str, ...]) -> None:
         ) from None
 
 
+def _pair(certificate: x509.Certificate, key_pem: bytes) -> bool:
+    # whether the key read belongs to the certificate read
+    try:
+        key = serialization.load_pem_private_key(key_pem, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        return False
+    spki = serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    return key.public_key().public_bytes(
+        *spki
+    ) == certificate.public_key().public_bytes(*spki)
+
+
 def _read(path: Path, option: str) -> bytes:
     try:
         return path.read_bytes()
@@ -223,8 +241,8 @@ def _skipped(
     # reading of `pem` skipped, such as one in its TRUSTED CERTIFICATE form,
     # or None if OpenSSL finds none. OpenSSL keeps one copy of a certificate
     # given twice, so only distinct ones are counted. OpenSSL counts the file
-    # again, since only its reading of a file takes the TRUSTED form; a file
-    # replaced in between is the startup window the docs describe.
+    # again, since only its reading of a file takes the TRUSTED form, so a
+    # file replaced while the sidecar starts is checked as it is then.
     store = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         store.load_verify_locations(path)
