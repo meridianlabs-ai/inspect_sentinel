@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_jsonable_python
 from starlette.responses import JSONResponse, Response
 
-from ._json import TooDeepError, read_json
+from ._json import MAX_DEPTH, TooDeepError, read_json
 
 # JSON-RPC 2.0's own codes
 PARSE_ERROR = -32700
@@ -56,7 +56,10 @@ def read_call(body: bytes) -> Call:
         RpcError: If the body is not JSON, or is not one request.
     """
     try:
-        parsed: object = read_json(body)
+        # a call and its params are two levels around a model's request or
+        # reply, which the handler reads up to `MAX_DEPTH` and refuses as
+        # unreadable past it
+        parsed: object = read_json(body, MAX_DEPTH + 2)
     except TooDeepError as ex:
         raise RpcError(PARSE_ERROR, f"The body is {ex}.") from None
     except ValueError:

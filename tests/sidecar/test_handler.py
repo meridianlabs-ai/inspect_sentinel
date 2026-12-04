@@ -29,7 +29,7 @@ from inspect_sentinel.sidecar import (
     _handler,
     read_reply,
 )
-from inspect_sentinel.sidecar._json import MAX_DEPTH
+from inspect_sentinel.sidecar._json import ARGUMENTS_DEPTH, MAX_DEPTH
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
@@ -175,39 +175,81 @@ async def test_a_request_is_read_only_as_deep_as_the_limit(
             await handler.request(replace(request(), body=body.encode()))
 
 
-def _deep_input() -> bytes:
-    # a model's call whose input nests past the limit, which reading it as
-    # inspect_ai's viewer does would otherwise crash
-    call = weather("Paris")
-    call["input"] = {"location": "Paris", "x": json.loads(_nested(MAX_DEPTH))}
-    return message(call)
+def _input(depth: int) -> dict[str, Any]:
+    # a lookup of Tokyo whose input nests `depth` deep, its own object included
+    return {"location": "Tokyo", "x": json.loads(_nested(depth - 1))}
 
 
-def _deep_input_streamed() -> bytes:
-    # the same, streamed: each event is shallow, and the input nests deep only
-    # once its fragments are joined
+def _streamed_input(depth: int) -> bytes:
+    # a recorded stream whose call's input nests `depth` deep: each event is
+    # shallow, and the input nests deep only once its fragments are joined
     recorded = anthropic_recorded("single-tool-call")
     fragment = b'"partial_json":"{\\"locat"'
     assert fragment in recorded
-    deep = b'"partial_json":"{\\"x\\": ' + _nested(MAX_DEPTH).encode() + b', \\"locat"'
+    deep = b'"partial_json":"{\\"x\\": ' + _nested(depth - 1).encode() + b', \\"locat"'
     return recorded.replace(fragment, deep)
+
+
+def _streamed_event(depth: int) -> bytes:
+    # a recorded stream whose first event nests `depth` deep
+    recorded = anthropic_recorded("single-tool-call")
+    start = b'{"type":"message_start",'
+    assert start in recorded
+    return recorded.replace(start, start + b'"x":' + _nested(depth - 1).encode() + b",")
+
+
+def _reply_body(depth: int) -> bytes:
+    # a reply whose body nests `depth` deep, outside any call
+    body = json.loads(message(weather("Paris")))
+    body["x"] = json.loads(_nested(depth - 1))
+    return json.dumps(body).encode()
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("body", "content_type", "says"),
     [
-        (_deep_input(), JSON, "The reply body is nested"),
-        (_deep_input_streamed(), STREAM, "whose arguments are nested"),
         (
-            b'event: message_start\ndata: {"type": "message_start", "x": '
-            + _nested(MAX_DEPTH).encode()
-            + b"}\n\n",
+            message(weather("Paris") | {"input": _input(ARGUMENTS_DEPTH + 1)}),
+            JSON,
+            f"tool_use whose input is nested more than {ARGUMENTS_DEPTH} deep",
+        ),
+        (
+            _streamed_input(ARGUMENTS_DEPTH + 1),
+            STREAM,
+            "tool_use whose input is nested",
+        ),
+        (
+            message(
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": _input(ARGUMENTS_DEPTH + 1),
+                },
+                stop_reason="end_turn",
+            ),
+            JSON,
+            "server_tool_use whose input is nested",
+        ),
+        (
+            _reply_body(MAX_DEPTH + 1),
+            JSON,
+            f"The reply body is nested more than {MAX_DEPTH}",
+        ),
+        (
+            _streamed_event(MAX_DEPTH + 1),
             STREAM,
             "The reply stream holds an event nested",
         ),
     ],
-    ids=["a call's input", "a call's input, streamed", "a streamed event"],
+    ids=[
+        "a call's input",
+        "a call's input, streamed",
+        "a server tool's input",
+        "the body",
+        "a streamed event",
+    ],
 )
 async def test_a_reply_nested_too_deeply_is_unreadable(
     body: bytes, content_type: str, says: str
@@ -217,6 +259,24 @@ async def test_a_reply_nested_too_deeply_is_unreadable(
 
     with pytest.raises(UnreadableError, match=says):
         await handler.reply(reply(body, content_type=content_type))
+
+
+@pytest.mark.anyio
+async def test_a_call_as_deep_as_is_read_is_judged_and_its_rejection_told() -> None:
+    handler = Handler(weather_rule())
+    await handler.request(request("a"))
+
+    refused = await handler.reply(
+        reply(message(weather("Tokyo") | {"input": _input(ARGUMENTS_DEPTH)}), id="a")
+    )
+    # the next request, which the sidecar amends to hold the rejected call
+    # and why, nests deeper than the call, and is still read
+    again = await handler.request(request("b"))
+
+    assert refused == Refuse(
+        400, "A sentinel rejected the call to get_weather: Tokyo is not allowed."
+    )
+    assert isinstance(again, Replace)
 
 
 @pytest.mark.anyio

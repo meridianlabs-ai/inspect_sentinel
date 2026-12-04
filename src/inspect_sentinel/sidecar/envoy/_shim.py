@@ -293,7 +293,7 @@ class _Exchange:
         return True
 
     async def close(self) -> None:
-        """Stop the reply's stream if it hasn't ended, as when Envoy has stopped waiting. A request sent on whose reply never began is recorded as cut off."""
+        """Stop the reply's stream if it hasn't ended, as when Envoy has stopped waiting. A request sent on whose reply never reached the handler is recorded as not judged: cut off when Envoy stopped waiting, and an error when the shim failed on the exchange."""
         if self._delivery is not None:
             self._delivery_stopped = True
             self._delivery.cancel()
@@ -459,9 +459,11 @@ class _Exchange:
         encoding = received.get("content-encoding", "identity").lower()
         if encoding != "identity":
             # Envoy's route asks the provider for an uncompressed reply, so a
-            # compressed one is a provider that didn't listen
+            # compressed one is a provider that didn't listen. The handler is
+            # taken to have the reply's end once it has taken the call.
+            told = self._handler.reply_not_judged(self._id, "unreadable")
             self._replied = True
-            await self._handler.reply_not_judged(self._id, "unreadable")
+            await told
             return [
                 self._refuse(
                     502,
@@ -495,10 +497,9 @@ class _Exchange:
             ]
         # a reply without a body, which the handler is still shown, so that
         # it lets go of the request
+        shown = self._handler.reply(self._reply_of(b""))
         self._replied = True
-        answer = await self._judge(
-            self._handler.reply(self._reply_of(b"")), "reply", reply=True
-        )
+        answer = await self._judge(shown, "reply", reply=True)
         self.finished = True
         if isinstance(answer, Refuse):
             return [self._refusal(answer)]
@@ -525,14 +526,15 @@ class _Exchange:
         # a copy, if the body is no larger than `ERROR_BODY_BYTES`. The copy
         # is for an eval whose model call was paused for a person, which
         # fetches the error from the sidecar.
-        self._replied = self._passing = True
-        # Set before the shim hands the error to the handler. If Envoy stops
-        # the exchange during that call, `close` then tells the handler that
-        # the error was cut off.
-        self._error_end_pending = not end_of_stream
-        shown = asyncio.ensure_future(
-            self._handler.reply(self._reply_of(b"", body_follows=not end_of_stream))
+        handover = self._handler.reply(
+            self._reply_of(b"", body_follows=not end_of_stream)
         )
+        # Set once the handler has taken the call, and before the shim waits
+        # on it. If Envoy stops the exchange during that wait, `close` then
+        # tells the handler that the error was cut off.
+        self._replied = self._passing = True
+        self._error_end_pending = not end_of_stream
+        shown = asyncio.ensure_future(handover)
         self._error_handover = shown
         answer = await self._judge(shown, "reply", reply=True)
         self._error_handover = None

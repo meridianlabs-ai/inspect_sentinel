@@ -18,7 +18,7 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCall, ToolCallError, ToolChoice, ToolInfo
 from pydantic import JsonValue
 
-from ._json import MAX_DEPTH, TooDeepError, deeper_than_read, read_json
+from ._json import ARGUMENTS_DEPTH, MAX_DEPTH, TooDeepError, deeper_than, read_json
 
 Format: TypeAlias = Literal["anthropic-messages", "openai-chat", "openai-responses"]
 """Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API."""
@@ -157,9 +157,9 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
         # the model writes them, as fragments of a stream too, which no body's
         # depth covers, and they are walked once read, as inspect_ai's viewer
         # walks them
-        if deeper_than_read(call.arguments):
+        if deeper_than(call.arguments, ARGUMENTS_DEPTH):
             raise UnreadableError(
-                f"The {what} holds a call to {call.function} whose arguments are nested more than {MAX_DEPTH} deep."
+                f"The {what} holds a call to {call.function} whose arguments are nested more than {ARGUMENTS_DEPTH} deep."
             )
 
 
@@ -1162,12 +1162,18 @@ def sdk_events(
         raise UnreadableError(
             "The reply stream holds an event that is not JSON."
         ) from ex
+    except RecursionError:
+        # the SDK parses each event with json.loads, which gives up far
+        # deeper than `MAX_DEPTH`
+        raise UnreadableError(
+            f"The reply stream holds an event nested more than {MAX_DEPTH} deep."
+        ) from None
     if not all(isinstance(event, dict) for event in events):
         raise UnreadableError(
             "The reply stream holds an event that is not a JSON object."
         )
     # the SDK reads each event as JSON itself, at any depth
-    if any(deeper_than_read(event) for event in events):
+    if any(deeper_than(event) for event in events):
         raise UnreadableError(
             f"The reply stream holds an event nested more than {MAX_DEPTH} deep."
         )

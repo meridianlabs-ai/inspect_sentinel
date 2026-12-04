@@ -267,9 +267,10 @@ async def _not_judged(handler: Handler) -> tuple[str, str | None]:
     ("headers", "body"),
     [
         ({"content-encoding": "gzip"}, b"\x1f\x8b compressed"),
-        # deep enough to have crashed reading it, and refused the same on
-        # every Python, whose own limits differ
-        ({}, b'{"model": "claude-test", "x": ' + b"[" * 2000 + b"]" * 2000 + b"}"),
+        # a request that is otherwise read, nested deep enough to have
+        # crashed reading it, and refused the same on every Python, whose own
+        # limits differ
+        ({}, _BODY[:-1] + b', "x": ' + b"[" * 2000 + b"]" * 2000 + b"}"),
     ],
     ids=["compressed", "nested too deeply"],
 )
@@ -750,21 +751,45 @@ async def _failed(
 
 
 @pytest.mark.anyio
-async def test_reply_the_shim_fails_to_hand_over_tells_the_eval_it_wasnt_judged() -> (
-    None
-):
-    handler = await holding(FailsAt("reply_stream"))
+@pytest.mark.parametrize(
+    ("handler", "replied"),
+    [
+        (lambda: FailsAt("reply_stream"), _WEATHER),
+        (
+            lambda: FailsAt("reply"),
+            [
+                pb.ProcessingRequest(
+                    response_headers=_headers(
+                        {":status": "200", "content-type": "application/json"},
+                        end_of_stream=True,
+                    )
+                )
+            ],
+        ),
+        # an error whose body is still to come, which isn't cut off
+        (lambda: FailsAt("reply"), [_OVERLOADED]),
+        (
+            lambda: FailsAt("reply_not_judged", once=True),
+            _reply(b"\x1f\x8b compressed", **{"content-encoding": "gzip"}),
+        ),
+    ],
+    ids=["streamed", "without a body", "a provider's error", "compressed"],
+)
+async def test_reply_the_shim_fails_to_hand_over_tells_the_eval_it_wasnt_judged(
+    handler: Callable[[], Handler], replied: list[pb.ProcessingRequest]
+) -> None:
+    held = await holding(handler())
     sent = [
         _from_inspect(),
         pb.ProcessingRequest(request_body=pb.HttpBody(body=_BODY, end_of_stream=True)),
-        *_WEATHER,
+        *replied,
     ]
 
-    await _failed(handler, sent)
+    await _failed(held, sent)
 
     # the client is refused by Envoy, and the eval isn't left waiting for a
     # judgment of a reply the handler was never handed
-    assert await _not_judged(handler) == ("not_judged", "error")
+    assert await _not_judged(held) == ("not_judged", "error")
 
 
 def _ipv6_loopback() -> bool:

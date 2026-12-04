@@ -326,12 +326,15 @@ class RecordingHandler(Handler):
 class FailsAt(Handler):
     """A handler that raises as a proxy calls the methods named, before it gives the proxy anything to await, so that the failure is the proxy's own and not a judgment's."""
 
-    def __init__(self, *calls: str) -> None:
+    def __init__(self, *calls: str, once: bool = False) -> None:
         super().__init__(weather_rule())
         self._breaks = calls
+        self._once = once
 
     def _called(self, call: str) -> None:
         if call in self._breaks:
+            if self._once:
+                self._breaks = tuple(each for each in self._breaks if each != call)
             raise RuntimeError(f"the handler broke at {call}")
 
     def request(self, request: Request) -> Any:
