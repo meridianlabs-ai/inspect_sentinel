@@ -371,6 +371,19 @@ def test_the_private_key_is_never_shown(issued: _Issued) -> None:
     assert "PRIVATE KEY" not in repr(served)
 
 
+def test_a_refused_configuration_leaves_no_copy_of_its_certificates(
+    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    with pytest.raises(ValueError, match="private key"):
+        read_tls(
+            str(issued.first / SIDECAR_CERT), str(issued.second / SIDECAR_KEY), None
+        )
+
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_tls_without_a_writable_temporary_folder_is_a_clear_error(
     issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -389,14 +402,17 @@ def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
         context.load_cert_chain(issued.first / ENVOY_CERT, issued.first / ENVOY_KEY)
         context.maximum_version = ssl.TLSVersion.TLSv1_2
         if ciphers is not None:
-            context.set_ciphers(ciphers)
+            try:
+                context.set_ciphers(ciphers)
+            except ssl.SSLError:
+                pytest.skip("this OpenSSL won't offer SHA-1 suites")
         try:
             with (
                 socket.create_connection(("127.0.0.1", ports.proxy), timeout=5) as raw,
                 context.wrap_socket(raw, server_hostname="localhost"),
             ):
                 return True
-        except ssl.SSLError:
+        except OSError:
             return False
 
     with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:
@@ -692,7 +708,7 @@ def test_the_command_reports_a_folder_it_cant_make(
     with pytest.raises(SystemExit):
         make_certificates([str(a_file)])
 
-    assert "error:" in capsys.readouterr().err
+    assert "File exists" in capsys.readouterr().err
 
 
 def test_the_command_leaves_nothing_behind_when_a_write_fails(
@@ -706,6 +722,40 @@ def test_the_command_leaves_nothing_behind_when_a_write_fails(
         return real_open(path, flags, mode)
 
     monkeypatch.setattr(os, "open", full_disk)
+
+    with pytest.raises(SystemExit):
+        make_certificates([str(tmp_path / "made")])
+
+    assert "No space left on device" in capsys.readouterr().err
+    assert list((tmp_path / "made").iterdir()) == []
+
+
+def test_the_command_leaves_nothing_behind_when_the_disk_fills_mid_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_fdopen = os.fdopen
+    opened: list[int] = []
+
+    class _Full:
+        def __init__(self, file: Any) -> None:
+            self.file = file
+
+        def __enter__(self) -> "_Full":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.file.close()
+
+        def write(self, _: bytes) -> int:
+            raise OSError(28, "No space left on device")
+
+    def third_fills(descriptor: int, mode: str) -> Any:
+        opened.append(descriptor)
+        file = real_fdopen(descriptor, mode)
+        # the third file, the sidecar's key, is made and then can't be written
+        return _Full(file) if len(opened) == 3 else file
+
+    monkeypatch.setattr(os, "fdopen", third_fills)
 
     with pytest.raises(SystemExit):
         make_certificates([str(tmp_path / "made")])

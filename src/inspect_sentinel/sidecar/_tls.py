@@ -143,69 +143,77 @@ def read_tls(
     )
     try:
         folder = tempfile.TemporaryDirectory(prefix="inspect-sentinel-tls-")
-        cert_file = Path(folder.name) / "cert.pem"
-        cert_file.write_bytes(cert_chain)
     except OSError as ex:
         raise ValueError(_no_folder(ex)) from None
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
-        # an encrypted key would otherwise be asked for its password, now on
-        # a console nobody watches, and later by uvicorn
-        context.load_cert_chain(cert_file, key_path, password=_no_password)
-    except _EncryptedKeyError:
-        raise ValueError(
-            f"--tls-key {key} is encrypted, and the sidecar takes an unencrypted key."
-        ) from None
-    except ssl.SSLError as ex:
-        raise ValueError(
-            f"--tls-key {key} is not, in PEM, the private key of the first certificate in --tls-cert {cert}, read as plain PEM (BEGIN CERTIFICATE): {ex}"
-        ) from None
-    if post_quantum == "required":
-        _set_groups(context, POST_QUANTUM_GROUPS)
-    read = [(cert_path, certificate) for certificate in chain]
-    ca_file: Path | None = None
-    ca_certs: bytes | None = None
-    if ca_path is not None:
-        cas = _certificates(_read(ca_path, "--tls-client-ca"))
-        skipped = _skipped(ca_path, cas)
-        if skipped is None:
-            raise ValueError(
-                f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM."
-            )
-        if not cas or skipped:
-            # OpenSSL's TRUSTED CERTIFICATE form can limit what a CA is
-            # trusted for, which plain PEM can't say, so it isn't taken
-            raise ValueError(
-                f"--tls-client-ca {client_ca} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes each CA in plain PEM."
-            )
-        if not all(_is_ca(certificate) for certificate in cas):
-            raise ValueError(
-                f"--tls-client-ca {client_ca} holds a certificate that is not a CA's: it holds the CAs a client certificate is signed by, not the client certificate."
-            )
-        ca_certs = b"".join(
-            certificate.public_bytes(Encoding.PEM) for certificate in cas
-        )
-        ca_file = Path(folder.name) / "client_ca.pem"
+        cert_file = Path(folder.name) / "cert.pem"
         try:
-            ca_file.write_bytes(ca_certs)
+            cert_file.write_bytes(cert_chain)
         except OSError as ex:
             raise ValueError(_no_folder(ex)) from None
-        read += [(ca_path, certificate) for certificate in cas]
-    expiring, first = min(read, key=lambda each: each[1].not_valid_after_utc)
-    return ServerTls(
-        cert=cert_path,
-        key=key_path,
-        client_ca=ca_path,
-        cert_file=cert_file,
-        client_ca_file=ca_file,
-        cert_chain=cert_chain,
-        private_key=private_key,
-        client_ca_certs=ca_certs,
-        expires=first.not_valid_after_utc,
-        expiring=expiring,
-        post_quantum=post_quantum,
-        folder=folder,
-    )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        try:
+            # an encrypted key would otherwise be asked for its password, now on
+            # a console nobody watches, and later by uvicorn
+            context.load_cert_chain(cert_file, key_path, password=_no_password)
+        except _EncryptedKeyError:
+            raise ValueError(
+                f"--tls-key {key} is encrypted, and the sidecar takes an unencrypted key."
+            ) from None
+        except ssl.SSLError as ex:
+            raise ValueError(
+                f"--tls-key {key} is not, in PEM, the private key of the first certificate in --tls-cert {cert}, read as plain PEM (BEGIN CERTIFICATE): {ex}"
+            ) from None
+        if post_quantum == "required":
+            _set_groups(context, POST_QUANTUM_GROUPS)
+        read = [(cert_path, certificate) for certificate in chain]
+        ca_file: Path | None = None
+        ca_certs: bytes | None = None
+        if ca_path is not None:
+            cas = _certificates(_read(ca_path, "--tls-client-ca"))
+            skipped = _skipped(ca_path, cas)
+            if skipped is None:
+                raise ValueError(
+                    f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM."
+                )
+            if not cas or skipped:
+                # OpenSSL's TRUSTED CERTIFICATE form can limit what a CA is
+                # trusted for, which plain PEM can't say, so it isn't taken
+                raise ValueError(
+                    f"--tls-client-ca {client_ca} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes each CA in plain PEM."
+                )
+            if not all(_is_ca(certificate) for certificate in cas):
+                raise ValueError(
+                    f"--tls-client-ca {client_ca} holds a certificate that is not a CA's: it holds the CAs a client certificate is signed by, not the client certificate."
+                )
+            ca_certs = b"".join(
+                certificate.public_bytes(Encoding.PEM) for certificate in cas
+            )
+            ca_file = Path(folder.name) / "client_ca.pem"
+            try:
+                ca_file.write_bytes(ca_certs)
+            except OSError as ex:
+                raise ValueError(_no_folder(ex)) from None
+            read += [(ca_path, certificate) for certificate in cas]
+        expiring, first = min(read, key=lambda each: each[1].not_valid_after_utc)
+        return ServerTls(
+            cert=cert_path,
+            key=key_path,
+            client_ca=ca_path,
+            cert_file=cert_file,
+            client_ca_file=ca_file,
+            cert_chain=cert_chain,
+            private_key=private_key,
+            client_ca_certs=ca_certs,
+            expires=first.not_valid_after_utc,
+            expiring=expiring,
+            post_quantum=post_quantum,
+            folder=folder,
+        )
+    except BaseException:
+        # a sidecar that won't start leaves no copy of its certificates behind
+        folder.cleanup()
+        raise
 
 
 def _set_groups(context: ssl.SSLContext, groups: tuple[str, ...]) -> None:

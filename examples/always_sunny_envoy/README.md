@@ -86,7 +86,7 @@ server:
   health_port: 8903
 ```
 
-The sidecar then serves TLS on every port but `health_port`, so move the health check in `compose.yaml` to it: `urlopen('http://127.0.0.1:8903/health')`. Port 8900 now asks for Envoy's client certificate, which the check has none of, and Envoy waits for the sidecar to be healthy before it starts. The sidecar writes the certificates it read to a temporary folder, so a container with a read-only root file system needs a writable one, such as a tmpfs at `/tmp`. Write Envoy's configuration for the folder where Envoy finds the files, such as `/config/tls`. Envoy checks the sidecar's certificate for `--sidecar-host`, and presents its own:
+The sidecar then serves TLS on every port but `health_port`, so move the health check in `compose.yaml` to it: `urlopen('http://127.0.0.1:8903/health')`. The check's plain HTTP can no longer reach port 8900, which now serves TLS (and, with `client_ca`, asks for a client certificate too), and Envoy waits for the sidecar to be healthy before it starts. The sidecar writes the certificates it read to a temporary folder, so a container with a read-only root file system needs a writable one, such as a tmpfs at `/tmp`. Write Envoy's configuration for the folder where Envoy finds the files, such as `/config/tls`. Envoy checks the sidecar's certificate for `--sidecar-host`, and presents its own:
 
 ```bash
 python -m inspect_sentinel.sidecar.envoy --sidecar-host sidecar --sidecar-tls /config/tls > envoy.yaml

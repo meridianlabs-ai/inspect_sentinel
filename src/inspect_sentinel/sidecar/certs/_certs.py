@@ -51,7 +51,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         type=int,
         default=DAYS,
         metavar="DAYS",
-        help=f"How many days the CA and the certificates are valid for. {DAYS} by default. The sidecar warns of the expiry of its own certificate and the CAs it trusts 30 days before.",
+        help=f"How many days the CA and the certificates are valid for, from 1 to {_MAX_DAYS}. {DAYS} by default. The sidecar warns of the expiry of its own certificate and the CAs it trusts 30 days before.",
     )
     arguments = parser.parse_args(argv)
     if not 1 <= arguments.days <= _MAX_DAYS:
@@ -235,6 +235,12 @@ def _write(path: Path, content: bytes, *, private: bool) -> Path:
     descriptor = os.open(
         path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o644
     )
-    with os.fdopen(descriptor, "wb") as file:
-        file.write(content)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(content)
+    except OSError:
+        # this file, which this call made, and no other: a full disk shows
+        # here, after the file exists
+        path.unlink(missing_ok=True)
+        raise
     return path
