@@ -615,11 +615,13 @@ def _envoy_shim(
             "--tls-post-quantum required with --envoy-port needs --tls-client-ca: gRPC can't restrict the shim's key exchange, so only Envoy may reach it, whose configuration, written with --post-quantum required, offers post-quantum key exchange alone."
         )
     try:
-        from .envoy._shim import bind_envoy_server
+        from .envoy._shim import bind_envoy_server, check_credentials
     except ImportError as ex:
         raise ValueError(
             f"--envoy-port needs the `envoy` extra: pip install 'inspect_sentinel[envoy]' ({ex})."
         ) from None
+    if tls is not None:
+        check_credentials(tls)
 
     async def start_shim() -> _GrpcServer:
         shim = bind_envoy_server(

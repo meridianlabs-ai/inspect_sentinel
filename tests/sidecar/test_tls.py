@@ -31,7 +31,7 @@ import pytest
 import uvicorn
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed448
 from cryptography.x509.oid import NameOID
 
 from inspect_sentinel.sidecar import Handler
@@ -415,7 +415,9 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
 @pytest.mark.skipif(
     shutil.which("openssl") is None, reason="makes the key with the openssl command"
 )
-def test_a_key_only_openssl_reads_is_taken(tmp_path: Path) -> None:
+def test_a_key_only_openssl_reads_is_taken_where_it_can_be_served(
+    tmp_path: Path,
+) -> None:
     # a three-prime RSA key, which OpenSSL serves and cryptography can't read
     key, cert = tmp_path / "three-prime.key", tmp_path / "three-prime.crt"
     subprocess.run(
@@ -432,7 +434,64 @@ def test_a_key_only_openssl_reads_is_taken(tmp_path: Path) -> None:
         capture_output=True,
     )
 
-    assert read_tls(str(cert), str(key), None) is not None
+    served = read_tls(str(cert), str(key), None)
+    assert served is not None
+    # the HTTP ports serve it; the Envoy shim's gRPC can't, so it is refused
+    # there by option, rather than as a failure to bind
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    arguments = parser.parse_args(["--sentinel", "weather_rule", "--envoy-port", "0"])
+    with pytest.raises(
+        ValueError, match="--tls-key .* the Envoy shim's gRPC can't serve"
+    ):
+        _envoy_shim(Handler(weather_rule()), arguments, served)
+
+
+def test_a_key_grpc_cant_serve_is_refused_by_option_with_the_envoy_shim(
+    tmp_path: Path,
+) -> None:
+    # an Ed448 key, which cryptography reads and OpenSSL serves, and gRPC's
+    # BoringSSL doesn't
+    key = ed448.Ed448PrivateKey.generate()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=400))
+        .sign(key, None)
+    )
+    cert, key_file = tmp_path / "ed448.crt", tmp_path / "ed448.key"
+    cert.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    served = read_tls(str(cert), str(key_file), None)
+    assert served is not None
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    arguments = parser.parse_args(["--sentinel", "weather_rule", "--envoy-port", "0"])
+
+    with pytest.raises(
+        ValueError, match="--tls-key .* the Envoy shim's gRPC can't serve"
+    ):
+        _envoy_shim(Handler(weather_rule()), arguments, served)
+
+
+def test_a_key_grpc_serves_passes_the_envoy_shims_check(issued: _Issued) -> None:
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    arguments = parser.parse_args(["--sentinel", "weather_rule", "--envoy-port", "0"])
+
+    assert _envoy_shim(Handler(weather_rule()), arguments, _tls(issued.first, None))
 
 
 @pytest.mark.parametrize("policy", ["DEFAULT", "ALL", "ECDHE+AESGCM"])
