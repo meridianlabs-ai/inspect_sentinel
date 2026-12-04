@@ -195,7 +195,8 @@ _CERTIFICATE_LABELS = (b"TRUSTED CERTIFICATE", b"X509 CERTIFICATE")
 def _other_certificate_blocks(pem: bytes) -> bool:
     # A boundary as OpenSSL finds one: a whole line, whatever whitespace or
     # carriage returns end it, so a comment that names a label is not one.
-    for line in pem.split(b"\n"):
+    # OpenSSL skips a UTF-8 byte-order mark at the file's start
+    for line in pem.removeprefix(b"\xef\xbb\xbf").split(b"\n"):
         line = line.rstrip(b" \t\r\f\v")
         if line.startswith(b"-----BEGIN ") and line.endswith(b"-----"):
             if line[len(b"-----BEGIN ") : -len(b"-----")] in _CERTIFICATE_LABELS:

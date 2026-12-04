@@ -413,7 +413,12 @@ def test_a_ca_in_openssls_trusted_form_is_refused(
     cas = tmp_path / "cas.crt"
     # then the same CA in plain PEM, of which OpenSSL keeps one copy
     cas.write_text((issued.second / CA_FILE).read_text() + _trusted_form(ca) + ca)
+    # and with a byte-order mark, which OpenSSL skips, before the TRUSTED one
+    marked = tmp_path / "marked.crt"
+    marked.write_bytes(b"\xef\xbb\xbf" + (_trusted_form(ca) + ca).encode())
 
+    with pytest.raises(ValueError, match="plain PEM"):
+        _tls_of(issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, marked)
     with pytest.raises(ValueError, match="plain PEM"):
         _tls_of(issued.first / SIDECAR_CERT, issued.first / SIDECAR_KEY, cas)
 
