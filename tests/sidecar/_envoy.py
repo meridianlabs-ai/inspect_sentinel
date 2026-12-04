@@ -310,9 +310,9 @@ def envoy_stack(
             host="0.0.0.0",
             port=0,
             log_level="warning",
-            ssl_certfile=served.cert_file if served else None,
+            ssl_certfile=served.cert if served else None,
             ssl_keyfile=served.key if served else None,
-            ssl_ca_certs=str(served.client_ca_file) if served else None,
+            ssl_ca_certs=str(served.client_ca) if served else None,
             ssl_cert_reqs=ssl.CERT_REQUIRED if served else ssl.CERT_NONE,
             ssl_ciphers=CIPHERS,
         )

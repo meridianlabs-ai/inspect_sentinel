@@ -558,32 +558,17 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         arguments.tls_client_ca,
         arguments.tls_post_quantum,
     )
+    servers = [
+        uvicorn.Server(_config(listener, arguments.host, tls))
+        for listener in apps(handler, arguments, tls)
+    ]
+    shim = _envoy_shim(handler, arguments, tls)
     try:
-        servers = [
-            uvicorn.Server(_config(listener, arguments.host, tls))
-            for listener in apps(handler, arguments, tls)
-        ]
-        shim = _envoy_shim(handler, arguments, tls)
-        try:
-            anyio.run(_serve_all, servers, shim, handler, tls)
-        except KeyboardInterrupt:
-            # a server that stops for Ctrl-C raises it again once it has
-            # stopped, and stopping is what was asked, as `uvicorn.run` takes it
-            pass
-    finally:
-        # The copy of the certificates goes when the sidecar stops on Ctrl-C
-        # or fails to start. On SIGTERM, uvicorn restores the default handler
-        # and raises the signal again, which ends the process first; the copy
-        # holds no private key, which uvicorn reads from its own path.
-        if tls is not None:
-            try:
-                tls.folder.cleanup()
-            except OSError as ex:
-                logging.getLogger("uvicorn.error").warning(
-                    "The copy of the TLS certificates in %s couldn't be removed: %s",
-                    tls.folder.name,
-                    ex,
-                )
+        anyio.run(_serve_all, servers, shim, handler, tls)
+    except KeyboardInterrupt:
+        # a server that stops for Ctrl-C raises it again once it has stopped,
+        # and stopping is what was asked, as `uvicorn.run` takes it
+        pass
 
 
 def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Config:
@@ -594,9 +579,9 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
         listener.app,
         host=host,
         port=listener.port,
-        ssl_certfile=tls.cert_file,
+        ssl_certfile=tls.cert,
         ssl_keyfile=tls.key,
-        ssl_ca_certs=str(tls.client_ca_file) if mutual else None,
+        ssl_ca_certs=str(tls.client_ca) if mutual else None,
         ssl_cert_reqs=ssl.CERT_REQUIRED if mutual else ssl.CERT_NONE,
         ssl_ciphers=CIPHERS,
     )

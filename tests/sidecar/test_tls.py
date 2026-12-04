@@ -14,7 +14,6 @@ import socket
 import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Generator, Iterator
@@ -43,7 +42,6 @@ from inspect_sentinel.sidecar._serve import (
     add_arguments,
     apps,
     parse_arguments,
-    serve,
 )
 from inspect_sentinel.sidecar._tls import ServerTls, read_tls
 from inspect_sentinel.sidecar.certs import (
@@ -372,60 +370,10 @@ def test_the_private_key_is_never_shown(issued: _Issued) -> None:
     assert "PRIVATE KEY" not in repr(served)
 
 
-def test_a_refused_configuration_leaves_no_copy_of_its_certificates(
-    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-
-    with pytest.raises(ValueError, match="private key"):
-        read_tls(
-            str(issued.first / SIDECAR_CERT), str(issued.second / SIDECAR_KEY), None
-        )
-
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_a_sidecar_that_fails_to_start_after_reading_its_certificates_leaves_none_behind(
-    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # the endpoint for evals has a port of its own and no token, which is
-    # found after the certificates are read
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.delenv(TOKEN_VARIABLE, raising=False)
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    arguments = parser.parse_args(
-        [
-            *("--sentinel", "weather_rule", "--port", "0", "--eval-port", "0"),
-            *("--tls-cert", str(issued.first / SIDECAR_CERT)),
-            *("--tls-key", str(issued.first / SIDECAR_KEY)),
-        ]
-    )
-
-    # serve() quiets the access log's health checks, for the process
-    access = logging.getLogger("uvicorn.access")
-    monkeypatch.setattr(access, "filters", list(access.filters))
-
-    with pytest.raises(ValueError, match=TOKEN_VARIABLE):
-        serve(Handler(weather_rule()), arguments)
-
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_tls_without_a_writable_temporary_folder_is_a_clear_error(
-    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # as in a container whose root file system is read only
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "not-there"))
-
-    with pytest.raises(ValueError, match="TMPDIR"):
-        _tls(issued.first, None)
-
-
 def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
     issued: _Issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def handshake(ciphers: str | None) -> bool:
+    def handshake(ciphers: str | None) -> bool | None:
         context = ssl.create_default_context(cafile=issued.first / CA_FILE)
         context.load_cert_chain(issued.first / ENVOY_CERT, issued.first / ENVOY_KEY)
         context.maximum_version = ssl.TLSVersion.TLSv1_2
@@ -436,13 +384,13 @@ def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
         try:
             with context.wrap_socket(raw, server_hostname="localhost"):
                 return True
+        except ssl.SSLError as ex:
+            # the client's own OpenSSL may decline to offer them at all
+            if ex.reason in ("NO_CIPHERS_AVAILABLE", "NO_PROTOCOLS_AVAILABLE"):
+                return None
+            return False
         # a refused handshake, however the server ends it, and nothing else
-        except (
-            ssl.SSLError,
-            ConnectionResetError,
-            ConnectionAbortedError,
-            BrokenPipeError,
-        ):
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
             return False
         finally:
             raw.close()
@@ -450,11 +398,9 @@ def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
     with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:
         default = handshake(None)
         try:
-            sha1: bool | None = handshake(
-                "ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA"
-            )
+            sha1 = handshake("ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA")
         except ssl.SSLError:
-            # this client's OpenSSL won't offer the suites at all
+            # this client's OpenSSL won't take the suites at all
             sha1 = None
 
     assert default
@@ -1249,9 +1195,6 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
     issued: _Issued, tmp_path: Path
 ) -> None:
     (tmp_path / "lets_all_through.py").write_text(_RULE)
-    # where the sidecar keeps its copy of the certificates while it serves
-    temporary = tmp_path / "tmp"
-    temporary.mkdir()
     serving = subprocess.Popen(
         [
             sys.executable,
@@ -1265,7 +1208,6 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
             *("--tls-client-ca", str(issued.trusted)),
         ],
         cwd=tmp_path,
-        env=os.environ | {"TMPDIR": str(temporary)},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         encoding="utf-8",
@@ -1290,7 +1232,6 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
         ) as client:
             served = client.get("/health")
         probed = httpx.get(f"http://127.0.0.1:{ports['http']}/health", timeout=10)
-        kept = [path.name for path in temporary.iterdir()]
         serving.send_signal(signal.SIGINT)
         serving.wait(timeout=30)
     finally:
@@ -1300,6 +1241,3 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
 
     assert (served.text, probed.text) == ("ok", "ok")
     assert serving.returncode == 0
-    # the copy is there while it serves, and gone once it stops
-    assert len(kept) == 1
-    assert list(temporary.iterdir()) == []
