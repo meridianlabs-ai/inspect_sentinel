@@ -95,12 +95,17 @@ def read_tls(
             raise ValueError(
                 f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM: {ex}"
             ) from None
+    # OpenSSL also reads its TRUSTED CERTIFICATE form, which cryptography
+    # skips, so a certificate's expiry could go unread
+    for option, path, pem in (
+        ("--tls-cert", cert, cert_chain),
+        ("--tls-client-ca", client_ca, ca_certs),
+    ):
+        if pem is not None and b"-----BEGIN TRUSTED CERTIFICATE-----" in pem:
+            raise ValueError(
+                f"{option} {path} holds a certificate in OpenSSL's TRUSTED CERTIFICATE form; write each as plain PEM (BEGIN CERTIFICATE)."
+            )
     served = _certificates(cert_chain)
-    if not served:
-        # such as OpenSSL's TRUSTED CERTIFICATE, whose expiry couldn't be read
-        raise ValueError(
-            f"--tls-cert {cert} holds no certificate in plain PEM (BEGIN CERTIFICATE)."
-        )
     read = [(cert_path, certificate) for certificate in served]
     if ca_path is not None and ca_certs is not None:
         cas = _certificates(ca_certs)

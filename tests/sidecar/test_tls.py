@@ -358,7 +358,9 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
         ("first", "first", "leaf", "not a CA's"),
         ("first", "first", "unsigning", "not a CA's"),
         ("first", "encrypted", None, "is encrypted"),
-        ("trusted", "first", None, "no certificate in plain PEM"),
+        ("trusted", "first", None, "TRUSTED CERTIFICATE form"),
+        ("trusted chain", "first", None, "TRUSTED CERTIFICATE form"),
+        ("first", "first", "trusted", "TRUSTED CERTIFICATE form"),
     ],
     ids=[
         "a certificate alone",
@@ -371,6 +373,8 @@ def test_certificates_far_from_expiry_are_not_warned_of(issued: _Issued) -> None
         "a CA that may not sign certificates",
         "an encrypted key",
         "OpenSSL's trusted certificate form",
+        "a trusted certificate before its issuer",
+        "a CA in OpenSSL's trusted certificate form",
     ],
 )
 def test_tls_settings_that_cant_be_served(
@@ -390,14 +394,17 @@ def test_tls_settings_that_cant_be_served(
             return str(_encrypted(issued.first / SIDECAR_KEY, tmp_path))
         if folder == "unsigning":
             return str(_unsigning_ca(tmp_path))
-        if folder == "trusted":
-            # OpenSSL reads it as the certificate it holds; cryptography doesn't
-            trusted = tmp_path / "trusted.crt"
-            trusted.write_text(
-                (issued.first / SIDECAR_CERT)
-                .read_text()
-                .replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----")
+        if folder in ("trusted", "trusted chain"):
+            # OpenSSL reads it as the certificate it holds; cryptography
+            # doesn't, and would read only the plain issuer after it
+            source = issued.first / (CA_FILE if name == CA_FILE else SIDECAR_CERT)
+            text = source.read_text().replace(
+                "CERTIFICATE-----", "TRUSTED CERTIFICATE-----"
             )
+            if folder == "trusted chain":
+                text += (issued.first / CA_FILE).read_text()
+            trusted = tmp_path / "trusted.crt"
+            trusted.write_text(text)
             return str(trusted)
         if folder == "missing":
             return str(issued.first / "missing.crt")
@@ -589,6 +596,18 @@ _MISSING = docker_missing()
 _envoy = pytest.mark.skipif(
     _MISSING is not None, reason=f"Envoy runs in Docker, and {_MISSING}"
 )
+
+
+def test_envoy_never_takes_an_ipv4_address_with_a_zone_for_the_address() -> None:
+    config = envoy_config(sidecar_name="10.0.0.5%eth0", sidecar_ca="/tls/ca.crt")
+
+    context = config["static_resources"]["clusters"][0]["transport_socket"][
+        "typed_config"
+    ]
+    # IPv4 has no zones: the name is no address, and no certificate carries it
+    assert context["common_tls_context"]["validation_context"][
+        "match_typed_subject_alt_names"
+    ] == [{"san_type": "DNS", "matcher": {"exact": "10.0.0.5%eth0"}}]
 
 
 @pytest.fixture(scope="module")

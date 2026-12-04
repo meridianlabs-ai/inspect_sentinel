@@ -360,13 +360,17 @@ class _SidecarTls:
 
     def transport_socket(self, alpn: list[str] | None = None) -> dict[str, Any]:
         try:
-            # compared as Envoy writes a certificate's address: `::1`, not
-            # `0:0:0:0:0:0:0:1`, and without a zone, which no certificate holds
-            name = str(ipaddress.ip_address(self.name.partition("%")[0]))
-            address = True
+            given = ipaddress.ip_address(self.name)
         except ValueError:
+            # a host name, or something no certificate's address matches
             name = self.name
             address = False
+        else:
+            # compared as Envoy writes a certificate's address: `::1`, not
+            # `0:0:0:0:0:0:0:1`, and without an IPv6 zone, which no
+            # certificate holds
+            name = str(given).partition("%")[0]
+            address = True
         common: dict[str, Any] = {
             # Envoy checks the sidecar's certificate only when told what to
             # trust and which name it must carry
