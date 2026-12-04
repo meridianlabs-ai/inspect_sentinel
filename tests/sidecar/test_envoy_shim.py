@@ -647,9 +647,8 @@ async def test_reply_without_a_body_that_the_sidecar_replaces_is_refused() -> No
     assert answers[-1].immediate_response.status.code == 500
 
 
+# Envoy's stream was failed, as `context.abort` fails it
 class _Aborted(Exception):
-    """Envoy's stream was failed, as `context.abort` fails it."""
-
     def __init__(self, code: grpc.StatusCode, details: str) -> None:
         super().__init__(details)
         self.code = code
@@ -667,7 +666,7 @@ def cancelled_at(step: type[BeforeGenerate] | type[BeforeToolCall]) -> Protocol:
     async def decide(
         context: Context, step: Any, escalations: Escalations
     ) -> Decision | None:
-        raise asyncio.CancelledError
+        raise anyio.get_cancelled_exc_class()
 
     decide.__annotations__["step"] = step
     return decide
@@ -676,13 +675,13 @@ def cancelled_at(step: type[BeforeGenerate] | type[BeforeToolCall]) -> Protocol:
 class _CancelledAsDelivered(ReplyStream):
     async def __aiter__(self) -> AsyncIterator[Any]:
         async with self._receive:
-            raise asyncio.CancelledError
+            raise anyio.get_cancelled_exc_class()
         yield
 
 
+# a handler whose reply streams end the task that delivers them as a cancelled
+# task ends
 class _DeliveryIsCancelled(Handler):
-    """A handler whose reply streams end the task that delivers them as a cancelled task ends."""
-
     def reply_stream(self, start: Any, **limits: Any) -> ReplyStream:
         return _CancelledAsDelivered(self, start, **limits)
 
@@ -739,7 +738,7 @@ async def _failed(
         for each in messages:
             yield each
         # Envoy sends nothing more, and doesn't end its side, while it waits
-        await asyncio.Event().wait()
+        await anyio.sleep_forever()
 
     shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
     answers: list[pb.ProcessingResponse] = []
@@ -788,8 +787,9 @@ async def test_reply_the_shim_fails_to_hand_over_tells_the_eval_it_wasnt_judged(
     await _failed(held, sent)
 
     # the client is refused by Envoy, and the eval isn't left waiting for a
-    # judgment of a reply the handler was never handed
-    assert await _not_judged(held) == ("not_judged", "error")
+    # judgment of a reply the handler was never handed: it is cut off, as when
+    # Envoy stops waiting, so a call a person approved can be sent again
+    assert await _not_judged(held) == ("not_judged", "cut_off")
 
 
 def _ipv6_loopback() -> bool:

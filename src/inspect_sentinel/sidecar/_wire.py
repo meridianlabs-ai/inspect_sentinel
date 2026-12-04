@@ -968,7 +968,7 @@ def written_events(body: bytes) -> list[StreamEvent]:
     """A reply stream's events as they were written, so that the events left unchanged go out again byte for byte.
 
     Raises:
-        UnreadableError: If the stream is not UTF-8.
+        UnreadableError: If the stream is not UTF-8, or holds an event nested too deeply to read.
     """
     try:
         text = body.decode("utf-8")
@@ -991,12 +991,20 @@ def written_events(body: bytes) -> list[StreamEvent]:
 
 
 def stream_event(lines: list[tuple[str, str]]) -> StreamEvent:
-    """An event of a reply stream from its lines, each with the line end after it."""
+    """An event of a reply stream from its lines, each with the line end after it.
+
+    Raises:
+        UnreadableError: If its data nests too deeply to read.
+    """
     payload = "\n".join(
         line[5:].lstrip(" ") for line, _ in lines if line.startswith("data:")
     )
     try:
         data: object = read_json(payload) if payload else None
+    except TooDeepError as ex:
+        # not an event without data, which goes out with what follows it in a
+        # reply released early, before the reply is judged
+        raise UnreadableError(f"The reply stream holds an event {ex}.") from ex
     except ValueError:
         # OpenAI's chat stream ends with an event that is not JSON
         data = None

@@ -293,7 +293,7 @@ class _Exchange:
         return True
 
     async def close(self) -> None:
-        """Stop the reply's stream if it hasn't ended, as when Envoy has stopped waiting. A request sent on whose reply never reached the handler is recorded as not judged: cut off when Envoy stopped waiting, and an error when the shim failed on the exchange."""
+        """Stop the reply's stream if it hasn't ended, as when Envoy has stopped waiting. A request sent on whose reply never reached the handler is recorded as cut off, whether Envoy stopped waiting or the shim failed on the exchange."""
         if self._delivery is not None:
             self._delivery_stopped = True
             self._delivery.cancel()
@@ -314,12 +314,12 @@ class _Exchange:
         if self._stream is not None:
             await self._stream.abort()
         elif self._forwarded and not self._replied:
-            # the reply never reached the handler: Envoy stopped waiting, or
-            # the shim failed before handing it over
+            # The reply never reached the handler: Envoy stopped waiting, or
+            # the shim failed before handing it over. Either way the exchange
+            # with the provider didn't finish, as for a reply cut off, so a
+            # call a person approved waits to be sent again rather than ending.
             self._replied = True
-            await self._handler.reply_not_judged(
-                self._id, "error" if self.failed else "cut_off"
-            )
+            await self._handler.reply_not_judged(self._id, "cut_off")
 
     async def _answer(self, answer: pb.ProcessingResponse) -> None:
         await self._answers.put(answer)

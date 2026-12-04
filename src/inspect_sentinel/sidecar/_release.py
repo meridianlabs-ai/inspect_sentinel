@@ -25,7 +25,7 @@ class EventReader:
         """The events that the bytes complete.
 
         Raises:
-            UnreadableError: If the stream is not UTF-8.
+            UnreadableError: If the stream is not UTF-8, or holds an event nested too deeply to read.
         """
         text = self._rest + self._decode(data, final=False)
         parts = LINE_END_KEPT.split(text)
@@ -42,7 +42,7 @@ class EventReader:
         """The events left once the stream has ended.
 
         Raises:
-            UnreadableError: If the stream is not UTF-8.
+            UnreadableError: If the stream is not UTF-8, or holds an event nested too deeply to read.
         """
         text = self._rest + self._decode(b"", final=True)
         self._rest = ""
