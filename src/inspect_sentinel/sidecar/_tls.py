@@ -142,7 +142,10 @@ def read_tls(
         certificate.public_bytes(Encoding.PEM) for certificate in chain
     )
     try:
-        folder = tempfile.TemporaryDirectory(prefix="inspect-sentinel-tls-")
+        # a folder that can't be removed never hides the error that removes it
+        folder = tempfile.TemporaryDirectory(
+            prefix="inspect-sentinel-tls-", ignore_cleanup_errors=True
+        )
     except OSError as ex:
         raise ValueError(_no_folder(ex)) from None
     try:

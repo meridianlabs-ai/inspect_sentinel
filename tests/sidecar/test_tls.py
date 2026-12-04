@@ -43,6 +43,7 @@ from inspect_sentinel.sidecar._serve import (
     add_arguments,
     apps,
     parse_arguments,
+    serve,
 )
 from inspect_sentinel.sidecar._tls import ServerTls, read_tls
 from inspect_sentinel.sidecar.certs import (
@@ -384,6 +385,29 @@ def test_a_refused_configuration_leaves_no_copy_of_its_certificates(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_sidecar_that_fails_to_start_after_reading_its_certificates_leaves_none_behind(
+    issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the endpoint for evals has a port of its own and no token, which is
+    # found after the certificates are read
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv(TOKEN_VARIABLE, raising=False)
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    arguments = parser.parse_args(
+        [
+            *("--sentinel", "weather_rule", "--port", "0", "--eval-port", "0"),
+            *("--tls-cert", str(issued.first / SIDECAR_CERT)),
+            *("--tls-key", str(issued.first / SIDECAR_KEY)),
+        ]
+    )
+
+    with pytest.raises(ValueError, match=TOKEN_VARIABLE):
+        serve(Handler(weather_rule()), arguments)
+
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_tls_without_a_writable_temporary_folder_is_a_clear_error(
     issued: _Issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -402,24 +426,32 @@ def test_tls_1_2_suites_without_forward_secrecy_or_with_sha_1_are_refused(
         context.load_cert_chain(issued.first / ENVOY_CERT, issued.first / ENVOY_KEY)
         context.maximum_version = ssl.TLSVersion.TLSv1_2
         if ciphers is not None:
-            try:
-                context.set_ciphers(ciphers)
-            except ssl.SSLError:
-                pytest.skip("this OpenSSL won't offer SHA-1 suites")
+            context.set_ciphers(ciphers)
         try:
             with (
                 socket.create_connection(("127.0.0.1", ports.proxy), timeout=5) as raw,
                 context.wrap_socket(raw, server_hostname="localhost"),
             ):
                 return True
-        except OSError:
+        # a refused handshake, and nothing else, as the server may reset
+        except (ssl.SSLError, ConnectionResetError):
             return False
 
     with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:
         default = handshake(None)
-        sha1 = handshake("ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA")
+        try:
+            sha1: bool | None = handshake(
+                "ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA"
+            )
+        except ssl.SSLError:
+            # this client's OpenSSL won't offer the suites at all
+            sha1 = None
 
     assert default
+    if sha1 is None:
+        pytest.skip(
+            "this OpenSSL won't offer SHA-1 suites, so their refusal is untested"
+        )
     assert not sha1
 
 

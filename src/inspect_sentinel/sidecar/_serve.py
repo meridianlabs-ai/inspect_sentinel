@@ -558,11 +558,17 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         arguments.tls_client_ca,
         arguments.tls_post_quantum,
     )
-    servers = [
-        uvicorn.Server(_config(listener, arguments.host, tls))
-        for listener in apps(handler, arguments, tls)
-    ]
-    shim = _envoy_shim(handler, arguments, tls)
+    try:
+        servers = [
+            uvicorn.Server(_config(listener, arguments.host, tls))
+            for listener in apps(handler, arguments, tls)
+        ]
+        shim = _envoy_shim(handler, arguments, tls)
+    except BaseException:
+        # a sidecar that won't start leaves no copy of its certificates behind
+        if tls is not None:
+            tls.folder.cleanup()
+        raise
     try:
         anyio.run(_serve_all, servers, shim, handler, tls)
     except KeyboardInterrupt:

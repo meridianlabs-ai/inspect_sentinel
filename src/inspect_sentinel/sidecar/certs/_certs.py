@@ -156,8 +156,9 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
     try:
         for name, content, private in contents:
             written.append(_write(folder / name, content, private=private))
-    except OSError:
-        # none half made: a folder that holds some of them is refused next time
+    except BaseException:
+        # none half made, as when Ctrl-C stops it: a folder that holds some of
+        # them is refused next time
         for path in written:
             path.unlink(missing_ok=True)
         raise
@@ -236,9 +237,15 @@ def _write(path: Path, content: bytes, *, private: bool) -> Path:
         path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o644
     )
     try:
-        with os.fdopen(descriptor, "wb") as file:
+        file = os.fdopen(descriptor, "wb")
+    except BaseException:
+        os.close(descriptor)
+        path.unlink(missing_ok=True)
+        raise
+    try:
+        with file:
             file.write(content)
-    except OSError:
+    except BaseException:
         # this file, which this call made, and no other: a full disk shows
         # here, after the file exists
         path.unlink(missing_ok=True)
