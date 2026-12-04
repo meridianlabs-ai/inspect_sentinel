@@ -68,6 +68,7 @@ inspect_sentinel
 23 reading the measures from logs: inspect_ai columns and inspect_sentinel, after 18, 20 and 22
 24 the record log: inspect_sentinel, after 21
 shared state: inspect_sentinel, before more than one sidecar worker or restart continuity
+observability: inspect_sentinel, after 24; holds up nothing
 ```
 
 Steps 1 to 3 come first, one after another, and land as one pull request with a commit for each, because the endpoint is the first point at which anything runs. After 3, the sidecar's support for Inspect clients (5) and the guardrail (4) land together as one pull request, with a commit for each: the guardrail's tests run a real sidecar. The endpoint for evals (6) and per-call rejection and `modify` (7) land together after that as one pull request, with commits for each, so that one review covers both.
@@ -81,6 +82,8 @@ Step 11's technical prerequisites remain 5, 6 and 7; placing it after 10 is a de
 Steps 18 to 23 let an operator report what a sentinel did: coverage, review latency and escalation rate ([sidecar.md, section 12](sidecar.md#12-measuring-what-a-sentinel-did)). They hold up nothing else. Step 18 comes first: it adds typed fields to inspect_ai's log format, a mechanical change, so that a sentinel inside Inspect and a sidecar fill the same fields, and the viewer and the schema know them. Step 19 shows them in the log viewer. Then the fields are filled: step 20 for a sentinel inside Inspect, and, through a sidecar, step 21 adds times and totals to the sidecar's results and step 22 writes them in. Step 21 builds on step 13's record of each question, and doesn't need step 18, so it can proceed in parallel. Step 23 reads the fields from many logs.
 
 Step 24 writes what the sidecar records to a log outside the sidecar. It follows step 21, because each entry in the log holds the times and the stage outcomes that step 21 adds. It holds up nothing else. An agent with no eval has no eval log, so step 24 is what gives it a record of what a sentinel decided, and the totals that step 21 leaves out.
+
+[Observability](#follow-up-observability), traces and metrics for operators, follows step 24 and is a feature of its own: the record log is the record: the sidecar detects an entry it fails to queue or write and acts as `record_log_fallback` says, while observability is what operators watch, and may lose data unseen.
 
 ## Step 1: reading provider traffic
 
@@ -418,6 +421,8 @@ Repository: `inspect_sentinel`, with the LiteLLM guardrail. Depends on: step 21.
 
 The sidecar keeps what a sentinel reported in memory, for a limited window, so that an eval can read it with `request_result`. An eval then writes it into the eval's own log. An agent with no eval has no log, so what a sentinel decided about its calls is kept nowhere. This PR adds the record log: the sidecar writes an entry to a log outside the sidecar as each thing happens ([sidecar.md, section 10](sidecar.md#10-operations)). The log is then the record. What the sidecar keeps in memory is a copy, for the endpoint for evals.
 
+Three logs hold what happens to a call through a sidecar, and this step is one of them. The eval's log (`.eval`) is Inspect's, for whoever runs the eval, and steps 18 to 23 put the sentinel's results in it. The proxy's own log holds the traffic where the proxy keeps it, and is the proxy's. The record log is the sidecar's, for whoever runs the sidecar, and holds what the sentinel did with every call. The docs page for operators sets the three side by side, with what only the record log has.
+
 The design is in `sidecar.md`, section 10, and the docs have a page for operators. What was decided:
 
 - **What an entry holds.** A line of JSON for each record a monitor or protocol made, under the names a `SentinelEvent` gives its fields, with its `timestamp`, `completed` and `working_time`, so that step 23 reads an entry and an event with the same columns; for each stage's outcome for a call, judged with its action, or not with the reason; for each question for a person, through the eval or a team's own channel, as it was asked and again the moment it ended; and for how each call, or each try of an eval's call, ended (`end`), which says which try `request_result` reports and that the call settled. An eval's entries carry the try's `try_id`. Entries are written for every try of a call and every attempt at a sample, a replaced one too, which `sample_result`'s totals leave out (step 21). Each entry names the run, the conversation and the proxy's id for the exchange, and, where an eval made the call, the eval, the sample and the call's `x-irid`. A generate is named by its call's `x-irid`, or the proxy's id for the exchange where there is none, since the sidecar never learns Inspect's id for it.
@@ -432,13 +437,26 @@ The design is in `sidecar.md`, section 10, and the docs have a page for operator
 
 Not in this PR:
 
-- **The proxy's own log of requests and replies.** It is the proxy's feature, and the operator turns it on. The docs page says to keep it, and how an entry is matched to it.
+- **The proxy's own log of requests and replies.** It is the proxy's feature, and the operator turns it on. The docs page says to keep it, and how an entry is matched to it. LiteLLM keeps requests and replies in its spend logs when told to. Envoy keeps none as configured: the configuration the sidecar writes for Envoy has no access log, which the docs say to add for matching, and Envoy's default access-log format has no bodies. Keeping the traffic behind Envoy is not planned yet; it would be a logging service of Envoy's, or the sidecar writing bodies to storage of their own, such as S3, with each entry naming where.
 - **Reading the log back into the sidecar after a restart.** The log is a record. The sidecar's working state is [shared and durable state](#follow-up-shared-and-durable-state).
 
 Follow-ups:
 
 - **Write-once cloud storage as a destination**, such as S3 with Object Lock, through `RecordLog`, so that the sidecar's entries are kept from being rewritten without the operator's log system.
 - **The judge models' calls in the log**: the prompts and answers of the models a sentinel's monitors called, which an eval's log has for a sentinel inside Inspect.
+- **Several destinations at once**, such as standard output for the operator's log system and write-once storage for the long-term record: a repeatable `--record-log`, with a destination that hands each entry to each. Under `fail_closed`, an entry is written once every destination has taken it, unless a destination is marked as one whose losses don't count; such a destination, stalled or failed, is outside the wait for written entries and its timeout too, so it never holds up an answer.
+- **Trace context in each entry**, where the proxy sent a valid one in its tracing headers: the `trace_id`, and the proxy's span as the parent, so that an operator's log system links an entry to its trace. Once [observability](#follow-up-observability) is on, an entry also names the sidecar's own span for it.
+
+## Follow-up: observability
+
+Repository: `inspect_sentinel`. After step 24; holds up nothing.
+
+Operators watch a sidecar in the tools they already run, such as Datadog, Grafana, Splunk or AWS X-Ray, through OpenTelemetry. This adds that as a second output beside the record log, off unless configured, with OpenTelemetry's own environment variables (`OTEL_EXPORTER_OTLP_ENDPOINT` and the like).
+
+- **Traces.** A span for each call the sidecar judges, joined to the proxy's trace where the proxy sends one, with a span under it for each stage, each monitor and protocol, and each question for a person, which lasts until the question ends. The generative AI conventions of OpenTelemetry name what they cover, such as a model call and its usage; what they don't, such as a decision or a suspicion, is named under `inspect_sentinel.`.
+- **Metrics**: calls judged, the time judging adds, decisions by action, questions waiting for a person, errors, and whether the record log has failed.
+- **Separate from the record log.** Both are fed from the same points in the handler, through an interface of their own, not `RecordLog`: OpenTelemetry's batch span processor queues spans and drops them once its queue is full, and its exporter learns only whether a batch reached the next hop, such as a collector, not whether each span was kept. The sidecar gets no result for each entry, so this can't meet the record log's contract or `fail_closed`. Losing spans or metrics never stops a call, and never touches the record log.
+- Not planned: replacing the record log with OpenTelemetry logs. A deployment that wants the entries in its OpenTelemetry pipeline has its collector read the sidecar's standard output.
 
 ## Follow-up: shared and durable state
 
