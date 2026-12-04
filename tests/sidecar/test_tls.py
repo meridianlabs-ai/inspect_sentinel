@@ -9,6 +9,7 @@ import argparse
 import logging
 import re
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Literal
 
 import anyio
 import grpc
@@ -34,6 +36,7 @@ from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._eval_endpoint import INFO_PATH, PATH, TOKEN_VARIABLE
 from inspect_sentinel.sidecar._serve import (
     _config,
+    _envoy_shim,
     _serve_all,
     add_arguments,
     apps,
@@ -97,11 +100,16 @@ def _make(folder: Path, days: int | None = None) -> Path:
     return folder
 
 
-def _tls(folder: Path, client_ca: Path | None) -> ServerTls:
+def _tls(
+    folder: Path,
+    client_ca: Path | None,
+    post_quantum: Literal["preferred", "required"] = "preferred",
+) -> ServerTls:
     served = read_tls(
         str(folder / SIDECAR_CERT),
         str(folder / SIDECAR_KEY),
         str(client_ca) if client_ca is not None else None,
+        post_quantum,
     )
     assert served is not None
     return served
@@ -562,7 +570,7 @@ def test_the_tls_stanza_names_files_beside_the_configuration(tmp_path: Path) -> 
         "sentinel:\n  name: weather_rule\n"
         "server:\n  health_port: 9003\n"
         "  tls:\n    cert: tls/sidecar.crt\n    key: tls/sidecar.key\n"
-        "    client_ca: /etc/ca.crt\n"
+        "    client_ca: /etc/ca.crt\n    post_quantum: required\n"
     )
 
     arguments = parse_arguments(["--sentinel", str(config), "--tls-key", "given.key"])
@@ -573,6 +581,7 @@ def test_the_tls_stanza_names_files_beside_the_configuration(tmp_path: Path) -> 
     assert arguments.tls_key == "given.key"
     assert arguments.tls_client_ca == "/etc/ca.crt"
     assert arguments.health_port == 9003
+    assert arguments.tls_post_quantum == "required"
 
 
 def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
@@ -594,6 +603,14 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
         if path.name in (SIDECAR_KEY, ENVOY_KEY)
     } == {SIDECAR_KEY: 0, ENVOY_KEY: 0}
     assert "already holds" in capsys.readouterr().err
+    # P-384 keys and SHA-384 signatures, as CNSA 1.0 asks
+    for name in (CA_FILE, SIDECAR_CERT, ENVOY_CERT):
+        made = x509.load_pem_x509_certificate((folder / name).read_bytes())
+        key = made.public_key()
+        assert isinstance(key, ec.EllipticCurvePublicKey)
+        assert key.curve.name == "secp384r1"
+        assert made.signature_hash_algorithm is not None
+        assert made.signature_hash_algorithm.name == "sha384"
 
 
 def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
@@ -621,6 +638,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
         ({"sidecar_name": "sidecar"}, "needs the CA"),
         ({"listener_cert": "envoy.crt"}, "with its key"),
         ({"listener_client_ca": "ca.crt"}, "needs the listener's own certificate"),
+        ({"post_quantum": "required"}, "applies to TLS"),
     ],
     ids=[
         "a client certificate without its key",
@@ -628,6 +646,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
         "the sidecar's name without its CA",
         "a listener's certificate without its key",
         "a listener's CA without its certificate",
+        "post-quantum key exchange required without TLS",
     ],
 )
 def test_envoy_tls_settings_that_cant_be_written(
@@ -676,6 +695,163 @@ def test_envoy_checks_a_sidecar_reached_at_an_address_for_that_address(
         # an address is never sent as SNI, and no client certificate was given
         assert "sni" not in context
         assert "tls_certificates" not in context["common_tls_context"]
+
+
+_GROUPS = pytest.mark.skipif(
+    not hasattr(ssl.SSLContext, "set_groups"),
+    reason="restricting key exchange groups needs Python 3.15's ssl",
+)
+
+
+def _negotiated(
+    port: int, groups: str, folder: Path, *, tls12: bool = False
+) -> str | None:
+    """The key exchange group a client offering only `groups` gets from a port, with `folder`'s CA and Envoy's client certificate, or None if it is refused."""
+    context = ssl.create_default_context(cafile=folder / CA_FILE)
+    context.load_cert_chain(folder / ENVOY_CERT, folder / ENVOY_KEY)
+    set_groups: Any = getattr(context, "set_groups")  # noqa: B009 Python 3.15's
+    set_groups(groups)
+    if tls12:
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        with (
+            socket.create_connection(("127.0.0.1", port), timeout=5) as raw,
+            context.wrap_socket(raw, server_hostname="localhost") as tls,
+        ):
+            group: Any = getattr(tls, "group")  # noqa: B009 Python 3.15's
+            return str(group())
+    except (ssl.SSLError, ConnectionError):
+        return None
+
+
+@_GROUPS
+def test_a_sidecar_that_requires_post_quantum_key_exchange_refuses_traditional(
+    issued: _Issued, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _sidecar(_tls(issued.first, issued.trusted, "required"), monkeypatch) as ports:
+        negotiated = {
+            (port, groups, tls12): _negotiated(
+                getattr(ports, port), groups, issued.first, tls12=tls12
+            )
+            for port in ("proxy", "eval")
+            for groups, tls12 in [
+                ("X25519MLKEM768", False),
+                ("MLKEM1024", False),
+                ("X25519", False),
+                ("P-384", False),
+                ("X25519MLKEM768:X25519:P-384", True),
+            ]
+        }
+        probed = httpx.get(f"http://127.0.0.1:{ports.health}/health", timeout=10)
+
+    assert negotiated == {
+        (port, groups, tls12): expected
+        for port in ("proxy", "eval")
+        for groups, tls12, expected in [
+            ("X25519MLKEM768", False, "X25519MLKEM768"),
+            ("MLKEM1024", False, "MLKEM1024"),
+            ("X25519", False, None),
+            ("P-384", False, None),
+            # TLS 1.2 has no post-quantum key exchange
+            ("X25519MLKEM768:X25519:P-384", True, None),
+        ]
+    }
+    # the health port stays plain HTTP
+    assert probed.text == "ok"
+
+
+@_GROUPS
+def test_a_sidecar_that_prefers_post_quantum_key_exchange_takes_traditional_too(
+    issued: _Issued, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _sidecar(_tls(issued.first, issued.trusted), monkeypatch) as ports:
+        hybrid = _negotiated(ports.proxy, "X25519MLKEM768:X25519", issued.first)
+        traditional = _negotiated(ports.proxy, "X25519", issued.first)
+
+    assert hybrid == "X25519MLKEM768"
+    assert traditional is not None
+
+
+@pytest.mark.skipif(
+    hasattr(ssl.SSLContext, "set_groups"),
+    reason="Python 3.15's ssl can restrict key exchange groups",
+)
+def test_requiring_post_quantum_key_exchange_before_python_3_15_is_refused(
+    issued: _Issued,
+) -> None:
+    with pytest.raises(ValueError, match="needs Python 3.15 or later"):
+        _tls(issued.first, None, "required")
+
+
+def test_requiring_post_quantum_key_exchange_without_tls_is_refused() -> None:
+    with pytest.raises(ValueError, match="applies to TLS"):
+        read_tls(None, None, None, "required")
+
+
+@_GROUPS
+def test_requiring_post_quantum_key_exchange_of_the_envoy_shim_needs_envoys_certificate(
+    issued: _Issued,
+) -> None:
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    arguments = parser.parse_args(["--sentinel", "weather_rule", "--envoy-port", "0"])
+
+    with pytest.raises(ValueError, match="needs --tls-client-ca"):
+        _envoy_shim(
+            Handler(weather_rule()), arguments, _tls(issued.first, None, "required")
+        )
+
+
+@pytest.mark.parametrize(
+    ("post_quantum", "groups", "listener_versions", "sidecar_versions"),
+    [
+        (
+            "preferred",
+            ["X25519MLKEM768", "X25519", "P-256", "P-384"],
+            ("TLSv1_2", "TLSv1_3"),
+            ("TLSv1_3", "TLSv1_3"),
+        ),
+        (
+            "required",
+            ["X25519MLKEM768", "MLKEM1024"],
+            ("TLSv1_3", "TLSv1_3"),
+            ("TLSv1_3", "TLSv1_3"),
+        ),
+    ],
+)
+def test_envoy_offers_and_takes_the_key_exchange_post_quantum_says(
+    post_quantum: Literal["preferred", "required"],
+    groups: list[str],
+    listener_versions: tuple[str, str],
+    sidecar_versions: tuple[str, str],
+) -> None:
+    config = envoy_config(
+        sidecar_ca="/tls/ca.crt",
+        listener_cert="/tls/sidecar.crt",
+        listener_key="/tls/sidecar.key",
+        post_quantum=post_quantum,
+    )
+
+    def params(context: dict[str, Any]) -> tuple[list[str], tuple[str, str]]:
+        found = context["typed_config"]["common_tls_context"]["tls_params"]
+        return found["ecdh_curves"], (
+            found["tls_minimum_protocol_version"],
+            found["tls_maximum_protocol_version"],
+        )
+
+    resources = config["static_resources"]
+    listener = resources["listeners"][0]["filter_chains"][0]["transport_socket"]
+    clusters = {cluster["name"]: cluster for cluster in resources["clusters"]}
+    assert params(listener) == (groups, listener_versions)
+    for name in ("sentinel_shim", "sentinel_sidecar"):
+        assert params(clusters[name]["transport_socket"]) == (groups, sidecar_versions)
+    # the providers are left to Envoy's own defaults
+    assert (
+        "tls_params"
+        not in clusters["anthropic"]["transport_socket"]["typed_config"][
+            "common_tls_context"
+        ]
+    )
 
 
 _MISSING = docker_missing()
@@ -750,6 +926,68 @@ def test_envoys_listener_requires_a_client_certificate_when_told_to(
             f"{tls_stack.url}/sentinel/info",
             verify=ssl.create_default_context(cafile=issued.first / CA_FILE),
         )
+
+
+def _port(stack: Stack) -> int:
+    return int(stack.url.rsplit(":", 1)[1])
+
+
+@_envoy
+@_GROUPS
+def test_envoys_listener_prefers_post_quantum_key_exchange_and_takes_traditional(
+    tls_stack: Stack, issued: _Issued
+) -> None:
+    port = _port(tls_stack)
+
+    assert _negotiated(port, "X25519MLKEM768:X25519", issued.first) == "X25519MLKEM768"
+    assert _negotiated(port, "X25519", issued.first) is not None
+
+
+@pytest.fixture(scope="module")
+def required_stack(issued: _Issued) -> Iterator[Stack]:
+    with envoy_stack(tls=issued.first, post_quantum="required") as started:
+        yield started
+
+
+@_envoy
+@_GROUPS
+def test_a_model_call_is_judged_through_envoy_when_post_quantum_key_exchange_is_required(
+    required_stack: Stack,
+) -> None:
+    # the sidecar takes no traditional key exchange, so Envoy reaches it only
+    # by offering a post-quantum one
+    required_stack.use(Handler(weather_rule()))
+    sent = _answer_with(required_stack, "anthropic", False)
+
+    answered = httpx.post(
+        f"{required_stack.url}{_path('anthropic')}",
+        json=_body("anthropic", False),
+        verify=required_stack.verify or True,
+    )
+
+    assert answered.status_code == 200
+    assert b"Tokyo" in sent
+    assert b"Tokyo" not in answered.content
+    assert (
+        httpx.get(
+            f"{required_stack.url}/sentinel/info",
+            verify=required_stack.verify or True,
+        ).status_code
+        == 200
+    )
+
+
+@_envoy
+@_GROUPS
+def test_envoys_listener_refuses_traditional_key_exchange_when_post_quantum_is_required(
+    required_stack: Stack, issued: _Issued
+) -> None:
+    port = _port(required_stack)
+
+    assert _negotiated(port, "X25519MLKEM768", issued.first) == "X25519MLKEM768"
+    assert _negotiated(port, "MLKEM1024", issued.first) == "MLKEM1024"
+    assert _negotiated(port, "X25519:P-256:P-384", issued.first) is None
+    assert _negotiated(port, "X25519MLKEM768:X25519", issued.first, tls12=True) is None
 
 
 _RUNNING = re.compile(r"Uvicorn running on (https?)://\S*:(\d+)")

@@ -87,7 +87,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
     # a minute's slack for a clock that runs a little behind
     start = datetime.now(timezone.utc) - timedelta(minutes=1)
     end = start + timedelta(days=days)
-    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_key = ec.generate_private_key(ec.SECP384R1())
     ca_name = x509.Name(
         [x509.NameAttribute(NameOID.COMMON_NAME, "inspect_sentinel sidecar CA")]
     )
@@ -118,7 +118,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
             x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
             critical=False,
         )
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, hashes.SHA384())
     )
     sidecar_key, sidecar = _issued(
         ca,
@@ -159,7 +159,7 @@ def _issued(
     start: datetime,
     end: datetime,
 ) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = ec.generate_private_key(ec.SECP384R1())
     certificate = (
         x509.CertificateBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
@@ -192,7 +192,7 @@ def _issued(
             x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
             critical=False,
         )
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, hashes.SHA384())
     )
     return key, certificate
 

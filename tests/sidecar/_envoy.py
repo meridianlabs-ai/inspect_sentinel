@@ -18,7 +18,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import httpx
 import uvicorn
@@ -244,6 +244,7 @@ def envoy_stack(
     message_timeout: float = 60.0,
     shim: bool = True,
     tls: Path | None = None,
+    post_quantum: Literal["preferred", "required"] = "preferred",
 ) -> Generator[Stack]:
     """Start Envoy, the shim, the sidecar's endpoints and a stand-in provider, and stop them after.
 
@@ -252,9 +253,15 @@ def envoy_stack(
         message_timeout: How long Envoy waits for a request to be judged.
         shim: Whether to start the shim, or put in its place a listener that closes each connection Envoy makes.
         tls: A folder `python -m inspect_sentinel.sidecar.certs` made, with `host.docker.internal` and `127.0.0.1` among the sidecar's names, to put mutual TLS between Envoy and the sidecar, and on Envoy's listener, which takes the sidecar's certificate and requires Envoy's of a client.
+        post_quantum: Whether the sidecar and Envoy, under `tls`, prefer or require key exchange with a post-quantum component. `required` needs Python 3.15.
     """
     served = (
-        read_tls(str(tls / SIDECAR_CERT), str(tls / SIDECAR_KEY), str(tls / CA_FILE))
+        read_tls(
+            str(tls / SIDECAR_CERT),
+            str(tls / SIDECAR_KEY),
+            str(tls / CA_FILE),
+            post_quantum,
+        )
         if tls is not None
         else None
     )
@@ -298,18 +305,22 @@ def envoy_stack(
                 await refusing.wait_closed()
 
             stop_shim = stop_refusing
-        sidecar = uvicorn.Server(
-            uvicorn.Config(
-                Starlette(routes=eval_routes(switched, max_body_bytes=max_body_bytes)),  # type: ignore[arg-type]
-                host="0.0.0.0",
-                port=0,
-                log_level="warning",
-                ssl_certfile=served.cert_file if served else None,
-                ssl_keyfile=served.key if served else None,
-                ssl_ca_certs=str(served.client_ca_file) if served else None,
-                ssl_cert_reqs=ssl.CERT_REQUIRED if served else ssl.CERT_NONE,
-            )
+        config = uvicorn.Config(
+            Starlette(routes=eval_routes(switched, max_body_bytes=max_body_bytes)),  # type: ignore[arg-type]
+            host="0.0.0.0",
+            port=0,
+            log_level="warning",
+            ssl_certfile=served.cert_file if served else None,
+            ssl_keyfile=served.key if served else None,
+            ssl_ca_certs=str(served.client_ca_file) if served else None,
+            ssl_cert_reqs=ssl.CERT_REQUIRED if served else ssl.CERT_NONE,
         )
+        if served is not None:
+            # as the sidecar holds its context to `post_quantum`
+            config.load()
+            assert config.ssl is not None
+            served.restrict(config.ssl)
+        sidecar = uvicorn.Server(config)
         serving = asyncio.ensure_future(sidecar.serve())
         while not sidecar.started:
             await asyncio.sleep(0.01)
@@ -365,6 +376,7 @@ def envoy_stack(
                 openai=f"http://host.docker.internal:{ports['provider']}",
                 max_body_bytes=max_body_bytes,
                 message_timeout=message_timeout,
+                post_quantum=post_quantum,
                 **settings,
             )
         )

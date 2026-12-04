@@ -113,6 +113,12 @@ def main() -> None:
         metavar="PATH",
         help="Require a client certificate signed by one of the CAs in this file of every agent that calls Envoy. Needs --listener-cert.",
     )
+    parser.add_argument(
+        "--post-quantum",
+        choices=["preferred", "required"],
+        default="preferred",
+        help="Whether TLS key exchange with a post-quantum component is preferred or required, to the sidecar and on the listener. preferred, the default, offers the hybrid X25519MLKEM768 first and also takes X25519 and P-256. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange: give the sidecar --tls-post-quantum required and --tls-client-ca to match.",
+    )
     arguments = parser.parse_args()
     for option in (
         "sidecar_tls",
@@ -154,6 +160,7 @@ def main() -> None:
                 listener_cert=arguments.listener_cert,
                 listener_key=arguments.listener_key,
                 listener_client_ca=arguments.listener_client_ca,
+                post_quantum=arguments.post_quantum,
             )
         )
     except ValueError as ex:

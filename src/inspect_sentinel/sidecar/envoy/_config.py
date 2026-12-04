@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
@@ -17,6 +17,12 @@ MESSAGE_TIMEOUT = 3600.0
 
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 """Where Envoy's image keeps the certificates it trusts."""
+
+PREFERRED_GROUPS = ("X25519MLKEM768", "X25519", "P-256", "P-384")
+"""The key exchange groups Envoy offers and takes under `post_quantum="preferred"`: the post-quantum/traditional hybrid first, then the traditional groups Envoy uses by default, and P-384, without which a TLS 1.2 client can't take a P-384 certificate, such as those `python -m inspect_sentinel.sidecar.certs` makes."""
+
+REQUIRED_GROUPS = ("X25519MLKEM768", "MLKEM1024")
+"""The key exchange groups Envoy offers and takes under `post_quantum="required"`: each has a post-quantum component."""
 
 MAX_CONNECTIONS = 16384
 """The most connections from clients Envoy keeps open at once."""
@@ -57,6 +63,7 @@ def envoy_config(
     listener_cert: str | None = None,
     listener_key: str | None = None,
     listener_client_ca: str | None = None,
+    post_quantum: Literal["preferred", "required"] = "preferred",
 ) -> dict[str, Any]:
     """Envoy's configuration for a model proxy with the sidecar behind it.
 
@@ -78,6 +85,8 @@ def envoy_config(
 
     Envoy's own listener is plain HTTP unless `listener_cert` is given. With it, Envoy serves TLS 1.2 or later, with HTTP/2 or HTTP/1.1 as the client chooses, and requires a client certificate from an agent only if `listener_client_ca` is given. Nothing else controls who can reach Envoy: put it where only the agents it serves can, or add Envoy's own authentication.
 
+    Over TLS, to the sidecar and on the listener, key exchange with a post-quantum component is preferred: Envoy offers the hybrid `X25519MLKEM768` first, and also takes X25519 and P-256 (`PREFERRED_GROUPS`). With `post_quantum="required"`, Envoy uses TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024` (`REQUIRED_GROUPS`), and refuses traditional key exchange. Envoy's connections to the providers are left to Envoy's defaults under either.
+
     Every file is named as it is in Envoy's file system, and read by Envoy when it starts.
 
     Args:
@@ -98,6 +107,7 @@ def envoy_config(
         listener_cert: The certificate Envoy serves its listener with, to serve TLS, with `listener_key`.
         listener_key: The private key of `listener_cert`.
         listener_client_ca: The CAs a client certificate must be signed by, to require one of every agent. Needs `listener_cert`.
+        post_quantum: Whether TLS key exchange with a post-quantum component is preferred, or required, to the sidecar and on the listener.
 
     Raises:
         ValueError: If a provider's URL has a path, or no host, `message_timeout` is more than an hour, a certificate is given without its key, or a TLS setting is given without the one it needs.
@@ -118,12 +128,17 @@ def envoy_config(
         raise ValueError(
             "Requiring a client certificate of an agent needs the listener's own certificate."
         )
+    if post_quantum == "required" and sidecar_ca is None and listener_cert is None:
+        raise ValueError(
+            "Requiring post-quantum key exchange applies to TLS, to the sidecar or on the listener, and neither is given."
+        )
     sidecar_tls = (
         _SidecarTls(
             sidecar_ca,
             sidecar_client_cert,
             sidecar_client_key,
             sidecar_name or sidecar_host,
+            post_quantum,
         )
         if sidecar_ca is not None
         else None
@@ -271,7 +286,10 @@ def envoy_config(
                             ],
                             **(
                                 _listener_tls(
-                                    listener_cert, listener_key, listener_client_ca
+                                    listener_cert,
+                                    listener_key,
+                                    listener_client_ca,
+                                    post_quantum,
                                 )
                                 if listener_cert is not None
                                 and listener_key is not None
@@ -352,11 +370,19 @@ _TLS_SOCKET = "envoy.transport_sockets.tls"
 
 
 class _SidecarTls:
-    def __init__(self, ca: str, cert: str | None, key: str | None, name: str) -> None:
+    def __init__(
+        self,
+        ca: str,
+        cert: str | None,
+        key: str | None,
+        name: str,
+        post_quantum: Literal["preferred", "required"],
+    ) -> None:
         self.ca = ca
         self.cert = cert
         self.key = key
         self.name = name
+        self.post_quantum: Literal["preferred", "required"] = post_quantum
 
     def transport_socket(self, alpn: list[str] | None = None) -> dict[str, Any]:
         try:
@@ -372,6 +398,7 @@ class _SidecarTls:
             name = str(given).partition("%")[0]
             address = True
         common: dict[str, Any] = {
+            "tls_params": _tls_params(self.post_quantum, upstream=True),
             # Envoy checks the sidecar's certificate only when told what to
             # trust and which name it must carry
             "validation_context": {
@@ -382,7 +409,7 @@ class _SidecarTls:
                         "matcher": {"exact": name},
                     }
                 ],
-            }
+            },
         }
         if self.cert is not None and self.key is not None:
             common["tls_certificates"] = [
@@ -403,9 +430,32 @@ class _SidecarTls:
         return {"transport_socket": {"name": _TLS_SOCKET, "typed_config": context}}
 
 
-def _listener_tls(cert: str, key: str, client_ca: str | None) -> dict[str, Any]:
+def _tls_params(
+    post_quantum: Literal["preferred", "required"], *, upstream: bool
+) -> dict[str, Any]:
+    # Envoy's client side stops at TLS 1.2 unless told otherwise
+    if post_quantum == "required":
+        return {
+            "tls_minimum_protocol_version": "TLSv1_3",
+            "tls_maximum_protocol_version": "TLSv1_3",
+            "ecdh_curves": list(REQUIRED_GROUPS),
+        }
+    return {
+        # the sidecar serves TLS 1.3 whatever its Python; an agent may not
+        "tls_minimum_protocol_version": "TLSv1_3" if upstream else "TLSv1_2",
+        "tls_maximum_protocol_version": "TLSv1_3",
+        "ecdh_curves": list(PREFERRED_GROUPS),
+    }
+
+
+def _listener_tls(
+    cert: str,
+    key: str,
+    client_ca: str | None,
+    post_quantum: Literal["preferred", "required"],
+) -> dict[str, Any]:
     common: dict[str, Any] = {
-        "tls_params": {"tls_minimum_protocol_version": "TLSv1_2"},
+        "tls_params": _tls_params(post_quantum, upstream=False),
         "alpn_protocols": ["h2", "http/1.1"],
         "tls_certificates": [
             {"certificate_chain": {"filename": cert}, "private_key": {"filename": key}}

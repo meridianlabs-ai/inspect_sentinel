@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import platform
 import ssl
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Literal
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.serialization import Encoding
+
+PostQuantum = Literal["preferred", "required"]
+"""Whether TLS key exchange with a post-quantum component is preferred, and traditional key exchange accepted, or required."""
+
+POST_QUANTUM_GROUPS = ("X25519MLKEM768", "MLKEM1024")
+"""The key exchange groups `required` takes: ML-KEM-768 with X25519, a post-quantum/traditional (PQ/T) hybrid, and ML-KEM-1024 alone."""
 
 EXPIRY_WARNING = timedelta(days=30)
 """How long before a certificate expires the sidecar starts to warn of it."""
@@ -44,8 +52,21 @@ class ServerTls:
     expiring: Path
     """The file that holds the certificate that expires first."""
 
+    post_quantum: PostQuantum
+    """Whether key exchange with a post-quantum component is preferred or required."""
+
     folder: tempfile.TemporaryDirectory[str] = field(repr=False, compare=False)
     """Where `cert_file` and `client_ca_file` are, removed once this is."""
+
+    def restrict(self, context: ssl.SSLContext) -> None:
+        """Hold `context` to the key exchange `post_quantum` requires: under `required`, TLS 1.3 and `POST_QUANTUM_GROUPS` alone. Under `preferred`, OpenSSL's own defaults, which put a PQ/T hybrid first from OpenSSL 3.5.
+
+        Args:
+            context: A server context the certificate is loaded into.
+        """
+        if self.post_quantum == "required":
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            _set_groups(context, POST_QUANTUM_GROUPS)
 
     def warning(self, now: datetime | None = None) -> str | None:
         """What to tell an operator of the certificate that expires first, or None while it is further off than `EXPIRY_WARNING`."""
@@ -66,7 +87,10 @@ class ServerTls:
 
 
 def read_tls(
-    cert: str | None, key: str | None, client_ca: str | None
+    cert: str | None,
+    key: str | None,
+    client_ca: str | None,
+    post_quantum: PostQuantum = "preferred",
 ) -> ServerTls | None:
     """Read the sidecar's certificate, its key and the CAs for client certificates, or None if none is given.
 
@@ -74,11 +98,16 @@ def read_tls(
         cert: A PEM file of the certificate to serve, and any intermediate certificates after it.
         key: A PEM file of the certificate's private key.
         client_ca: A PEM file of one or more CAs a proxy's client certificate must be signed by, or None to ask for none.
+        post_quantum: Whether key exchange with a post-quantum component is preferred or required.
 
     Raises:
-        ValueError: If only one of `cert` and `key` is given, `client_ca` is given without them, or a file can't be read or doesn't hold what it should.
+        ValueError: If only one of `cert` and `key` is given, `client_ca` or a `post_quantum` of `required` is given without them, a file can't be read or doesn't hold what it should, or post-quantum key exchange is required of a Python or OpenSSL that can't enforce it.
     """
     if cert is None and key is None:
+        if post_quantum == "required":
+            raise ValueError(
+                "--tls-post-quantum required applies to TLS, and needs --tls-cert and --tls-key."
+            )
         if client_ca is not None:
             raise ValueError(
                 "--tls-client-ca asks proxies for a client certificate over TLS, and needs --tls-cert and --tls-key."
@@ -113,6 +142,8 @@ def read_tls(
         raise ValueError(
             f"--tls-key {key} is not, in PEM, the private key of the first certificate in --tls-cert {cert}, read as plain PEM (BEGIN CERTIFICATE): {ex}"
         ) from None
+    if post_quantum == "required":
+        _set_groups(context, POST_QUANTUM_GROUPS)
     read = [(cert_path, certificate) for certificate in chain]
     ca_file: Path | None = None
     ca_certs: bytes | None = None
@@ -151,8 +182,25 @@ def read_tls(
         client_ca_certs=ca_certs,
         expires=first.not_valid_after_utc,
         expiring=expiring,
+        post_quantum=post_quantum,
         folder=folder,
     )
+
+
+def _set_groups(context: ssl.SSLContext, groups: tuple[str, ...]) -> None:
+    # SSLContext.set_groups is Python 3.15's, the first ssl that can restrict
+    # a server's key exchange groups
+    set_groups: Any = getattr(context, "set_groups", None)
+    if set_groups is None:
+        raise ValueError(
+            f"--tls-post-quantum required needs Python 3.15 or later, whose ssl can restrict key exchange to {' and '.join(groups)}; this is Python {platform.python_version()}. Run the sidecar on 3.15, or use --tls-post-quantum preferred."
+        )
+    try:
+        set_groups(":".join(groups))
+    except ssl.SSLError as ex:
+        raise ValueError(
+            f"--tls-post-quantum required needs OpenSSL 3.5 or later, which has {' and '.join(groups)}; this Python has {ssl.OPENSSL_VERSION}: {ex}"
+        ) from None
 
 
 def _read(path: Path, option: str) -> bytes:

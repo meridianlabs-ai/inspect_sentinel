@@ -93,6 +93,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Require a client certificate signed by one of the CAs in this PEM file on the ports proxies call: --port and --envoy-port. --eval-port asks for none, as an eval presents its token instead. A file of several CAs lets certificates from a new CA in while the old one's are still in use.",
     )
     parser.add_argument(
+        "--tls-post-quantum",
+        choices=["preferred", "required"],
+        default="preferred",
+        help="Whether TLS key exchange with a post-quantum component is preferred or required. preferred, the default, takes OpenSSL's own choice, which puts the hybrid X25519MLKEM768 first from OpenSSL 3.5 and accepts traditional key exchange from a client without it. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange: it needs Python 3.15 or later and OpenSSL 3.5 or later, and, with --envoy-port, --tls-client-ca, as gRPC can't restrict the shim's key exchange and only Envoy, configured with --post-quantum required, may reach it.",
+    )
+    parser.add_argument(
         "--envoy-port",
         type=int,
         default=None,
@@ -230,6 +236,9 @@ class TlsSettings(BaseModel):
     client_ca: str | None = None
     """The CAs a proxy's client certificate must be signed by, `--tls-client-ca`."""
 
+    post_quantum: Literal["preferred", "required"] | None = None
+    """Whether key exchange with a post-quantum component is preferred or required, `--tls-post-quantum`."""
+
 
 class ServerSettings(BaseModel):
     """The `server` stanza of a configuration file: the server's own settings, beside the sentinel.
@@ -280,6 +289,11 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
         )
         for name in ("cert", "key", "client_ca")
     },
+    "tls_post_quantum": (
+        "--tls-post-quantum",
+        "tls_post_quantum",
+        lambda value, _: value,
+    ),
     "eval_results": ("--no-eval-results", "no_eval_results", lambda on, _: not on),
     "runtime_task_registration": (
         "--no-runtime-task-registration",
@@ -538,7 +552,12 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed, or the TLS options are incomplete or name files that don't hold a certificate, its key and CAs.
     """
     _quiet_health_checks()
-    tls = read_tls(arguments.tls_cert, arguments.tls_key, arguments.tls_client_ca)
+    tls = read_tls(
+        arguments.tls_cert,
+        arguments.tls_key,
+        arguments.tls_client_ca,
+        arguments.tls_post_quantum,
+    )
     servers = [
         uvicorn.Server(_config(listener, arguments.host, tls))
         for listener in apps(handler, arguments, tls)
@@ -556,7 +575,7 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
     if tls is None or not listener.tls:
         return uvicorn.Config(listener.app, host=host, port=listener.port)
     mutual = listener.client_certificate and tls.client_ca is not None
-    return uvicorn.Config(
+    config = uvicorn.Config(
         listener.app,
         host=host,
         port=listener.port,
@@ -565,6 +584,12 @@ def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Con
         ssl_ca_certs=str(tls.client_ca_file) if mutual else None,
         ssl_cert_reqs=ssl.CERT_REQUIRED if mutual else ssl.CERT_NONE,
     )
+    # uvicorn makes the context when it loads, and loads only once, so the
+    # key exchange is held to `post_quantum` on the context it serves with
+    config.load()
+    assert config.ssl is not None
+    tls.restrict(config.ssl)
+    return config
 
 
 class _GrpcServer(Protocol):
@@ -579,6 +604,10 @@ def _envoy_shim(
     # starts the shim's server, in the event loop it serves in
     if arguments.envoy_port is None:
         return None
+    if tls is not None and tls.post_quantum == "required" and tls.client_ca is None:
+        raise ValueError(
+            "--tls-post-quantum required with --envoy-port needs --tls-client-ca: gRPC can't restrict the shim's key exchange, so only Envoy may reach it, whose configuration, written with --post-quantum required, offers post-quantum key exchange alone."
+        )
     try:
         from .envoy._shim import bind_envoy_server
     except ImportError as ex:
