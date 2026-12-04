@@ -5,7 +5,6 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, NamedTuple, TypeVar, cast, get_args
 
 import grpc
@@ -771,43 +770,6 @@ class ShimServer(NamedTuple):
     port: int
 
 
-def check_credentials(tls: ServerTls) -> None:
-    """Check that gRPC can serve the certificate and key, which the HTTP ports may take and gRPC's BoringSSL not, such as a three-prime RSA, Ed448 or Brainpool key.
-
-    gRPC finds out only when the shim binds, and reports it as a failure to bind, so the credentials are tried first on a server of their own, on a port the system chooses. Where that fails, a plain port is tried on another: only if it binds are the credentials to blame. Where neither binds, as under a sandbox that lets the sidecar bind only its own ports or with no port left to choose, nothing is concluded, and the shim's own bind reports what it finds.
-
-    Args:
-        tls: The certificate and key the shim is to serve.
-
-    Raises:
-        ValueError: If gRPC can't serve them.
-    """
-    if _binds(grpc.ssl_server_credentials([(tls.private_key, tls.cert_chain)])):
-        return
-    if not _binds(None):
-        return
-    raise ValueError(
-        f"--tls-cert {tls.cert} and --tls-key {tls.key} are a certificate and key the Envoy shim's gRPC can't serve, such as a three-prime RSA, Ed448 or Brainpool key. "
-        "With --envoy-port, give the sidecar a P-256 or P-384 key, or an RSA key, as `python -m inspect_sentinel.sidecar.certs` and `openssl genrsa` make."
-    )
-
-
-def _binds(credentials: grpc.ServerCredentials | None) -> bool:
-    # whether a server of its own binds a port the system chooses, with these
-    # credentials or plainly; it is stopped, and the port freed, either way
-    probe = grpc.server(ThreadPoolExecutor(max_workers=1))
-    try:
-        if credentials is None:
-            probe.add_insecure_port("127.0.0.1:0")
-        else:
-            probe.add_secure_port("127.0.0.1:0", credentials)
-    except RuntimeError:
-        return False
-    finally:
-        probe.stop(None)
-    return True
-
-
 def bind_envoy_server(
     handler: Handler,
     *,
@@ -826,6 +788,9 @@ def bind_envoy_server(
         max_body_bytes: The largest request or reply the shim holds. gRPC's own limit, 4 MiB, is raised to fit it, since Envoy sends a request's body in one message.
         headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name.
         tls: The certificate to serve, and the CAs Envoy's client certificate must be signed by, or None to serve plain gRPC.
+
+    Raises:
+        ValueError: If the shim can't listen over TLS, which gRPC doesn't tell apart: the port is in use, or gRPC can't serve the certificate and key.
     """
     limit = max_body_bytes + _MESSAGE_OVERHEAD
     server = grpc.aio.server(
@@ -847,5 +812,15 @@ def bind_envoy_server(
             root_certificates=tls.client_ca_certs,
             require_client_auth=tls.client_ca_certs is not None,
         )
-        port = server.add_secure_port(f"{bound}:{port}", credentials)
+        try:
+            port = server.add_secure_port(f"{bound}:{port}", credentials)
+        except RuntimeError as ex:
+            # gRPC says only that it failed to bind, which a certificate and
+            # key its BoringSSL can't serve makes it do as a port in use does
+            raise ValueError(
+                f"The Envoy shim couldn't listen over TLS on {bound}:{port} ({ex}): the port may be in use, "
+                f"or --tls-cert {tls.cert} and --tls-key {tls.key} may be a certificate and key gRPC can't serve, "
+                "such as a three-prime RSA, Ed448 or Brainpool key, which the HTTP ports take. "
+                "With --envoy-port, give the sidecar a P-256, P-384 or RSA key, as `python -m inspect_sentinel.sidecar.certs` and `openssl genrsa` make."
+            ) from None
     return ShimServer(server, address=f"{bound}:{port}", port=port)
