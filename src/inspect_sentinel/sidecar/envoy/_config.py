@@ -87,7 +87,7 @@ def envoy_config(
 
     Over TLS, to the sidecar and on the listener, key exchange with a post-quantum component is preferred: Envoy offers the hybrid `X25519MLKEM768` first, and also takes X25519 and P-256 (`PREFERRED_GROUPS`). With `post_quantum="required"`, Envoy uses TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024` (`REQUIRED_GROUPS`), and refuses traditional key exchange. It governs the connections that use TLS: one left plain, as to a sidecar beside Envoy, stays plain.
 
-    A provider reached over TLS is reached over TLS 1.3, which Anthropic's and OpenAI's APIs take, with the same key exchange: the hybrid first under `preferred`, and the post-quantum groups alone under `required`, which a provider without ML-KEM then refuses.
+    A provider reached over TLS, with an `https` URL, is reached over TLS 1.3, which Anthropic's and OpenAI's APIs take, with the same key exchange: the hybrid first under `preferred`, and the post-quantum groups alone under `required`, which a provider without ML-KEM then refuses.
 
     Every file is named as it is in Envoy's file system, and read by Envoy when it starts.
 
@@ -134,9 +134,19 @@ def envoy_config(
         raise ValueError(
             f"post_quantum is preferred or required, not {post_quantum!r}."
         )
-    if post_quantum == "required" and sidecar_ca is None and listener_cert is None:
+    providers = {
+        name: _Provider(name, url)
+        for name, url in (("anthropic", anthropic), ("openai", openai))
+        if url is not None
+    }
+    if (
+        post_quantum == "required"
+        and sidecar_ca is None
+        and listener_cert is None
+        and not any(provider.tls for provider in providers.values())
+    ):
         raise ValueError(
-            "Requiring post-quantum key exchange applies to TLS, to the sidecar or on the listener, and neither is given."
+            "Requiring post-quantum key exchange applies to TLS, to the sidecar, to a provider or on the listener, and none of them uses it."
         )
     sidecar_tls = (
         _SidecarTls(
@@ -149,11 +159,6 @@ def envoy_config(
         if sidecar_ca is not None
         else None
     )
-    providers = {
-        name: _Provider(name, url)
-        for name, url in (("anthropic", anthropic), ("openai", openai))
-        if url is not None
-    }
     routes: list[dict[str, Any]] = []
     for path, provider, format in _JUDGED:
         if provider in providers:

@@ -638,7 +638,14 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
         ({"sidecar_name": "sidecar"}, "needs the CA"),
         ({"listener_cert": "envoy.crt"}, "with its key"),
         ({"listener_client_ca": "ca.crt"}, "needs the listener's own certificate"),
-        ({"post_quantum": "required"}, "applies to TLS"),
+        (
+            {
+                "post_quantum": "required",
+                "anthropic": "http://provider",
+                "openai": None,
+            },
+            "none of them uses it",
+        ),
         ({"post_quantum": "require"}, "preferred or required"),
     ],
     ids=[
@@ -868,6 +875,31 @@ def test_envoy_offers_and_takes_the_key_exchange_post_quantum_says(
             groups,
             ("TLSv1_3", "TLSv1_3"),
         )
+
+
+def test_envoy_requires_post_quantum_key_exchange_of_https_providers_alone() -> None:
+    # the examples' layout: a plain listener and sidecar, and https providers
+    config = envoy_config(
+        anthropic="https://api.anthropic.com",
+        openai="http://stand-in:8000",
+        post_quantum="required",
+    )
+
+    clusters = {
+        cluster["name"]: cluster for cluster in config["static_resources"]["clusters"]
+    }
+    anthropic = clusters["anthropic"]["transport_socket"]["typed_config"]
+    assert anthropic["common_tls_context"]["tls_params"]["ecdh_curves"] == [
+        "X25519MLKEM768",
+        "MLKEM1024",
+    ]
+    # an http provider, the listener and the sidecar stay plain
+    for name in ("openai", "sentinel_shim", "sentinel_sidecar"):
+        assert "transport_socket" not in clusters[name]
+    assert (
+        "transport_socket"
+        not in (config["static_resources"]["listeners"][0]["filter_chains"][0])
+    )
 
 
 _MISSING = docker_missing()
