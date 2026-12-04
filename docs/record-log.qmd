@@ -1,7 +1,7 @@
 ---
 title: "Record Log"
 description: "A sentinel sidecar's record of what its sentinel did with every call, written as each thing happens, for agents with no eval as much as for evals."
-llms-description: "The sentinel sidecar's record log (--record-log stdout, or record_log: stdout in the server stanza): one JSON line per record a monitor or protocol made, per stage outcome of a call, and per question for a person, written as each happens; every entry carries the log's id, a sequence number from 1, the sentinel, the run, the proxy's id for the exchange and, for an eval's call, the eval, sample and x-irid. record_log_fallback (fail_open by default, or fail_closed) says what the sidecar does once an entry can't be written: carry on, or go out of service until it restarts. How to keep it from being rewritten, how to match it to LiteLLM's and Envoy's own logs (inspect_sentinel_id in LiteLLM's spend_logs_metadata, Envoy's x-request-id), and how to read it into sentinel_steps() and summarize_sentinel() with read_record_log()."
+llms-description: "The sentinel sidecar's record log (--record-log stdout, or record_log: stdout in the server stanza): one JSON line per record a monitor or protocol made, per stage outcome of a call, and per question for a person, written as each happens; every entry carries the log's id, a sequence number from 1, the sentinel, the run, the proxy's id for the exchange and, for an eval's call, the eval, sample and x-irid. record_log_fallback (fail_open by default, or fail_closed) says what the sidecar does once an entry can't be written: carry on, or go out of service until it restarts. How to keep it from being rewritten, how to match it to LiteLLM's and Envoy's own logs (inspect_sentinel_id in LiteLLM's spend_logs_metadata, Envoy's x-request-id), how to read it into sentinel_steps() and summarize_sentinel() with read_record_log(), and what it holds that an eval's log (.eval) and the proxy's own log don't: what the sentinel did on calls with no eval, what --no-eval-results withholds, a team channel's questions and every try of a call; Envoy's access log keeps no request or reply bodies in its default format, and the Envoy configuration the sidecar writes has no access log."
 ---
 
 ## Overview
@@ -17,7 +17,29 @@ The record log is the sidecar's own record. The sidecar writes an entry as each 
 
 An entry leaves the sidecar when it is made, not when the call or the run ends. Every call has its entries, an eval's and an agent's with no eval alike, and every try of a call, an earlier attempt at a sample too. What the sidecar keeps in memory is then a copy, for the endpoint evals ask.
 
-The record log doesn't copy the traffic: requests and replies are in the proxy's own log, which each entry can be matched to ([Matching the Proxy's Log](#matching-the-proxys-log)). Nor does it hold the calls the sentinel's own judge models made, only the records of the monitors that made them.
+### Three Logs
+
+Three logs hold what happens to a call that goes through a sidecar. Each is kept by someone else, for someone else:
+
+| Log | Kept by, for | What it holds |
+|---------------------|---------------------|---------------------------------|
+| The eval's log (`.eval`) | Inspect, for whoever runs the eval | The whole sample: its messages, model calls and scores, and what the sentinel did with each call, which Inspect asks the sidecar for as each call ends. Read it in Inspect's log viewer or with Scout, and sum it up with the [measures](measures.qmd). |
+| The record log | The sidecar, for whoever runs the sidecar | What the sentinel did with every call, written as each thing happens. Not the requests or replies. |
+| The proxy's log | The proxy, for whoever runs the proxy | The requests and replies, where the proxy keeps them. Not what the sentinel did. |
+
+Of what the sentinel did, only the record log has:
+
+-   **Calls with no eval**, such as an agent's sent through the proxy. The proxy's log can have their traffic, and no eval's log has them at all.
+-   **What an eval isn't sent.** A sidecar started with `--no-eval-results` sends an eval what it acts on: each call's outcome, a trimmed judgment where the call was decided, and how long the judging took and what the judge models' calls cost. Such an eval isn't sent the sentinel's questions for a person either: the sidecar answers them with caution, as it does for a run no eval names. The record log still has every record a monitor or protocol made in full, each stage's outcome, and when each ran.
+-   **Questions asked through a team's own channel** (`human(channel=...)`), which an eval is never told of.
+-   **Every try of a call.** An eval's log leaves out the records of an attempt Inspect retried and of a call that ended not judged. The record log has each try, and how it ended.
+-   **What an eval never asked for**, as for a sample cancelled before it was scored, which has no totals in its eval's log. Its totals can be counted from the record log's entries.
+
+Each entry also carries the proxy's ids for its call, which match it to the proxy's log ([Matching the Proxy's Log](#matching-the-proxys-log)).
+
+The record log never has the traffic. The eval's log has the conversation and the model's output as Inspect sent and received them, and the scores, which no other log has. The proxy's log has the requests and replies only where the proxy keeps them: LiteLLM keeps them in its spend logs when told to, and Envoy's access log, in its default format, keeps no request or reply bodies, so a deployment behind Envoy that needs the traffic kept needs something of its own for it.
+
+None of the three has the prompts and answers of the models a sidecar's monitors called: the record log has each monitor's record, not the calls it made.
 
 ## Turning It On
 
@@ -115,11 +137,11 @@ Writing to write-once cloud storage directly is planned as another destination.
 
 ## Matching the Proxy's Log
 
-Keep the proxy's own log of requests and replies: the record log doesn't copy the traffic. Each entry holds the proxy's id for the exchange, `exchange`, and where the proxy's hook sent one, the proxy's own id for the call, `proxy_call_id`.
+Keep the proxy's own log of requests and replies where it has one: the record log doesn't copy the traffic. Each entry holds the proxy's id for the exchange, `exchange`, and where the proxy's hook sent one, the proxy's own id for the call, `proxy_call_id`.
 
 **Behind LiteLLM.** The guardrail makes a fresh id for each exchange on a route it judges, since a caller can set LiteLLM's call id. It writes that id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, replacing any value a caller set there, before anything else, so a request the guardrail refuses itself carries it too, and sends LiteLLM's call id as `proxy_call_id`. A call on a route the guardrail doesn't judge has no `inspect_sentinel_id`, and no entry. So a reader matches an entry's `exchange` to `inspect_sentinel_id` in the metadata of LiteLLM's logging callbacks (the standard logging payload) or of its spend-log rows, or its `proxy_call_id` to LiteLLM's call id. A successful call's spend-log row is filed under the provider's reply id, not LiteLLM's call id, so there `inspect_sentinel_id` is what matches. A call refused on `/v1/messages` has no `inspect_sentinel_id` in its spend-log row, as LiteLLM builds a refused call's row from `metadata` alone; its logging callbacks still carry it.
 
-**Behind Envoy.** The shim makes its own id for each exchange, `exchange`, which Envoy's logs don't have, and sends Envoy's `x-request-id` as `proxy_call_id`. Have Envoy's access log record `%REQ(X-REQUEST-ID)%`, and match on it. Envoy makes the id for a request from outside, and keeps the one a trusted internal caller sent.
+**Behind Envoy.** The shim makes its own id for each exchange, `exchange`, which Envoy's logs don't have, and sends Envoy's `x-request-id` as `proxy_call_id`. The configuration the sidecar writes for Envoy has no access log: add one that records `%REQ(X-REQUEST-ID)%`, and match on it. Envoy makes the id for a request from outside, and keeps the one a trusted internal caller sent. Envoy's access log, in its default format, has a request's line, status and times, not its body or its reply's, so this matches an entry to what Envoy logged of the call, not to its traffic.
 
 ## Reading It
 
