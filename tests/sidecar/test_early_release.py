@@ -37,6 +37,7 @@ from tests.sidecar._traffic import (
     JSON,
     STREAM,
     anthropic_recorded,
+    anthropic_stream,
     holding,
     inspect_headers,
     message,
@@ -762,64 +763,6 @@ async def test_a_reply_released_early_has_one_judging_timeout_for_all_its_judgin
     )
 
 
-def _anthropic_stream(*blocks: dict[str, Any], stop_reason: str = "tool_use") -> bytes:
-    # an Anthropic stream of these blocks, each whole in its start but a call's
-    # arguments and a text's text, which arrive as deltas
-    opened = json.loads(message(stop_reason=stop_reason))
-    events: list[dict[str, Any]] = [
-        {
-            "type": "message_start",
-            "message": opened | {"content": [], "stop_reason": None},
-        }
-    ]
-    for index, block in enumerate(blocks):
-        if block["type"] == "tool_use":
-            events += [
-                {
-                    "type": "content_block_start",
-                    "index": index,
-                    "content_block": block | {"input": {}},
-                },
-                {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": json.dumps(block["input"]),
-                    },
-                },
-            ]
-        elif block["type"] == "text":
-            events += [
-                {
-                    "type": "content_block_start",
-                    "index": index,
-                    "content_block": {"type": "text", "text": ""},
-                },
-                {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "text_delta", "text": block["text"]},
-                },
-            ]
-        else:
-            events.append(
-                {"type": "content_block_start", "index": index, "content_block": block}
-            )
-        events.append({"type": "content_block_stop", "index": index})
-    events += [
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-            "usage": {"output_tokens": 5},
-        },
-        {"type": "message_stop"},
-    ]
-    return "".join(
-        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
-    ).encode()
-
-
 _SEARCH: dict[str, Any] = {
     "type": "server_tool_use",
     "id": "srvtoolu_1",
@@ -858,7 +801,7 @@ async def test_a_server_tool_answered_in_a_reply_released_early_is_read() -> Non
             }
         ],
     }
-    body = _anthropic_stream(
+    body = anthropic_stream(
         result, {"type": "text", "text": "Rain."}, weather("Lima", "toolu_2")
     )
     second = reply(body, id="b", content_type=STREAM)

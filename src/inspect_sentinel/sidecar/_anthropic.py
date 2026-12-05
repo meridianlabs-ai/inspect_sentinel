@@ -51,6 +51,7 @@ _BLOCKS = frozenset(
         "text_editor_code_execution_tool_result",
         "compaction",
         "fallback",
+        "advisor_tool_result",
     }
 )
 
