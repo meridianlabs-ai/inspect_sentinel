@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.2](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.1...0.4.2) (2026-12-05)
+
+
+### Features
+
+* measure what sentinels did from eval logs ([#303](https://github.com/meridianlabs-ai/inspect_sentinel/issues/303)) ([4ba1624](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4ba1624bc535057f265c2d922300ace33b786ac8))
+
+
+### Bug Fixes
+
+* refuse an exchange the Envoy shim fails on, instead of letting it through unjudged ([#312](https://github.com/meridianlabs-ai/inspect_sentinel/issues/312)) ([5c9573c](https://github.com/meridianlabs-ai/inspect_sentinel/commit/5c9573ca6162005cc8815f9d0762592343ca1b8d))
+* **sidecar:** read Claude's advisor tool blocks ([#313](https://github.com/meridianlabs-ai/inspect_sentinel/issues/313)) ([2a6e9fa](https://github.com/meridianlabs-ai/inspect_sentinel/commit/2a6e9fac9bb930540c2fa6eb51c6e96e66c6f159))
+
 ## [0.4.1](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.0...0.4.1) (2026-12-01)
 
 
