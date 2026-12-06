@@ -395,6 +395,8 @@ Rows are matched by transcript, conversation, stage and step where the replay's 
 
 Note that replay hands the monitor the sample's final metadata, so if a solver changed the metadata during the run, earlier steps show an `eval` difference.
 
+Steps gained a `reviewed_results` field after sentinel 0.4.0, so a `replay_check()` recorded by 0.4.0 or earlier shows a `step.reviewed_results` difference at every step when replayed with a later version; record it again with the version you replay with.
+
 So that its work per step doesn't grow with the conversation or the input, `replay_check()` digests a message list by its length and last message, so it misses an edit in the middle of the list. It digests the sample's input, and the rest of the context that can't change, once per sample, keeping that digest in the sample's store. The context's metadata, which a solver can change, it digests at every step.
 
 ## What a Replayed Step Holds

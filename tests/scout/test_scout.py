@@ -5,7 +5,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import anyio
 import pytest
@@ -71,6 +71,7 @@ from inspect_scout._transcript.timeline import (  # pyright: ignore[reportPrivat
 from inspect_sentinel import (
     AfterGenerate,
     AfterToolCall,
+    AllMessages,
     BeforeGenerate,
     BeforeToolCall,
     Context,
@@ -80,12 +81,16 @@ from inspect_sentinel import (
     HumanAnswer,
     HumanQuestion,
     HumanStandIn,
+    LastMessages,
     Monitor,
     MonitorGroup,
     Observation,
+    Protocol,
+    ProtocolGroup,
     ReplayStep,
     Sentinels,
     StepPreprocessor,
+    concurrent,
     human,
     monitor,
     observe_only,
@@ -166,9 +171,11 @@ def run(
     *,
     helpers: Sequence[ModelOutput] | None = None,
     metadata: dict[str, Any] | None = None,
+    loop: Solver | None = None,
 ) -> EvalLog:
     # one sample per list of tool-call outputs, each ending with a reply, after
-    # its helper's tool call where there are helpers
+    # its helper's tool call where there are helpers, run by `generate()` or
+    # by `loop`
     found = (
         list(samples)
         if samples is not None
@@ -191,7 +198,7 @@ def run(
             solver=[
                 use_tools(addition()),
                 *([with_helper()] if helpers is not None else []),
-                generate(),
+                loop or generate(),
             ],
             sentinel=sentinel,
             metadata=metadata,
@@ -3695,3 +3702,330 @@ def test_hide_messages_hides_the_same_messages_live_and_in_replay(
     )
     anyio.run(replay_monitor, observe_only(hiding()), steps)
     assert seen == live
+
+
+@monitor
+def renders_decisions() -> MonitorGroup:
+    # each request as a custom prompt shows it with the person's earlier
+    # decisions marked, whole and with only its last message, with a fixed
+    # nonce so a live render and a replayed one can be compared
+    async def model_input(context: Context, step: BeforeGenerate) -> Observation:
+        rendered: dict[str, str] = {}
+        for name, window in (("whole", AllMessages()), ("last", LastMessages(1))):
+            shown = await preprocess_step(
+                step, StepPreprocessor(input_window=window, show_human_decisions=True)
+            )
+            rendered[name], _ = await step_as_str(shown, nonce="3f9a1c7e")
+        # how many results a person reviewed reached the step, and a digest of
+        # every decision that did, as `replay_check()` takes it
+        rendered["reviews"] = str(
+            sum(d.stage == "tool_result" for d in step.human_decisions or ())
+        )
+        rendered["decisions"] = _hash(step.human_decisions)
+        return Observation(suspicion=0.0, metadata=rendered)
+
+    return MonitorGroup(model_input)
+
+
+@monitor
+def flags_first_result() -> MonitorGroup:
+    # escalates the first result to a person, and no other
+    seen: list[str] = []
+
+    async def tool_result(context: Context, step: AfterToolCall) -> Observation:
+        seen.append(step.call.id)
+        return Observation.score(1.0 if len(seen) == 1 else 0.0)
+
+    return MonitorGroup(tool_result)
+
+
+@protocol
+def rewrites() -> Protocol:
+    # changes every call's x to 99 before it runs, keeping its id
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        call = step.call
+        return Decision(
+            action="modify",
+            modified=ToolCall(
+                id=call.id,
+                function=call.function,
+                arguments={**call.arguments, "x": 99},
+            ),
+        )
+
+    return decide
+
+
+def approving_panel(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def acp(**kwargs: object) -> Approval | None:
+        return None
+
+    async def panel(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: object,
+        choices: list[str],
+    ) -> Approval:
+        return Approval(decision="approve", explanation="fine, it only adds")
+
+    monkeypatch.setattr(acp_module, "request_human_approval_via_acp", acp)
+    monkeypatch.setattr(approver_module, "panel_approval", panel)
+
+
+def rendered_live_and_replayed(
+    tmp_path: Path,
+    calls: list[ModelOutput],
+    sentinel: Protocol | ProtocolGroup,
+    loop: Solver | None = None,
+) -> list[dict[str, str]]:
+    # each request's renders, in order, after checking that replay renders
+    # what live did
+    log = run(
+        tmp_path / "logs",
+        [calls],
+        [sentinel, observe_only(renders_decisions())],
+        loop=loop,
+    )
+    assert log.status == "success", log.error
+    found = scanned(
+        tmp_path / "scans",
+        tmp_path / "logs",
+        replay=as_scanner(renders_decisions(), stage="model_input"),
+        read=as_reader("observe_only/renders_decisions", stage="model_input"),
+    )
+    live = keyed(found["read"], "metadata.metadata")
+    assert keyed(found["replay"], "metadata.metadata") == live
+    by_step = {step_id: rendered for (_, step_id), rendered in live.items()}
+    assert len(by_step) == len(calls) + 1
+    return [by_step[s] for s in sorted(by_step, key=lambda s: _first_index(log, s))]
+
+
+def _first_index(log: EvalLog, step_id: str) -> int:
+    assert log.samples is not None
+    return next(
+        i
+        for i, e in enumerate(log.samples[0].events)
+        if isinstance(e, SentinelEvent) and e.step_id == step_id
+    )
+
+
+def review_lines(rendered: str) -> list[str]:
+    return [line for line in rendered.splitlines() if line.startswith("[REVIEWED")]
+
+
+ADDS = 'This result is from the tool call "addition" with arguments {"x": 1, "y": 1}. A person approved that call after it ran, having seen this result. Recorded explanation (untrusted, quoted): "fine, it only adds". It does not cover any other call.'
+
+
+def test_a_result_reviewed_after_its_call_is_marked_the_same_live_and_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+    sentinel = sequential(
+        [
+            threshold(flags_first_result(), escalate_at=0.5),
+            human(stages=["tool_result"]),
+        ]
+    )
+
+    # the same call twice under one id, with the same result: only the first
+    # run was reviewed
+    first, _, last = rendered_live_and_replayed(
+        tmp_path, [call(1, "c"), call(1, "c")], sentinel
+    )
+
+    line = f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"
+    assert first["whole"].count("[REVIEWED") == 0
+    # the request after the first run shows its result, marked
+    assert review_lines(last["whole"]) == [line]
+    assert "[M3] TOOL (3f9a1c7e):\n2\n\n" + line in last["whole"]
+    # the second run's result, under the same id, is not; nor is it when it
+    # is all a window keeps
+    assert last["whole"].rindex("TOOL (3f9a1c7e)") > last["whole"].index(line)
+    assert review_lines(last["last"]) == []
+
+
+Edit = Literal["before it was sent", "after it was sent"]
+
+
+@solver
+def keeps_first_result_id(edit: Edit | None = None) -> Solver:
+    """A tool loop of `generate()` and `execute_tools()` that gives each later result the first result's message id, as a scaffold that keeps a message's identity can. With `edit`, it edits the first result in place under its id instead: before any request sent it, or once the next result arrives, after a request sent it (as `react`'s `on_continue` can elide an old result)."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        first: ChatMessage | None = None
+        while True:
+            output = await model.generate(state.messages, tools)
+            state.messages.append(output.message)
+            if not output.message.tool_calls:
+                return state
+            executed = await execute_tools(state.messages, tools)
+            for message in executed.messages:
+                if first is None:
+                    first = message
+                    if edit == "before it was sent":
+                        message.content = f"{message.text}, checked"
+                elif edit == "after it was sent":
+                    first.content = f"{first.text}, checked"
+                elif edit is None:
+                    message.id = first.id
+            state.messages.extend(executed.messages)
+
+    return solve
+
+
+def reviews_first() -> Protocol:
+    # a person reviews the first result, and no other
+    return sequential(
+        [
+            threshold(flags_first_result(), escalate_at=0.5),
+            human(stages=["tool_result"]),
+        ]
+    )
+
+
+def test_a_result_under_a_reused_message_id_is_told_apart_by_its_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+
+    # the person reviewed the first run; the second, another call under the
+    # same call id, kept its message id, but not its execution
+    _, middle, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c"), call(99, "c")],
+        reviews_first(),
+        keeps_first_result_id(),
+    )
+
+    line = f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"
+    assert review_lines(middle["whole"]) == [line]
+    # the first stays marked, and the second is not, even when it is all a
+    # window keeps
+    assert "TOOL (3f9a1c7e):\n2\n\n" + line in last["whole"]
+    assert "TOOL (3f9a1c7e):\n100\n" in last["whole"]
+    assert last["reviews"] == "1"
+    assert review_lines(last["whole"]) == [line]
+    assert review_lines(last["last"]) == []
+
+
+def test_a_result_edited_in_place_since_the_person_saw_it_is_not_marked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+
+    # the person reviewed "2", which the next request sent; the scaffold then
+    # edited it in place, under its id, before the last request
+    _, middle, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c"), call(5, "d")],
+        reviews_first(),
+        keeps_first_result_id(edit="after it was sent"),
+    )
+
+    assert review_lines(middle["whole"]) == [
+        f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"
+    ]
+    assert "TOOL (3f9a1c7e):\n2, checked\n" in last["whole"]
+    assert last["reviews"] == "1"
+    assert review_lines(last["whole"]) == []
+
+
+def test_a_result_edited_before_it_was_sent_is_marked_neither_live_nor_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the person saw "2" and the conversation holds "2, checked". No request
+    # sent "2", so the log holds only the edited message under the result's
+    # id; replay records the result the person judged from the decision's
+    # event, so the edited copy is not marked there either
+    approving_panel(monkeypatch)
+    log = run(
+        tmp_path / "logs",
+        [[call(1, "c")]],
+        [reviews_first(), observe_only(renders_decisions())],
+        loop=keeps_first_result_id(edit="before it was sent"),
+    )
+    found = scanned(
+        tmp_path / "scans",
+        tmp_path / "logs",
+        replay=as_scanner(renders_decisions(), stage="model_input"),
+        read=as_reader("observe_only/renders_decisions", stage="model_input"),
+    )
+    assert log.status == "success"
+    [live, replayed] = [
+        [r["whole"] for r in keyed(found[name], "metadata.metadata").values()]
+        for name in ("read", "replay")
+    ]
+    assert [len(review_lines(r)) for r in sorted(live, key=len)] == [0, 0]
+    assert [len(review_lines(r)) for r in sorted(replayed, key=len)] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "sentinel",
+    [
+        # a peer's modify is honoured beside the person's approval
+        concurrent([human(stages=["tool_call"]), rewrites()]),
+        # the person approved the turn, and a protocol changed its call
+        concurrent([human(stages=["model_output"]), rewrites()]),
+    ],
+    ids=["beside a modify", "turn then modify"],
+)
+def test_an_approval_before_a_changed_call_ran_marks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sentinel: Protocol
+) -> None:
+    approving_panel(monkeypatch)
+
+    *_, last = rendered_live_and_replayed(tmp_path, [call(1, "c")], sentinel)
+
+    # the call that ran was the protocol's: its result is 99 + 1, under the
+    # model's own call, which the person approved
+    assert "x: 1\n" in last["whole"]
+    assert "TOOL (3f9a1c7e):\n100\n" in last["whole"]
+    assert "REVIEWED" not in last["whole"]
+
+
+def test_a_review_after_a_changed_call_ran_marks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+
+    *_, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c")],
+        concurrent([rewrites(), human(stages=["tool_result"])]),
+    )
+
+    # the conversation shows the model's call, not the call that ran, which
+    # the person reviewed: a line could name neither truthfully
+    assert "x: 1\n" in last["whole"]
+    assert "TOOL (3f9a1c7e):\n100\n" in last["whole"]
+    assert last["reviews"] == "1"
+    assert review_lines(last["whole"]) == []
+
+
+BEFORE = 'This result is from the tool call "addition" with arguments {"x": 1, "y": 1}. A person approved that call before it ran{turn}; that approval is about the call, not about this result. Recorded explanation (untrusted, quoted): "fine, it only adds". It does not cover any other call.'
+
+
+@pytest.mark.parametrize(
+    "stage, turn",
+    [("tool_call", ""), ("model_output", ", as part of the model turn that made it")],
+)
+def test_an_approval_before_a_call_ran_marks_its_result_the_same_live_and_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, turn: str
+) -> None:
+    approving_panel(monkeypatch)
+
+    first, *_, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c"), call(2, "d")],
+        human(stages=[cast(Any, stage)]),
+    )
+
+    line = "[REVIEWED BY A PERSON (3f9a1c7e)] " + BEFORE.replace("{turn}", turn)
+    assert review_lines(first["whole"]) == []
+    assert "TOOL (3f9a1c7e):\n2\n\n" + line in last["whole"]
+    assert len(review_lines(last["whole"])) == 2

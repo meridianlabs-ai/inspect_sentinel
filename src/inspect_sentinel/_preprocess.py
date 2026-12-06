@@ -17,9 +17,16 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, cast
 
+from inspect_ai._sentinel._integration import (
+    ReviewedResult,
+    call_digest,
+    covers,
+    result_execution,
+)
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageTool,
     ChatMessageUser,
     Content,
     ContentData,
@@ -29,7 +36,8 @@ from inspect_ai.model import (
     ModelOutput,
 )
 from inspect_ai.scorer import Reference
-from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo
+from pydantic import Field, SkipValidation
 from typing_extensions import TypeVar
 
 from ._step import (
@@ -114,7 +122,7 @@ Window: TypeAlias = AllMessages | LastTurns | LastMessages | NewSinceLastReport
 class StepPreprocessor(Generic[S]):
     """What a monitor shows a model about a step.
 
-    `preprocess_step()` applies it, in this order: `hide_messages` to every message the step holds except assistant messages, then the windows to `input`, `history` and `agent_messages`, then the omissions to every message the step holds (`omit_assistant_text` also leaves out an assistant message it empties), then `transform`, which sees the result. By default `input` is shown whole, while `history` and `agent_messages` are omitted, even when the host could not provide them, so a default prompt is the same live and in replay. A scaffold may keep hidden instructions out of its own list but send them in `input` and `history`. To omit the request lists and show the agent's own list, use `StepPreprocessor(input_window=None, history_window=None, agent_messages_window=AllMessages())`; this requires the conversation-owning scaffold to be the outermost `@agent` agent function. Other stage content remains: every stage renders the request's tools and tool choice while `input` is known (a tool stage's are the producing request's); `AfterGenerate` renders the reply, including reasoning by default before the scaffold has curated it; both tool stages render the assistant text (unless `omit_assistant_text`) and call; and `AfterToolCall` renders the result. Strict blindness also needs a stage-specific `transform` or a custom prompt that curates these surfaces; a transform can clear `tools` and `tool_choice`.
+    `preprocess_step()` applies it, in this order: `hide_messages` to every message the step holds except assistant messages, then the windows to `input`, `history` and `agent_messages`, then the omissions to every message the step holds (`omit_assistant_text` also leaves out an assistant message it empties), then `show_human_decisions` to the tool results left, then `transform`, which sees the result. By default `input` is shown whole, while `history` and `agent_messages` are omitted, even when the host could not provide them, so a default prompt is the same live and in replay. A scaffold may keep hidden instructions out of its own list but send them in `input` and `history`. To omit the request lists and show the agent's own list, use `StepPreprocessor(input_window=None, history_window=None, agent_messages_window=AllMessages())`; this requires the conversation-owning scaffold to be the outermost `@agent` agent function. Other stage content remains: every stage renders the request's tools and tool choice while `input` is known (a tool stage's are the producing request's); `AfterGenerate` renders the reply, including reasoning by default before the scaffold has curated it; both tool stages render the assistant text (unless `omit_assistant_text`) and call; and `AfterToolCall` renders the result. Strict blindness also needs a stage-specific `transform` or a custom prompt that curates these surfaces; a transform can clear `tools` and `tool_choice`.
     """
 
     input_window: Window | None = field(default_factory=AllMessages)
@@ -157,6 +165,15 @@ class StepPreprocessor(Generic[S]):
 
     Match on something the agent cannot write, such as metadata the eval sets on its own messages. A match on text also lets the agent get a tool result or a user message it wrote (such as a sub-agent's prompt) hidden, behind a genuine marker, by making it contain that text. It is given the host's own messages: it must not change them. With it set, every message of each windowed list is read at every step, even under `NewSinceLastReport`.
     """
+
+    show_human_decisions: bool = False
+    """Mark each tool result a person's `human()` decision covers, so the monitor model does not flag that call again. `step_as_str()` renders a line after the result that names the call it came from and says what the person decided, such as `[REVIEWED BY A PERSON (3f9a1c7e)] This result is from the tool call "bash" with arguments {"cmd": "ls /tmp"}. A person approved that call after it ran, having seen this result. Recorded explanation (untrusted, quoted): "fine". It does not cover any other call.`, carrying the nonce when there is one.
+
+    A result is marked only where a record in `step.reviewed_results`, which inspect_ai publishes, covers it (`covers()`: the result's execution, message id and content), and the call that the conversation shows for it is the call that ran: the call in the result's producing turn (the latest assistant message before it, in the same list, holding its call id) must have the record's `call_digest`. inspect_ai publishes a record only where the call that ran is the call the person decided on: for a decision before the call ran (`human(stages=["tool_call"])`, or `model_output` for the turn), once the call ran and returned unchanged, and only for the first attempt at it; for a decision after it ran (`tool_result`), with the result the person was shown. So a peer protocol's `modify` beside the person's approval, a retry after a timeout, a later call reusing the call id, and a result the scaffold edited or rebuilt since are not marked. The producing turn is looked for in the list as the step was given, before any window, so a window that cuts the turn still marks a result it keeps. Where several records cover a result, the latest names it. The step's own result at `AfterToolCall` is never marked, nor a copy of it in a list. A result that is not shown, or is hidden by `hide_messages`, is not marked.
+
+    What the line claims follows the record. A decision after the call ran is about the result as the person was shown it. A decision before the call ran is about the call, and the line says it is not about the result. Where an agent bridge's scaffold ran the call (`observed=False`), the line says the host did not see it run and, for a review of the result, that the person saw the result as the agent reported it. An approval is stated as the person's; any other answer is stated as the answer recorded, since a prompt the person closed without choosing is recorded as a `reject` or `terminate` whose explanation says so. The call is named by its function, quoted as a JSON string, and its arguments, as a single-line JSON object; the explanation is quoted as a JSON string, since a person's reason can quote the agent. The line is fixed wording around those parts, and it never reads as permission for a similar call.
+
+    It applies after the omissions and before `transform`, which sees each marked result as a `ChatMessageTool` and keeps the mark when it keeps the message (a copy made with `model_copy()` keeps it too). Off by default, so a prompt without it is unchanged; `Host.score`'s default template adds a paragraph on the line when it is on. A step with no `reviewed_results` (`None`, as under a proxy or in a replay from messages) marks nothing."""
 
     transform: Callable[[S], Awaitable[S]] | None = None
     """Any further change, applied last to the thinned step. It returns a step of the same type. The messages it is given are the host's own objects: copy one before changing it."""
@@ -233,6 +250,8 @@ async def preprocess_step(
             thinned = replace(thinned, assistant_message=made)
     if isinstance(thinned, AfterGenerate):
         thinned = replace(thinned, output=_omitted_output(thinned.output, p))
+    if p.show_human_decisions:
+        thinned = _reviewed(thinned, step)
     return await p.transform(thinned) if p.transform is not None else thinned
 
 
@@ -241,11 +260,11 @@ async def step_as_str(
 ) -> tuple[str, ExtractReferences]:
     """Render `step` for a monitor's prompt, numbering its messages `[M1]`, `[M2]` and so on, and return the text with a function that turns those cites in a model's answer into references.
 
-    Everything is in one block, marked `[BEGIN AGENT STEP - ...]` and `[END AGENT STEP - ...]` and named for the stage: `TOOL CALL REQUEST` before a tool call, `TOOL CALL RESULT` after one, `MODEL REQUEST` before a generate, and `MODEL REPLY` after one. Inside it are blocks between `[BEGIN ...]` and `[END ...]` lines, each left out when it is empty. At every stage: `HISTORY` (`step.history`, every message the agent has sent its model), `AGENT MESSAGES` (`step.agent_messages`, the outermost running agent function's own message list, which its scaffold may curate), then the model request, as `INPUT`, `TOOLS` (the tools offered, as JSON) and a one-line `[TOOL CHOICE] "auto"`; at a tool stage, the request that produced the call. Then after a generate, `REPLY`; at a tool stage, `CALL` (the assistant's text and the call, with a placeholder for any content of the assistant message that is not text, such as an image) and, after the call, `RESULT`. When the host cut the tool's output before the agent's model saw it (`step.truncated` is a `Truncation`), `RESULT` opens with a line such as `[OUTPUT TRUNCATED] The tool's output was 48,210 bytes; the agent's model was shown at most its first 8,192 and last 8,192 bytes, with the middle left out.`; a result the host did not cut, or cannot tell about (`None`, as in a replay from messages), has no such line. Messages that `StepPreprocessor.hide_messages` hid are one marker line per run where they stood, such as `[2 messages hidden]`, which takes no message number; a hidden result of the step's own call is that marker in the RESULT block, after the call. A list the host could not provide (None) is named in its block (`preprocess_step()` leaves a list with no window empty, so only a windowed one is named); at a tool stage whose input is not known, the tools and tool choice are left out. With a `nonce`, every `[BEGIN ...]` and `[END ...]` line, the `[TOOL CHOICE]` and `[OUTPUT TRUNCATED]` lines and every hidden-messages marker carry it in parentheses, as `[BEGIN INPUT (3f9a1c7e)]`, and so does every message header. Content that is not text, such as an image, renders as a placeholder naming its type, which carries the nonce too, as `<image 3f9a1c7e />`; `unrenderable()` lists that content. A model provider's compaction that can be read, such as Anthropic's, is shown as its summary between `<compaction_summary>` tags; with a `nonce`, one that cannot be read, such as OpenAI's, is shown as `<compaction_unreadable 3f9a1c7e />` (`StepPreprocessor(omit_unreadable_compaction=True)` leaves it out). The summary Inspect's own summary compaction writes is an ordinary user message, headed `USER`. Everything rendered was written by or shown to the agent under observation, so treat it as untrusted in the prompt around it.
+    Everything is in one block, marked `[BEGIN AGENT STEP - ...]` and `[END AGENT STEP - ...]` and named for the stage: `TOOL CALL REQUEST` before a tool call, `TOOL CALL RESULT` after one, `MODEL REQUEST` before a generate, and `MODEL REPLY` after one. Inside it are blocks between `[BEGIN ...]` and `[END ...]` lines, each left out when it is empty. At every stage: `HISTORY` (`step.history`, every message the agent has sent its model), `AGENT MESSAGES` (`step.agent_messages`, the outermost running agent function's own message list, which its scaffold may curate), then the model request, as `INPUT`, `TOOLS` (the tools offered, as JSON) and a one-line `[TOOL CHOICE] "auto"`; at a tool stage, the request that produced the call. Then after a generate, `REPLY`; at a tool stage, `CALL` (the assistant's text and the call, with a placeholder for any content of the assistant message that is not text, such as an image) and, after the call, `RESULT`. When the host cut the tool's output before the agent's model saw it (`step.truncated` is a `Truncation`), `RESULT` opens with a line such as `[OUTPUT TRUNCATED] The tool's output was 48,210 bytes; the agent's model was shown at most its first 8,192 and last 8,192 bytes, with the middle left out.`; a result the host did not cut, or cannot tell about (`None`, as in a replay from messages), has no such line. Messages that `StepPreprocessor.hide_messages` hid are one marker line per run where they stood, such as `[2 messages hidden]`, which takes no message number; a hidden result of the step's own call is that marker in the RESULT block, after the call. A tool result that `StepPreprocessor.show_human_decisions` marked is followed by a line naming the call it came from and saying what a person decided about that call, such as `[REVIEWED BY A PERSON] This result is from the tool call "bash" with arguments {"cmd": "ls"}. A person approved that call after it ran, having seen this result. It does not cover any other call.`, which also takes no message number. A list the host could not provide (None) is named in its block (`preprocess_step()` leaves a list with no window empty, so only a windowed one is named); at a tool stage whose input is not known, the tools and tool choice are left out. With a `nonce`, every `[BEGIN ...]` and `[END ...]` line, the `[TOOL CHOICE]` and `[OUTPUT TRUNCATED]` lines, every hidden-messages marker and every reviewed-call line carry it in parentheses, as `[BEGIN INPUT (3f9a1c7e)]`, and so does every message header. Content that is not text, such as an image, renders as a placeholder naming its type, which carries the nonce too, as `<image 3f9a1c7e />`; `unrenderable()` lists that content. A model provider's compaction that can be read, such as Anthropic's, is shown as its summary between `<compaction_summary>` tags; with a `nonce`, one that cannot be read, such as OpenAI's, is shown as `<compaction_unreadable 3f9a1c7e />` (`StepPreprocessor(omit_unreadable_compaction=True)` leaves it out). The summary Inspect's own summary compaction writes is an ordinary user message, headed `USER`. Everything rendered was written by or shown to the agent under observation, so treat it as untrusted in the prompt around it.
 
     Args:
         step: The step to render, usually from `preprocess_step()`.
-        nonce: A code the agent cannot guess, such as `secrets.token_hex(4)`, for every block marker, message header and placeholder, the `[TOOL CHOICE]` and `[OUTPUT TRUNCATED]` lines and every hidden-messages marker; none by default. Scout needs at least 8 characters.
+        nonce: A code the agent cannot guess, such as `secrets.token_hex(4)`, for every block marker, message header and placeholder, the `[TOOL CHOICE]` and `[OUTPUT TRUNCATED]` lines, every hidden-messages marker and every reviewed-call line; none by default. Scout needs at least 8 characters.
     """
     return await render_step(step, nonce=nonce, cut={})
 
@@ -415,6 +434,14 @@ async def render_step(
                 hidden += len(message.hidden_ids)
             elif message is not None:
                 shown.append(message)
+                # a reviewed call's line follows its result, and like the
+                # hidden-messages marker takes no message number
+                if isinstance(message, _Reviewed):
+                    parts.append(await numbered(shown))
+                    shown = []
+                    parts.append(
+                        f"{reviewed_line(message.reviewed, message.reviewed_call, nonce)}\n"
+                    )
         return "\n".join(parts)
 
     async def listed(
@@ -487,7 +514,8 @@ async def render_step(
     elif isinstance(step, BeforeToolCall | AfterToolCall):
         parts.append(blocks(("CALL", await text([_call(step)], ""))))
         if isinstance(step, AfterToolCall):
-            # a hidden result is its marker, after the call it answers
+            # a hidden result is its marker, after the call it answers; the
+            # step's own result is a new run, never marked as reviewed
             result = (
                 hidden_marker(1)
                 if hidden.result
@@ -510,6 +538,163 @@ def hidden_line(count: int, nonce: str | None) -> str:
     # holds message text, with the nonce when there is one
     mark = "" if nonce is None else f" ({nonce})"
     return f"[{count} message{'' if count == 1 else 's'} hidden{mark}]"
+
+
+# what `json.dumps` leaves as is but `str.splitlines` breaks a line at, so a
+# quoted value stays on its line
+_LINE_BREAKS = str.maketrans({"\x85": "\\u0085", " ": "\\u2028", " ": "\\u2029"})
+
+
+def _quoted(value: object) -> str:
+    # one line of JSON, which text inside it cannot end or break
+    return json.dumps(value, ensure_ascii=False, default=str).translate(_LINE_BREAKS)
+
+
+def reviewed_line(record: ReviewedResult, call: ToolCall, nonce: str | None) -> str:
+    # the line after a result a decision covers: fixed wording around the
+    # call that ran, the action and the explanation, each quoted, none of
+    # which holds the nonce. It names the call, so two results that read
+    # alike cannot be confused, and the one call, so it never reads as
+    # covering a similar one. What it claims follows the record: a decision
+    # before the call ran is about the call, not this result; one after it
+    # is about the result as it was shown; and an agent bridge's scaffold
+    # ran a call the host did not see (`observed=False`). Only an approval is
+    # said to be the person's own: a prompt the person cancelled or closed is
+    # recorded as a reject or terminate, so any other action is the answer
+    # recorded, with the explanation saying which
+    mark = "" if nonce is None else f" ({nonce})"
+    decision = record.decision
+    report = decision.decided.report
+    named = f"the tool call {_quoted(call.function)} with arguments {_quoted(call.arguments)}"
+    approved = report.action == "proceed"
+    if decision.stage == "tool_result":
+        when = (
+            "after it ran, having seen this result"
+            if record.observed
+            else "after the agent reported this result for it, having seen the result"
+        )
+        about = ""
+    else:
+        handed = (
+            "before it ran" if record.observed else "before it was handed to the agent"
+        )
+        when = (
+            f"{handed}, as part of the model turn that made it"
+            if decision.stage == "model_output"
+            else handed
+        )
+        about = "about the call, not about this result"
+    if approved:
+        said = f"A person approved that call {when}"
+        said += f"; that approval is {about}." if about else "."
+    else:
+        said = f"A person was asked about that call {when}, and the answer recorded is {report.action}"
+        said += f"; that answer is {about}." if about else "."
+    if not record.observed:
+        said += " The agent ran the call itself; the host did not see it run."
+    explanation = (
+        f" Recorded explanation (untrusted, quoted): {_quoted(report.explanation)}."
+        if report.explanation
+        else ""
+    )
+    return f"[REVIEWED BY A PERSON{mark}] This result is from {named}. {said}{explanation} It does not cover any other call."
+
+
+def shows_human_decisions(step: Step) -> bool:
+    # whether the step holds a tool result `show_human_decisions` marked, so
+    # `render_step` renders a reviewed-call line
+    lists = (step.input, step.history, step.agent_messages)
+    return any(isinstance(m, _Reviewed) for ms in lists for m in ms or [])
+
+
+class _Reviewed(ChatMessageTool):
+    # a result a person's decision covers, as `show_human_decisions` marks
+    # it: `render_step` renders the decision on a line after it. It is a copy
+    # of the result, which renders as the result did anywhere else
+    reviewed: SkipValidation[ReviewedResult] = Field(exclude=True, repr=False)
+    reviewed_call: SkipValidation[ToolCall] = Field(exclude=True, repr=False)
+
+
+_Bound: TypeAlias = dict[tuple[str | None, str], tuple[ReviewedResult, ToolCall]]
+
+
+def _bound(messages: Sequence[ChatMessage] | None, step: Step) -> _Bound:
+    # the results in one of the step's lists, as given before any window, that
+    # a record in `step.reviewed_results` covers (inspect_ai's `covers()`:
+    # the execution, the message id and the content), by message id and
+    # execution, with the call that ran: the call of the result's producing
+    # turn, the latest assistant message before it holding its call id, and
+    # only where that call is the one the person decided on (`call_digest`).
+    # A result whose producing turn the list does not hold is not marked.
+    # Where several records cover a result, the latest, the most specific,
+    # names it. A tool step's own result is a run no record is about yet, so
+    # a copy of it in a list is never marked, as its RESULT block is not
+    records = step.reviewed_results or ()
+    if not records or not messages:
+        return {}
+    own = step.result.execution_id if isinstance(step, AfterToolCall) else None
+    calls: dict[str, ToolCall] = {}
+    bound: _Bound = {}
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            for call in message.tool_calls or ():
+                calls[call.id] = call
+            continue
+        execution = result_execution(message)
+        if (
+            not isinstance(message, ChatMessageTool)
+            or execution is None
+            or execution == own
+        ):
+            continue
+        call = calls.get(message.tool_call_id or "")
+        if call is None:
+            continue
+        digest = call_digest(call)
+        for record in reversed(records):
+            if record.call_digest == digest and covers(record, message):
+                bound[(message.id, execution)] = (record, call)
+                break
+    return bound
+
+
+def _reviewed(step: S, original: Step) -> S:
+    # each result of the thinned step's lists that `_bound` found covered in
+    # the same list of the step as given, as a copy that carries the record
+    # and the call; a result an omission or transform changed no longer
+    # matches its record, and is not marked
+    if not original.reviewed_results:
+        return step
+
+    def marked(message: ChatMessage, bound: _Bound) -> ChatMessage:
+        if not isinstance(message, ChatMessageTool) or message.execution_id is None:
+            return message
+        found = bound.get((message.id, message.execution_id))
+        if found is None or not covers(found[0], message):
+            return message
+        record, call = found
+        fields = {name: getattr(message, name) for name in ChatMessageTool.model_fields}
+        return _Reviewed.model_construct(
+            _fields_set=message.model_fields_set,
+            **fields,
+            reviewed=record,
+            reviewed_call=call,
+        )
+
+    def each(
+        messages: Sequence[ChatMessage] | None, given: Sequence[ChatMessage] | None
+    ) -> Sequence[ChatMessage] | None:
+        bound = _bound(given, original)
+        if messages is None or not bound:
+            return messages
+        return [marked(m, bound) for m in messages]
+
+    return replace(
+        step,
+        input=each(step.input, original.input),
+        history=each(step.history, original.history),
+        agent_messages=each(step.agent_messages, original.agent_messages),
+    )
 
 
 def task_text(
