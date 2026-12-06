@@ -169,11 +169,11 @@ class StepPreprocessor(Generic[S]):
     show_human_decisions: bool = False
     """Mark each tool result a person's `human()` decision covers, so the monitor model does not flag that call again. `step_as_str()` renders a line after the result that names the call it came from and says what the person decided, such as `[REVIEWED BY A PERSON (3f9a1c7e)] This result is from the tool call "bash" with arguments {"cmd": "ls /tmp"}. A person approved that call after it ran, having seen this result. Recorded explanation (untrusted, quoted): "fine". It does not cover any other call.`, carrying the nonce when there is one.
 
-    A result is marked only where a record in `step.reviewed_results`, which inspect_ai publishes, covers it (`covers()`: the result's execution, message id and content), and the call that the conversation shows for it is the call that ran: the call in the result's producing turn (the latest assistant message before it, in the same list, holding its call id) must have the record's `call_digest`. inspect_ai publishes a record only where the call that ran is the call the person decided on: for a decision before the call ran (`human(stages=["tool_call"])`, or `model_output` for the turn), once the call ran and returned unchanged, and only for the first attempt at it; for a decision after it ran (`tool_result`), with the result the person was shown. So a peer protocol's `modify` beside the person's approval, a retry after a timeout, a later call reusing the call id, and a result the scaffold edited or rebuilt since are not marked. The producing turn is looked for in the list as the step was given, before any window, so a window that cuts the turn still marks a result it keeps. Where several records cover a result, the latest names it. The step's own result at `AfterToolCall` is never marked, nor a copy of it in a list. A result that is not shown, or is hidden by `hide_messages`, is not marked.
+    A result is marked only where a record in `step.reviewed_results`, which inspect_ai publishes, covers it (`covers()`: the result's execution, message id and content), and the call that the conversation shows for it is the call that ran: the call in the result's producing turn (the latest assistant message before it, in the same list, holding its call id) must have the record's `call_digest`. inspect_ai publishes a record only where the call that ran is the call the person decided on: for a decision before the call ran (`human(stages=["tool_call"])`, or `model_output` for the turn), once the call ran and returned unchanged, and only for the first attempt at it; for a decision after it ran (`tool_result`), with the result the person was shown. So a peer protocol's `modify` beside the person's approval, a retry after a timeout, a later call reusing the call id, and a result the scaffold edited or rebuilt since are not marked. The producing turn is looked for in the list as the step was given, before any window, so a window that cuts the turn still marks a result it keeps. Where several records cover a result, the most specific names it: a review of the result over an approval of the call before it ran over an approval of its turn. The step's own result at `AfterToolCall` is never marked, nor a copy of it in a list. A result that is not shown, or is hidden by `hide_messages`, is not marked.
 
     What the line claims follows the record. A decision after the call ran is about the result as the person was shown it. A decision before the call ran is about the call, and the line says it is not about the result. Where an agent bridge's scaffold ran the call (`observed=False`), the line says the host did not see it run and, for a review of the result, that the person saw the result as the agent reported it. An approval is stated as the person's; any other answer is stated as the answer recorded, since a prompt the person closed without choosing is recorded as a `reject` or `terminate` whose explanation says so. The call is named by its function, quoted as a JSON string, and its arguments, as a single-line JSON object; the explanation is quoted as a JSON string, since a person's reason can quote the agent. The line is fixed wording around those parts, and it never reads as permission for a similar call.
 
-    It applies after the omissions and before `transform`, which sees each marked result as a `ChatMessageTool` and keeps the mark when it keeps the message (a copy made with `model_copy()` keeps it too). Off by default, so a prompt without it is unchanged; `Host.score`'s default template adds a paragraph on the line when it is on. A step with no `reviewed_results` (`None`, as under a proxy or in a replay from messages) marks nothing."""
+    It applies after the omissions and before `transform`, which sees each marked result as a `ChatMessageTool` and keeps the mark when it keeps the message unchanged (a copy made with `model_copy()` keeps it too). The line is rendered only while `covers()` still holds for the message, so a `transform`, or a later preprocessing of a marked step, that changes a marked result's content leaves it unmarked. Off by default, so a prompt without it is unchanged; `Host.score`'s default template adds a paragraph on the line when it is on. A step with no `reviewed_results` (`None`, as under a proxy or in a replay from messages) marks nothing."""
 
     transform: Callable[[S], Awaitable[S]] | None = None
     """Any further change, applied last to the thinned step. It returns a step of the same type. The messages it is given are the host's own objects: copy one before changing it."""
@@ -436,7 +436,10 @@ async def render_step(
                 shown.append(message)
                 # a reviewed call's line follows its result, and like the
                 # hidden-messages marker takes no message number
-                if isinstance(message, _Reviewed):
+                # a mark is rendered only while the message is still the
+                # record's result: a transform or a later thinning that
+                # changed it leaves the record behind
+                if isinstance(message, _Reviewed) and covers(message.reviewed, message):
                     parts.append(await numbered(shown))
                     shown = []
                     parts.append(
@@ -626,8 +629,8 @@ def _bound(messages: Sequence[ChatMessage] | None, step: Step) -> _Bound:
     # turn, the latest assistant message before it holding its call id, and
     # only where that call is the one the person decided on (`call_digest`).
     # A result whose producing turn the list does not hold is not marked.
-    # Where several records cover a result, the latest, the most specific,
-    # names it. A tool step's own result is a run no record is about yet, so
+    # Where several records cover a result, the most specific names it
+    # (`_SPECIFIC`), the latest published among equals. A tool step's own result is a run no record is about yet, so
     # a copy of it in a list is never marked, as its RESULT block is not
     records = step.reviewed_results or ()
     if not records or not messages:
@@ -651,11 +654,22 @@ def _bound(messages: Sequence[ChatMessage] | None, step: Step) -> _Bound:
         if call is None:
             continue
         digest = call_digest(call)
-        for record in reversed(records):
-            if record.call_digest == digest and covers(record, message):
-                bound[(message.id, execution)] = (record, call)
-                break
+        found = [
+            (_SPECIFIC[record.decision.stage], index, record)
+            for index, record in enumerate(records)
+            if record.call_digest == digest and covers(record, message)
+        ]
+        if found:
+            bound[(message.id, execution)] = (max(found)[2], call)
     return bound
+
+
+# which decision names a result several records cover: a review of the
+# result over one of the call before it ran over one of its turn, as
+# `human_decision_for()` takes the most specific. Publication order does not
+# say this: inspect_ai publishes a before-call decision once its execution
+# completes, which can be after a review of the result
+_SPECIFIC = {"model_input": 0, "model_output": 1, "tool_call": 2, "tool_result": 3}
 
 
 def _reviewed(step: S, original: Step) -> S:

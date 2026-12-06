@@ -2600,17 +2600,82 @@ async def test_a_steps_own_result_is_not_marked_in_a_list() -> None:
     )
 
 
+@pytest.mark.parametrize("published", ["result review last", "result review first"])
 @pytest.mark.anyio
-async def test_the_latest_record_covering_a_result_names_it() -> None:
-    # the turn, then the result: the review of the result is the most specific
+async def test_the_most_specific_record_covering_a_result_names_it(
+    published: str,
+) -> None:
+    # a turn approval, an approval of the call and a review of the result:
+    # the review of the result names it, whatever order inspect_ai published
+    # them in (it publishes before-call records when the execution completes,
+    # which can be after the result review)
     records = [
         covering(decided("model_output", A), A, OUT),
+        covering(decided("tool_call", A), A, OUT),
         reviewed_after(A, OUT, explanation="looked"),
     ]
+    if published == "result review first":
+        records = [records[2], records[0], records[1]]
     rendered = await render(reviewed(records, [user("task"), asks("r", A), OUT]), SHOW)
     assert review_lines(rendered) == [
         f'[REVIEWED BY A PERSON] {NAMED_A} {AFTER} Recorded explanation (untrusted, quoted): "looked". It does not cover any other call.'
     ]
+
+
+@pytest.mark.parametrize("edited_first", [False, True])
+@pytest.mark.anyio
+async def test_an_edited_version_beside_the_reviewed_one_in_a_list_is_not_marked(
+    edited_first: bool,
+) -> None:
+    # `history` keeps a result as sent and again as the scaffold edited it in
+    # place, under one message id and execution: only the reviewed version is
+    # the record's result
+    edited = ran(LS, "listed, then edited by the scaffold", id="m", execution="run 1")
+    versions = [edited, LISTED] if edited_first else [LISTED, edited]
+    step = reviewed(
+        [reviewed_after(LS, LISTED)], [user("task"), asks("r1", LS), *versions]
+    )
+    rendered = await render(step, SHOW, nonce=N)
+    [line] = review_lines(rendered)
+    assert rendered.index(f"[REVIEWED BY A PERSON ({N})]") > rendered.index("listed\n")
+    before = rendered.split(line)[0]
+    assert ("listed, then edited" in before) == edited_first
+
+
+@pytest.mark.anyio
+async def test_a_transform_that_changes_a_marked_result_unmarks_it() -> None:
+    async def redacted(step: Step) -> Step:
+        return replace(
+            step,
+            input=[
+                m.model_copy(update={"content": "[redacted by transform]"})
+                if isinstance(m, ChatMessageTool)
+                else m
+                for m in step.input or []
+            ],
+        )
+
+    step = reviewed([reviewed_after(A, OUT)], [user("task"), asks("r", A), OUT])
+    rendered = await render(step, replace(SHOW, transform=redacted), nonce=N)
+    assert "[redacted by transform]" in rendered
+    assert review_lines(rendered) == []
+
+
+@pytest.mark.anyio
+async def test_thinning_a_marked_step_again_unmarks_a_result_it_changes() -> None:
+    # a protocol marks the step; a child's omission then changes the result
+    thought = ChatMessageTool(
+        content=[ContentReasoning(reasoning="hmm"), ContentText(text="out")],
+        id="out",
+        tool_call_id="a",
+        function="bash",
+        execution_id="run a",
+    )
+    step = reviewed([reviewed_after(A, thought)], [user("task"), asks("r", A), thought])
+    marked = await preprocess_step(step, SHOW)
+    assert len(review_lines((await step_as_str(marked, nonce=N))[0])) == 1
+    again = await preprocess_step(marked, StepPreprocessor(omit_reasoning=True))
+    assert review_lines((await step_as_str(again, nonce=N))[0]) == []
 
 
 @pytest.mark.anyio

@@ -4029,3 +4029,20 @@ def test_an_approval_before_a_call_ran_marks_its_result_the_same_live_and_in_rep
     assert review_lines(first["whole"]) == []
     assert "TOOL (3f9a1c7e):\n2\n\n" + line in last["whole"]
     assert len(review_lines(last["whole"])) == 2
+
+
+def test_a_review_of_the_result_names_it_over_earlier_approvals_live_and_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the person approves the turn, the call, then the result: inspect_ai
+    # publishes the before-call records after the result review, and the
+    # result review still names the result
+    approving_panel(monkeypatch)
+
+    *_, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c")],
+        human(stages=["model_output", "tool_call", "tool_result"]),
+    )
+
+    assert review_lines(last["whole"]) == [f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"]
