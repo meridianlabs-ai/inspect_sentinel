@@ -20,6 +20,7 @@ from .._reply_stream import (
     ReplyStart,
     ReplyStream,
 )
+from .._tls import ServerTls
 from .._wire import Format
 from ._metadata import FORMAT_METADATA, INSPECT_HEADERS, PROVIDER_METADATA
 from ._proto.envoy.config.core.v3 import base_pb2 as core
@@ -746,7 +747,7 @@ def envoy_server(
 ) -> grpc.aio.Server:
     """A gRPC server for Envoy's `ext_proc` filter, which puts what Envoy hands over to a handler.
 
-    It listens without TLS, as Envoy's cluster for the sidecar is set up by `envoy_config()`: the sidecar is reached only from Envoy. Start it with `await server.start()`, in an asyncio event loop.
+    It listens without TLS, for a sidecar that only Envoy reaches. The sidecar's command serves the shim over TLS when it is given a certificate (`--tls-cert`). Start it with `await server.start()`, in an asyncio event loop.
 
     Args:
         handler: Judges each request and each reply.
@@ -776,6 +777,7 @@ def bind_envoy_server(
     port: int,
     max_body_bytes: int,
     headers: Collection[str] = (),
+    tls: ServerTls | None = None,
 ) -> ShimServer:
     """`envoy_server()`'s server, with the port it bound, which is the one the system chose when `port` is 0.
 
@@ -785,6 +787,10 @@ def bind_envoy_server(
         port: The port to listen on, or 0 for one the system chooses.
         max_body_bytes: The largest request or reply the shim holds. gRPC's own limit, 4 MiB, is raised to fit it, since Envoy sends a request's body in one message.
         headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name.
+        tls: The certificate to serve, and the CAs Envoy's client certificate must be signed by, or None to serve plain gRPC.
+
+    Raises:
+        ValueError: If the shim can't listen over TLS, which gRPC doesn't tell apart: the port is in use, or gRPC can't serve the certificate and key.
     """
     limit = max_body_bytes + _MESSAGE_OVERHEAD
     server = grpc.aio.server(
@@ -798,5 +804,23 @@ def bind_envoy_server(
     )
     # gRPC takes an IPv6 address in brackets, where uvicorn takes it bare
     bound = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    port = server.add_insecure_port(f"{bound}:{port}")
+    if tls is None:
+        port = server.add_insecure_port(f"{bound}:{port}")
+    else:
+        credentials = grpc.ssl_server_credentials(
+            [(tls.private_key, tls.cert_chain)],
+            root_certificates=tls.client_ca_certs,
+            require_client_auth=tls.client_ca_certs is not None,
+        )
+        try:
+            port = server.add_secure_port(f"{bound}:{port}", credentials)
+        except RuntimeError as ex:
+            # gRPC says only that it failed to bind, which a certificate and
+            # key its BoringSSL can't serve makes it do as a port in use does
+            raise ValueError(
+                f"The Envoy shim couldn't listen over TLS on {bound}:{port} ({ex}): the port may be in use, "
+                f"or --tls-cert {tls.cert} and --tls-key {tls.key} may be a certificate and key gRPC can't serve, "
+                "such as a three-prime RSA, Ed448 or Brainpool key, which the HTTP ports take. "
+                "With --envoy-port, give the sidecar a P-256, P-384 or RSA key, as `python -m inspect_sentinel.sidecar.certs` and `openssl genrsa` make."
+            ) from None
     return ShimServer(server, address=f"{bound}:{port}", port=port)

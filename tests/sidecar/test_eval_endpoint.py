@@ -1446,9 +1446,11 @@ def _paths(app: Starlette) -> set[str]:
 def test_both_endpoints_share_a_port_by_default() -> None:
     served = apps(Handler(weather_rule()), _arguments())
 
-    assert [(port, _paths(app)) for app, port in served] == [
-        (8900, {"/proxy/v1", "/health", INFO_PATH, PATH, JUDGED_REPLY_PATH})
-    ]
+    # the port proxies call is the one that asks for a client certificate
+    assert [
+        (listener.port, _paths(listener.app), listener.client_certificate)
+        for listener in served
+    ] == [(8900, {"/proxy/v1", "/health", INFO_PATH, PATH, JUDGED_REPLY_PATH}, True)]
 
 
 def test_the_endpoint_for_evals_can_have_a_port_and_a_token_of_its_own(
@@ -1458,9 +1460,13 @@ def test_the_endpoint_for_evals_can_have_a_port_and_a_token_of_its_own(
 
     served = apps(Handler(weather_rule()), _arguments("--eval-port", "8901"))
 
-    assert [(port, _paths(app)) for app, port in served] == [
-        (8900, {"/proxy/v1", "/health"}),
-        (8901, {"/health", INFO_PATH, PATH, JUDGED_REPLY_PATH}),
+    # an eval presents its token on its own port, and no client certificate
+    assert [
+        (listener.port, _paths(listener.app), listener.client_certificate)
+        for listener in served
+    ] == [
+        (8900, {"/proxy/v1", "/health"}, True),
+        (8901, {"/health", INFO_PATH, PATH, JUDGED_REPLY_PATH}, False),
     ]
 
 
