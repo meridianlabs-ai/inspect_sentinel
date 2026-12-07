@@ -1,19 +1,21 @@
 from __future__ import annotations
 
+import dataclasses
 import hmac
 import itertools
 import json
+import math
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
+from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util import Store
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
 from .._context import EvalContext, ProxyContext
 from ._exchange import Refuse, Request
@@ -27,6 +29,9 @@ V = TypeVar("V")
 
 MADE_KEPT = 64
 """How many tool calls a conversation keeps what the model was sent for. A call's result is judged without it once it is dropped."""
+
+POOL_CHECK_MIN = 1024
+"""A pool is checked for its size alone only once it holds more than twice the greater of this and the number of messages it held at its last check."""
 
 RUN_EXPIRY = 24 * 60 * 60
 """How long a run's state is kept once no request has named it, in seconds."""
@@ -335,11 +340,167 @@ class Rejected:
     """Whether the turns are added to the requests that continue from the point. A run no eval names that was ended at the point, but isn't remembered as ended there, may next be sent the same request as a fresh start, so they stop being added. They are kept, so that a client that put a turn back itself is still told from one that ran its calls."""
 
 
+def pool_input(
+    conversation: Conversation, input: Sequence[ChatMessage]
+) -> list[tuple[int, int]]:
+    """Put a request's messages in the conversation's message pool, and return where they are, as inspect_ai's log keeps a model call's input.
+
+    Each distinct message is kept once, in `Conversation.pool`, and the request as ranges of pool positions (`ModelEvent.input_refs` in inspect_ai's log): usually one range, since a request repeats the one before it with messages added. A message shares a pool entry only where it is the same as one already there, its id included, so `pooled_input()` gives back exactly what the model was sent. A message with no id is never shared: there is nothing to look it up by, so it is added each time.
+
+    Args:
+        conversation: The conversation.
+        input: The messages the request sent the model.
+    """
+    return _ranges([_pooled(conversation, message) for message in input])
+
+
+def pooled_input(
+    conversation: Conversation, refs: Sequence[tuple[int, int]]
+) -> list[ChatMessage]:
+    """The messages a request sent the model, from where `pool_input` put them."""
+    return [message for start, end in refs for message in conversation.pool[start:end]]
+
+
+def _pooled(conversation: Conversation, message: ChatMessage) -> int:
+    # as inspect_ai's MessagePoolIndex: look in the message's id bucket, by
+    # identity, then by pydantic's cheap ==, confirmed by `_same`
+    if message.id is not None:
+        for position in conversation.pool_ids.get(message.id, ()):
+            stored = conversation.pool[position]
+            if stored is message or (stored == message and _same(stored, message)):
+                return position
+    conversation.pool.append(message)
+    position = len(conversation.pool) - 1
+    if message.id is not None:
+        conversation.pool_ids.setdefault(message.id, []).append(position)
+    return position
+
+
+def _ranges(positions: Sequence[int]) -> list[tuple[int, int]]:
+    # contiguous positions as (start, end) ranges, end exclusive, as
+    # inspect_ai's log writes `input_refs`
+    ranges: list[tuple[int, int]] = []
+    for position in positions:
+        if ranges and ranges[-1][1] == position:
+            ranges[-1] = (ranges[-1][0], position + 1)
+        else:
+            ranges.append((position, position + 1))
+    return ranges
+
+
+def _same(a: object, b: object) -> bool:
+    # Whether two values serialize to the same JSON. inspect_ai's strict_eq
+    # tells 0 from 0.0 and True from 1, which == conflates, but compares
+    # dicts by lookup, so it takes {"y": 1, "x": 2} for {"x": 2, "y": 1}.
+    # The model was sent the keys in order, so this compares them in order.
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, BaseModel):
+        b = cast(BaseModel, b)
+        # which fields were set decides what exclude_unset writes, and extras
+        # aren't in vars
+        return (
+            a.model_fields_set == b.model_fields_set
+            and _same(vars(a), vars(b))
+            and _same(a.__pydantic_extra__, b.__pydantic_extra__)
+        )
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        return _same(vars(a), vars(b))
+    if isinstance(a, dict):
+        b = cast(dict[object, object], b)
+        a = cast(dict[object, object], a)
+        return len(a) == len(b) and all(
+            _same(ka, kb) and _same(va, vb)
+            for (ka, va), (kb, vb) in zip(a.items(), b.items(), strict=True)
+        )
+    if isinstance(a, list | tuple):
+        b = cast(Sequence[object], b)
+        a = cast(Sequence[object], a)
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, float):
+        b = cast(float, b)
+        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+    return a == b
+
+
+def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -> None:
+    """Keep what each of a turn's tool calls was made from, drop the oldest calls past `kept`, and let go of pool messages no kept call names.
+
+    A call whose id the conversation already holds replaces the earlier call's entry, as when a model uses the same call id every turn. That counts as a dropped call, as eviction does, so the pool is still checked.
+
+    Args:
+        conversation: The conversation.
+        made: What each call of the turn was made from, by call id.
+        kept: How many calls to keep, `MADE_KEPT`.
+    """
+    for call, entry in made.items():
+        if call in conversation.made:
+            conversation.calls_dropped += 1
+        conversation.made[call] = entry
+    while len(conversation.made) > kept:
+        del conversation.made[next(iter(conversation.made))]
+        conversation.calls_dropped += 1
+    _trim_pool(conversation, kept)
+
+
+def _trim_pool(conversation: Conversation, kept: int) -> None:
+    # Drop the pool's messages that no kept call names any more, once the pool
+    # has doubled since it was last checked, or `kept` calls have been dropped
+    # or replaced since. A call's request stops being named when the call is
+    # dropped past `MADE_KEPT`. Most of a request's messages are named by later
+    # calls too, but a message read with a made-up id, such as a Responses
+    # `web_search_call` or `code_interpreter_call` without an item id, is new at
+    # every read, so it would otherwise pile up a copy per request. Counting
+    # dropped calls catches a pool that holds few such messages but large ones,
+    # which its size in messages wouldn't. The kept calls' refs are renumbered
+    # to the trimmed pool.
+    grown = len(conversation.pool) > 2 * max(conversation.pool_checked, POOL_CHECK_MIN)
+    if not grown and conversation.calls_dropped < kept:
+        return
+    # calls of one turn share one list of refs, read once
+    shared = {
+        id(made.input_refs): made.input_refs for made in conversation.made.values()
+    }
+    used = sorted(
+        {
+            position
+            for refs in shared.values()
+            for start, end in refs
+            for position in range(start, end)
+        }
+    )
+    if len(used) < len(conversation.pool):
+        moved = {old: new for new, old in enumerate(used)}
+        conversation.pool = [conversation.pool[position] for position in used]
+        conversation.pool_ids = {}
+        for position, message in enumerate(conversation.pool):
+            if message.id is not None:
+                conversation.pool_ids.setdefault(message.id, []).append(position)
+        # calls of one turn share their refs, and go on sharing them
+        renumbered: dict[int, list[tuple[int, int]]] = {}
+        for call, made in list(conversation.made.items()):
+            refs = renumbered.get(id(made.input_refs))
+            if refs is None:
+                refs = renumbered[id(made.input_refs)] = _ranges(
+                    [
+                        moved[position]
+                        for start, end in made.input_refs
+                        for position in range(start, end)
+                    ]
+                )
+            conversation.made[call] = replace(made, input_refs=refs)
+    conversation.pool_checked = len(conversation.pool)
+    conversation.calls_dropped = 0
+
+
 @dataclass(frozen=True)
 class Made:
     """What the model was sent for the generate that made a tool call."""
 
-    input: list[ChatMessage]
+    input_refs: list[tuple[int, int]]
+    """What the model was sent, as ranges of positions in `Conversation.pool` (`pool_input`). The call's result step is given it as its `input`."""
     tools: list[ToolInfo]
     tool_choice: ToolChoice
     message_id: str
@@ -380,7 +541,19 @@ class Conversation:
     """The id of every tool call the model made in the conversation. A call is known by its id within its conversation, so these tell a call of its own from another conversation's with the same id."""
 
     made: dict[str, Made] = field(default_factory=dict[str, Made])
-    """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each. The oldest are dropped past `MADE_KEPT`, as each holds what the model was sent, which grows with the conversation."""
+    """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each, as refs into `pool`. The oldest are dropped past `MADE_KEPT`, and `keep_made` then lets go of messages no kept call names."""
+
+    pool: list[ChatMessage] = field(default_factory=list[ChatMessage])
+    """Each distinct message that the requests which made tool calls sent the model, once, in the order first kept: what `Made.input_refs` name. As in inspect_ai's message pool, a message shares an entry only where it is the same, its id included, and a message with no id is never shared."""
+
+    pool_ids: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
+    """Positions in `pool`, by message id: where `pool_input` looks for a message already kept."""
+
+    pool_checked: int = 0
+    """How many messages `pool` held when it was last checked for messages no kept call names."""
+
+    calls_dropped: int = 0
+    """How many calls have been dropped from `made`, or replaced in it, since the pool was last checked."""
 
     sent: list[ChatMessage] = field(default_factory=list[ChatMessage])
     """Every message the conversation's requests sent the model, in the order first sent, each once: a step's `history`. Messages a compaction dropped from later requests are kept."""

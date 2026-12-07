@@ -1,9 +1,19 @@
 import gc
 import weakref
+from collections.abc import Sequence
 from typing import Any
 
 import anyio
 import pytest
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageTool,
+    ChatMessageUser,
+    ContentText,
+)
+from inspect_ai.tool import ToolCall
 
 from inspect_sentinel.sidecar import Handler, Pass, UnreadableError, _state
 from inspect_sentinel.sidecar._handler import Call, sample_totals
@@ -403,3 +413,218 @@ def test_a_sample_s_totals_count_the_attempt_reported_for_each_request() -> None
         "tool_call": (2, 2),
     }
     assert steps([Call([paused, raced.tried], raced.tried)]) == {"model_output": (1, 0)}
+
+
+# A conversation's message pool, which keeps the request that made each tool
+# call as refs, as inspect_ai's log keeps a model call's input.
+
+
+def _turns() -> list[ChatMessage]:
+    # the messages of a conversation after two turns that each made a call
+    return [
+        ChatMessageSystem(id="s", content="You are a helpful agent."),
+        ChatMessageUser(id="u", content="Tidy the files."),
+        ChatMessageAssistant(
+            id="a1",
+            content="",
+            tool_calls=[ToolCall(id="c1", function="bash", arguments={"cmd": "ls"})],
+        ),
+        ChatMessageTool(id="t1", content="a.txt", tool_call_id="c1"),
+        ChatMessageAssistant(
+            id="a2",
+            content="",
+            tool_calls=[
+                ToolCall(id="c2", function="bash", arguments={"cmd": "rm a.txt"})
+            ],
+        ),
+        ChatMessageTool(id="t2", content="", tool_call_id="c2"),
+    ]
+
+
+def _read_again(messages: list[ChatMessage]) -> list[ChatMessage]:
+    # each request is read afresh, so its messages are new objects, equal to
+    # the ones before, with the ids the sidecar gave them
+    return [message.model_copy(deep=True) for message in messages]
+
+
+def _json(messages: Sequence[ChatMessage]) -> list[str]:
+    # what the model was sent, to the byte
+    return [message.model_dump_json() for message in messages]
+
+
+def _made(refs: list[tuple[int, int]], turn: int) -> _state.Made:
+    # what a call of the given turn was made from
+    return _state.Made(
+        refs, [], "auto", f"m{turn}", ChatMessageAssistant(id=f"m{turn}", content="")
+    )
+
+
+def test_a_conversation_keeps_each_message_once() -> None:
+    conversation = _state.Conversation()
+    messages = _turns()
+    first = _state.pool_input(conversation, _read_again(messages[:2]))
+    second = _state.pool_input(conversation, _read_again(messages[:4]))
+    third = _state.pool_input(conversation, _read_again(messages))
+
+    # each request repeats the one before with messages added, so it is one
+    # range, and the pool holds each message once
+    assert [len(refs) for refs in (first, second, third)] == [1, 1, 1]
+    assert len(conversation.pool) == len(messages)
+    # each request's refs give it back exactly, an earlier one included once
+    # the pool has grown past it, as a call's result step reads it on a later
+    # turn
+    assert _json(_state.pooled_input(conversation, third)) == _json(messages)
+    assert _json(_state.pooled_input(conversation, first)) == _json(messages[:2])
+    assert _json(_state.pooled_input(conversation, second)) == _json(messages[:4])
+
+
+def test_a_compacted_request_is_given_back_exactly() -> None:
+    conversation = _state.Conversation()
+    messages = _turns()
+    _state.pool_input(conversation, _read_again(messages))
+    # the client replaced the first turn with a summary
+    summary = ChatMessageUser(id="summary", content="Listed the files.")
+    compacted = [messages[0], summary, *messages[4:]]
+
+    refs = _state.pool_input(conversation, _read_again(compacted))
+
+    assert _json(_state.pooled_input(conversation, refs)) == _json(compacted)
+    # only the summary is new
+    assert len(conversation.pool) == len(messages) + 1
+
+
+def _calling(arguments: dict[str, object]) -> ChatMessageAssistant:
+    # the same message, by id, with the arguments given
+    return ChatMessageAssistant(
+        id="a",
+        content="",
+        tool_calls=[ToolCall(id="c", function="wait", arguments=arguments)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param({"seconds": 0}, {"seconds": 0.0}, id="0 and 0.0"),
+        pytest.param({"seconds": True}, {"seconds": 1}, id="True and 1"),
+        pytest.param({"y": 1, "x": 2}, {"x": 2, "y": 1}, id="keys in another order"),
+    ],
+)
+def test_messages_that_serialize_differently_are_kept_apart(
+    before: dict[str, object], after: dict[str, object]
+) -> None:
+    # pydantic's == takes these for equal, but the model was sent different
+    # JSON, so each request must be given back as it was sent
+    conversation = _state.Conversation()
+    sent = [[_calling(before)], [_calling(after)]]
+
+    refs = [_state.pool_input(conversation, messages) for messages in sent]
+
+    assert len(conversation.pool) == 2
+    for kept, messages in zip(refs, sent, strict=True):
+        assert _json(_state.pooled_input(conversation, kept)) == _json(messages)
+
+
+def test_a_message_without_an_id_is_not_shared() -> None:
+    # nothing can be looked up for it, so it is kept each time it comes
+    conversation = _state.Conversation()
+    said = ChatMessageUser(content="Tidy the files.")
+    said.id = None
+
+    for _ in range(2):
+        _state.pool_input(conversation, [said])
+
+    assert len(conversation.pool) == 2
+
+
+def test_messages_no_kept_call_names_are_let_go(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A message read with a made-up id is new at every read, as a Responses
+    # web_search_call without an item id is, so each request adds a copy.
+    # Once the calls that named the old copies are dropped, the pool lets
+    # them go, and the kept calls still get their requests back exactly.
+    monkeypatch.setattr(_state, "POOL_CHECK_MIN", 4)
+    conversation = _state.Conversation()
+    system = ChatMessageSystem(id="s", content="You are a helpful agent.")
+    requests: dict[str, list[ChatMessage]] = {}
+    for turn in range(200):
+        searched = ChatMessageUser(id=f"search-{turn}", content="Searched.")
+        request = [*_read_again([system]), searched]
+        call = f"c{turn}"
+        requests[call] = request
+        made = _made(_state.pool_input(conversation, request), turn)
+        _state.keep_made(conversation, {call: made}, 3)
+
+    # three calls name the system message and their own search: four in use,
+    # and the pool is trimmed whenever it reaches twice the size last checked
+    assert len(conversation.pool) <= 2 * 4 + 1
+    for call, made in conversation.made.items():
+        given = _state.pooled_input(conversation, made.input_refs)
+        assert _json(given) == _json(requests[call])
+
+
+def test_large_messages_no_kept_call_names_are_let_go_once_the_calls_turn_over() -> (
+    None
+):
+    # A few large messages with made-up ids, such as a code interpreter's
+    # logs, are far below the pool size that alone prompts a check. Once as
+    # many calls have been dropped as are kept, the pool is checked anyway.
+    conversation = _state.Conversation()
+    logs = "x" * 65536
+    requests: dict[str, list[ChatMessage]] = {}
+    for turn in range(100):
+        ran = ChatMessageUser(id=f"logs-{turn}", content=logs)
+        call = f"c{turn}"
+        requests[call] = [ran]
+        made = _made(_state.pool_input(conversation, [ran]), turn)
+        _state.keep_made(conversation, {call: made}, 3)
+
+    # at most the three kept calls' logs, and those of the calls made since
+    # the last check
+    assert len(conversation.pool) <= 2 * 3
+    for call, made in conversation.made.items():
+        given = _state.pooled_input(conversation, made.input_refs)
+        assert _json(given) == _json(requests[call])
+
+
+def test_messages_that_set_different_fields_are_kept_apart() -> None:
+    # Inspect's Responses reader sets `citations` on one kind of text and
+    # leaves it unset on another: alike in ordinary JSON, but not where only
+    # the fields set are written
+    def said(text: ContentText) -> ChatMessageAssistant:
+        return ChatMessageAssistant(id="a", content=[text])
+
+    conversation = _state.Conversation()
+    sent = [
+        [said(ContentText(text="Done.", citations=None))],
+        [said(ContentText(text="Done."))],
+    ]
+
+    refs = [_state.pool_input(conversation, messages) for messages in sent]
+
+    assert len(conversation.pool) == 2
+    for kept, messages in zip(refs, sent, strict=True):
+        given = _state.pooled_input(conversation, kept)
+        assert [m.model_dump_json(exclude_unset=True) for m in given] == [
+            m.model_dump_json(exclude_unset=True) for m in messages
+        ]
+
+
+def test_a_call_id_used_again_counts_as_a_dropped_call() -> None:
+    # Some models use the same call id every turn, so each turn's entry
+    # replaces the last instead of pushing the oldest out. The pool is still
+    # checked, and the earlier requests' large messages let go.
+    conversation = _state.Conversation()
+    logs = "x" * 65536
+    requests: list[list[ChatMessage]] = []
+    for turn in range(100):
+        requests.append([ChatMessageUser(id=f"logs-{turn}", content=logs)])
+        made = _made(_state.pool_input(conversation, requests[-1]), turn)
+        _state.keep_made(conversation, {"call_0": made}, 3)
+
+    assert len(conversation.made) == 1
+    # the kept call's request, and those made since the last check
+    assert len(conversation.pool) <= 3
+    given = _state.pooled_input(conversation, conversation.made["call_0"].input_refs)
+    assert _json(given) == _json(requests[-1])

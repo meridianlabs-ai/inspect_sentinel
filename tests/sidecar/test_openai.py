@@ -1949,6 +1949,47 @@ async def test_each_result_is_judged_with_what_its_models_was_sent_while_kept(
     assert await _explained(handler, "c") == explained
 
 
+@protocol
+def keeps_what_the_model_was_sent(inputs: list[list[tuple[str, str]]]) -> Protocol:
+    async def decide(
+        context: Context, step: AfterToolCall, escalations: Escalations
+    ) -> Decision | None:
+        inputs.append([(message.role, message.text) for message in step.input or []])
+        return None
+
+    return decide
+
+
+def _sent(request: Request) -> list[tuple[str, str]]:
+    # each message the request sends the model, by its role and text
+    return [
+        (message["role"], message.get("content") or "")
+        for message in json.loads(request.body)["messages"]
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_result_judged_again_is_given_the_messages_its_call_was_made_from() -> (
+    None
+):
+    inputs: list[list[tuple[str, str]]] = []
+    handler = await holding(Handler(keeps_what_the_model_was_sent(inputs)))
+    asked = [_chat_asked("a"), _chat_asked("b", _CALLED, _RESULT)]
+    # the model is handed a call in each of two turns
+    await handler.request(asked[0])
+    await handler.reply(_chat_reply_calling("a"))
+    await handler.request(asked[1])
+    await handler.reply(_chat_reply_calling("b", "call_2"))
+
+    # and the client changes the first call's result, so it is judged again
+    changed = _RESULT | {"content": "Written again."}
+    await handler.request(_chat_asked("c", _CALLED, changed, _CALLED_2, _RESULT_2))
+
+    # the first result, as first sent and as changed, was made from what "a"
+    # sent, and the second from what "b" sent, message by message, in order
+    assert inputs == [_sent(asked[0]), _sent(asked[0]), _sent(asked[1])]
+
+
 @pytest.mark.parametrize(
     "tool",
     [
