@@ -457,7 +457,7 @@ Repositories: `inspect_sentinel`, and `inspect_ai` for Inspect's sidecar client.
   - **Admission:** a request over the limit gets a 429 with a `Retry-After` between 2 and 8 seconds and isn't judged; a reply over it is judged; a call waiting for a person doesn't count; a retry shares its call's place; an eval's client retries a busy refusal.
   - **Timeouts:** a try's budget is the shorter of its header and the setting; a fresh try gets a fresh budget; a person's review, through the eval or a channel, pauses it and is never cut short; under early release, provider time after the first byte doesn't count; a retry waiting on a judging doesn't extend its deadline, and judges for itself if it is cancelled; a judging past its budget is cancelled and answered as above.
   - **Headers:** both proxy integrations forward the SDK headers to the sidecar, and the sentinel sees only those the operator lists.
-  - **Judge model settings:** `generate_config` reaches the judge models' calls, a role's `config` wins over it, a monitor's own `config` wins over both, and other fields, and roles sharing a pool with different settings, are refused at startup.
+  - **Judge model settings:** `generate_config` reaches the judge models' calls; for the per-call settings, a role's `config` wins over it and a monitor's own `config` wins over both; a pool takes its connection settings from the role or `generate_config`, and the sidecar drops a monitor's runtime connection settings, with a warning, so they never resize a pool; a model a monitor names directly gets `generate_config`; other fields, and roles sharing a pool with different settings, are refused at startup.
 
 Not in this PR:
 
