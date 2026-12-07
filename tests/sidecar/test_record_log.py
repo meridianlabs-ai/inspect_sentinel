@@ -68,6 +68,7 @@ from inspect_sentinel.sidecar._serve import (
 )
 from inspect_sentinel.sidecar._sign import TIMESTAMP_WINDOW
 from inspect_sentinel.sidecar._state import MemoryState
+from inspect_sentinel.sidecar._wire import UnreadableError
 from tests.sidecar._traffic import (
     STREAM,
     anthropic_recorded,
@@ -424,6 +425,91 @@ async def test_a_stage_entry_names_the_models_its_step_called(
     [stage] = [e for e in _entries(handler, out) if e["type"] == "stage"]
     assert (stage["judged"], stage.get("reason")) == (reason is None, reason)
     assert stage.get("models") == models
+
+
+@pytest.mark.anyio
+# inspect_ai calls a model on trio only once it is set up to, as an eval does;
+# the sidecar serves on asyncio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize(
+    ("asked", "judged"),
+    [
+        (_from_eval("x"), True),
+        (request("x"), True),
+        # read before anything is judged, which this request can't be
+        (replace(request("x"), body=b"not JSON"), False),
+    ],
+    ids=["eval", "no eval", "not read"],
+)
+async def test_a_calls_end_says_what_its_judging_took_and_its_reply_was_billed(
+    asked: Request, judged: bool
+) -> None:
+    host = SidecarHost({"monitor": "mockllm/monitor"})
+    out = io.StringIO()
+    handler = await holding(_logged(asks_models(True, "decides"), out=out, host=host))
+
+    with nullcontext() if judged else pytest.raises(UnreadableError):
+        await handler.request(asked)
+    if judged:
+        await handler.reply(reply(message(weather("Paris"))))
+
+    [end] = [e for e in _entries(handler, out) if e["type"] == "end"]
+    if not judged:
+        assert (end["judging_time"], end["judging_usage"]) == (0, [])
+        assert end["reply_usage"] is None
+        return
+    assert end["judging_time"] > 0
+    assert [(used.get("role"), used["model"]) for used in end["judging_usage"]] == [
+        ("monitor", "mockllm/monitor"),
+        (None, "mockllm/named"),
+    ]
+    assert all(used["usage"]["total_tokens"] > 0 for used in end["judging_usage"])
+    # what the provider billed for the reply, as its body says
+    assert (
+        end["reply_usage"]["input_tokens"],
+        end["reply_usage"]["output_tokens"],
+    ) == (1, 1)
+    if asked.headers:
+        # an eval's call: what `request_result` answers of its one try
+        result = await _request_result(handler)
+        assert (end["judging_time"], end["judging_usage"]) == (
+            result["judging_time"],
+            result["judging_usage"],
+        )
+
+
+@protocol
+def waits_on_replies() -> Protocol:
+    # a protocol that never decides a reply
+    async def decide(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep_forever()
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "asked", [_from_eval("x"), request("x")], ids=["eval", "no eval"]
+)
+async def test_a_reply_whose_judging_timed_out_still_says_what_it_was_billed(
+    asked: Request,
+) -> None:
+    out = io.StringIO()
+    handler = await holding(_logged(waits_on_replies(), out=out, judging_timeout=0.2))
+
+    await handler.request(asked)
+    with pytest.raises(JudgingTimeoutError):
+        await handler.reply(reply(message(weather("Paris"))))
+
+    [end] = [e for e in _entries(handler, out) if e["type"] == "end"]
+    # the reply was read, and billed, before its judging stopped
+    assert (end["reason"], end["reply_usage"]) == (
+        "judging_timeout",
+        {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    )
 
 
 @pytest.mark.anyio

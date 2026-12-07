@@ -115,6 +115,12 @@ class Tried:
     """Where the attempt comes among the attempts at its request, in the order `State.attempts` lists them. The state gives it as it begins the attempt, so `request_result` and a sample's totals order a request's attempts alike."""
     forgotten: bool = False
     """Whether the attempt was taken out of what `request_result` reports for the request, as a try that reattached to a paused model call is."""
+    judging_time: float = 0.0
+    """For a call no eval follows, how long the sentinel took to judge it, in seconds, for the record log. An eval's attempt keeps its own, `Attempt.judging_time`."""
+    judging_usage: dict[ModelUsed, ModelUsage] = field(
+        default_factory=dict[ModelUsed, ModelUsage]
+    )
+    """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
         """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
@@ -223,6 +229,8 @@ class Attempt:
         default_factory=dict[ModelUsed, ModelUsage]
     )
     """What the provider billed for each model the sentinel called while judging the attempt, in the order first billed. A reply from inspect_ai's cache and a call that failed weren't billed, so a model with only those has no entry. Kept for an attempt whose reply never came too, since its request was judged and billed."""
+    reply_usage: ModelUsage | None = None
+    """What the provider billed for the latest reply of the attempt the sidecar read, for the record log: kept as soon as it is read, so that one whose judging then failed or stopped still counts it."""
 
     settled: anyio.Event = field(default_factory=anyio.Event)
     """Set once the attempt is decided or not judged, for a `request_result` that waits."""

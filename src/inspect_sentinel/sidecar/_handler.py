@@ -1010,6 +1010,8 @@ class Handler:
         # for the record log: a reply to a request never seen still reached
         # its stage
         where = held.where if held is not None else Where(reply.id)
+        # what the reply is read into, for the end of a call no eval follows
+        read = held.exchange if held is not None else None
         tried = (
             held.tried
             if held is not None
@@ -1037,7 +1039,9 @@ class Handler:
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    self._close_unnamed(where, tried, unjudged=_not_judged(ex))
+                    self._close_unnamed(
+                        where, tried, reply=read, unjudged=_not_judged(ex)
+                    )
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its reply was judged (see below). It
@@ -1053,15 +1057,21 @@ class Handler:
             if attempt is None or held is None:
                 ended = True
                 if not succeeded(reply.status):
-                    self._close_unnamed(where, tried, unjudged="provider_error")
+                    self._close_unnamed(
+                        where, tried, reply=read, unjudged="provider_error"
+                    )
                 elif not isinstance(answer, Refuse):
-                    self._close_unnamed(where, tried, outcome="proceed")
+                    self._close_unnamed(where, tried, reply=read, outcome="proceed")
                 elif held is None or held.exchange.ended:
                     self._close_unnamed(
-                        where, tried, outcome="terminate", unjudged="run_ended"
+                        where,
+                        tried,
+                        reply=read,
+                        outcome="terminate",
+                        unjudged="run_ended",
                     )
                 else:
-                    self._close_unnamed(where, tried, outcome="reject")
+                    self._close_unnamed(where, tried, reply=read, outcome="reject")
                 return answer
             if attempt.settled.is_set():
                 # The model call was closed while its reply was judged, for example
@@ -1098,11 +1108,15 @@ class Handler:
             except anyio.get_cancelled_exc_class():
                 if not ended:
                     # its caller went away
-                    self._close_unnamed(where, tried, unjudged="cut_off")
+                    self._close_unnamed(where, tried, reply=read, unjudged="cut_off")
                 raise
             if not ended:
                 self._close_unnamed(
-                    where, tried, outcome="terminate", unjudged="run_ended"
+                    where,
+                    tried,
+                    reply=read,
+                    outcome="terminate",
+                    unjudged="run_ended",
                 )
             return answer
         return await self._exchange(
@@ -1656,11 +1670,29 @@ class Handler:
         where = judging.attempt.where
         if self._entries is not None and where is not None:
             # Nor in what the record log has the call come to: the try's one
-            # end, after the steps it is known not to have judged.
+            # end, after the steps it is known not to have judged. Its judge
+            # models' usage, and for a call a person was asked about its time,
+            # are in the end of the try they were added to, unless that end is
+            # already written, as a call decided before this try was discarded
+            # has, or there is none: then they are in this one, so that the
+            # log counts each once.
             judging.attempt.end_logged = True
             if judging.attempt.settled.is_set():
                 self._log_unjudged_steps(where, judging.attempt.tried)
-            self._entries.write("end", where, lambda: end_fields("discarded"))
+            counted = (
+                into is not None and into is not judging.attempt and not into.end_logged
+            )
+            billed = None if counted else judging.attempt.judging_usage
+            spent = (
+                judging.attempt.judging_time
+                if operation is not None and not counted
+                else None
+            )
+            self._entries.write(
+                "end",
+                where,
+                lambda: end_fields("discarded", judging_time=spent, billed=billed),
+            )
         # nor is it in the sample's totals
         judging.attempt.tried.forgotten = True
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
@@ -2680,6 +2712,8 @@ class Handler:
         conversation.noted = noted
         # billed whatever is decided, so a client refused the reply still counts it
         held.exchange.usage = output.usage
+        if held.attempt is not None:
+            held.attempt.reply_usage = output.usage
         refusal = _ended(run, held.marks, held.sample_attempt, held.request)
         if refusal is not None:
             # a sentinel ended the run while the model was answering, or a
@@ -2971,7 +3005,9 @@ class Handler:
         # call is done, so an eval asking while the step is judged sees it
         judging = _JUDGING.get()
         with noting_models(
-            held.attempt.judging_usage if held.attempt is not None else None
+            held.attempt.judging_usage
+            if held.attempt is not None
+            else held.tried.judging_usage
         ) as models:
             # the step's outcome names the models as they are called, so an
             # entry that says it wasn't judged names those it called first;
@@ -2999,11 +3035,14 @@ class Handler:
                 # or not the judging failed, until the call was answered "pending
                 # review". The time a person takes, and any judging after that, is not
                 # time the client spent waiting on the call.
+                ended = time.monotonic()
                 if held.attempt is not None:
-                    ended = time.monotonic()
                     if judging is not None and judging.answered_pending_at is not None:
                         ended = min(ended, judging.answered_pending_at)
                     held.attempt.judging_time += max(0.0, ended - started)
+                else:
+                    # a call no eval follows, for its end in the record log
+                    held.tried.judging_time += ended - started
         if held.attempt is None or not held.attempt.settled.is_set():
             # judging that had nothing left to wait for runs to its end after
             # its attempt was stopped, and the step stays one it didn't judge
@@ -3295,10 +3334,12 @@ class Handler:
         *,
         outcome: str | None = None,
         unjudged: str | None = None,
+        reply: Exchange | None = None,
     ) -> None:
         # An exchange no eval follows has come to an end: the steps it didn't
         # judge, worked out as an eval's attempt's are so that the two read
-        # alike, and how it ended.
+        # alike, and how it ended, with what its judging took and what its
+        # `reply`, where one was read, was billed.
         if self._entries is None:
             return
         if unjudged is not None:
@@ -3311,6 +3352,9 @@ class Handler:
                 "decided" if outcome is not None else "not_judged",
                 outcome,
                 unjudged if outcome is None else None,
+                judging_time=tried.judging_time,
+                billed=tried.judging_usage,
+                reply_usage=reply.usage if reply is not None else None,
             ),
         )
 
@@ -3340,6 +3384,9 @@ class Handler:
                 attempt.outcome,
                 attempt.reason,
                 operation=attempt.paused,
+                judging_time=attempt.judging_time,
+                billed=attempt.judging_usage,
+                reply_usage=attempt.reply_usage,
             ),
         )
 

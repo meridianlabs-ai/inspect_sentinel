@@ -40,8 +40,13 @@ ACCESS_LOG: dict[str, Any] = {
             "json_format": {
                 "exchange": "%DYNAMIC_METADATA(inspect_sentinel:exchange)%",
                 "request_id": "%REQ(X-REQUEST-ID)%",
+                "method": "%REQ(:METHOD)%",
                 "path": "%REQ(:PATH)%",
+                "user_agent": "%REQ(USER-AGENT)%",
                 "status": "%RESPONSE_CODE%",
+                "bytes_received": "%BYTES_RECEIVED%",
+                "bytes_sent": "%BYTES_SENT%",
+                "duration": "%DURATION%",
             }
         },
     },

@@ -18,6 +18,7 @@ from typing import Any, Literal, Protocol, TextIO, TypeAlias
 import anyio
 from inspect_ai import __version__ as inspect_ai_version
 from inspect_ai.log import SentinelConfig
+from inspect_ai.model import ModelUsage
 
 from .. import __version__
 from .._context import Context, InspectSample
@@ -25,7 +26,7 @@ from .._report import Decision, Failed, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
 from ._host import ListRecorder, ModelUsed, Record, Stage
-from ._inspect_client import report_json
+from ._inspect_client import judging_usage, report_json
 from ._review import Review
 
 RECORD_LOG_VERSION = 1
@@ -654,6 +655,9 @@ def end_fields(
     reason: str | None = None,
     *,
     operation: bool = False,
+    judging_time: float | None = None,
+    billed: Mapping[ModelUsed, ModelUsage] | None = None,
+    reply_usage: ModelUsage | None = None,
 ) -> dict[str, Any]:
     """How a call ended, or, for an eval's call, one try of it: the last entry about it.
 
@@ -662,6 +666,9 @@ def end_fields(
         outcome: What a decided call came to.
         reason: Why a call wasn't judged.
         operation: Whether the try is the one a call paused for a person is, which `request_result` reports whatever tries came after it.
+        judging_time: How long the sentinel took to judge the call, in seconds, as `request_result` gives it. For a discarded try, as `billed` is.
+        billed: What the provider billed for each model the sentinel called while it judged the call, written as `request_result`'s `judging_usage`. For a discarded try, what no other try's end holds, as where the call it joined had already ended, written without `reply_usage`; None where another's does.
+        reply_usage: What the provider billed for the reply the call ended at, where the sidecar read one.
     """
     fields: dict[str, Any] = {"state": state}
     if outcome is not None:
@@ -670,6 +677,19 @@ def end_fields(
         fields["reason"] = reason
     if operation:
         fields["operation"] = True
+    if state != "discarded" or judging_time is not None:
+        fields["judging_time"] = judging_time if judging_time is not None else 0.0
+    if state != "discarded" or billed is not None:
+        fields["judging_usage"] = [
+            used.model_dump(mode="json", exclude_none=True)
+            for used in judging_usage(billed or {})
+        ]
+    if state != "discarded":
+        fields["reply_usage"] = (
+            reply_usage.model_dump(mode="json", exclude_none=True)
+            if reply_usage is not None
+            else None
+        )
     return fields
 
 

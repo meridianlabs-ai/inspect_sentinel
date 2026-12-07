@@ -754,6 +754,196 @@ async def test_a_try_that_joins_a_paused_call_has_one_end_in_the_record_log() ->
 
 
 @pytest.mark.anyio
+# asyncio only: the sidecar serves on asyncio, and inspect_ai's model calls
+# run on trio only after set-up that an eval does
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_a_try_that_joins_a_paused_call_has_its_judging_in_the_calls_end() -> (
+    None
+):
+    out = io.StringIO()
+    handler = Handler(
+        sequential([bills_each_request(), escalates(), human(stages=["tool_call"])]),
+        host=SidecarHost({"monitor": "mockllm/monitor"}),
+        record_log=StdoutRecordLog(out),
+    )
+    async with _serving(handler) as client:
+        # two tries of one request are judged, each billing the judge model,
+        # and the second joins the call the first's reply paused
+        assert isinstance(await handler.request(_from_eval("x")), Pass)
+        assert isinstance(await handler.request(_from_eval("x2")), Pass)
+        assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+        text = message({"type": "text", "text": "Sunny."}, stop_reason="end_turn")
+        assert await handler.reply(reply(text, id="x2")) is PENDING
+        (question,) = await _list_pending(client)
+        await _answer(client, question["id"], "approve")
+        result = await _result(client, until="decided")
+
+    ends = {e["state"]: e for e in _logged(handler, out) if e["type"] == "end"}
+    # the try that joined says nothing of its judging, which the call's end
+    # holds, as `request_result` answers it, so a reader counts it once
+    assert set(ends) == {"discarded", "decided"}
+    assert "judging_time" not in ends["discarded"]
+    assert "judging_usage" not in ends["discarded"]
+    assert (ends["decided"]["judging_time"], ends["decided"]["judging_usage"]) == (
+        result["judging_time"],
+        result["judging_usage"],
+    )
+
+
+@protocol
+def bills_then_holds_the_first(asked: anyio.Event, release: anyio.Event) -> Protocol:
+    # calls its judge model on every request, and holds the first after its
+    # call until `release` is set, setting `asked` once it holds it, then
+    # escalates it to a person; each try has a protocol of its own, so the
+    # first is the one that finds `asked` not set
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await context.host.generate("Is this request suspicious?")
+        if asked.is_set():
+            return Decision.proceed()
+        asked.set()
+        await release.wait()
+        return Decision.escalate("the first request is checked by a person")
+
+    return decide
+
+
+def _billed(ends: list[dict[str, Any]]) -> int:
+    return sum(
+        used["usage"]["total_tokens"]
+        for end in ends
+        for used in end.get("judging_usage", [])
+    )
+
+
+@pytest.mark.anyio
+# asyncio only: the sidecar serves on asyncio, and inspect_ai's model calls
+# run on trio only after set-up that an eval does
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_a_try_left_behind_by_one_decided_after_it_keeps_its_judging_in_its_end() -> (
+    None
+):
+    out = io.StringIO()
+    asked, release = anyio.Event(), anyio.Event()
+    handler = Handler(
+        sequential(
+            [bills_then_holds_the_first(asked, release), human(stages=["model_input"])]
+        ),
+        host=SidecarHost({"monitor": "mockllm/monitor"}),
+        record_log=StdoutRecordLog(out),
+    )
+    answered: list[Answer] = []
+
+    async def first() -> None:
+        answered.append(await handler.request(_from_eval("x")))
+
+    async with _serving(handler) as client:
+        async with anyio.create_task_group() as group:
+            # the first try is judged on, while a second try of the call is
+            # judged, sent on and decided, and its end written
+            group.start_soon(first)
+            await asked.wait()
+            assert isinstance(await handler.request(_from_eval("x2")), Pass)
+            await handler.reply(reply(message(weather("Oslo")), id="x2"))
+            await _result(client, until="decided")
+            # the first try would ask a person, and asks nobody, since the
+            # call it is a try of was decided
+            release.set()
+        result = await _result(client)
+
+    # answered as a call that has ended
+    assert [type(answer) for answer in answered] == [Refuse]
+
+    ends = [e for e in _logged(handler, out) if e["type"] == "end"]
+    assert [(e["exchange"], e["state"]) for e in ends] == [
+        ("x2", "decided"),
+        ("x", "discarded"),
+    ]
+    # each try's judge call is in one end, as `request_result` counts both,
+    # though the call's end was written before the first try's was added to it
+    assert _billed([result]) > 0
+    assert _billed(ends) == _billed([result])
+
+
+@protocol
+def bills_then_holds_the_second(
+    seen: anyio.Event, asked: anyio.Event, release: anyio.Event
+) -> Protocol:
+    # calls its judge model on every request, and holds the second after its
+    # call until `release` is set, setting `asked` once it holds it; each try
+    # has a protocol of its own, so the first is the one that finds `seen`
+    # not set
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await context.host.generate("Is this request suspicious?")
+        if not seen.is_set():
+            seen.set()
+            return None
+        asked.set()
+        await release.wait()
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+# asyncio only: the sidecar serves on asyncio, and inspect_ai's model calls
+# run on trio only after set-up that an eval does
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_a_try_that_joins_a_paused_call_after_its_end_keeps_its_judging_in_its_own() -> (
+    None
+):
+    out = io.StringIO()
+    seen, asked, release = anyio.Event(), anyio.Event(), anyio.Event()
+    handler = Handler(
+        sequential(
+            [
+                bills_then_holds_the_second(seen, asked, release),
+                escalates(),
+                human(stages=["tool_call"]),
+            ]
+        ),
+        host=SidecarHost({"monitor": "mockllm/monitor"}),
+        record_log=StdoutRecordLog(out),
+    )
+    answered: list[Answer] = []
+
+    async def second() -> None:
+        answered.append(await handler.request(_from_eval("x2")))
+
+    async with _serving(handler) as client:
+        async with anyio.create_task_group() as group:
+            # the first try's reply asks a person, while a second try of the
+            # call is judged on
+            assert isinstance(await handler.request(_from_eval("x")), Pass)
+            group.start_soon(second)
+            await asked.wait()
+            assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+            # the person approves, and the call's end is written
+            (question,) = await _list_pending(client)
+            await _answer(client, question["id"], "approve")
+            await _result(client, until="decided")
+            # the second try is then judged to its end, and joins the call
+            release.set()
+        result = await _result(client)
+
+    # answered as a call that has ended
+    assert [type(answer) for answer in answered] == [Refuse]
+    ends = [e for e in _logged(handler, out) if e["type"] == "end"]
+    assert [(e["exchange"], e["state"]) for e in ends] == [
+        ("x", "decided"),
+        ("x2", "discarded"),
+    ]
+    # the second try's judging is in one end, as `request_result` counts it
+    assert _billed(ends) == _billed([result])
+    assert sum(e.get("judging_time", 0) for e in ends) == pytest.approx(
+        result["judging_time"]
+    )
+
+
+@pytest.mark.anyio
 async def test_a_failed_try_of_a_paused_call_stays_in_the_record_log() -> None:
     out = io.StringIO()
     handler = Handler(

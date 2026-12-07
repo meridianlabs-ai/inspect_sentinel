@@ -755,6 +755,16 @@ def test_a_caller_cant_set_the_id_the_record_log_is_matched_on(stack: Stack) -> 
     called = [end["proxy_call_id"] for end in ends]
     assert called[:2] == ["forged-1", "forged-1"] and called[3] == "forged-2"
     assert called == [lines[exchange]["request_id"] for exchange in exchanges]
+    # the rest of what Envoy knows of each call, which the record log leaves to it
+    assert {
+        (line["method"], line["path"], line["user_agent"].split("/")[0])
+        for line in lines.values()
+    } == {("POST", "/v1/messages", "python-httpx")}
+    assert all(
+        isinstance(line[field], int)
+        for line in lines.values()
+        for field in ("bytes_received", "bytes_sent", "duration")
+    )
 
 
 def test_reply_larger_than_the_shim_holds_is_refused() -> None:
