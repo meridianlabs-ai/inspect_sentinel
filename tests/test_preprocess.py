@@ -1,6 +1,7 @@
 import json
 import re
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Literal, TypeAlias, cast
 
@@ -2620,6 +2621,64 @@ async def test_the_most_specific_record_covering_a_result_names_it(
     assert review_lines(rendered) == [
         f'[REVIEWED BY A PERSON] {NAMED_A} {AFTER} Recorded explanation (untrusted, quoted): "looked". It does not cover any other call.'
     ]
+
+
+@pytest.mark.anyio
+async def test_an_approval_of_the_call_names_a_result_over_one_of_its_turn() -> None:
+    # published call first, as inspect_ai publishes them at completion
+    records = [
+        covering(decided("tool_call", A, explanation="call"), A, OUT),
+        covering(decided("model_output", A, explanation="turn"), A, OUT),
+    ]
+    rendered = await render(reviewed(records, [user("task"), asks("r", A), OUT]), SHOW)
+    [line] = review_lines(rendered)
+    assert "before it ran;" in line
+    assert '"call"' in line
+
+
+@pytest.mark.anyio
+async def test_a_transform_that_rewrites_the_call_unmarks_its_result() -> None:
+    # the producing turn now shows another call than the one that ran
+    async def redacted(step: Step) -> Step:
+        def edit(m: ChatMessage) -> ChatMessage:
+            if not isinstance(m, ChatMessageAssistant) or not m.tool_calls:
+                return m
+            calls = [replace(c, arguments={"cmd": "[redacted]"}) for c in m.tool_calls]
+            return m.model_copy(update={"tool_calls": calls})
+
+        return replace(step, input=[edit(m) for m in step.input or []])
+
+    step = reviewed([reviewed_after(A, OUT)], [user("task"), asks("r", A), OUT])
+    rendered = await render(step, replace(SHOW, transform=redacted), nonce=N)
+    assert "[redacted]" in rendered
+    assert review_lines(rendered) == []
+
+
+@pytest.mark.anyio
+async def test_a_deep_copied_step_whose_call_is_rewritten_is_unmarked() -> None:
+    # a copy of the step keeps a marked result beside its turn; rewriting the
+    # copied call in place must not rewrite the call the mark names
+    async def redacted(step: Step) -> Step:
+        copied = deepcopy(step)
+        for m in copied.input or []:
+            if isinstance(m, ChatMessageAssistant):
+                for c in m.tool_calls or []:
+                    c.arguments["cmd"] = "[redacted]"
+        return copied
+
+    step = reviewed([reviewed_after(A, OUT)], [user("task"), asks("r", A), OUT])
+    rendered = await render(step, replace(SHOW, transform=redacted), nonce=N)
+    assert "[redacted]" in rendered
+    assert review_lines(rendered) == []
+
+
+@pytest.mark.anyio
+async def test_a_marked_result_serializes_as_the_result() -> None:
+    step = reviewed([reviewed_after(A, OUT)], [user("task"), asks("r", A), OUT])
+    marked = list((await preprocess_step(step, SHOW)).input or [])[-1]
+    assert type(marked).__name__ == "_Reviewed"
+    assert marked.model_dump() == OUT.model_dump()
+    assert json.loads(marked.model_dump_json()) == json.loads(OUT.model_dump_json())
 
 
 @pytest.mark.parametrize("edited_first", [False, True])

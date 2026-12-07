@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, cast
 
@@ -46,6 +47,7 @@ from ._step import (
     BeforeGenerate,
     BeforeToolCall,
     HiddenMessages,
+    HumanDecision,
     Step,
     Truncation,
 )
@@ -173,7 +175,7 @@ class StepPreprocessor(Generic[S]):
 
     What the line claims follows the record. A decision after the call ran is about the result as the person was shown it. A decision before the call ran is about the call, and the line says it is not about the result. Where an agent bridge's scaffold ran the call (`observed=False`), the line says the host did not see it run and, for a review of the result, that the person saw the result as the agent reported it. An approval is stated as the person's; any other answer is stated as the answer recorded, since a prompt the person closed without choosing is recorded as a `reject` or `terminate` whose explanation says so. The call is named by its function, quoted as a JSON string, and its arguments, as a single-line JSON object; the explanation is quoted as a JSON string, since a person's reason can quote the agent. The line is fixed wording around those parts, and it never reads as permission for a similar call.
 
-    It applies after the omissions and before `transform`, which sees each marked result as a `ChatMessageTool` and keeps the mark when it keeps the message unchanged (a copy made with `model_copy()` keeps it too). The line is rendered only while `covers()` still holds for the message, so a `transform`, or a later preprocessing of a marked step, that changes a marked result's content leaves it unmarked. Off by default, so a prompt without it is unchanged; `Host.score`'s default template adds a paragraph on the line when it is on. A step with no `reviewed_results` (`None`, as under a proxy or in a replay from messages) marks nothing."""
+    It applies after the omissions and before `transform`, which sees each marked result as a `ChatMessageTool` and keeps the mark when it keeps the message unchanged (a copy made with `model_copy()` keeps it too). The line is rendered only while it is still true of what the prompt shows: the message must still be the record's result (`covers()`), and the call it names, and the producing turn where the rendered list still holds it, must still have the record's `call_digest`. So a `transform`, or a later preprocessing of a marked step, that changes a marked result's content or rewrites its call leaves it unmarked. Off by default, so a prompt without it is unchanged; `Host.score`'s default template adds a paragraph on the line when it is on. A step with no `reviewed_results` (`None`, as under a proxy or in a replay from messages) marks nothing."""
 
     transform: Callable[[S], Awaitable[S]] | None = None
     """Any further change, applied last to the thinned step. It returns a step of the same type. The messages it is given are the host's own objects: copy one before changing it."""
@@ -423,7 +425,11 @@ async def render_step(
         parts: list[str] = []
         shown: list[ChatMessage] = []
         hidden = 0
+        # the calls of the assistant messages rendered so far, by call id
+        calls: dict[str, ToolCall] = {}
         for message in [*messages, None]:
+            if isinstance(message, ChatMessageAssistant):
+                calls.update((call.id, call) for call in message.tool_calls or ())
             if shown and (message is None or isinstance(message, _Hidden)):
                 parts.append(await numbered(shown))
                 shown = []
@@ -436,10 +442,7 @@ async def render_step(
                 shown.append(message)
                 # a reviewed call's line follows its result, and like the
                 # hidden-messages marker takes no message number
-                # a mark is rendered only while the message is still the
-                # record's result: a transform or a later thinning that
-                # changed it leaves the record behind
-                if isinstance(message, _Reviewed) and covers(message.reviewed, message):
+                if isinstance(message, _Reviewed) and _still_reviewed(message, calls):
                     parts.append(await numbered(shown))
                     shown = []
                     parts.append(
@@ -610,12 +613,34 @@ def shows_human_decisions(step: Step) -> bool:
     return any(isinstance(m, _Reviewed) for ms in lists for m in ms or [])
 
 
+def _still_reviewed(message: _Reviewed, calls: Mapping[str, ToolCall]) -> bool:
+    # a mark is rendered only while it is still true of what the prompt
+    # shows, since a transform or a later thinning can change a marked
+    # message, its producing turn, or (through a copy of the step that
+    # aliases them) the call the mark names: the message must still be the
+    # record's result, the call named must still be the call that ran, and
+    # the producing turn, where the rendered list still holds it (a window
+    # may have cut it), must show that call
+    record = message.reviewed
+    shown = calls.get(message.tool_call_id or "")
+    return (
+        covers(record, message)
+        and call_digest(message.reviewed_call) == record.call_digest
+        and (shown is None or call_digest(shown) == record.call_digest)
+    )
+
+
 class _Reviewed(ChatMessageTool):
     # a result a person's decision covers, as `show_human_decisions` marks
     # it: `render_step` renders the decision on a line after it. It is a copy
     # of the result, which renders as the result did anywhere else
     reviewed: SkipValidation[ReviewedResult] = Field(exclude=True, repr=False)
     reviewed_call: SkipValidation[ToolCall] = Field(exclude=True, repr=False)
+
+
+# `ReviewedResult.decision` is annotated "HumanDecision", which inspect_ai
+# imports only for type checking: resolve it so a marked message serializes
+_Reviewed.model_rebuild(_types_namespace={"HumanDecision": HumanDecision})
 
 
 _Bound: TypeAlias = dict[tuple[str | None, str], tuple[ReviewedResult, ToolCall]]
@@ -692,7 +717,7 @@ def _reviewed(step: S, original: Step) -> S:
             _fields_set=message.model_fields_set,
             **fields,
             reviewed=record,
-            reviewed_call=call,
+            reviewed_call=deepcopy(call),
         )
 
     def each(
