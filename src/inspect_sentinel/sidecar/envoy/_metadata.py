@@ -10,3 +10,9 @@ PROVIDER_METADATA = "sentinel-provider"
 
 INSPECT_HEADERS = (INSPECT_CONTEXT, REQUEST_ID)
 """Inspect's own request headers, which the shim hands the sidecar and which never reach the provider."""
+
+METADATA_NAMESPACE = "inspect_sentinel"
+"""The namespace of the dynamic metadata the shim gives Envoy for a request, the one Envoy's configuration lets it set."""
+
+EXCHANGE_METADATA = "exchange"
+"""The dynamic metadata in which the shim gives Envoy its id for the exchange, the `exchange` every record log entry about it names, so that Envoy's access log can write it as `%DYNAMIC_METADATA(inspect_sentinel:exchange)%`."""

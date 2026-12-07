@@ -20,7 +20,13 @@ from .._reply_stream import (
     ReplyStream,
 )
 from .._wire import Format
-from ._metadata import FORMAT_METADATA, INSPECT_HEADERS, PROVIDER_METADATA
+from ._metadata import (
+    EXCHANGE_METADATA,
+    FORMAT_METADATA,
+    INSPECT_HEADERS,
+    METADATA_NAMESPACE,
+    PROVIDER_METADATA,
+)
 from ._proto.envoy.config.core.v3 import base_pb2 as core
 from ._proto.envoy.service.ext_proc.v3 import external_processor_pb2 as pb
 from ._proto.envoy.service.ext_proc.v3 import external_processor_pb2_grpc as rpc
@@ -80,8 +86,18 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         # Envoy's messages are read beside the answers, which a reply released
         # as it arrives has ready whenever its sentinel decides
         pump = asyncio.ensure_future(exchange.read(request_iterator))
+        named = False
         try:
             while (response := await exchange.next()) is not None:
+                if not named:
+                    # The exchange's id, on its first answer whatever it is,
+                    # a refusal too: Envoy keeps it for the request, so its
+                    # access log names the request by the id the record log
+                    # does, which no caller can set, as it can `x-request-id`.
+                    response.dynamic_metadata.update(
+                        {METADATA_NAMESPACE: {EXCHANGE_METADATA: exchange.id}}
+                    )
+                    named = True
                 if (
                     response.WhichOneof("response") != "immediate_response"
                     and not await self._handler.record_log_written()
@@ -239,6 +255,11 @@ class _Exchange:
             return
         await self.close()
         await self._answers.put(None)
+
+    @property
+    def id(self) -> str:
+        """The shim's id for the exchange, which the handler and its record log name it by."""
+        return self._id
 
     async def next(self) -> pb.ProcessingResponse | None:
         """The next answer for Envoy, or None once the exchange has finished."""

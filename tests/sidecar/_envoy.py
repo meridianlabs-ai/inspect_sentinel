@@ -6,6 +6,7 @@ Envoy runs in Docker, with the configuration `envoy_config()` writes. The shim, 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -25,11 +26,27 @@ from starlette.applications import Starlette
 
 from inspect_sentinel.sidecar import Answer, Handler, Reply, Request
 from inspect_sentinel.sidecar._eval_endpoint import eval_routes
-from inspect_sentinel.sidecar.envoy import ENVOY_VERSION, envoy_yaml
+from inspect_sentinel.sidecar.envoy import ENVOY_VERSION, envoy_config
 from inspect_sentinel.sidecar.envoy._shim import bind_envoy_server
 
 IMAGE = os.environ.get("SENTINEL_ENVOY_IMAGE", f"envoyproxy/envoy:v{ENVOY_VERSION}")
 """The Envoy the tests run, which `SENTINEL_ENVOY_IMAGE` changes, to test another release."""
+
+ACCESS_LOG: dict[str, Any] = {
+    "name": "envoy.access_loggers.stdout",
+    "typed_config": {
+        "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+        "log_format": {
+            "json_format": {
+                "exchange": "%DYNAMIC_METADATA(inspect_sentinel:exchange)%",
+                "request_id": "%REQ(X-REQUEST-ID)%",
+                "path": "%REQ(:PATH)%",
+                "status": "%RESPONSE_CODE%",
+            }
+        },
+    },
+}
+"""An access log as docs/record-log.qmd has an operator add one, a line of JSON for each request on Envoy's standard output, which the tests' Envoy writes."""
 
 T = TypeVar("T")
 
@@ -216,6 +233,13 @@ class Stack:
             ["docker", "logs", self.container], capture_output=True, text=True
         ).stderr
 
+    def access_log(self) -> list[dict[str, Any]]:
+        """Each line of Envoy's access log so far, which it writes to its standard output within a tenth of a second."""
+        written = subprocess.run(
+            ["docker", "logs", self.container], capture_output=True, text=True
+        ).stdout
+        return [json.loads(line) for line in written.splitlines() if line.strip()]
+
 
 async def _close(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     writer.close()
@@ -313,18 +337,22 @@ def envoy_stack(
     container = ""
     try:
         config = folder / "envoy.yaml"
-        config.write_text(
-            envoy_yaml(
-                port=8080,
-                sidecar_host="host.docker.internal",
-                sidecar_port=ports["sidecar"],
-                shim_port=ports["shim"],
-                anthropic=f"http://host.docker.internal:{ports['provider']}",
-                openai=f"http://host.docker.internal:{ports['provider']}",
-                max_body_bytes=max_body_bytes,
-                message_timeout=message_timeout,
-            )
+        written = envoy_config(
+            port=8080,
+            sidecar_host="host.docker.internal",
+            sidecar_port=ports["sidecar"],
+            shim_port=ports["shim"],
+            anthropic=f"http://host.docker.internal:{ports['provider']}",
+            openai=f"http://host.docker.internal:{ports['provider']}",
+            max_body_bytes=max_body_bytes,
+            message_timeout=message_timeout,
         )
+        listener = written["static_resources"]["listeners"][0]
+        listener["filter_chains"][0]["filters"][0]["typed_config"]["access_log"] = [
+            ACCESS_LOG
+        ]
+        # JSON, which Envoy reads as YAML
+        config.write_text(json.dumps(written))
         # Envoy runs as a user of its own, which Docker Desktop hides
         folder.chmod(0o755)
         config.chmod(0o644)
@@ -342,6 +370,10 @@ def envoy_stack(
                 "/etc/sentinel/envoy.yaml",
                 "--log-level",
                 "warning",
+                # the access log is written within a tenth of a second, where
+                # Envoy waits up to ten by default
+                "--file-flush-interval-msec",
+                "100",
             ],
             capture_output=True,
             text=True,

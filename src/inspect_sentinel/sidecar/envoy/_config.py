@@ -6,7 +6,12 @@ from urllib.parse import urlsplit
 import yaml
 
 from .._exchange import MAX_BODY_BYTES
-from ._metadata import FORMAT_METADATA, INSPECT_HEADERS, PROVIDER_METADATA
+from ._metadata import (
+    FORMAT_METADATA,
+    INSPECT_HEADERS,
+    METADATA_NAMESPACE,
+    PROVIDER_METADATA,
+)
 
 ENVOY_VERSION = "1.39.6"
 """The Envoy release the configuration is written for and tested with. 1.39.1 is the earliest that works: it has the `ext_proc` fixes that keep a body whole when it is held."""
@@ -157,6 +162,11 @@ def envoy_config(
                     "grpc_service": {"envoy_grpc": {"cluster_name": _SHIM_CLUSTER}},
                     "failure_mode_allow": False,
                     "message_timeout": f"{message_timeout:g}s",
+                    # the shim names each exchange in dynamic metadata, for an
+                    # access log to match the record log on
+                    "metadata_options": {
+                        "receiving_namespaces": {"untyped": [METADATA_NAMESPACE]}
+                    },
                     "processing_mode": {
                         "request_header_mode": "SEND",
                         "request_body_mode": "BUFFERED",

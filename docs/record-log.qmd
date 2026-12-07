@@ -1,7 +1,7 @@
 ---
 title: "Record Log"
 description: "A sentinel sidecar's record of what its sentinel did with every call, written as each thing happens, for agents with no eval as much as for evals."
-llms-description: "The sentinel sidecar's record log (--record-log stdout, or record_log: stdout in the server stanza): one JSON line per record a monitor or protocol made, after a first start entry that says what the sidecar runs and how (versions, host, the sentinel as an eval log records it, and its settings), per stage outcome of a call, and per question for a person, written as each happens; every entry carries the log's id, a sequence number from 1, the sentinel, the run, the proxy's id for the exchange and, for an eval's call, the eval, sample and x-irid. record_log_fallback (fail_open by default, or fail_closed) says what the sidecar does once an entry can't be written: carry on, or go out of service until it restarts. How to keep it from being rewritten, how to match it to LiteLLM's and Envoy's own logs (inspect_sentinel_id in LiteLLM's spend_logs_metadata, Envoy's x-request-id), how to read it into sentinel_steps() and summarize_sentinel() with read_record_log(), and what it holds that an eval's log (.eval) and the proxy's own log don't: what the sentinel did on calls with no eval, what --no-eval-results withholds, a team channel's questions and every try of a call; Envoy's access log keeps no request or reply bodies in its default format, and the Envoy configuration the sidecar writes has no access log."
+llms-description: "The sentinel sidecar's record log (--record-log stdout, or record_log: stdout in the server stanza): one JSON line per record a monitor or protocol made, after a first start entry that says what the sidecar runs and how (versions, host, the sentinel as an eval log records it, and its settings), per stage outcome of a call, and per question for a person, written as each happens; every entry carries the log's id, a sequence number from 1, the sentinel, the run, the proxy's id for the exchange and, for an eval's call, the eval, sample and x-irid. record_log_fallback (fail_open by default, or fail_closed) says what the sidecar does once an entry can't be written: carry on, or go out of service until it restarts. How to keep it from being rewritten, how to match it to LiteLLM's and Envoy's own logs (inspect_sentinel_id in LiteLLM's spend_logs_metadata, the exchange id the shim gives Envoy as dynamic metadata, written by an access log with %DYNAMIC_METADATA(inspect_sentinel:exchange)%, not x-request-id, which a caller sets), how to read it into sentinel_steps() and summarize_sentinel() with read_record_log(), and what it holds that an eval's log (.eval) and the proxy's own log don't: what the sentinel did on calls with no eval, what --no-eval-results withholds, a team channel's questions and every try of a call; Envoy's access log keeps no request or reply bodies in its default format, and the Envoy configuration the sidecar writes has no access log."
 ---
 
 ## Overview
@@ -143,7 +143,22 @@ Keep the proxy's own log of requests and replies where it has one: the record lo
 
 **Behind LiteLLM.** The guardrail makes a fresh id for each exchange on a route it judges, since a caller can set LiteLLM's call id. It writes that id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, replacing any value a caller set there, before anything else, so a request the guardrail refuses itself carries it too, and sends LiteLLM's call id as `proxy_call_id`. A call on a route the guardrail doesn't judge has no `inspect_sentinel_id`, and no entry. So a reader matches an entry's `exchange` to `inspect_sentinel_id` in the metadata of LiteLLM's logging callbacks (the standard logging payload) or of its spend-log rows, or its `proxy_call_id` to LiteLLM's call id. A successful call's spend-log row is filed under the provider's reply id, not LiteLLM's call id, so there `inspect_sentinel_id` is what matches. A call refused on `/v1/messages` has no `inspect_sentinel_id` in its spend-log row, as LiteLLM builds a refused call's row from `metadata` alone; its logging callbacks still carry it.
 
-**Behind Envoy.** The shim makes its own id for each exchange, `exchange`, which Envoy's logs don't have, and sends Envoy's `x-request-id` as `proxy_call_id`. The configuration the sidecar writes for Envoy has no access log: add one that records `%REQ(X-REQUEST-ID)%`, and match on it. Envoy makes the id for a request from outside, and keeps the one a trusted internal caller sent. Envoy's access log, in its default format, has a request's line, status and times, not its body or its reply's, so this matches an entry to what Envoy logged of the call, not to its traffic.
+**Behind Envoy.** The shim makes its own id for each exchange, `exchange`, and gives it to Envoy as dynamic metadata, which the configuration the sidecar writes lets it set. That configuration has no access log: add one to its `http_connection_manager` that writes the id, and match on `exchange`:
+
+``` yaml
+access_log:
+- name: envoy.access_loggers.stdout
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+    log_format:
+      json_format:
+        exchange: "%DYNAMIC_METADATA(inspect_sentinel:exchange)%"
+        request_id: "%REQ(X-REQUEST-ID)%"
+        path: "%REQ(:PATH)%"
+        status: "%RESPONSE_CODE%"
+```
+
+Every request the shim answered has its `exchange` in its line, one the sidecar refused at once too. A request it never answered has none: one on a path Envoy has no route for, which never reaches the shim, and one Envoy failed because the sidecar was out of service under `record_log_fallback: fail_closed`, whose entries, if it has any, Envoy's line can't be matched to. The shim also sends Envoy's `x-request-id` as `proxy_call_id`, which the line above writes as `request_id`, but don't match on it: Envoy keeps an `x-request-id` the caller sent, so two calls can share one. Envoy writes its access log every ten seconds, unless it is started with another `--file-flush-interval-msec`. The line has a request's path, status and ids, not its body or its reply's, so this matches an entry to what Envoy logged of the call, not to its traffic.
 
 ## Reading It
 

@@ -20,6 +20,7 @@ from typing import Any, cast
 import anyio
 import grpc
 import pytest
+from google.protobuf import json_format
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
@@ -169,12 +170,12 @@ async def test_inspects_headers_are_taken_out_of_the_request() -> None:
 
 
 @pytest.mark.anyio
-async def test_envoys_id_for_the_request_reaches_the_record_log() -> None:
+async def test_envoy_is_given_the_exchange_its_record_log_entries_name() -> None:
     out = io.StringIO()
     handler = Handler(weather_rule(), record_log=StdoutRecordLog(out))
     headers = {"content-type": "application/json", "x-request-id": "envoy-request-1"}
 
-    await _process(
+    answers = await _process(
         [
             pb.ProcessingRequest(request_headers=_headers(headers)),
             _REQUEST[1],
@@ -192,13 +193,20 @@ async def test_envoys_id_for_the_request_reaches_the_record_log() -> None:
         handler,
     )
 
+    # once the writer's thread has written them
+    assert handler.flush_record_log(5)
     entries = [json.loads(line) for line in out.getvalue().splitlines()]
     assert entries
-    # the shim's own id for the exchange, and Envoy's, which its access log has
+    # the shim's own id for the exchange, and Envoy's x-request-id
     [(exchange, envoy)] = {
         (e["exchange"], e["proxy_call_id"]) for e in entries if e["type"] != "start"
     }
     assert (len(exchange), envoy) == (32, "envoy-request-1")
+    # Envoy is given the exchange on the first answer alone, for its access log
+    given = [json_format.MessageToDict(a.dynamic_metadata) for a in answers]
+    assert given == [{"inspect_sentinel": {"exchange": exchange}}] + [{}] * (
+        len(answers) - 1
+    )
 
 
 def test_provider_at_a_path_is_refused() -> None:
