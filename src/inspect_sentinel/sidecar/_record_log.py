@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TextIO, TypeAlias
 
@@ -24,7 +24,7 @@ from .._context import Context, InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
-from ._host import ListRecorder, Record, Stage
+from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import report_json
 from ._review import Review
 
@@ -593,8 +593,9 @@ def stage_fields(
     judged: bool,
     reason: str | None,
     action: str | None,
+    models: Sequence[ModelUsed] = (),
 ) -> dict[str, Any]:
-    """What became of one stage of a call, as `request_result`'s `stages` say it, with the action its decision took where it was judged.
+    """What became of one stage of a call, as `request_result`'s `stages` say it, with the action its decision took where it was judged, and the models it called.
 
     Args:
         stage: The stage.
@@ -602,12 +603,20 @@ def stage_fields(
         judged: Whether the sentinel judged the step.
         reason: Why it wasn't, where it wasn't.
         action: The action of the step's decision, where a protocol decided.
+        models: The models the step's monitors and protocols called, in the order first called, judged or not, written as `request_result` writes a judged step's. Left out where none was called.
     """
     fields: dict[str, Any] = {"stage": stage, "step_id": step_id, "judged": judged}
     if reason is not None:
         fields["reason"] = reason
     if action is not None:
         fields["action"] = action
+    if models:
+        fields["models"] = [
+            {"model": used.model}
+            if used.role is None
+            else {"role": used.role, "model": used.model}
+            for used in models
+        ]
     return fields
 
 

@@ -80,6 +80,9 @@ class StageOutcome:
     action: str | None = None
     """The action of the step's decision, where it was judged and a protocol decided."""
 
+    models: list[ModelUsed] = field(default_factory=list[ModelUsed])
+    """The models the step's monitors and protocols called, each once, in the order first called: as many as had been called by the time it is read, whether or not the step was judged. Kept only for a handler that writes a record log, which alone reads it."""
+
 
 REPLY_STAGES = frozenset[Stage]({"model_output", "tool_call"})
 """The stages of a reply. The others are a request's."""

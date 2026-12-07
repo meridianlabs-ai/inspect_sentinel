@@ -2973,6 +2973,11 @@ class Handler:
         with noting_models(
             held.attempt.judging_usage if held.attempt is not None else None
         ) as models:
+            # the step's outcome names the models as they are called, so an
+            # entry that says it wasn't judged names those it called first;
+            # kept only for the record log, which alone reads them
+            if entries is not None:
+                outcome.models = models.called
             started = time.monotonic()
             try:
                 with (
@@ -3260,7 +3265,12 @@ class Handler:
             "stage",
             where,
             lambda: stage_fields(
-                outcome.stage, step_id, outcome.judged, outcome.reason, outcome.action
+                outcome.stage,
+                step_id,
+                outcome.judged,
+                outcome.reason,
+                outcome.action,
+                outcome.models,
             ),
         )
 

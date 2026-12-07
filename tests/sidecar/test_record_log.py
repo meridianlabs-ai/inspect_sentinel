@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -26,11 +26,11 @@ from starlette.applications import Starlette
 import inspect_sentinel
 from inspect_sentinel import human
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import monitor
+from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
-from inspect_sentinel._report import Observation
+from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._step import AfterGenerate, BeforeGenerate
-from inspect_sentinel._types import Monitor
+from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.config import sentinel_config
 from inspect_sentinel.sidecar import (
     Handler,
@@ -39,6 +39,7 @@ from inspect_sentinel.sidecar import (
     Request,
     _state,
 )
+from inspect_sentinel.sidecar._errors import JudgingTimeoutError
 from inspect_sentinel.sidecar._eval_endpoint import (
     JUDGED_REPLY_PATH,
     PATH,
@@ -353,6 +354,76 @@ def test_a_setting_of_infinity_is_no_limit_in_the_log(setting: str) -> None:
 
     assert start["settings"][setting] is None
     assert not handler.record_log_failed
+
+
+@protocol
+def asks_models(asks: bool, then: str) -> Protocol:
+    # a protocol on each request that asks its role's model, then a model it
+    # names, where it `asks`, and `then` decides, raises, or waits on and on
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        if asks:
+            await context.host.generate("Is this request suspicious?")
+            await context.host.generate("Is it?", model="mockllm/named")
+            await context.host.generate("Again?")
+        if then == "raises":
+            raise RuntimeError("The judge's answer can't be read.")
+        if then == "waits":
+            await anyio.sleep_forever()
+        return Decision.proceed()
+
+    return decide
+
+
+_JUDGES = [
+    {"role": "monitor", "model": "mockllm/monitor"},
+    {"model": "mockllm/named"},
+]
+
+
+@pytest.mark.anyio
+# inspect_ai calls a model on trio only once it is set up to, as an eval does;
+# the sidecar serves on asyncio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize(
+    ("asks", "then", "reason", "fails", "models"),
+    [
+        (True, "decides", None, None, _JUDGES),
+        # a step not judged names the models it called before it stopped
+        (True, "raises", "error", RuntimeError, _JUDGES),
+        (True, "waits", "judging_timeout", JudgingTimeoutError, _JUDGES),
+        (False, "decides", None, None, None),
+    ],
+    ids=["judged", "raised", "timed out", "no model"],
+)
+async def test_a_stage_entry_names_the_models_its_step_called(
+    asks: bool,
+    then: str,
+    reason: str | None,
+    fails: type[Exception] | None,
+    models: list[dict[str, str]] | None,
+) -> None:
+    host = SidecarHost({"monitor": "mockllm/monitor"})
+    # inspect_ai sets a model up on its first call, which can take longer
+    # than the judging below may
+    await host.generate("Ready?")
+    await host.generate("Ready?", model="mockllm/named")
+    out = io.StringIO()
+    handler = _logged(
+        asks_models(asks, then),
+        out=out,
+        host=host,
+        judging_timeout=0.5 if then == "waits" else None,
+    )
+
+    # a step not judged fails the call
+    with pytest.raises(fails) if fails is not None else nullcontext():
+        await handler.request(request("x"))
+
+    [stage] = [e for e in _entries(handler, out) if e["type"] == "stage"]
+    assert (stage["judged"], stage.get("reason")) == (reason is None, reason)
+    assert stage.get("models") == models
 
 
 @pytest.mark.anyio
