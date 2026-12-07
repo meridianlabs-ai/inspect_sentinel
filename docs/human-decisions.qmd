@@ -277,7 +277,7 @@ In a `concurrent()`, which is what a list or mapping passed to `Task(sentinel=..
 
 Later steps of the same agent can see what a person decided. `step.human_decisions` lists each earlier answer as a `HumanDecision`, with the stage it was made at, the tool calls it covered and the decision. `human_decision_for(step, call_id)` finds the latest one covering a given tool call.
 
-An LLM monitor can use these records to mark tool calls a person already reviewed, so the monitor model does not flag them again. See [LLM Monitors](llm-monitors.qmd#marking-tool-calls-a-person-reviewed) for an example and for what these records do and do not mean.
+An LLM monitor can mark the tool results of calls a person reviewed in its prompt, so the monitor model does not flag those calls again: pass `StepPreprocessor(show_human_decisions=True)`. A result is marked only where Inspect recorded that the call which ran is the call the person decided on (`step.reviewed_results`), so a call another protocol changed after the person approved it isn't marked. See [LLM Monitors](llm-monitors.qmd#marking-tool-calls-a-person-reviewed) for an example and for what these records do and do not mean.
 
 ## Handling Escalations
 
