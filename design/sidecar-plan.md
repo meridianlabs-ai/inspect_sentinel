@@ -1,6 +1,6 @@
 # Implementation plan: the sidecar
 
-How [sidecar.md](sidecar.md) becomes code. Each pull request can be reviewed on its own, has its own tests, and leaves `main` importable and passing. Proposed 2026-10-14; Envoy, incremental streaming and human review added 2026-10-17; the work after step 7 reordered and renumbered, with streaming split into proxy and Inspect client phases, on 2026-10-19; TLS on the sidecar's listeners added as step 16, before Middleman, on 2026-10-20, and its scope settled, with post-quantum key exchange, on 2026-12-04. Measuring what a sentinel did added as steps 18 to 20 on 2026-11-16, and the record log as step 21 on the same day; reordered as steps 18 to 24 on 2026-11-18, at Meridian's request, so typed log fields and the viewer come first.
+How [sidecar.md](sidecar.md) becomes code. Each pull request can be reviewed on its own, has its own tests, and leaves `main` importable and passing. Proposed 2026-10-14; Envoy, incremental streaming and human review added 2026-10-17; the work after step 7 reordered and renumbered, with streaming split into proxy and Inspect client phases, on 2026-10-19; TLS on the sidecar's listeners added as step 16, before Middleman, on 2026-10-20, and its scope settled, with post-quantum key exchange, on 2026-12-04. Measuring what a sentinel did added as steps 18 to 20 on 2026-11-16, and the record log as step 21 on the same day; reordered as steps 18 to 24 on 2026-11-18, at Meridian's request, so typed log fields and the viewer come first. The sidecar under load added as step 25 on 2026-12-07.
 
 Earlier prototype code exists for much of this. It is reused where it fits the design in `sidecar.md`, and rewritten where it does not.
 
@@ -67,6 +67,7 @@ inspect_sentinel
 22 the sidecar client fills them: inspect_ai, after 11, 18 and 21
 23 reading the measures from logs: inspect_ai columns and inspect_sentinel, after 18, 20 and 22
 24 the record log: inspect_sentinel, after 21
+25 the sidecar under load: inspect_sentinel and inspect_ai, after 3, 4, 6, 9 and 11; holds up nothing
 shared state: inspect_sentinel, before more than one sidecar worker or restart continuity
 ```
 
@@ -81,6 +82,8 @@ Step 11's technical prerequisites remain 5, 6 and 7; placing it after 10 is a de
 Steps 18 to 23 let an operator report what a sentinel did: coverage, review latency and escalation rate ([sidecar.md, section 12](sidecar.md#12-measuring-what-a-sentinel-did)). They hold up nothing else. Step 18 comes first: it adds typed fields to inspect_ai's log format, a mechanical change, so that a sentinel inside Inspect and a sidecar fill the same fields, and the viewer and the schema know them. Step 19 shows them in the log viewer. Then the fields are filled: step 20 for a sentinel inside Inspect, and, through a sidecar, step 21 adds times and totals to the sidecar's results and step 22 writes them in. Step 21 builds on step 13's record of each question, and doesn't need step 18, so it can proceed in parallel. Step 23 reads the fields from many logs.
 
 Step 24 writes what the sidecar records to a log outside the sidecar. It follows step 21, because each entry in the log holds the times and the stage outcomes that step 21 adds. It holds up nothing else. An agent with no eval has no eval log, so step 24 is what gives it a record of what a sentinel decided, and the totals that step 21 leaves out.
+
+Step 25 changes how the sidecar behaves when many calls arrive at once: how long it judges a call, how many calls it judges at once, and the settings of the models its monitors call. It changes the endpoint for proxies and the two proxy integrations, so it follows steps 3, 4 and 9, and `request_result` and Inspect's sidecar client, so it follows steps 6 and 11. It holds up nothing else.
 
 ## Step 1: reading provider traffic
 
@@ -439,6 +442,29 @@ Not in this PR:
 
 - **The proxy's own log of requests and replies.** It is the proxy's feature, and the operator turns it on. The docs page says to keep it, and how an entry is matched to it.
 - **Reading the log back into the sidecar after a restart.** The log is a record. The sidecar's working state is [shared and durable state](#follow-up-shared-and-durable-state).
+
+## Step 25: the sidecar under load
+
+Repositories: `inspect_sentinel`, and `inspect_ai` for Inspect's sidecar client. Depends on: steps 3, 4, 6, 9 and 11, which it changes. Raised by Meridian: how the sidecar copes when many runs are judged at once by monitors that call judge models, and whether a client that gives up frees the sidecar's work. The design is in [sidecar.md](sidecar.md), section 5 ("Timing a sentinel" and "Too many calls at once") and section 10.
+
+- **`--agent-call-timeout`** (`agent_call_timeout`), in place of `--judging-timeout`: one budget of clock time for each HTTP try of an agent's model call, from when it reaches the sidecar: judging the request, waiting for the provider, and judging the reply. A try the SDK sends again starts a fresh budget. A person's review is never cut short: the budget pauses while `human()` waits, through the eval or a channel, and `human()` gains a way to tell the sidecar it is waiting on a channel. Under early release, the provider's time stops counting once anything has gone to the client. A judging keeps the deadline of the try that started it; a retry waiting on it can't extend it, and judges for itself if it is cancelled. The budget is the shorter of the client's timeout header and the setting, which is 600 seconds by default. On expiry the answer is unchanged: a 504 from the Envoy shim, and the JSON-RPC error `judging_timeout` to a proxy hook. In Python, `Handler(judging_timeout=...)` becomes `Handler(agent_call_timeout=...)`. `JudgingTimeoutError` and the `judging_timeout` reason keep their names, since they say what happened. Removing `--judging-timeout` is a breaking change, so the pull request is marked as one.
+- **The proxy integrations pass on the client's timeout.** The Envoy shim and the LiteLLM guardrail always pass `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` to the sidecar, as they pass Inspect's own headers. The sentinel is shown them only if the operator lists them, as today.
+- **`--max-agent-calls`** (`max_agent_calls`, and `Handler(max_agent_calls=...)`), 60 by default: once that many agent model calls are being judged, new requests are refused at once with a 429, in the provider's error format, with a random `Retry-After` of 2 to 8 seconds. Calls waiting for a person don't count, a retry shares its call's place, and replies bypass the limit. The endpoint for proxies' refusal gains `retry_after`, which both proxy integrations put on the client's answer. `request_result` gains a busy refusal, and Inspect's sidecar client, in `inspect_ai`, retries it rather than treating it as not judged, so a task that requires a sidecar doesn't fail its sample. An Inspect without that change would read it as not judged.
+- **Settings for judge models:** `generate_config` in the `server` stanza for every judge model, and a role in `model_roles` written as a model and its `config`, as in Inspect's run config file. On the command line, Inspect's own forms: `--generate-config FILE`, and `--model-role` taking `ROLE={model: MODEL, ...}` with the settings beside `model`, as well as today's `ROLE=MODEL`. The default is `adaptive_connections: 300`, with no time limits of its own. Fields other than `adaptive_connections`, `max_connections`, `max_retries`, `timeout`, `attempt_timeout`, `stream_idle_timeout` and `extra_headers` are refused at startup, and so are roles that share a connection pool with different settings.
+- **Middleman.** `MiddlemanHook` ([step 17](#step-17-middleman)) needs the same two changes: pass the `x-stainless-*` headers to the sidecar, and put `retry_after` on the client's 429. Whichever of steps 17 and 25 lands second adds them.
+- **The docs page for operators:** how to size `max_agent_calls`, `adaptive_connections` and memory; what `--run-expiry` also controls; that a fixed `max_connections` is for repeatable benchmarks; and that a client which times out before a held reply starts, such as Claude Code, may need its first-byte timeout raised.
+- **The load test**, kept in `benchmarks/`, so that the figures in section 10 can be measured again: stand-in judge models with a fixed delay, and clients that call the endpoint for proxies as a proxy hook does.
+- Tests:
+  - **Admission:** a request over the limit gets a 429 with a `Retry-After` between 2 and 8 seconds and isn't judged; a reply over it is judged; a call waiting for a person doesn't count; a retry shares its call's place; an eval's client retries a busy refusal.
+  - **Timeouts:** a try's budget is the shorter of its header and the setting; a fresh try gets a fresh budget; a person's review, through the eval or a channel, pauses it and is never cut short; under early release, provider time after the first byte doesn't count; a retry waiting on a judging doesn't extend its deadline, and judges for itself if it is cancelled; a judging past its budget is cancelled and answered as above.
+  - **Headers:** both proxy integrations forward the SDK headers to the sidecar, and the sentinel sees only those the operator lists.
+  - **Judge model settings:** `generate_config` reaches the judge models' calls; for the per-call settings, a role's `config` wins over it and a monitor's own `config` wins over both; a pool takes its connection settings from the role or `generate_config` at startup, and every call to its model uses them; a `model=` call to a role's model gets the role's settings, and one to a model no role names gets `generate_config`; the sidecar drops a monitor's runtime connection settings, with a warning, so they never resize a pool; other fields, and roles sharing a pool with different settings, are refused at startup.
+
+Not in this PR:
+
+- **Sharing capacity fairly between evals**, so that one busy eval can't take most of the limit. It belongs with sentinels chosen by task (see "Not planned yet").
+- **Cancelling judging when a client gives up.** Considered and not taken ([sidecar.md, section 5](sidecar.md#timing-a-sentinel)).
+- **More than one sidecar process.** That is [shared and durable state](#follow-up-shared-and-durable-state).
 
 ## Follow-up: shared and durable state
 
