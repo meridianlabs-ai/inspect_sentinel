@@ -21,7 +21,7 @@ jobs:
     if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@379d22d3de5afc85e1005ad069250ed3969f05e2 # main
+      - uses: meridianlabs-ai/actions/slack-approval-ping@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"
@@ -37,7 +37,7 @@ jobs:
   build:
     permissions:
       contents: read
-    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@379d22d3de5afc85e1005ad069250ed3969f05e2 # main
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
     with:
       python-version: "3.13"
 
@@ -74,7 +74,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: meridianlabs-ai/actions/slack-release-announce@379d22d3de5afc85e1005ad069250ed3969f05e2 # main, 2026-11-16
+      - uses: meridianlabs-ai/actions/slack-release-announce@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main, 2026-11-16
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           title: ":rocket: inspect-sentinel ${{ github.event.release.tag_name }} released"
@@ -89,7 +89,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@379d22d3de5afc85e1005ad069250ed3969f05e2 # main
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
     with:
       python-version: "3.13"
       extras: doc
