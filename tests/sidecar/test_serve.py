@@ -705,9 +705,10 @@ def test_a_sidecar_writes_its_record_log_alone_on_standard_output(
     # every line of standard output is an entry
     entries = [json.loads(line) for line in written.splitlines()]
     assert [(e["sequence"], e["type"]) for e in entries] == [
-        (1, "record"),
-        (2, "stage"),
-        (3, "end"),
+        (1, "start"),
+        (2, "record"),
+        (3, "stage"),
+        (4, "end"),
     ]
     # uvicorn's access log, which it writes to standard output by default, and
     # what the sentinel printed, go to standard error
@@ -893,14 +894,13 @@ def test_a_sidecar_started_with_standard_output_closed_serves_as_its_fallback_sa
             serving.wait()
         reader.join(timeout=30)
 
-    # it started, and the reply's entry, which can't be written, decided as
-    # the fallback says
-    asked, replied = answers
-    assert asked["result"]["action"] == "pass"
-    if passed:
-        assert replied["result"]["action"] == "pass"
-    else:
-        assert replied["error"]["code"] == UNLOGGED
+    # it started, and its first entry, the log's start, which can't be
+    # written, decided every answer as the fallback says
+    for answer in answers:
+        if passed:
+            assert answer["result"]["action"] == "pass"
+        else:
+            assert answer["error"]["code"] == UNLOGGED
     assert "Traceback" not in "".join(log)
 
 
@@ -986,4 +986,4 @@ def test_a_sidecar_started_with_standard_error_closed_keeps_its_record_log_apart
 
     # every line of standard output is an entry, and what was printed is gone
     entries = [json.loads(line) for line in written.splitlines()]
-    assert [e["type"] for e in entries] == ["record", "stage", "end"]
+    assert [e["type"] for e in entries] == ["start", "record", "stage", "end"]

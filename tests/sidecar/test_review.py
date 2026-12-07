@@ -339,7 +339,8 @@ async def test_a_question_answers_the_model_call_pending_review_at_once() -> Non
 def _logged(handler: Handler, out: io.StringIO) -> list[dict[str, Any]]:
     # the record log's entries so far, once its writer has written them
     assert handler.flush_record_log(5)
-    return [json.loads(line) for line in out.getvalue().splitlines()]
+    entries = [json.loads(line) for line in out.getvalue().splitlines()]
+    return [entry for entry in entries if entry["type"] != "start"]
 
 
 class _Refuses:
@@ -366,8 +367,10 @@ class _Refuses:
         self.lines.append(entry)
 
     def entries(self, handler: Handler) -> list[dict[str, Any]]:
+        # the entries about a call it took: all but the log's start
         assert handler.flush_record_log(5)
-        return [json.loads(line) for line in self.lines]
+        entries = [json.loads(line) for line in self.lines]
+        return [entry for entry in entries if entry["type"] != "start"]
 
 
 @protocol

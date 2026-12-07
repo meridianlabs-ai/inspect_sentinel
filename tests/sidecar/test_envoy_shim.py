@@ -195,7 +195,9 @@ async def test_envoys_id_for_the_request_reaches_the_record_log() -> None:
     entries = [json.loads(line) for line in out.getvalue().splitlines()]
     assert entries
     # the shim's own id for the exchange, and Envoy's, which its access log has
-    [(exchange, envoy)] = {(e["exchange"], e["proxy_call_id"]) for e in entries}
+    [(exchange, envoy)] = {
+        (e["exchange"], e["proxy_call_id"]) for e in entries if e["type"] != "start"
+    }
     assert (len(exchange), envoy) == (32, "envoy-request-1")
 
 
@@ -856,10 +858,11 @@ async def test_a_request_sent_on_whose_reply_never_began_is_recorded_as_cut_off(
 
 
 class _Refuses:
-    """A record log destination that takes no entry."""
+    """A record log destination that takes the log's start and no entry about a call."""
 
     def write(self, entry: str) -> None:
-        raise RecordLogError("The destination refused the entry.")
+        if json.loads(entry)["type"] != "start":
+            raise RecordLogError("The destination refused the entry.")
 
 
 class _Aborted(Exception):

@@ -54,7 +54,7 @@ from .._step import (
     Step,
 )
 from .._types import Sentinels
-from ..config import watched_stages
+from ..config import sentinel_config, watched_stages
 from ._errors import JudgingTimeoutError, UnauthorizedError
 from ._errors import not_judged as _not_judged
 from ._exchange import (
@@ -107,6 +107,7 @@ from ._record_log import (
     record_fields,
     review_fields,
     stage_fields,
+    start_fields,
 )
 from ._registration import (
     MAX_TASK_EXPIRY,
@@ -593,7 +594,7 @@ class Handler:
             timestamp_window: How far, in seconds, the `timestamp` of an Inspect eval's model request or call to the endpoint for evals may be from this process's clock. One further is refused, so a `mac` copied from a log is of no use once the window has passed.
             review_timeout: How long, in seconds, a question waits for a person's answer before it expires, when a sentinel asks a person during a run an Inspect eval names. The eval lists the question with `list_pending_questions` and answers it with `answer_question`. The sidecar answers an expired question with caution: `reject` if that was offered, otherwise `terminate`. The judging then continues. None, the default, means no expiry, because a person may take days. The time a question is open doesn't count against `judging_timeout`.
             run_header: A request header whose value names the run of a request no eval names, such as an agent's id for its session. Conversations that send the same value are one run, however they open: a tally is kept for the run, and a sentinel that ends it ends them all. The caller sets the header, so the name is trusted as the caller is, and one not seen before starts a run. By default no header does, and such a run is named by how its conversation opens. An eval's `x-inspect-context` names its run whatever else the request carries.
-            record_log: Where to write the record log: an entry for each record a monitor or protocol makes, each stage's outcome for a call, and each question for a person, as each happens, for every call, whether or not an eval names it. What the handler keeps in memory for `request_result` is then a copy. None, the default, writes no record log.
+            record_log: Where to write the record log: first an entry that says what the handler runs and how, then an entry for each record a monitor or protocol makes, each stage's outcome for a call, and each question for a person, as each happens, for every call, whether or not an eval names it. What the handler keeps in memory for `request_result` is then a copy. None, the default, writes no record log.
             record_log_fallback: What the sidecar does once an entry can't be written to the record log. `fail_open`, the default, carries on, and the sidecar's own log warns. Under `fail_closed`, the record log has failed from then until the sidecar restarts, and `record_log_written` says so. The handler itself goes on judging: whatever hands its answers on, as the sidecar's endpoints and its Envoy shim do, awaits `record_log_written` before each answer that lets a call go on, and hands on only a refusal once it is False. `fail_closed` needs `release` to be `whole`, since text released early can't be held for its entries.
 
         Raises:
@@ -676,6 +677,36 @@ class Handler:
         # The model calls a person was asked about that have a try with the provider
         # now, by the proxy's id for that try's exchange.
         self._operations_with_provider: dict[str, _Operation] = {}
+        if self._entries is not None:
+            settings: dict[str, Any] = {
+                "release": release,
+                "reject_status": reject_status,
+                "judging_timeout": judging_timeout,
+                "eval_results": eval_results,
+                "strictness": strictness,
+                "review_timeout": review_timeout,
+                "run_header": self._run_header,
+                "record_log_fallback": record_log_fallback,
+                "keepalive": keepalive,
+                "timestamp_window": timestamp_window,
+                # the tasks registered beforehand, by name, not what they hold
+                "tasks": sorted(self._tasks),
+                "runtime_task_registration": runtime_task_registration,
+                "task_expiry": task_expiry,
+                "max_task_registrations": max_task_registrations,
+                "max_registration_bytes": max_registration_bytes,
+                # what another host's roles are isn't known
+                "model_roles": self._host.roles
+                if isinstance(self._host, SidecarHost)
+                else None,
+            }
+            # the first entry, written once the handler is whole; made by the
+            # writer, so that one that can't be made is lost, as any entry is
+            self._entries.write(
+                "start",
+                None,
+                lambda: start_fields(sentinel_config(sentinel), settings),
+            )
 
     @property
     def release(self) -> Literal["whole", "early"]:

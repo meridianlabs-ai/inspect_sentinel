@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import platform
 import queue
 import select
+import socket
 import sys
 import threading
 import time
@@ -13,7 +16,10 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TextIO, TypeAlias
 
 import anyio
+from inspect_ai import __version__ as inspect_ai_version
+from inspect_ai.log import SentinelConfig
 
+from .. import __version__
 from .._context import Context, InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._step import Step
@@ -34,8 +40,8 @@ ENTRIES_WAITING = 10_000
 WRITTEN_WAIT = 10.0
 """Under `fail_closed`, the longest an answer waits for the entries made before it to be written, in seconds, before the record log is taken as failed."""
 
-EntryType: TypeAlias = Literal["record", "stage", "review", "end"]
-"""What an entry is: a record a monitor or protocol made, a stage's outcome, a question for a person, or how a call, or one try of an eval's call, ended."""
+EntryType: TypeAlias = Literal["start", "record", "stage", "review", "end"]
+"""What an entry is: the sidecar's start, which says what it runs and how; or, about a call, a record a monitor or protocol made, a stage's outcome, a question for a person, or how a call, or one try of an eval's call, ended."""
 
 
 class RecordLogError(Exception):
@@ -187,14 +193,14 @@ class EntryWriter:
     def write(
         self,
         entry_type: EntryType,
-        where: Where,
+        where: Where | None,
         fields: Callable[[], Mapping[str, Any]],
     ) -> None:
-        """Number an entry about a call and queue it to be written.
+        """Number an entry and queue it to be written.
 
         Args:
             entry_type: What the entry is.
-            where: The call it is about.
+            where: The call it is about, or None for the `start` entry, which is about no call.
             fields: The entry's own fields, made here, so that one that can't be written as JSON loses the entry, and doesn't fail the caller. A report's `metadata` that can't be is written as a note that says so, so it loses none.
         """
         self._sequence += 1
@@ -208,7 +214,7 @@ class EntryWriter:
                     "time": time.time(),
                     "type": entry_type,
                     "sentinel": self._sentinel,
-                    **_where(where),
+                    **(_where(where) if where is not None else {}),
                     **fields(),
                 },
                 allow_nan=False,
@@ -504,6 +510,35 @@ def _where(where: Where) -> dict[str, Any]:
         if where.try_id is not None:
             named["try_id"] = where.try_id
     return named
+
+
+def start_fields(
+    sentinel: SentinelConfig, settings: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The first entry of a record log: what the sidecar runs and how, so that a reader knows what made the entries after it.
+
+    A monitor's or protocol's params are written as an eval log records them, so a secret given as one is in the log. A monitor that needs a secret reads it from its environment.
+
+    Args:
+        sentinel: The sentinel, as `sentinel_config()` records it.
+        settings: The handler's settings. One that isn't a finite number, as a timeout of infinity, is written as null, which is no limit too.
+    """
+    return {
+        "versions": {
+            "inspect_sentinel": __version__,
+            "inspect_ai": inspect_ai_version,
+            "python": platform.python_version(),
+        },
+        "host": socket.gethostname(),
+        "sentinel_config": sentinel.model_dump(mode="json"),
+        # a time of infinity is no limit, as null is, and JSON has no infinity
+        "settings": {
+            name: None
+            if isinstance(value, float) and not math.isfinite(value)
+            else value
+            for name, value in settings.items()
+        },
+    }
 
 
 def record_fields(record: Record, step_id: str) -> dict[str, Any]:

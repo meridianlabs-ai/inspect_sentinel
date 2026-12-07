@@ -492,14 +492,18 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
     log_config = (
         _logging_on_stderr() if arguments.record_log == "stdout" else LOGGING_CONFIG
     )
-    servers = [
-        uvicorn.Server(
-            uvicorn.Config(app, host=arguments.host, port=port, log_config=log_config)
-        )
-        for app, port in apps(handler, arguments)
-    ]
-    shim = _envoy_shim(handler, arguments)
     try:
+        # built here, so that a sidecar that can't serve still writes the
+        # entries it made, its record log's start among them
+        servers = [
+            uvicorn.Server(
+                uvicorn.Config(
+                    app, host=arguments.host, port=port, log_config=log_config
+                )
+            )
+            for app, port in apps(handler, arguments)
+        ]
+        shim = _envoy_shim(handler, arguments)
         anyio.run(_serve_all, servers, shim, handler)
     except KeyboardInterrupt:
         # a server that stops for Ctrl-C raises it again once it has stopped,

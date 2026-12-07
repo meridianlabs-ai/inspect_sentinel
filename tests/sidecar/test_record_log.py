@@ -4,6 +4,8 @@ import base64
 import io
 import json
 import os
+import platform
+import socket
 import subprocess
 import sys
 import threading
@@ -17,9 +19,11 @@ from typing import Any, TextIO
 
 import anyio
 import httpx
+import inspect_ai
 import pytest
 from starlette.applications import Starlette
 
+import inspect_sentinel
 from inspect_sentinel import human
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import monitor
@@ -27,6 +31,7 @@ from inspect_sentinel._host import HumanAnswer, HumanQuestion
 from inspect_sentinel._report import Observation
 from inspect_sentinel._step import AfterGenerate, BeforeGenerate
 from inspect_sentinel._types import Monitor
+from inspect_sentinel.config import sentinel_config
 from inspect_sentinel.sidecar import (
     Handler,
     Pass,
@@ -34,7 +39,14 @@ from inspect_sentinel.sidecar import (
     Request,
     _state,
 )
-from inspect_sentinel.sidecar._eval_endpoint import JUDGED_REPLY_PATH, PATH, eval_routes
+from inspect_sentinel.sidecar._eval_endpoint import (
+    JUDGED_REPLY_PATH,
+    PATH,
+    TOKEN_VARIABLE,
+    eval_routes,
+)
+from inspect_sentinel.sidecar._exchange import MAX_BODY_BYTES
+from inspect_sentinel.sidecar._host import SidecarHost
 from inspect_sentinel.sidecar._json_rpc import UNLOGGED
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
 from inspect_sentinel.sidecar._record_log import (
@@ -42,7 +54,18 @@ from inspect_sentinel.sidecar._record_log import (
     RecordLogFallback,
     StdoutRecordLog,
 )
-from inspect_sentinel.sidecar._serve import handler_from_arguments, parse_arguments
+from inspect_sentinel.sidecar._registration import (
+    MAX_TASK_EXPIRY,
+    MAX_TASK_REGISTRATIONS,
+    FileTask,
+)
+from inspect_sentinel.sidecar._reply_stream import KEEPALIVE_SECONDS
+from inspect_sentinel.sidecar._serve import (
+    handler_from_arguments,
+    parse_arguments,
+    serve,
+)
+from inspect_sentinel.sidecar._sign import TIMESTAMP_WINDOW
 from inspect_sentinel.sidecar._state import MemoryState
 from tests.sidecar._traffic import (
     STREAM,
@@ -75,9 +98,11 @@ def _warnings(capfd: pytest.CaptureFixture[str]) -> list[str]:
 
 
 def _entries(handler: Handler, out: io.StringIO) -> list[Entry]:
-    # every entry made so far, once the writer's thread has written them
+    # every entry about a call made so far, once the writer's thread has
+    # written them: all but the log's start
     assert handler.flush_record_log(5)
-    return [json.loads(line) for line in out.getvalue().splitlines()]
+    entries = [json.loads(line) for line in out.getvalue().splitlines()]
+    return [entry for entry in entries if entry["type"] != "start"]
 
 
 def _logged(
@@ -252,11 +277,82 @@ async def test_entries_are_numbered_from_one_in_one_log() -> None:
         await handler.request(request(id))
         await handler.reply(reply(message(weather("Oslo")), id=id))
 
-    entries = _entries(handler, out)
+    assert handler.flush_record_log(5)
+    entries = [json.loads(line) for line in out.getvalue().splitlines()]
 
+    assert entries[0]["type"] == "start"
     assert [e["sequence"] for e in entries] == list(range(1, len(entries) + 1))
     assert {e["record_log"] for e in entries} == {handler.record_log_id}
     assert {e["version"] for e in entries} == {1}
+
+
+def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
+    out = io.StringIO()
+    sentinel = [scores_turns(), weather_rule("reject", "Tokyo")]
+    handler = _logged(
+        *sentinel,
+        out=out,
+        host=SidecarHost({"monitor": "anthropic/claude-haiku-4-5"}),
+        reject_status=503,
+        run_header="X-Session-Id",
+        tasks={
+            name: FileTask.model_validate({"task": name, "samples": []})
+            for name in ("weather", "arithmetic")
+        },
+        runtime_task_registration=False,
+    )
+
+    assert handler.flush_record_log(5)
+    [start] = [json.loads(line) for line in out.getvalue().splitlines()]
+
+    assert (start["type"], start["sequence"]) == ("start", 1)
+    assert start["record_log"] == handler.record_log_id
+    assert start["sentinel"] == handler.sentinel_name
+    # it is about no call
+    assert not {"exchange", "run", "conversation"} & start.keys()
+    assert start["versions"] == {
+        "inspect_sentinel": inspect_sentinel.__version__,
+        "inspect_ai": inspect_ai.__version__,
+        "python": platform.python_version(),
+    }
+    assert start["host"] == socket.gethostname()
+    # as an eval's log records the sentinel
+    assert start["sentinel_config"] == sentinel_config(sentinel).model_dump(mode="json")
+    assert start["settings"] == {
+        "release": "whole",
+        "reject_status": 503,
+        "judging_timeout": None,
+        "eval_results": True,
+        "strictness": "open",
+        "review_timeout": None,
+        "run_header": "x-session-id",
+        "record_log_fallback": "fail_open",
+        "keepalive": KEEPALIVE_SECONDS,
+        "timestamp_window": TIMESTAMP_WINDOW,
+        # by name, not what they hold
+        "tasks": ["arithmetic", "weather"],
+        "runtime_task_registration": False,
+        "task_expiry": MAX_TASK_EXPIRY,
+        "max_task_registrations": MAX_TASK_REGISTRATIONS,
+        "max_registration_bytes": MAX_BODY_BYTES,
+        "model_roles": {"monitor": "anthropic/claude-haiku-4-5"},
+    }
+
+
+@pytest.mark.parametrize(
+    "setting", ["judging_timeout", "keepalive", "timestamp_window", "task_expiry"]
+)
+def test_a_setting_of_infinity_is_no_limit_in_the_log(setting: str) -> None:
+    out = io.StringIO()
+    handler = _logged(
+        weather_rule(), out=out, fallback="fail_closed", **{setting: float("inf")}
+    )
+
+    assert handler.flush_record_log(5)
+    [start] = [json.loads(line) for line in out.getvalue().splitlines()]
+
+    assert start["settings"][setting] is None
+    assert not handler.record_log_failed
 
 
 @pytest.mark.anyio
@@ -428,6 +524,35 @@ def test_the_record_log_is_off_unless_the_configuration_names_it(
     assert handler_from_arguments(off).record_log_id is None
 
 
+# standard output that takes a while to take each line, so that only a
+# sidecar that waits for its entries has them written
+class _Slow(io.StringIO):
+    def write(self, text: str) -> int:
+        time.sleep(0.5)
+        return super().write(text)
+
+
+def test_a_sidecar_that_cant_serve_still_writes_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        "sentinel:\n  name: weather_rule\nserver:\n  record_log: stdout\n"
+    )
+    # an endpoint for evals on a port of its own, with no token for it
+    monkeypatch.delenv(TOKEN_VARIABLE, raising=False)
+    arguments = parse_arguments(["--sentinel", str(config), "--eval-port", "9001"])
+    out = _Slow()
+    handler = handler_from_arguments(arguments, record_log_stream=out)
+
+    with pytest.raises(ValueError, match="token"):
+        serve(handler, arguments)
+
+    # written whole before serve returned, with no flush of the test's own
+    [start] = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert (start["type"], start["record_log"]) == ("start", handler.record_log_id)
+
+
 class _Destination:
     """A destination of the record log's own, as another than standard output would be: it keeps each line it takes, and refuses one while `refuses` says so."""
 
@@ -441,8 +566,10 @@ class _Destination:
         self.lines.append(entry)
 
     def entries(self, handler: Handler) -> list[Entry]:
+        # the entries about a call it took: all but the log's start
         assert handler.flush_record_log(5)
-        return [json.loads(line) for line in self.lines]
+        entries = [json.loads(line) for line in self.lines]
+        return [entry for entry in entries if entry["type"] != "start"]
 
 
 # A sidecar whose record log's destination stops taking entries, in a process
@@ -907,17 +1034,17 @@ async def test_an_answer_whose_entries_cant_be_written_is_unlogged_where_set(
 ) -> None:
     handler = _logged(scores_turns(), weather_rule(), out=unwritable, fallback=fallback)
     async with _proxy(handler) as client:
-        # nothing watches the request, so nothing was to be written for it
+        # nothing watches the request, but the log's start was lost before it
         asked = await _rpc(client, "judge_request", **_asks("x"))
         replied = await _rpc(client, "judge_reply", **_replies("x", body, status))
 
-    assert asked["result"]["action"] == "pass"
-    # a reply passed on, and a provider's error passed through, alike
-    assert answered in replied
-    if answered == "error":
-        assert replied["error"]["code"] == UNLOGGED
-    else:
-        assert replied["result"]["action"] == "pass"
+    # a request, a reply passed on, and a provider's error passed through, alike
+    for answer in (asked, replied):
+        assert answered in answer
+        if answered == "error":
+            assert answer["error"]["code"] == UNLOGGED
+        else:
+            assert answer["result"]["action"] == "pass"
 
 
 @pytest.mark.anyio

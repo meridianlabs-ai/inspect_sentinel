@@ -104,7 +104,8 @@ def read_record_log(
     missing = _missing(entries)
     calls: dict[tuple[Any, ...], _Call] = {}
     for entry in entries:
-        calls.setdefault(_call_key(entry), _Call()).add(entry)
+        if entry["type"] != "start":
+            calls.setdefault(_call_key(entry), _Call()).add(entry)
     events: list[dict[str, Any]] = []
     samples: dict[tuple[Any, ...], _Sample] = {}
     for call in sorted(calls.values(), key=lambda call: call.first):
@@ -270,6 +271,12 @@ def _problem(entry: dict[str, Any]) -> str | None:
     if not _is_whole(sequence) or cast("int", sequence) < 1:
         return "one has no number"
     kind = entry.get("type")
+    if kind == "start":
+        # what the sidecar ran and how, which no frame holds: kept only for its
+        # number, so that a log's first entry isn't taken as missing
+        if not _is_text(entry.get("sentinel")) or not _is_time(entry.get("time")):
+            return "a start entry has no sentinel or time"
+        return None
     if kind not in ("record", "stage", "review", "end"):
         return f"one is of type {kind!r}"
     for name in ("exchange", "sentinel"):

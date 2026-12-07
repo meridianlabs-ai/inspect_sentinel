@@ -352,6 +352,7 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
     handler = await _evals_call(out)
     whole = _written(handler, out, tmp_path / "whole.log")
     lines = whole.read_text().splitlines()
+    # the log's start, whose number is the first
     first = json.loads(lines[0])
     end = next(json.loads(line) for line in lines if json.loads(line)["type"] == "end")
     stage = next(
@@ -387,6 +388,8 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
             "try_number": "oops",
             "sequence": stage["sequence"],
         },
+        # a start that names no sentinel
+        {**first, "sentinel": None},
     ]
     mixed = tmp_path / "mixed.log"
     mixed.write_text("\n".join([*map(json.dumps, broken), *lines]) + "\n")
@@ -396,4 +399,4 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
 
     assert _steps(read) == _steps(read_record_log(whole))
     [warned] = [r.getMessage() for r in caplog.records]
-    assert "9 lines of" in warned
+    assert "10 lines of" in warned
