@@ -25,7 +25,7 @@ from google.protobuf import json_format
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import BeforeToolCall
+from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
@@ -366,12 +366,22 @@ async def test_refusal_outside_the_error_statuses_is_sent_as_a_500() -> None:
 
 
 class _ReplacesEveryRequest:
+    # replaces every request, and keeps what it is told of each reply not judged
+
+    def __init__(self) -> None:
+        self.not_judged: list[str] = []
+
     async def request(self, request: Request) -> Replace:
         return Replace(b"{}")
+
+    async def reply_not_judged(self, id: str, reason: str) -> None:
+        self.not_judged.append(reason)
 
 
 @pytest.mark.anyio
 async def test_request_without_a_body_that_the_sidecar_replaces_is_refused() -> None:
+    handler = _ReplacesEveryRequest()
+
     answers = await _process(
         [
             pb.ProcessingRequest(
@@ -380,13 +390,15 @@ async def test_request_without_a_body_that_the_sidecar_replaces_is_refused() -> 
                 )
             )
         ],
-        _ReplacesEveryRequest(),
+        handler,
     )
 
     assert [answer.WhichOneof("response") for answer in answers] == [
         "immediate_response"
     ]
     assert answers[0].immediate_response.status.code == 500
+    # what the handler decided was never sent, so it awaits no reply
+    assert handler.not_judged == ["error"]
 
 
 def test_eval_endpoint_left_out_is_not_routed() -> None:
@@ -841,11 +853,43 @@ async def test_nothing_is_left_delivering_once_envoy_stops_reading() -> None:
     assert _delivering() == []
 
 
+@protocol
+def holds_requests(judging: anyio.Event, release: anyio.Event) -> Protocol:
+    """Let every request go once `release` is set, setting `judging` when asked."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        judging.set()
+        await release.wait()
+        return None
+
+    return decide
+
+
+def _ends(handler: Handler, out: io.StringIO) -> list[tuple[str, str | None]]:
+    assert handler.flush_record_log(5)
+    return [
+        (entry["state"], entry.get("reason"))
+        for entry in map(json.loads, out.getvalue().splitlines())
+        if entry["type"] == "end"
+    ]
+
+
 @pytest.mark.anyio(backends=["asyncio"])
-async def test_a_request_sent_on_whose_reply_never_began_is_recorded_as_cut_off() -> (
-    None
-):
-    handler = await holding(Handler(weather_rule()))
+@pytest.mark.parametrize("while_judged", [False, True], ids=["sent_on", "judged"])
+async def test_a_request_whose_reply_never_began_is_recorded_as_cut_off(
+    while_judged: bool,
+) -> None:
+    # Envoy goes away before the provider's reply begins: once the request
+    # was sent on, or while it was judged, and it was let go after
+    judging, release = anyio.Event(), anyio.Event()
+    if not while_judged:
+        release.set()
+    out = io.StringIO()
+    handler = await holding(
+        Handler(holds_requests(judging, release), record_log=StdoutRecordLog(out))
+    )
     shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
 
     async def sent() -> AsyncIterator[pb.ProcessingRequest]:
@@ -853,16 +897,27 @@ async def test_a_request_sent_on_whose_reply_never_began_is_recorded_as_cut_off(
             yield each
         await asyncio.Event().wait()
 
-    answers = cast(
-        AsyncGenerator[pb.ProcessingResponse],
-        shim.Process(sent(), cast(Any, _Context(_ANTHROPIC))),
-    )
-    await answers.__anext__()
-    await answers.__anext__()
-    # Envoy goes away before the provider's reply begins
-    await answers.aclose()
+    answered: list[pb.ProcessingResponse] = []
 
+    async def envoy() -> None:
+        async for answer in shim.Process(sent(), cast(Any, _Context(_ANTHROPIC))):
+            answered.append(answer)
+
+    waiting = asyncio.ensure_future(envoy())
+    with anyio.fail_after(10):
+        await judging.wait()
+        while not while_judged and len(answered) < 2:
+            await anyio.sleep(0.01)
+    await _until_blocked()
+    waiting.cancel()
+    with suppress(asyncio.CancelledError):
+        await waiting
+    release.set()
+    await _until_blocked()
+
+    assert len(answered) == (1 if while_judged else 2)
     assert await _not_judged(handler) == ("not_judged", "cut_off")
+    assert _ends(handler, out) == [("not_judged", "cut_off")]
 
 
 class _Refuses:

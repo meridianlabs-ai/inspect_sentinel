@@ -123,7 +123,10 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         task.add_done_callback(self._judging.discard)
 
     async def _judged(
-        self, judging: Awaitable[T], orphaned: Callable[[Exception], object]
+        self,
+        judging: Awaitable[T],
+        orphaned: Callable[[Exception], object],
+        unseen: Callable[[T], object],
     ) -> T:
         # The judgment runs as a task of its own, which a stream that ends
         # doesn't cancel: the sentinel finishes and its decision is kept, as
@@ -138,12 +141,15 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
             await asyncio.wait({task})
         except asyncio.CancelledError:
             # Envoy stopped waiting. What the judgment raises later goes to
-            # `orphaned`, as it would have been handled here.
+            # `orphaned`, as it would have been handled here, and what it
+            # decides, which Envoy is never handed, to `unseen`.
             def retrieved(done: asyncio.Future[T]) -> None:
                 if not done.cancelled():
                     raised = done.exception()
                     if isinstance(raised, Exception):
                         orphaned(raised)
+                    elif raised is None:
+                        unseen(done.result())
 
             task.add_done_callback(retrieved)
             raise
@@ -170,7 +176,12 @@ class _Exchange:
         handler: Handler,
         *,
         judged: Callable[
-            [Awaitable[Answer], Callable[[Exception], object]], Awaitable[Answer]
+            [
+                Awaitable[Answer],
+                Callable[[Exception], object],
+                Callable[[Answer], object],
+            ],
+            Awaitable[Answer],
         ],
         spawn: Callable[[Awaitable[None]], None],
         max_body_bytes: int,
@@ -357,8 +368,10 @@ class _Exchange:
             return [judged]
         if judged.request_body.response.HasField("body_mutation"):
             # the handler replaced a request that has no body to replace,
-            # which Envoy can't be told to send, so it doesn't go on
+            # which Envoy can't be told to send, so it doesn't go on, and the
+            # handler doesn't wait for its reply
             self._forwarded = False
+            await self._handler.reply_not_judged(self._id, "error")
             return [
                 self._refuse(
                     500,
@@ -388,7 +401,10 @@ class _Exchange:
             proxy_call_id=self._envoy_request_id,
         )
         answer = await self._judge(
-            self._handler.request(request), "request", reply=False
+            self._handler.request(request),
+            "request",
+            reply=False,
+            unseen=self._not_sent_on,
         )
         if isinstance(answer, Refuse):
             return self._refusal(answer)
@@ -604,15 +620,27 @@ class _Exchange:
         )
 
     async def _judge(
-        self, judging: Awaitable[Answer], what: str, *, reply: bool
+        self,
+        judging: Awaitable[Answer],
+        what: str,
+        *,
+        reply: bool,
+        unseen: Callable[[Answer], object] = lambda _: None,
     ) -> Answer:
         def not_judged(ex: Exception) -> Refuse:
             return self._not_judged(ex, what, reply=reply)
 
         try:
-            return await self._judged(judging, not_judged)
+            return await self._judged(judging, not_judged, unseen)
         except Exception as ex:
             return not_judged(ex)
+
+    def _not_sent_on(self, answer: Answer) -> None:
+        # Envoy stopped waiting while the request was judged, so a request
+        # let go was never sent on, and its reply is cut off before it began,
+        # as `close` records one sent on whose reply never began
+        if not isinstance(answer, Refuse):
+            self._spawn(self._handler.reply_not_judged(self._id, "cut_off"))
 
     def _not_judged(self, ex: Exception, what: str, *, reply: bool) -> Refuse:
         return refusal_for(ex, what, self._id, reply=reply)
