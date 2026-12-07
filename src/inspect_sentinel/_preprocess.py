@@ -632,8 +632,8 @@ def _still_reviewed(message: _Reviewed, calls: Mapping[str, ToolCall]) -> bool:
     # message, its producing turn, or (through a copy of the step that
     # aliases them) the call the mark names: the message must still be the
     # record's result, the call named must still be the call that ran, and
-    # the producing turn, where the rendered list still holds it (a window
-    # may have cut it), must show that call
+    # the producing turn, where the rendered list or a context-window cut
+    # still holds it (a window may have left it out), must show that call
     record = message.reviewed
     shown = calls.get(message.tool_call_id or "")
     return (
