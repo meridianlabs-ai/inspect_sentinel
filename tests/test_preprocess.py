@@ -62,6 +62,7 @@ from inspect_sentinel import (
     unrenderable,
 )
 from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._preprocess import render_step
 from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._runner import run_monitors, run_protocols, run_sentinel
 from inspect_sentinel._types import Monitor, MonitorGroup, Protocol
@@ -2652,6 +2653,34 @@ async def test_a_transform_that_rewrites_the_call_unmarks_its_result() -> None:
     rendered = await render(step, replace(SHOW, transform=redacted), nonce=N)
     assert "[redacted]" in rendered
     assert review_lines(rendered) == []
+
+
+@pytest.mark.parametrize("rewritten", [False, True])
+@pytest.mark.anyio
+async def test_a_context_window_cut_keeps_a_rewritten_call_unmarked(
+    rewritten: bool,
+) -> None:
+    # `Host.score`'s head cut drops the producing turn and keeps its result:
+    # the mark must still agree with the turn it dropped, unlike a turn a
+    # window left out, so a call a transform rewrote stays unmarked, and an
+    # unchanged one keeps its mark
+    async def redacted(step: Step) -> Step:
+        def edit(m: ChatMessage) -> ChatMessage:
+            if not isinstance(m, ChatMessageAssistant) or not m.tool_calls:
+                return m
+            calls = [replace(c, arguments={"cmd": "[redacted]"}) for c in m.tool_calls]
+            return m.model_copy(update={"tool_calls": calls})
+
+        return replace(step, input=[edit(m) for m in step.input or []])
+
+    step = reviewed([reviewed_after(A, OUT)], [user("task"), asks("r", A), OUT])
+    shown = await preprocess_step(
+        step, replace(SHOW, transform=redacted if rewritten else None)
+    )
+    rendered, _ = await render_step(shown, nonce=N, cut={"input": 2})
+    assert "earlier messages left out to fit the context window" in rendered
+    assert f"TOOL ({N}):\nout" in rendered
+    assert len(review_lines(rendered)) == (0 if rewritten else 1)
 
 
 @pytest.mark.anyio

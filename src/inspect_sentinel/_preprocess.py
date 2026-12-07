@@ -175,7 +175,7 @@ class StepPreprocessor(Generic[S]):
 
     What the line claims follows the record. A decision after the call ran is about the result as the person was shown it. A decision before the call ran is about the call, and the line says it is not about the result. Where an agent bridge's scaffold ran the call (`observed=False`), the line says the host did not see it run and, for a review of the result, that the person saw the result as the agent reported it. An approval is stated as the person's; any other answer is stated as the answer recorded, since a prompt the person closed without choosing is recorded as a `reject` or `terminate` whose explanation says so. The call is named by its function, quoted as a JSON string, and its arguments, as a single-line JSON object; the explanation is quoted as a JSON string, since a person's reason can quote the agent. The line is fixed wording around those parts, and it never reads as permission for a similar call.
 
-    It applies after the omissions and before `transform`, which sees each marked result as a `ChatMessageTool` and keeps the mark when it keeps the message unchanged (a copy made with `model_copy()` keeps it too). The line is rendered only while it is still true of what the prompt shows: the message must still be the record's result (`covers()`), and the call it names, and the producing turn where the rendered list still holds it, must still have the record's `call_digest`. So a `transform`, or a later preprocessing of a marked step, that changes a marked result's content or rewrites its call leaves it unmarked. Off by default, so a prompt without it is unchanged; `Host.score`'s default template adds a paragraph on the line when it is on. A step with no `reviewed_results` (`None`, as under a proxy or in a replay from messages) marks nothing."""
+    It applies after the omissions and before `transform`, which sees each marked result as a `ChatMessageTool` and keeps the mark when it keeps the message unchanged (a copy made with `model_copy()` keeps it too). The line is rendered only while it is still true of what the prompt shows: the message must still be the record's result (`covers()`), and the call it names, and the producing turn where the rendered list still holds it (or `Host.score`'s context-window cut dropped it), must still have the record's `call_digest`. So a `transform`, or a later preprocessing of a marked step, that changes a marked result's content or rewrites its call leaves it unmarked. Off by default, so a prompt without it is unchanged; `Host.score`'s default template adds a paragraph on the line when it is on. A step with no `reviewed_results` (`None`, as under a proxy or in a replay from messages) marks nothing."""
 
     transform: Callable[[S], Awaitable[S]] | None = None
     """Any further change, applied last to the thinned step. It returns a step of the same type. The messages it is given are the host's own objects: copy one before changing it."""
@@ -415,7 +415,11 @@ async def render_step(
     def hidden_marker(count: int) -> str:
         return f"{hidden_line(count, nonce)}\n"
 
-    async def text(messages: Sequence[ChatMessage] | None, unknown: str) -> str:
+    async def text(
+        messages: Sequence[ChatMessage] | None,
+        unknown: str,
+        dropped: Sequence[ChatMessage] = (),
+    ) -> str:
         if messages is None:
             return unknown
         # placeholders are one marker line where their hidden messages stood
@@ -425,8 +429,16 @@ async def render_step(
         parts: list[str] = []
         shown: list[ChatMessage] = []
         hidden = 0
-        # the calls of the assistant messages rendered so far, by call id
-        calls: dict[str, ToolCall] = {}
+        # the calls of the assistant messages before each message, by call
+        # id: those a context-window cut dropped (`dropped`), which a mark
+        # must still agree with although they are not shown, unlike a turn a
+        # window left out, and those rendered so far
+        calls: dict[str, ToolCall] = {
+            call.id: call
+            for message in dropped
+            if isinstance(message, ChatMessageAssistant)
+            for call in message.tool_calls or ()
+        }
         for message in [*messages, None]:
             if isinstance(message, ChatMessageAssistant):
                 calls.update((call.id, call) for call in message.tool_calls or ())
@@ -461,7 +473,8 @@ async def render_step(
             return unknown
         if not cut.get(source, 0):
             return await text(messages, unknown)
-        kept = await text(messages[cut_start(messages, cut, source) :], unknown)
+        start = cut_start(messages, cut, source)
+        kept = await text(messages[start:], unknown, messages[:start])
         marker = (
             f"[{cut[source]} earlier messages left out to fit the context window{mark}]"
         )
