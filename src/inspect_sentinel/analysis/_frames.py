@@ -21,7 +21,7 @@ def records(
     # missing value its columns hold
     held: Any = frame
     if len(held) == 0:
-        # inspect_ai 0.3.293 and before gives no columns to a frame of no events
+        # a frame of no rows needs no columns, as one built by hand may have none
         return []
     missing = [name for name in needed if name not in held.columns]
     if missing:

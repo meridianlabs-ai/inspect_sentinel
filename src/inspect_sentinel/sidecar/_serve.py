@@ -5,8 +5,10 @@ import copy
 import io
 import logging
 import os
+import ssl
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, cast
 
@@ -30,6 +32,7 @@ from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_f
 from ._reply_stream import KEEPALIVE_SECONDS
 from ._sign import TIMESTAMP_WINDOW
 from ._state import RUN_EXPIRY, MemoryState
+from ._tls import ServerTls, read_tls
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -67,6 +70,37 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="PORT",
         help=f"Serve the endpoint for evals on a port of its own, with a token of its own read from {TOKEN_VARIABLE}, for a deployment where something other than the eval can make model calls through the proxy. By default it shares --port, and the proxy's access control.",
+    )
+    parser.add_argument(
+        "--health-port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="Answer health checks on a port of their own as well, over plain HTTP whatever the other ports serve, for a probe that can't present a client certificate. It serves only /health, which every HTTP port answers too.",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=None,
+        metavar="FILE",
+        help="Serve TLS on every port but --health-port, with this certificate, in PEM, followed by any intermediate certificates. Needs --tls-key. Certificates are read at startup, so a new one needs a restart.",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=None,
+        metavar="FILE",
+        help="The private key of --tls-cert, in PEM, unencrypted.",
+    )
+    parser.add_argument(
+        "--tls-client-ca",
+        default=None,
+        metavar="FILE",
+        help="Require a client certificate signed by one of the CAs in this PEM file on the ports proxies call: --port and --envoy-port. --eval-port asks for none, as an eval presents its token instead. A file of several CAs lets certificates from a new CA in while the old one's are still in use.",
+    )
+    parser.add_argument(
+        "--tls-post-quantum",
+        choices=["preferred", "required"],
+        default="preferred",
+        help="Whether TLS key exchange with a post-quantum component is preferred or required. preferred, the default, takes OpenSSL's own choice, which puts the hybrid X25519MLKEM768 first from OpenSSL 3.5 and accepts traditional key exchange from a client without it. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange: it needs Python 3.15 or later and OpenSSL 3.5 or later, and, with --envoy-port, --tls-client-ca, as gRPC can't restrict the shim's key exchange and only Envoy, configured with --post-quantum required, may reach it.",
     )
     parser.add_argument(
         "--envoy-port",
@@ -204,10 +238,28 @@ class EnvoySettings(BaseModel):
     """The request headers the shim shows the sentinel besides Inspect's own, `--envoy-header`."""
 
 
+class TlsSettings(BaseModel):
+    """The `tls` stanza inside `server`: the certificates the sidecar serves TLS with, which the options that start `--tls-` set too. A relative path is found beside the configuration file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cert: str | None = None
+    """The certificate served on every port but the health port, `--tls-cert`."""
+
+    key: str | None = None
+    """The certificate's private key, `--tls-key`."""
+
+    client_ca: str | None = None
+    """The CAs a proxy's client certificate must be signed by, `--tls-client-ca`."""
+
+    post_quantum: Literal["preferred", "required"] | None = None
+    """Whether key exchange with a post-quantum component is preferred or required, `--tls-post-quantum`."""
+
+
 class ServerSettings(BaseModel):
     """The `server` stanza of a configuration file: the server's own settings, beside the sentinel.
 
-    Each key is one of the command-line options, with underscores, and a `--no-` option is the setting turned off. Model roles are `model_roles`, as inspect_ai names them. The Envoy shim's settings are in a stanza of their own, `envoy`.
+    Each key is one of the command-line options, with underscores, and a `--no-` option is the setting turned off. Model roles are `model_roles`, as inspect_ai names them. The Envoy shim's settings are in a stanza of their own, `envoy`, and the certificates in another, `tls`.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -216,7 +268,9 @@ class ServerSettings(BaseModel):
     host: str | None = None
     port: int | None = None
     eval_port: int | None = None
+    health_port: int | None = None
     envoy: EnvoySettings | None = None
+    tls: TlsSettings | None = None
     reject_status: int | None = None
     judging_timeout: float | None = None
     eval_results: bool | None = None
@@ -244,6 +298,20 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
         lambda roles, _: [f"{role}={model}" for role, model in roles.items()],
     ),
     "envoy_headers": ("--envoy-header", "envoy_header", lambda names, _: list(names)),
+    # a file the stanza names is found beside the configuration file
+    **{
+        f"tls_{name}": (
+            f"--tls-{name.replace('_', '-')}",
+            f"tls_{name}",
+            lambda path, base: str(base / path),
+        )
+        for name in ("cert", "key", "client_ca")
+    },
+    "tls_post_quantum": (
+        "--tls-post-quantum",
+        "tls_post_quantum",
+        lambda value, _: value,
+    ),
     "eval_results": ("--no-eval-results", "no_eval_results", lambda on, _: not on),
     "runtime_task_registration": (
         "--no-runtime-task-registration",
@@ -256,6 +324,7 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
             "host",
             "port",
             "eval_port",
+            "health_port",
             "envoy_port",
             "reject_status",
             "judging_timeout",
@@ -326,7 +395,7 @@ def _flat(settings: dict[str, Any]) -> Iterator[tuple[str, Any]]:
     # each setting by the name of its option, a stanza's inside it by the
     # stanza's name and its own: `envoy`'s `port` is `envoy_port`
     for name, value in settings.items():
-        if name == "envoy":
+        if name in ("envoy", "tls"):
             for inner, set_to in cast("dict[str, Any]", value).items():
                 yield f"{name}_{inner}", set_to
         else:
@@ -430,33 +499,68 @@ def handler_from_arguments(
     )
 
 
+@dataclass(frozen=True)
+class Listener:
+    """An app the sidecar serves, the port it serves it on, and how."""
+
+    app: Starlette
+    port: int
+
+    tls: bool = True
+    """Whether it is served over TLS, when the sidecar has a certificate. The health port is plain whatever the others are."""
+
+    client_certificate: bool = False
+    """Whether a client certificate is required, when the sidecar has CAs to check one against: on the ports proxies call."""
+
+
 def apps(
-    handler: Handler, arguments: argparse.Namespace
-) -> list[tuple[Starlette, int]]:
-    """The apps to serve, each with its port: the endpoints for proxies and for evals together, or each on a port of its own.
+    handler: Handler, arguments: argparse.Namespace, tls: ServerTls | None = None
+) -> list[Listener]:
+    """The apps to serve, each on its port: the endpoints for proxies and for evals together, or each on a port of its own, and the health port if it has one.
 
     Args:
         handler: The handler a proxy's requests and replies are put to.
         arguments: Parsed arguments that `add_arguments` defined.
+        tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
 
     Raises:
         ValueError: If the endpoint for evals has a port of its own, and no token is set for it.
     """
-    proxy = proxy_app(handler, max_body_bytes=arguments.max_body_bytes)
+    notice = tls.notice if tls is not None else None
+    proxy = proxy_app(
+        handler, max_body_bytes=arguments.max_body_bytes, health_notice=notice
+    )
+
+    def out_of_service() -> bool:
+        return handler.record_log_failed
+
     results = not arguments.no_eval_results
+    health = (
+        [
+            Listener(
+                Starlette(routes=[health_route(notice, out_of_service)]),
+                arguments.health_port,
+                tls=False,
+            )
+        ]
+        if arguments.health_port is not None
+        else []
+    )
     if arguments.eval_port is None:
         evals = eval_routes(
             handler, max_body_bytes=arguments.max_body_bytes, results=results
         )
         # with the proxy app's lifespan, in which its reply streams run
         return [
-            (
+            Listener(
                 Starlette(
                     routes=[*proxy.routes, *evals],
                     lifespan=proxy.router.lifespan_context,
                 ),
                 arguments.port,
-            )
+                client_certificate=True,
+            ),
+            *health,
         ]
     token = os.environ.get(TOKEN_VARIABLE, "")
     if not token:
@@ -470,23 +574,25 @@ def apps(
         results=results,
     )
     return [
-        (proxy, arguments.port),
-        (
-            Starlette(routes=[*evals, health_route(lambda: handler.record_log_failed)]),
+        Listener(proxy, arguments.port, client_certificate=True),
+        # an eval presents its token, and no client certificate
+        Listener(
+            Starlette(routes=[*evals, health_route(notice, out_of_service)]),
             arguments.eval_port,
         ),
+        *health,
     ]
 
 
 def serve(handler: Handler, arguments: argparse.Namespace) -> None:
-    """Serve the endpoints for proxies and for evals, and the Envoy shim if it has a port.
+    """Serve the endpoints for proxies and for evals, the Envoy shim if it has a port, and the health port if it has one.
 
     Args:
         handler: The handler a proxy's requests and replies are put to.
         arguments: Parsed arguments that `add_arguments` defined.
 
     Raises:
-        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed.
+        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
     """
     _quiet_health_checks()
     log_config = (
@@ -495,16 +601,18 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
     try:
         # built here, so that a sidecar that can't serve still writes the
         # entries it made, its record log's start among them
+        tls = read_tls(
+            arguments.tls_cert,
+            arguments.tls_key,
+            arguments.tls_client_ca,
+            arguments.tls_post_quantum,
+        )
         servers = [
-            uvicorn.Server(
-                uvicorn.Config(
-                    app, host=arguments.host, port=port, log_config=log_config
-                )
-            )
-            for app, port in apps(handler, arguments)
+            uvicorn.Server(_config(listener, arguments.host, tls, log_config))
+            for listener in apps(handler, arguments, tls)
         ]
-        shim = _envoy_shim(handler, arguments)
-        anyio.run(_serve_all, servers, shim, handler)
+        shim = _envoy_shim(handler, arguments, tls)
+        anyio.run(_serve_all, servers, shim, handler, tls)
     except KeyboardInterrupt:
         # a server that stops for Ctrl-C raises it again once it has stopped,
         # and stopping is what was asked, as `uvicorn.run` takes it
@@ -565,6 +673,41 @@ class _Unavailable(io.TextIOBase):
         raise OSError("Standard output wasn't open when the sidecar started.")
 
 
+def _config(
+    listener: Listener,
+    host: str,
+    tls: ServerTls | None,
+    log_config: dict[str, Any] = LOGGING_CONFIG,
+) -> uvicorn.Config:
+    if tls is None or not listener.tls:
+        return uvicorn.Config(
+            listener.app, host=host, port=listener.port, log_config=log_config
+        )
+    cas = tls.client_ca_certs if listener.client_certificate else None
+    config = uvicorn.Config(
+        listener.app,
+        host=host,
+        port=listener.port,
+        log_config=log_config,
+        ssl_certfile=tls.cert,
+        ssl_keyfile=tls.key,
+        ssl_cert_reqs=ssl.CERT_REQUIRED if cas is not None else ssl.CERT_NONE,
+        # None keeps the TLS 1.2 suites Python's ssl starts with, its own or
+        # the system's policy, which `restrict` narrows, where older uvicorn
+        # releases set "TLSv1"
+        ssl_ciphers=None,
+    )
+    # uvicorn makes the context when it loads, and loads only once, so the
+    # context it serves with is given the CAs as they were checked, rather
+    # than reading their file again, and held to `post_quantum`
+    config.load()
+    assert config.ssl is not None
+    if cas is not None:
+        config.ssl.load_verify_locations(cadata=cas.decode("ascii"))
+    tls.restrict(config.ssl)
+    return config
+
+
 class _GrpcServer(Protocol):
     async def start(self) -> None: ...
 
@@ -572,11 +715,15 @@ class _GrpcServer(Protocol):
 
 
 def _envoy_shim(
-    handler: Handler, arguments: argparse.Namespace
+    handler: Handler, arguments: argparse.Namespace, tls: ServerTls | None
 ) -> Callable[[], Awaitable[_GrpcServer]] | None:
     # starts the shim's server, in the event loop it serves in
     if arguments.envoy_port is None:
         return None
+    if tls is not None and tls.post_quantum == "required" and tls.client_ca is None:
+        raise ValueError(
+            "--tls-post-quantum required with --envoy-port needs --tls-client-ca: gRPC can't restrict the shim's key exchange, so only Envoy may reach it, whose configuration, written with --post-quantum required, offers post-quantum key exchange alone."
+        )
     try:
         from .envoy._shim import bind_envoy_server
     except ImportError as ex:
@@ -591,13 +738,19 @@ def _envoy_shim(
             port=arguments.envoy_port,
             max_body_bytes=arguments.max_body_bytes,
             headers=arguments.envoy_header,
+            tls=tls,
         )
         await shim.server.start()
         # beside uvicorn's line for each endpoint, which says where it listens,
         # and so the port the system chose for port 0
-        logging.getLogger("uvicorn.error").info(
-            "Envoy shim running on %s", shim.address
-        )
+        log = logging.getLogger("uvicorn.error")
+        log.info("Envoy shim running on %s", shim.address)
+        if tls is not None and tls.post_quantum == "required":
+            log.warning(
+                "The Envoy shim can't refuse traditional key exchange itself, as gRPC can't restrict it: "
+                "it takes what a client with a certificate from --tls-client-ca offers, so give one only to Envoy, "
+                "and write Envoy's configuration with --post-quantum required."
+            )
         return shim.server
 
     return start_shim
@@ -611,13 +764,14 @@ async def _serve_all(
     servers: list[uvicorn.Server],
     shim: Callable[[], Awaitable[_GrpcServer]] | None = None,
     handler: Handler | None = None,
+    tls: ServerTls | None = None,
 ) -> None:
     if handler is not None:
         # The judging of a model call paused for a person runs in the handler's
         # own tasks, which are open for as long as this block is, whichever
         # server the call's exchange came through.
         async with handler.serving():
-            await _serve_all(servers, shim)
+            await _serve_all(servers, shim, tls=tls)
         return
 
     async def until_one_stops(server: uvicorn.Server) -> None:
@@ -628,9 +782,13 @@ async def _serve_all(
 
     envoy = await shim() if shim is not None else None
     try:
-        async with anyio.create_task_group() as group:
-            for server in servers:
-                group.start_soon(until_one_stops, server)
+        async with anyio.create_task_group() as warnings:
+            if tls is not None:
+                warnings.start_soon(_warn_of_expiry, tls)
+            async with anyio.create_task_group() as group:
+                for server in servers:
+                    group.start_soon(until_one_stops, server)
+            warnings.cancel_scope.cancel()
     finally:
         if envoy is not None:
             # the HTTP servers have stopped, on a signal, and the shim with them
@@ -646,6 +804,20 @@ def _logging_on_stderr() -> dict[str, Any]:
         if handler.get("stream") == "ext://sys.stdout":
             handler["stream"] = "ext://sys.stderr"
     return config
+
+
+# how often the sidecar checks whether its certificates are about to expire,
+# in seconds
+_EXPIRY_CHECK = 24 * 60 * 60.0
+
+
+async def _warn_of_expiry(tls: ServerTls) -> None:
+    # at startup, and then each day for as long as the sidecar runs
+    while True:
+        warning = tls.warning()
+        if warning is not None:
+            logging.getLogger("uvicorn.error").warning(warning)
+        await anyio.sleep(_EXPIRY_CHECK)
 
 
 class _HealthCheckFilter(logging.Filter):

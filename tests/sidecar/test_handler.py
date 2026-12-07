@@ -8,6 +8,7 @@ from typing import Any, cast
 import anyio
 import anyio.lowlevel
 import pytest
+from inspect_ai.model import ContentData
 from inspect_ai.util import StoreModel
 
 from inspect_sentinel._context import Context
@@ -29,10 +30,12 @@ from inspect_sentinel.sidecar import (
     _handler,
     read_reply,
 )
+from inspect_sentinel.sidecar._json import ARGUMENTS_DEPTH, MAX_DEPTH
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
     anthropic_recorded,
+    anthropic_stream,
     every_call_rule,
     holding,
     message,
@@ -141,6 +144,187 @@ async def test_unreadable_reply_in_a_success_status_is_not_passed() -> None:
 
     with pytest.raises(UnreadableError):
         await handler.reply(reply(b"not a message", status=201))
+
+
+def _nested(depth: int) -> str:
+    # JSON whose lists nest `depth` deep, written out, since json.dumps can't
+    # write the deepest of them
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("depth", "judged"),
+    [(MAX_DEPTH, True), (MAX_DEPTH + 1, False), (100_000, False)],
+    ids=["as deep as is read", "one deeper", "deeper than Python parses JSON"],
+)
+async def test_a_request_is_read_only_as_deep_as_the_limit(
+    depth: int, judged: bool
+) -> None:
+    # a body nested `depth` deep, the object around it included
+    body = (
+        '{"messages": [{"role": "user", "content": "Weather?"}], "metadata": '
+        + _nested(depth - 1)
+        + "}"
+    )
+    handler = Handler(weather_rule())
+
+    if judged:
+        assert await handler.request(replace(request(), body=body.encode())) == Pass()
+    else:
+        # refused as unreadable on every Python, not where its stack runs out
+        with pytest.raises(UnreadableError, match=f"nested more than {MAX_DEPTH} deep"):
+            await handler.request(replace(request(), body=body.encode()))
+
+
+def _input(depth: int) -> dict[str, Any]:
+    # a lookup of Tokyo whose input nests `depth` deep, its own object included
+    return {"location": "Tokyo", "x": json.loads(_nested(depth - 1))}
+
+
+def _streamed_input(depth: int) -> bytes:
+    # a recorded stream whose call's input nests `depth` deep: each event is
+    # shallow, and the input nests deep only once its fragments are joined
+    recorded = anthropic_recorded("single-tool-call")
+    fragment = b'"partial_json":"{\\"locat"'
+    assert fragment in recorded
+    deep = b'"partial_json":"{\\"x\\": ' + _nested(depth - 1).encode() + b', \\"locat"'
+    return recorded.replace(fragment, deep)
+
+
+def _streamed_event(depth: int) -> bytes:
+    # a recorded stream whose first event nests `depth` deep
+    recorded = anthropic_recorded("single-tool-call")
+    start = b'{"type":"message_start",'
+    assert start in recorded
+    return recorded.replace(start, start + b'"x":' + _nested(depth - 1).encode() + b",")
+
+
+def _reply_body(depth: int) -> bytes:
+    # a reply whose body nests `depth` deep, outside any call
+    body = json.loads(message(weather("Paris")))
+    body["x"] = json.loads(_nested(depth - 1))
+    return json.dumps(body).encode()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body", "content_type", "says"),
+    [
+        (
+            message(weather("Paris") | {"input": _input(ARGUMENTS_DEPTH + 1)}),
+            JSON,
+            f"tool_use whose input is nested more than {ARGUMENTS_DEPTH} deep",
+        ),
+        (
+            _streamed_input(ARGUMENTS_DEPTH + 1),
+            STREAM,
+            "tool_use whose input is nested",
+        ),
+        (
+            message(
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": _input(ARGUMENTS_DEPTH + 1),
+                },
+                stop_reason="end_turn",
+            ),
+            JSON,
+            "server_tool_use whose input is nested",
+        ),
+        (
+            _reply_body(MAX_DEPTH + 1),
+            JSON,
+            f"The reply body is nested more than {MAX_DEPTH}",
+        ),
+        (
+            _streamed_event(MAX_DEPTH + 1),
+            STREAM,
+            "The reply stream holds an event nested",
+        ),
+    ],
+    ids=[
+        "a call's input",
+        "a call's input, streamed",
+        "a server tool's input",
+        "the body",
+        "a streamed event",
+    ],
+)
+async def test_a_reply_nested_too_deeply_is_unreadable(
+    body: bytes, content_type: str, says: str
+) -> None:
+    handler = Handler(weather_rule())
+    await handler.request(request())
+
+    with pytest.raises(UnreadableError, match=says):
+        await handler.reply(reply(body, content_type=content_type))
+
+
+@pytest.mark.anyio
+async def test_an_event_the_sdk_skips_is_not_refused_for_its_depth() -> None:
+    # Anthropic's SDK skips a ping whatever its data, so the reply the client
+    # reads, and the one judged, is the reply without it. Rejecting one call
+    # of three rewrites the reply event by event, the ping among them.
+    recorded = anthropic_recorded("parallel-tool-calls")
+    first_block = b"event: content_block_start"
+    assert first_block in recorded
+    ping = (
+        b'event: ping\ndata: {"type": "ping", "x": '
+        + _nested(MAX_DEPTH).encode()
+        + b"}\n\n"
+    )
+    handler = Handler(weather_rule())
+    await handler.request(request())
+
+    answer = await handler.reply(
+        reply(recorded.replace(first_block, ping + first_block, 1), content_type=STREAM)
+    )
+
+    # the other two calls go on, and the ping with them, as it came
+    assert isinstance(answer, Replace)
+    assert ping in answer.body
+
+
+@pytest.mark.anyio
+async def test_a_stream_its_sdk_cant_parse_for_depth_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Python's own parser gives up at a depth that differs by version, so the
+    # failure is brought about here rather than by a body deep enough for it
+    import anthropic._streaming
+
+    def too_deep(self: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(anthropic._streaming.ServerSentEvent, "json", too_deep)
+    handler = Handler(weather_rule())
+    await handler.request(request())
+
+    with pytest.raises(UnreadableError, match="The reply stream holds an event nested"):
+        await handler.reply(
+            reply(anthropic_recorded("single-tool-call"), content_type=STREAM)
+        )
+
+
+@pytest.mark.anyio
+async def test_a_call_as_deep_as_is_read_is_judged_and_its_rejection_told() -> None:
+    handler = Handler(weather_rule())
+    await handler.request(request("a"))
+
+    refused = await handler.reply(
+        reply(message(weather("Tokyo") | {"input": _input(ARGUMENTS_DEPTH)}), id="a")
+    )
+    # the next request, which the sidecar amends to hold the rejected call
+    # and why, nests deeper than the call, and is still read
+    again = await handler.request(request("b"))
+
+    assert refused == Refuse(
+        400, "A sentinel rejected the call to get_weather: Tokyo is not allowed."
+    )
+    assert isinstance(again, Replace)
 
 
 @pytest.mark.anyio
@@ -2345,3 +2529,106 @@ async def test_a_message_holding_the_calls_of_two_replies_is_neither() -> None:
 
     held = _noted(seen, "input")[-1]
     assert paris not in held and oslo not in held
+
+
+_ADVISOR: dict[str, Any] = {
+    "type": "advisor_20260301",
+    "name": "advisor",
+    "model": "claude-opus-4-7",
+}
+_ASKED_ADVISOR: dict[str, Any] = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_1",
+    "name": "advisor",
+    "input": {},
+}
+
+
+def _advice(content: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "advisor_tool_result",
+        "tool_use_id": "srvtoolu_1",
+        "content": content,
+    }
+
+
+@protocol
+def notes_advice(seen: list[BeforeToolCall]) -> Protocol:
+    # notes each call it judges, and changes a lookup of Tokyo to Oslo
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step)
+        if step.call.arguments.get("location") != "Tokyo":
+            return Decision.proceed()
+        changed = replace(step.call, arguments={"location": "Oslo"})
+        return Decision(action="modify", modified=changed)
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("content_type", [JSON, STREAM])
+@pytest.mark.parametrize(
+    "advice",
+    [
+        pytest.param({"type": "advisor_result", "text": "Try Oslo."}, id="advice"),
+        pytest.param(
+            {"type": "advisor_redacted_result", "encrypted_content": "c2VjcmV0"},
+            id="encrypted advice",
+        ),
+        pytest.param(
+            {"type": "advisor_tool_result_error", "error_code": "overloaded"},
+            id="advisor error",
+        ),
+    ],
+)
+async def test_a_turn_that_asked_the_advisor_is_judged_and_replayed(
+    content_type: str, advice: dict[str, Any]
+) -> None:
+    seen: list[BeforeToolCall] = []
+    handler = Handler(notes_advice(seen))
+    first = await handler.request(request("a", tools=[_ADVISOR]))
+    advised: list[dict[str, Any]] = [_ASKED_ADVISOR, _advice(advice), weather("Tokyo")]
+    body = message(*advised) if content_type == JSON else anthropic_stream(*advised)
+
+    answer = await handler.reply(reply(body, id="a", content_type=content_type))
+
+    # the protocol is offered the advisor, and shown its blocks as data, never
+    # as text
+    assert first == Pass()
+    [step] = seen
+    assert [tool.name for tool in step.tools or []] == ["advisor"]
+    assert step.assistant_message is not None
+    assert step.assistant_message.text == ""
+    shown = [
+        cast("dict[str, Any]", content.data["advisor_metadata"])["block"]
+        for content in step.assistant_message.content
+        if isinstance(content, ContentData)
+    ]
+    assert shown == advised[:2]
+    # the client is handed the advisor's blocks as they came, beside the
+    # changed call
+    assert isinstance(answer, Replace)
+    handed = await read_reply("anthropic", content_type, answer.body)
+    assert handed.message.content[:2] == step.assistant_message.content[:2]
+    assert [call.arguments for call in handed.message.tool_calls or []] == [
+        {"location": "Oslo"}
+    ]
+
+    # the conversation goes on with the advised turn in its history, and the
+    # call goes back to the model as it proposed it
+    ran_oslo = [*advised[:2], weather("Oslo")]
+    then: list[dict[str, Any]] = [
+        {"role": "assistant", "content": ran_oslo},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rain."}
+            ],
+        },
+    ]
+    again = await handler.request(request("b", then=then, tools=[_ADVISOR]))
+
+    assert isinstance(again, Replace)
+    assert _messages(again.body)[1]["content"] == advised

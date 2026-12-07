@@ -12,7 +12,7 @@ import re
 import socket
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
@@ -30,6 +30,7 @@ from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
 from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
+from inspect_sentinel.sidecar._reply_stream import ReplyStream
 from inspect_sentinel.sidecar._serve import (
     parse_arguments,
 )
@@ -44,6 +45,7 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
     external_processor_pb2 as pb,
 )
 from tests.sidecar._traffic import (
+    FailsAt,
     RecordingHandler,
     every_call_rule,
     holding,
@@ -304,17 +306,26 @@ async def _not_judged(handler: Handler) -> tuple[str, str | None]:
 
 
 @pytest.mark.anyio
-async def test_compressed_request_is_refused_and_the_eval_told_it_wasnt_judged() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ("headers", "body"),
+    [
+        ({"content-encoding": "gzip"}, b"\x1f\x8b compressed"),
+        # a request that is otherwise read, nested deep enough to have
+        # crashed reading it, and refused the same on every Python, whose own
+        # limits differ
+        ({}, _BODY[:-1] + b', "x": ' + b"[" * 2000 + b"]" * 2000 + b"}"),
+    ],
+    ids=["compressed", "nested too deeply"],
+)
+async def test_unreadable_request_is_refused_and_the_eval_told_it_wasnt_judged(
+    headers: dict[str, str], body: bytes
+) -> None:
     handler = await holding(Handler(weather_rule()))
     answers = await _process(
         [
-            _from_inspect(**{"content-encoding": "gzip"}),
+            _from_inspect(**headers),
             pb.ProcessingRequest(
-                request_body=pb.HttpBody(
-                    body=b"\x1f\x8b compressed", end_of_stream=True
-                )
+                request_body=pb.HttpBody(body=body, end_of_stream=True)
             ),
         ],
         handler,
@@ -694,6 +705,151 @@ async def test_reply_without_a_body_that_the_sidecar_replaces_is_refused() -> No
     assert answers[-1].immediate_response.status.code == 500
 
 
+# Envoy's stream was failed, as `context.abort` fails it
+class _Aborted(Exception):
+    def __init__(self, code: grpc.StatusCode, details: str) -> None:
+        super().__init__(details)
+        self.code = code
+
+
+class _Aborting(_Context):
+    async def abort(self, code: grpc.StatusCode, details: str = "") -> None:
+        raise _Aborted(code, details)
+
+
+@protocol
+def cancelled_at(step: type[BeforeGenerate] | type[BeforeToolCall]) -> Protocol:
+    """End the judging of each step of one kind as a task that is cancelled ends."""
+
+    async def decide(
+        context: Context, step: Any, escalations: Escalations
+    ) -> Decision | None:
+        raise anyio.get_cancelled_exc_class()
+
+    decide.__annotations__["step"] = step
+    return decide
+
+
+class _CancelledAsDelivered(ReplyStream):
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        async with self._receive:
+            raise anyio.get_cancelled_exc_class()
+        yield
+
+
+# a handler whose reply streams end the task that delivers them as a cancelled
+# task ends
+class _DeliveryIsCancelled(Handler):
+    def reply_stream(self, start: Any, **limits: Any) -> ReplyStream:
+        return _CancelledAsDelivered(self, start, **limits)
+
+
+_WEATHER = _reply(message(weather("Paris")))
+_OVERLOADED = pb.ProcessingRequest(
+    response_headers=_headers({":status": "529", "content-type": "application/json"})
+)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("handler", "messages", "answered"),
+    [
+        (lambda: FailsAt("request"), _REQUEST, 1),
+        (lambda: FailsAt("reply_stream"), [*_REQUEST, *_WEATHER], 2),
+        # shown a provider's error, and again when told the error was cut off
+        (lambda: FailsAt("reply", "reply_not_judged"), [*_REQUEST, _OVERLOADED], 2),
+        (lambda: Handler(cancelled_at(BeforeGenerate)), _REQUEST, 1),
+        (lambda: Handler(cancelled_at(BeforeToolCall)), [*_REQUEST, *_WEATHER], 3),
+        (lambda: _DeliveryIsCancelled(weather_rule()), [*_REQUEST, *_WEATHER], 3),
+    ],
+    ids=[
+        "on the request",
+        "on the reply",
+        "and again as it stops",
+        "its judging of the request is cancelled",
+        "its judging of the reply is cancelled",
+        "its delivery of the reply is cancelled",
+    ],
+)
+async def test_exchange_the_shim_fails_on_ends_with_an_error(
+    handler: Callable[[], Handler],
+    messages: list[pb.ProcessingRequest],
+    answered: int,
+) -> None:
+    answers, code = await _failed(handler(), messages)
+
+    # A stream that ends without an error tells Envoy to go on without the
+    # shim, which would send on, unjudged, what the shim failed on. Envoy
+    # refuses the client itself when the stream ends with one.
+    assert code is grpc.StatusCode.INTERNAL
+    # nothing was answered about the part that failed
+    kinds = ["request_headers", "request_body", "response_headers"]
+    assert [answer.WhichOneof("response") for answer in answers] == kinds[:answered]
+
+
+async def _failed(
+    handler: Handler, messages: list[pb.ProcessingRequest]
+) -> tuple[list[pb.ProcessingResponse], grpc.StatusCode]:
+    # what the shim answered before it ended the stream with an error, and
+    # the error's code
+    async def sent() -> AsyncIterator[pb.ProcessingRequest]:
+        for each in messages:
+            yield each
+        # Envoy sends nothing more, and doesn't end its side, while it waits
+        await anyio.sleep_forever()
+
+    shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
+    answers: list[pb.ProcessingResponse] = []
+    # an exchange that never ends would leave Envoy waiting, as it would the test
+    with anyio.fail_after(10), pytest.raises(_Aborted) as failed:
+        async for answer in shim.Process(sent(), cast(Any, _Aborting(_ANTHROPIC))):
+            answers.append(answer)
+    return answers, failed.value.code
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("handler", "replied"),
+    [
+        (lambda: FailsAt("reply_stream"), _WEATHER),
+        (
+            lambda: FailsAt("reply"),
+            [
+                pb.ProcessingRequest(
+                    response_headers=_headers(
+                        {":status": "200", "content-type": "application/json"},
+                        end_of_stream=True,
+                    )
+                )
+            ],
+        ),
+        # an error whose body is still to come, which isn't cut off
+        (lambda: FailsAt("reply"), [_OVERLOADED]),
+        (
+            lambda: FailsAt("reply_not_judged", once=True),
+            _reply(b"\x1f\x8b compressed", **{"content-encoding": "gzip"}),
+        ),
+    ],
+    ids=["streamed", "without a body", "a provider's error", "compressed"],
+)
+async def test_reply_the_shim_fails_to_hand_over_tells_the_eval_it_wasnt_judged(
+    handler: Callable[[], Handler], replied: list[pb.ProcessingRequest]
+) -> None:
+    held = await holding(handler())
+    sent = [
+        _from_inspect(),
+        pb.ProcessingRequest(request_body=pb.HttpBody(body=_BODY, end_of_stream=True)),
+        *replied,
+    ]
+
+    await _failed(held, sent)
+
+    # the client is refused by Envoy, and the eval isn't left waiting for a
+    # judgment of a reply the handler was never handed: it is cut off, as when
+    # Envoy stops waiting, so a call a person approved can be sent again
+    assert await _not_judged(held) == ("not_judged", "cut_off")
+
+
 def _ipv6_loopback() -> bool:
     # some sandboxes and containers have IPv6 turned off
     try:
@@ -928,19 +1084,6 @@ class _Refuses:
             raise RecordLogError("The destination refused the entry.")
 
 
-class _Aborted(Exception):
-    """Envoy's stream was failed, as `context.abort` fails it."""
-
-    def __init__(self, code: grpc.StatusCode, details: str) -> None:
-        super().__init__(details)
-        self.code = code
-
-
-class _Aborting(_Context):
-    async def abort(self, code: grpc.StatusCode, details: str = "") -> None:
-        raise _Aborted(code, details)
-
-
 @pytest.mark.anyio
 async def test_envoy_is_handed_nothing_that_goes_on_once_the_record_log_has_failed() -> (
     None
@@ -988,22 +1131,35 @@ async def test_envoy_is_handed_a_refusal_whatever_became_of_the_record_log() -> 
         record_log_fallback="fail_closed",
     )
 
-    answers = await _process(
-        [
-            *_REQUEST,
-            pb.ProcessingRequest(
-                response_headers=_headers(
-                    {":status": "200", "content-type": "application/json"}
-                )
-            ),
-            pb.ProcessingRequest(
-                response_body=pb.HttpBody(
-                    body=message(weather("Oslo")), end_of_stream=True
-                )
-            ),
-        ],
-        handler,
-    )
+    request_answered, headers_answered = anyio.Event(), anyio.Event()
+
+    async def envoys() -> AsyncIterator[pb.ProcessingRequest]:
+        # Envoy, which sends each part once the one before it is answered: so
+        # the request is passed on, and the reply's headers too, before the
+        # reply's entries are lost. An answer still waiting to leave then
+        # would find the log failed, and fail the stream instead.
+        for sent in _REQUEST:
+            yield sent
+        await request_answered.wait()
+        yield pb.ProcessingRequest(
+            response_headers=_headers(
+                {":status": "200", "content-type": "application/json"}
+            )
+        )
+        await headers_answered.wait()
+        yield pb.ProcessingRequest(
+            response_body=pb.HttpBody(body=message(weather("Oslo")), end_of_stream=True)
+        )
+
+    shim = EnvoyShim(handler, max_body_bytes=1024 * 1024)
+    answers: list[pb.ProcessingResponse] = []
+    with anyio.fail_after(10):
+        async for answer in shim.Process(envoys(), cast(Any, _Context(_ANTHROPIC))):
+            answers.append(answer)
+            if answer.HasField("request_body"):
+                request_answered.set()
+            if answer.HasField("response_headers"):
+                headers_answered.set()
 
     assert answers[-1].immediate_response.status.code == 400
     assert handler.flush_record_log(5) and handler.record_log_failed

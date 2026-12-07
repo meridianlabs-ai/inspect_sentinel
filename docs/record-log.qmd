@@ -180,7 +180,11 @@ events, samples = read_record_log("./sidecar-logs") # <1>
 steps = sentinel_steps(events, samples)
 summary = summarize_sentinel(steps, samples, by=["sentinel", "stage"])
 
-print(summary.steps[["sentinel", "stage", "steps", "coverage", "rejected", "asked"]])
+print(
+    summary.events[
+        ["sentinel", "stage", "steps", "coverage_rate", "reject_rate", "human_review_rate"]
+    ]
+)
 ```
 
 1. A file, a folder of files, or a list of them, holding one log or several, interleaved or not. A line that isn't an entry, such as another program's on the same stream, is passed over, and so is an entry read twice. A line that names a record log and can't be read, as one of a version this reader doesn't know, or one missing a field it needs, or with a field it can't read, such as a time past the year 9999, is passed over with a warning, before it can take the number of a real entry.
@@ -201,4 +205,4 @@ The record log holds more than an eval's log does:
 
 The samples frame says what the log can't vouch for. `missing_entries` is how many entries the numbers of the sample's log show are missing, and `unfinished_calls` how many of the sample's calls have no `end` entry for the try reported. Where either isn't 0, the sample's stats are not `complete`, so its counts are left out of the totals with the reason, and its steps' coverage is `"unknown"`, counted apart from the steps that were or weren't judged. A monitor's time still counts where its record was read. A log that ends after a call's last entry, with whole calls lost after it, can't be told from one that is whole.
 
-The totals count an eval's calls by `x-irid`, as Inspect counts the calls it sent. A run no eval names has no `x-irid`, so its calls aren't counted there: its `sent_calls` and `missing_calls` are 0.
+The totals count an eval's calls by `x-irid`, as Inspect counts the calls it sent. A run no eval names has no `x-irid`, so its calls aren't counted there: its `model_calls_all_samples` and `missing_calls` are 0.

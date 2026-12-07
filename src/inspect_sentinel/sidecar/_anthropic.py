@@ -15,6 +15,7 @@ from inspect_ai.model import (
 )
 
 from ._inspect_ai import anthropic_message
+from ._json import ARGUMENTS_DEPTH, deeper_than
 from ._wire import (
     Edits,
     Spliced,
@@ -50,6 +51,7 @@ _BLOCKS = frozenset(
         "text_editor_code_execution_tool_result",
         "compaction",
         "fallback",
+        "advisor_tool_result",
     }
 )
 
@@ -352,6 +354,19 @@ def _check_blocks(content: object, what: str) -> None:
         if kind not in _BLOCKS:
             raise UnreadableError(
                 f"The {what} holds content of a kind that can't be read: {kind!r}."
+            )
+        # A call's input, a server tool's too, which the model writes and a
+        # stream sends in fragments that no event's depth shows. inspect_ai
+        # turns a server tool's call into content, not a tool call, so the
+        # check after reading doesn't see it.
+        given: object = (
+            cast("dict[str, object]", block).get("input")
+            if isinstance(block, dict)
+            else getattr(block, "input", None)
+        )
+        if deeper_than(given, ARGUMENTS_DEPTH):
+            raise UnreadableError(
+                f"The {what} holds a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep."
             )
 
 

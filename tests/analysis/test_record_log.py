@@ -88,12 +88,16 @@ async def test_an_agent_with_no_eval_gets_the_same_measures(tmp_path: Path) -> N
     )
     assert step["timestamp"] is not None and step["completed"] is not None
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [summed] = _rows(summary.steps)
-    assert (summed["coverage"], summed["rejected"]) == (1.0, 1.0)
+    [summed] = _rows(summary.events)
+    assert (summed["coverage_rate"], summed["reject_rate"]) == (1.0, 1.0)
     # each conversation that opens its own way is a run of its own; its calls
     # carry no `x-irid`, which the totals count calls by
-    [total] = _rows(summary.totals)
-    assert (total["samples"], total["sent_calls"], total["missing_calls"]) == (2, 0, 0)
+    [total] = _rows(summary.stats)
+    assert (
+        total["samples"],
+        total["model_calls_all_samples"],
+        total["missing_calls"],
+    ) == (2, 0, 0)
 
 
 @pytest.mark.anyio
@@ -176,7 +180,7 @@ def test_a_record_log_of_no_entries_gives_no_rows(tmp_path: Path) -> None:
 
     assert _steps(frames) == []
     assert (
-        _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).steps) == []
+        _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).events) == []
     )
 
 
@@ -213,8 +217,10 @@ async def test_a_stage_that_wasnt_judged_is_a_row_that_counts(tmp_path: Path) ->
         "cut_off",
         "counted",
     )
-    [summed] = _rows(summarize_sentinel(sentinel_steps(events, samples), samples).steps)
-    assert (summed["counted_steps"], summed["unjudged"], summed["coverage"]) == (
+    [summed] = _rows(
+        summarize_sentinel(sentinel_steps(events, samples), samples).events
+    )
+    assert (summed["counted_steps"], summed["unjudged"], summed["coverage_rate"]) == (
         1,
         1,
         0.0,
@@ -241,10 +247,10 @@ async def test_a_call_sent_again_has_the_steps_of_the_try_reported(
     assert [(s["stage"], s["step_id"]) for s in _steps(frames)] == [
         ("tool_call", "toolu_second")
     ]
-    [total] = _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).totals)
+    [total] = _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).stats)
     assert total["steps"] == {"tool_call": {"total": 1, "judged": 1, "unjudged": {}}}
     # one call, by its `x-irid`, with a row
-    assert (total["sent_calls"], total["missing_calls"]) == (1, 0)
+    assert (total["model_calls_all_samples"], total["missing_calls"]) == (1, 0)
 
 
 async def _evals_call(out: io.StringIO) -> Handler:
@@ -291,9 +297,9 @@ async def test_a_record_log_with_entries_missing_isnt_counted_as_complete(
         unfinished,
     )
     summary = summarize_sentinel(sentinel_steps(*read), read.samples)
-    [summed] = _rows(summary.steps)
-    assert (summed["coverage"], summed["unknown_steps"]) == (None, summed["steps"])
-    [total] = _rows(summary.totals)
+    [summed] = _rows(summary.events)
+    assert (summed["coverage_rate"], summed["unknown_steps"]) == (None, summed["steps"])
+    [total] = _rows(summary.stats)
     assert (total["samples"], total["incomplete_samples"]) == (0, 1)
 
 
@@ -340,7 +346,7 @@ async def test_a_question_asked_through_a_channel_is_counted(tmp_path: Path) -> 
     [step] = _steps(frames)
     [question] = step["human_reviews"]
     assert (question["decision"], question["resolution"]) == ("approve", "answered")
-    [total] = _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).totals)
+    [total] = _rows(summarize_sentinel(sentinel_steps(*frames), frames.samples).stats)
     assert total["human_reviews"]["total"] == total["human_reviews"]["answered"] == 1
 
 

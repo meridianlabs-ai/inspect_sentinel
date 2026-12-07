@@ -54,18 +54,23 @@ async def discard_within(http: HttpRequest, limit: int) -> bool:
     return True
 
 
-def health_route(out_of_service: Callable[[], bool] | None = None) -> Route:
+def health_route(
+    notice: Callable[[], str | None] | None = None,
+    out_of_service: Callable[[], bool] | None = None,
+) -> Route:
     """A route that answers `ok` to a GET of `HEALTH_PATH`, for whatever restarts the sidecar to probe.
 
     It asks for no credential. The sentinel is loaded before the sidecar listens, so an answer means the sidecar is ready, and a sentinel that blocks the process stops the answer too.
 
     Args:
+        notice: What an operator should be told, such as that a certificate is about to expire, which follows `ok` on a line of its own. The status stays 200, since a restart wouldn't help.
         out_of_service: Whether the sidecar has put itself out of service, as one whose record log failed under `record_log_fallback: fail_closed` has. The route then answers 503, so that the sidecar is restarted. If None, the route checks nothing.
     """
 
     async def health(http: HttpRequest) -> PlainTextResponse:
         if out_of_service is not None and out_of_service():
             return PlainTextResponse("out of service", status_code=503)
-        return PlainTextResponse("ok")
+        told = notice() if notice is not None else None
+        return PlainTextResponse("ok" if told is None else f"ok\n{told}\n")
 
     return Route(HEALTH_PATH, health, methods=["GET"])

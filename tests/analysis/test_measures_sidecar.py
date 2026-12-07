@@ -1,6 +1,6 @@
 """The measures of evals run through the real sentinel sidecar, against the same sentinel inside Inspect.
 
-The sidecar is `inspect_sentinel`'s own handler and its endpoint for evals, behind a stand-in for a model proxy, as inspect_ai's own tests run it. They need an inspect_ai whose sidecar client fills the log's fields (inspect_ai#6881) and whose data frames read them (inspect_ai#6893), and skip without it.
+The sidecar is `inspect_sentinel`'s own handler and its endpoint for evals, behind a stand-in for a model proxy, as inspect_ai's own tests run it.
 """
 
 import importlib
@@ -49,11 +49,6 @@ Row = dict[str, Any]
 # the data frames are untyped here
 analysis: Any = importlib.import_module("inspect_ai.analysis")
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(analysis, "SentinelEventColumns"),
-    reason="needs an inspect_ai whose data frames read a sentinel's fields",
-)
-
 BASE_URL = "http://proxy.test"
 
 
@@ -83,6 +78,18 @@ def guards() -> ProtocolGroup:
         return Decision.proceed()
 
     return ProtocolGroup(turn, call)
+
+
+@protocol
+def approves_calls() -> ProtocolGroup:
+    """Proceed with each tool call, and watch nothing else."""
+
+    async def call(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision:
+        return Decision.proceed()
+
+    return ProtocolGroup(call)
 
 
 @tool
@@ -275,11 +282,14 @@ def through(
     tmp_path: Path, sends: list[tuple[int, str]]
 ) -> Iterator[Callable[..., Frames]]:
     def run(
-        results: bool = True, failing: int = 0, record_log: Path | None = None
+        results: bool = True,
+        failing: int = 0,
+        record_log: Path | None = None,
+        sentinel: ProtocolGroup | None = None,
     ) -> Frames:
         written = record_log.open("w") if record_log is not None else None
         handler = Handler(
-            guards(),
+            sentinel or guards(),
             eval_results=results,
             record_log=StdoutRecordLog(written) if written is not None else None,
         )
@@ -373,7 +383,7 @@ def test_a_sidecars_steps_agree_with_its_own_totals(
     steps = _steps(frames)
 
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [total] = rows(summary.totals)
+    [total] = rows(summary.stats)
     assert total["sentinel"] == steps[0]["sentinel"]
     assert (total["samples"], total["incomplete_samples"]) == (1, 0)
     # three turns and two calls, each judged at each stage the sentinel watches
@@ -384,8 +394,8 @@ def test_a_sidecars_steps_agree_with_its_own_totals(
     } == expected
     assert {stage: c["judged"] for stage, c in total["steps"].items()} == expected
     assert total["missing_calls"] == 0
-    [summed] = rows(summary.steps)
-    assert (summed["coverage"], summed["rejected"]) == (1.0, 1 / len(steps))
+    [summed] = rows(summary.events)
+    assert (summed["coverage_rate"], summed["reject_rate"]) == (1.0, 1 / len(steps))
 
 
 @pytest.mark.parametrize(
@@ -416,11 +426,34 @@ def test_a_generate_the_provider_failed_is_one_step(
     generates = [s["step_id"] for s in steps if s["stage"] == "model_output"]
     assert len(generates) == len(set(generates)) == len(TURNS)
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [total] = rows(summary.totals)
-    assert (total["sent_calls"], total["missing_calls"]) == (calls, missing)
+    [total] = rows(summary.stats)
+    assert (total["model_calls_all_samples"], total["missing_calls"]) == (
+        calls,
+        missing,
+    )
     # a call whose records aren't logged isn't a step that wasn't judged
-    [summed] = rows(summary.steps)
-    assert summed["coverage"] == 1.0
+    [summed] = rows(summary.events)
+    assert summed["coverage_rate"] == 1.0
+
+
+def test_a_call_with_nothing_to_judge_is_a_missing_call(
+    through: Callable[..., Frames], sends: list[tuple[int, str]]
+) -> None:
+    events, samples = through(sentinel=approves_calls())
+    steps = sentinel_steps(events, samples)
+
+    # a step for each call the agent proposed, and none for the request of its
+    # answer, which proposed no call
+    irids = dict(sends)
+    assert [(s["step_id"], s["request_id"]) for s in rows(steps)] == [
+        ("call_tokyo", irids[0]),
+        ("call_oslo", irids[1]),
+    ]
+    [total] = rows(summarize_sentinel(steps, samples).stats)
+    assert (total["model_calls_all_samples"], total["missing_calls"]) == (
+        len(TURNS),
+        1,
+    )
 
 
 def test_a_sidecar_that_withholds_its_results_has_no_coverage(
@@ -432,9 +465,12 @@ def test_a_sidecar_that_withholds_its_results_has_no_coverage(
     assert steps and all(s["trimmed"] for s in steps)
     assert {s["coverage"] for s in steps} == {"withheld"}
     summary = summarize_sentinel(sentinel_steps(events, samples), samples)
-    [summed] = rows(summary.steps)
-    assert summed["coverage"] is None and summed["monitor_time_median"] is None
-    [total] = rows(summary.totals)
+    [summed] = rows(summary.events)
+    assert (
+        summed["coverage_rate"] is None
+        and summed["monitor_working_time_median"] is None
+    )
+    [total] = rows(summary.stats)
     assert (total["withheld_samples"], total["steps"]) == (1, None)
 
 
@@ -471,16 +507,16 @@ def test_a_record_log_gives_the_rows_an_eval_log_does(
     ]
     # the same measures, and the same totals the sidecar kept for the sample
     [summed_eval] = rows(
-        summarize_sentinel(sentinel_steps(events, samples), samples).steps
+        summarize_sentinel(sentinel_steps(events, samples), samples).events
     )
     summary = summarize_sentinel(sentinel_steps(*read), read.samples)
-    [summed_log] = rows(summary.steps)
+    [summed_log] = rows(summary.events)
     assert {k: v for k, v in summed_log.items() if k != "sentinel"} == {
         k: v for k, v in summed_eval.items() if k != "sentinel"
     }
     # and the totals the sidecar kept for the sample, the calls by `x-irid` too
-    [total] = rows(summary.totals)
-    [kept] = rows(summarize_sentinel(sentinel_steps(events, samples), samples).totals)
+    [total] = rows(summary.stats)
+    [kept] = rows(summarize_sentinel(sentinel_steps(events, samples), samples).stats)
     assert {k: v for k, v in total.items() if k != "sentinel"} == {
         k: v for k, v in kept.items() if k != "sentinel"
     }
