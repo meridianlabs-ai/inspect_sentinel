@@ -26,12 +26,18 @@ class JudgingTimeoutError(TimeoutError):
     """
 
 
+class ClientTimeoutError(JudgingTimeoutError):
+    """The timeout a client's SDK declared for a try ran out before the try's request or reply was judged, so the client has stopped waiting. The handler never raises it to its caller: it answers with a refusal."""
+
+
 def not_judged(ex: Exception) -> NotJudged:
     """Why a request or a reply wasn't judged, from what judging it raised."""
     if isinstance(ex, UnreadableError):
         return "unreadable"
     if isinstance(ex, UnregisteredSampleError):
         return "unregistered"
+    if isinstance(ex, ClientTimeoutError):
+        return "client_timeout"
     if isinstance(ex, JudgingTimeoutError):
         return "judging_timeout"
     return "error"

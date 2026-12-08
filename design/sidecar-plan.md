@@ -469,6 +469,7 @@ Settled while building, where the design left it open ([sidecar.md](sidecar.md),
 - **How the SDK's headers travel.** In a field of their own on `judge_request`, `sdk_headers`, apart from the `headers` the sentinel is shown.
 - **Role models are made at startup**, which the check of roles that share a pool needs. A model that can't be made, as without its provider's API key, stops the sidecar before it listens.
 - **A reply whose provider used all the time its client waits is not judged**, and is refused.
+- **The client's timeout has a reason of its own for an eval, `client_timeout`,** and never ends a model call a person was asked about: the try is refused, the call goes back to waiting for a resend, and the person's answers stay. Once a call is answered "pending review", its client's timeout no longer applies.
 - **Inspect's side** is [UKGovernmentBEIS/inspect_ai#7170](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7170): the busy 429 stands as a rate limit, retried by Inspect's own rules, with no retry of the sidecar client's own.
 - **The load test is run by hand.** It has no test in CI.
 

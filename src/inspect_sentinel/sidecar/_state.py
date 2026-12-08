@@ -50,6 +50,7 @@ NotJudged: TypeAlias = Literal[
     "unreadable",
     "unregistered",
     "judging_timeout",
+    "client_timeout",
     "error",
     "provider_error",
     "cut_off",

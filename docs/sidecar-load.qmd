@@ -56,13 +56,16 @@ The sidecar takes that timeout as the deadline of the whole try:
 -   **A try past it is refused, never let through.** By then the client has stopped waiting. The sidecar answers with a 504, or with an error event if part of the reply has already gone out, whatever the proxy is set to. So neither a slow provider nor a header the client chose can have a reply let through unjudged. The sidecar has to still hold the request for that, so keep `--run-expiry` longer than a provider may take ([Sizing](#sizing)). A provider's error to a call that is still open, an answer with a status outside 2xx, is not a reply to judge, and is passed on however late it comes.
 -   **A client that sends no timeout has no deadline.** The sidecar doesn't limit how long a provider may take. Only your judging limit applies.
 
-An approved request whose client's timeout runs out while the sidecar prepares to send it again receives a 504. The approval stays available for the next try.
+An eval is told by `request_result` that such a call was not judged, for the reason `client_timeout`, so it can tell its own client's timeout from your judging limit.
+
+The client's timeout never ends a call a person has approved through the eval. If it runs out while the sidecar prepares to send the approved request on, or before the reply to it is judged, only that try is refused with a 504. The call waits to be sent again, and the approval stands: `request_result` reports it as `awaiting_resend`, not as `client_timeout`.
 
 ### What Neither Clock Counts
 
 -   **A try that the client sends again starts both clocks afresh.**
 -   **A person's review never counts.** Both clocks stop while a sentinel waits for a person, whether the sidecar asks through the eval or `human()` asks through your own review tool.
 -   **Under `--release early`, the client's timeout stops applying once the client has been sent anything.** Text and keepalives reset the client's timeout, so the client keeps waiting. From then on only your judging limit applies. So a long streamed turn is never cut off for taking longer than the client's timeout. A reply held whole sends nothing until it is judged, so the client's timeout applies throughout.
+-   **The client's timeout stops applying once the call is answered "pending review".** When a sentinel asks a person through the eval, the client gets that answer at once and nobody waits on the try any longer. The judging that goes on after the person answers is limited by your judging limit alone.
 
 ### Which Timeout Wins
 

@@ -49,7 +49,7 @@ from .._step import (
 )
 from .._types import Sentinels
 from ..config import watched_stages
-from ._errors import JudgingTimeoutError, UnauthorizedError
+from ._errors import ClientTimeoutError, JudgingTimeoutError, UnauthorizedError
 from ._errors import not_judged as _not_judged
 from ._exchange import (
     MAX_BODY_BYTES,
@@ -130,6 +130,7 @@ from ._review import (
 from ._sign import TIMESTAMP_WINDOW, call_values, request_values, unproven
 from ._state import (
     MADE_KEPT,
+    REPLY_STAGES,
     Attempt,
     Conversation,
     Dropped,
@@ -803,8 +804,8 @@ class Handler:
         async def judge() -> Answer:
             try:
                 return await judge_request()
-            except JudgingTimeoutError as ex:
-                return _refused_if_the_clients(ex, budget)
+            except ClientTimeoutError as ex:
+                return _clients_time_ran_out(ex)
             finally:
                 self._judged_now.end(budget)
 
@@ -919,8 +920,8 @@ class Handler:
         async def judge() -> Answer:
             try:
                 return await judge_reply()
-            except JudgingTimeoutError as ex:
-                return _refused_if_the_clients(ex, budget)
+            except ClientTimeoutError as ex:
+                return _clients_time_ran_out(ex)
             finally:
                 self._judged_now.end(budget)
                 if self._replies_judged.get(reply.id) is budget:
@@ -950,6 +951,20 @@ class Handler:
                         ex,
                     )
                     return _CLOSED
+                operation = self._operation_of(attempt)
+                if (
+                    isinstance(ex, ClientTimeoutError)
+                    and operation is not None
+                    and held is not None
+                ):
+                    # The client of this try stopped waiting before its reply was
+                    # judged. For a model call a person was asked about, only the try
+                    # is over: the call goes back to waiting for a resend, as when a
+                    # reply is cut off, and the answers a person gave for it stay. A
+                    # client's timeout never ends such a call.
+                    self._operations_with_provider.pop(reply.id, None)
+                    self._failed(operation, held, "cut_off", None)
+                    raise
                 attempt.not_judged(_not_judged(ex))
                 raise
             if attempt is None or held is None:
@@ -1155,6 +1170,14 @@ class Handler:
         # try reached the sidecar, which its reply is judged in
         held = replace(held, budget=budget)
         attempt.state, attempt.reason = "awaiting_reply", None
+        # The attempt has just forgotten the stages of a reply that failed part-way
+        # through its judging, and the judgment forgets its steps with them: the
+        # reply now awaited takes its place in both.
+        held.exchange.judged[:] = [
+            judged
+            for judged in held.exchange.judged
+            if judged.stage not in REPLY_STAGES
+        ]
         self._operations_with_provider[request.id] = operation
         operation.with_provider = (request.id, held)
         await self._state.hold(request.id, held)
@@ -1986,7 +2009,7 @@ class Handler:
             with budget.limiting():
                 return await judge()
         if budget.clients_ran_out:
-            raise JudgingTimeoutError(
+            raise ClientTimeoutError(
                 f"The {what} {id!r} wasn't judged within the {budget.client:g} seconds its client said it waits for the model call."
             )
         raise JudgingTimeoutError(
@@ -3121,6 +3144,12 @@ class Handler:
                 judging.answered_pending = True
                 judging.answered_pending_at = time.monotonic()
                 judging.answerable.set()
+                if held.budget is not None:
+                    # The client has its answer, so its own timeout no longer limits
+                    # the judging that goes on once the person has answered.
+                    # Otherwise what was left of it could cancel that judging, and
+                    # end a call a person had just approved.
+                    held.budget.answered()
             judging.questions_waiting += 1
             try:
                 # the time a question is open doesn't count against the call's
@@ -3390,15 +3419,13 @@ _NOT_BOUND = frozenset({INSPECT_CONTEXT, "x-stainless-retry-count"})
 """The headers left out of a request's binding, because each try has its own values for them: Inspect's context, whose `timestamp` and `mac` are made afresh for each try, and the retry count that a provider's SDK adds to its own retries."""
 
 
-def _refused_if_the_clients(ex: JudgingTimeoutError, budget: Budget) -> Refuse:
-    # The judging ran out of time. Where the operator's own setting ran out, the
-    # request or reply was not judged, and the proxy does with it what its operator
-    # chose for those. Where the time that ran out was the client's, which its SDK
-    # said it waits, it is refused instead: a client chooses that header, and a slow
+def _clients_time_ran_out(ex: ClientTimeoutError) -> Refuse:
+    # Where the operator's own setting runs out, the request or reply was not judged,
+    # the error is raised, and the proxy does with the call what its operator chose
+    # for those. Where the time that ran out was the client's, which its SDK said it
+    # waits, the call is refused instead: a client chooses that header, and a slow
     # provider uses that time up, and neither may have a call let through unjudged
     # by a proxy that lets through what can't be judged.
-    if not budget.clients_ran_out:
-        raise ex
     return Refuse(504, str(ex))
 
 

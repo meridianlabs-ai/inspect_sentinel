@@ -50,7 +50,7 @@ class Budget:
 
     The operator's clock counts the sidecar's own judging of the try: of its request, and then of its reply. It doesn't count the wait for the provider.
 
-    The client's clock counts the whole try from when it reaches the sidecar, the provider's time included, against the timeout the client's SDK declared. A client that declared none has no such limit. This clock no longer applies once the client has been sent part of a reply released early, since each part it is sent resets its read timeout.
+    The client's clock counts the whole try from when it reaches the sidecar, the provider's time included, against the timeout the client's SDK declared. A client that declared none has no such limit. This clock no longer applies once the client has been sent part of a reply released early, since each part it is sent resets its read timeout, nor once the try's exchange has been answered "pending review".
 
     Neither clock counts while a sentinel waits for a person. The judging in progress is cancelled when either runs out.
     """
@@ -80,7 +80,7 @@ class Budget:
     """How many waits for a person the try's judging is in now."""
 
     released: bool = False
-    """Whether the client has been sent part of the reply, as it arrives."""
+    """Whether the client has been sent part of the reply, as it arrives, or has had its exchange answered."""
 
     scope: anyio.CancelScope | None = None
     """The scope that cancels the judging in progress when a clock runs out."""
@@ -150,6 +150,12 @@ class Budget:
             # a try whose client's time ran out before anything was sent has lost
             # its client, and a late first byte doesn't bring it back
             return
+        self._read()
+        self.released = True
+        self._move_deadline()
+
+    def answered(self) -> None:
+        """The try's exchange has been answered while its judging goes on, as "pending review" is when a person is asked. Nobody waits on the try any longer, whatever its client's clock had left, so that clock no longer applies, and only the operator's limits the judging that is left."""
         self._read()
         self.released = True
         self._move_deadline()

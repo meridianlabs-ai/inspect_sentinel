@@ -936,11 +936,12 @@ async def test_a_first_byte_after_the_clients_wait_ran_out_revives_nothing() -> 
     assert isinstance(outputs[-1], ErrorEvent)
     assert outputs[-1].not_judged is None
     assert b"within the 0.1 seconds" in outputs[-1].data
+    # the eval is told it was its own client's timeout, and not the operator's
     result = await handler.request_result("request_456", "eval_789")
     assert not isinstance(result, str)
     assert (result.latest.state, result.latest.reason) == (
         "not_judged",
-        "judging_timeout",
+        "client_timeout",
     )
 
 
