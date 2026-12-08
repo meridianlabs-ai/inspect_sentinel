@@ -161,7 +161,7 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     JUDGING_TIMEOUT: (
         "judging_timeout",
-        f"The sentinel didn't finish judging within the sidecar's `--agent-call-timeout`, and was cancelled. {_NOT_JUDGED} Where the time that ran out was the caller's own shorter timeout, from its SDK's headers, the answer is not this error but a `refuse` result with status 504, which a proxy hook always carries out: the caller chose that timeout, and must not be let through unjudged by it.",
+        f"The sentinel didn't finish judging within the sidecar's `--agent-call-timeout`, and was cancelled. {_NOT_JUDGED} Where the time that ran out was the caller's own shorter timeout, from its SDK's headers, the answer is not this error but a `refuse` result with status 504, or an `error_event` output where part of a reply stream has already been released, which a proxy hook always carries out: the caller chose that timeout, and must not be let through unjudged by it.",
     ),
     UNREGISTERED: (
         "unregistered",

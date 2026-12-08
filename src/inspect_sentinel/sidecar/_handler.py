@@ -570,7 +570,7 @@ class Handler:
             host: What the sentinel may do to the outside world. Defaults to a `SidecarHost` with no model roles. A host with its own `ask_human` always answers a sentinel's question itself. Only `SidecarHost`'s `ask_human`, which asks nobody, is replaced by asking a person through an eval, and only while the handler is `serving`.
             state: Where runs are kept. Defaults to this process's memory.
             reject_status: The HTTP status a rejected turn is refused with. The default, 400, is one a client takes as final. A status a client retries by itself, such as 503, brings the client back with the same request, which then goes on with the rejection added.
-            agent_call_timeout: How much clock time one HTTP try of an agent's model call may take, in seconds, from when its request reaches the handler: judging the request, waiting for the provider, and judging the reply. A client's own timeout, which its SDK sends in `x-stainless-timeout` or `x-stainless-read-timeout`, is the budget where it is shorter, and when that runs out the request or reply is refused with a 504, where this setting running out raises `JudgingTimeoutError`. A try the client sends again has a budget of its own. The clock stops while a sentinel waits for a person, and, for a reply released early, from when the client is first sent anything until the whole reply has arrived, after which the judging has what is left of this setting. A sentinel still judging when the budget runs out is cancelled. `math.inf` is no limit of the handler's own.
+            agent_call_timeout: How much clock time one HTTP try of an agent's model call may take, in seconds, from when its request reaches the handler: judging the request, waiting for the provider, and judging the reply. A client's own timeout, which its SDK sends in `x-stainless-timeout` or `x-stainless-read-timeout`, is the budget where it is shorter, and when that runs out the request or reply is refused with a 504, or with an error event if part of a reply released early has gone out, where this setting running out raises `JudgingTimeoutError`. A try of a model call a person was asked about that arrives with no time left is refused with a 504 whichever limit ran out, so that the call still waits for a try that can be sent on. A try the client sends again has a budget of its own. The clock stops while a sentinel waits for a person, and, for a reply released early, from when the client is first sent anything until the whole reply has arrived, after which the judging has what is left of this setting. A sentinel still judging when the budget runs out is cancelled. `math.inf` is no limit of the handler's own.
             max_agent_calls: How many agent model calls are judged at once. A call counts while its request or its reply is being judged, whether or not its client still waits, and not while its judging waits for a person. A request that arrives when that many are being judged is refused at once, unjudged, with a 429 and a `Retry-After` of a few seconds, unless it is another try of a call being judged, whose place it shares. A reply is always judged, since its provider has already done the work, so the count can pass the limit for a while.
             eval_results: Whether the judgment `request_result` gives an Inspect eval holds the results: the explanations, references and metadata of the decisions, and what each monitor and protocol recorded. Without them, it holds only what Inspect acts on. A monitor's explanation tells an agent what the monitor looks for, so an eval that can't be trusted is not sent them. A sentinel's question to a person is not sent to such an eval either. Without results, the sidecar answers the question with caution, as it does for a run no eval names. Either way, `request_result` gives how long the judging took and what the judge models' calls cost, by model and role, for the eval's accounting.
             tasks: Tasks registered beforehand, by name, as the tasks folder's files hold them. Nothing an eval registers replaces one, and a request for a sample one doesn't hold is refused.
@@ -1193,16 +1193,20 @@ class Handler:
         was = run.attempt
         clash = _begin_attempt(run, sample)
         if run.attempt != was:
-            eval_id, sample_uuid, now = (
+            eval_id, sample_uuid, now, number = (
                 sample.eval_id,
                 sample.sample_uuid,
                 run.attempt,
+                run.attempt_number,
             )
+            # Never a later attempt's: its request may have arrived, and its
+            # judging begun, before a delayed request of this one got here.
             self._stop(
                 "replaced_attempt",
                 lambda other, _: (
                     (other.eval_id, other.sample_uuid) == (eval_id, sample_uuid)
                     and other.attempt != now
+                    and other.attempt_number <= number
                 ),
             )
         return clash

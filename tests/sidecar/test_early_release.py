@@ -807,13 +807,15 @@ async def test_the_providers_time_stops_counting_once_part_of_a_reply_has_gone_o
 
 @pytest.mark.anyio
 async def test_a_keepalive_counts_as_something_sent() -> None:
-    # The provider is silent for longer than the client's SDK waits for its
-    # next byte. A keepalive went out meanwhile, which reset the client's
-    # wait, so the provider's time since doesn't count and the turn is judged.
+    # The provider is silent for 0.6 seconds: longer than the 0.2 seconds the
+    # client's SDK waits for its next byte, and longer than the 0.4 seconds
+    # the operator gives a call. A keepalive went out meanwhile, which reset
+    # the client's wait, so the provider's time since doesn't count and the
+    # turn is judged.
     asked, reply = _exchange("anthropic", inspect=False)
-    asked = replace(asked, sdk_headers={"x-stainless-timeout": "0.3"})
+    asked = replace(asked, sdk_headers={"x-stainless-timeout": "0.2"})
     handler = Handler(
-        slowly(0, "proceed"), release="early", keepalive=0.05, agent_call_timeout=30
+        slowly(0, "proceed"), release="early", keepalive=0.05, agent_call_timeout=0.4
     )
     await handler.request(asked)
     stream = handler.reply_stream(_start(reply))
@@ -827,7 +829,9 @@ async def test_a_keepalive_counts_as_something_sent() -> None:
         async with anyio.create_task_group() as group:
             group.start_soon(stream.run)
             group.start_soon(read)
-            await anyio.sleep(0.5)
+            while not outputs:
+                await anyio.sleep(0.01)
+            await anyio.sleep(0.6)
             await stream.feed(reply.body)
             await stream.end()
 

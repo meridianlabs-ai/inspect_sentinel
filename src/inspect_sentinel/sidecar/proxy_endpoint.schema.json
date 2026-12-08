@@ -727,7 +727,7 @@
     },
     "-32005": {
       "name": "judging_timeout",
-      "description": "The sentinel didn't finish judging within the sidecar's `--agent-call-timeout`, and was cancelled. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through. Where the time that ran out was the caller's own shorter timeout, from its SDK's headers, the answer is not this error but a `refuse` result with status 504, which a proxy hook always carries out: the caller chose that timeout, and must not be let through unjudged by it."
+      "description": "The sentinel didn't finish judging within the sidecar's `--agent-call-timeout`, and was cancelled. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through. Where the time that ran out was the caller's own shorter timeout, from its SDK's headers, the answer is not this error but a `refuse` result with status 504, or an `error_event` output where part of a reply stream has already been released, which a proxy hook always carries out: the caller chose that timeout, and must not be let through unjudged by it."
     },
     "-32006": {
       "name": "unregistered",

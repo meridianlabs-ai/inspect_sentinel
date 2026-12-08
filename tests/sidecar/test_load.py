@@ -307,6 +307,10 @@ async def test_a_later_attempt_whose_requests_are_all_refused_as_busy_still_begi
     assert isinstance(refused, Refuse) and refused.status == 429
     after = await handler.sample_result("sample_123", "eval_789")
     assert after is not None and after.store == {}
+    # and a request of the first attempt that arrives late is refused, as
+    # nobody waits for it
+    late = await handler.request(_from_eval("a-late", "irid-3"))
+    assert isinstance(late, Refuse) and "replaced" in late.message
 
 
 @protocol
