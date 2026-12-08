@@ -33,6 +33,9 @@ MADE_KEPT = 64
 POOL_CHECK_MIN = 1024
 """A pool is checked for its size alone only once it holds more than twice the greater of this and the number of messages it held at its last check."""
 
+POOL_ID_SCAN = 4
+"""How many of the pool's latest messages under one id a message is compared with. A message that matches none is added, which is always safe: it costs a copy, never a wrong match."""
+
 RUN_EXPIRY = 24 * 60 * 60
 """How long a run's state is kept once no request has named it, in seconds."""
 
@@ -340,12 +343,12 @@ class Rejected:
     """Whether the turns are added to the requests that continue from the point. A run no eval names that was ended at the point, but isn't remembered as ended there, may next be sent the same request as a fresh start, so they stop being added. They are kept, so that a client that put a turn back itself is still told from one that ran its calls."""
 
 
-def pool_input(
+def condense_input(
     conversation: Conversation, input: Sequence[ChatMessage]
 ) -> list[tuple[int, int]]:
-    """Put a request's messages in the conversation's message pool, and return where they are, as inspect_ai's log keeps a model call's input.
+    """Put a request's messages in the conversation's message pool, and return where they are, as inspect_ai's log condenses a model call's input.
 
-    Each distinct message is kept once, in `Conversation.pool`, and the request as ranges of pool positions (`ModelEvent.input_refs` in inspect_ai's log): usually one range, since a request repeats the one before it with messages added. A message shares a pool entry only where it is the same as one already there, its id included, so `pooled_input()` gives back exactly what the model was sent. A message with no id is never shared: there is nothing to look it up by, so it is added each time.
+    The request is kept as ranges of positions in `Conversation.pool` (`ModelEvent.input_refs` in inspect_ai's log): usually one range, since a request repeats the one before it with messages added. A message shares a pool entry only where it is the same as one of the latest entries under its id, so `resolve_input()` gives back exactly what the model was sent. A message that matches none is added, so the pool can hold a message more than once. One with no id always is: the sidecar's readers give every message an id, so there is no lookup by content, as inspect_ai's pool has.
 
     Args:
         conversation: The conversation.
@@ -354,18 +357,22 @@ def pool_input(
     return _ranges([_pooled(conversation, message) for message in input])
 
 
-def pooled_input(
+def resolve_input(
     conversation: Conversation, refs: Sequence[tuple[int, int]]
 ) -> list[ChatMessage]:
-    """The messages a request sent the model, from where `pool_input` put them."""
+    """The messages a request sent the model, from the refs `condense_input` gave for it."""
     return [message for start, end in refs for message in conversation.pool[start:end]]
 
 
 def _pooled(conversation: Conversation, message: ChatMessage) -> int:
     # as inspect_ai's MessagePoolIndex: look in the message's id bucket, by
-    # identity, then by pydantic's cheap ==, confirmed by `_same`
+    # identity, then by pydantic's cheap ==, confirmed by `_same`. Only the
+    # latest few under the id are looked at, so a client whose messages never
+    # match can't make each lookup scan every copy before it.
     if message.id is not None:
-        for position in conversation.pool_ids.get(message.id, ()):
+        for position in reversed(
+            conversation.pool_ids.get(message.id, ())[-POOL_ID_SCAN:]
+        ):
             stored = conversation.pool[position]
             if stored is message or (stored == message and _same(stored, message)):
                 return position
@@ -428,7 +435,7 @@ def _same(a: object, b: object) -> bool:
 def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -> None:
     """Keep what each of a turn's tool calls was made from, drop the oldest calls past `kept`, and let go of pool messages no kept call names.
 
-    A call whose id the conversation already holds replaces the earlier call's entry, as when a model uses the same call id every turn. That counts as a dropped call, as eviction does, so the pool is still checked.
+    A call whose id the conversation already holds replaces the earlier call's entry, as when a model uses the same call id every turn. That counts as a dropped call, as eviction does, so the pool is still checked, and the new entry takes its place as the latest, so it isn't the next to be dropped.
 
     Args:
         conversation: The conversation.
@@ -436,7 +443,7 @@ def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -
         kept: How many calls to keep, `MADE_KEPT`.
     """
     for call, entry in made.items():
-        if call in conversation.made:
+        if conversation.made.pop(call, None) is not None:
             conversation.calls_dropped += 1
         conversation.made[call] = entry
     while len(conversation.made) > kept:
@@ -447,17 +454,19 @@ def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -
 
 def _trim_pool(conversation: Conversation, kept: int) -> None:
     # Drop the pool's messages that no kept call names any more, once the pool
-    # has doubled since it was last checked, or `kept` calls have been dropped
-    # or replaced since. A call's request stops being named when the call is
-    # dropped past `MADE_KEPT`. Most of a request's messages are named by later
-    # calls too, but a message read with a made-up id, such as a Responses
-    # `web_search_call` or `code_interpreter_call` without an item id, is new at
-    # every read, so it would otherwise pile up a copy per request. Counting
-    # dropped calls catches a pool that holds few such messages but large ones,
-    # which its size in messages wouldn't. The kept calls' refs are renumbered
-    # to the trimmed pool.
+    # has doubled since it was last checked, or an eighth of `kept` calls have
+    # been dropped or replaced since. A call's request stops being named when
+    # the call is dropped past `MADE_KEPT`. Most of a request's messages are
+    # named by later calls too, but a message read with a made-up id, such as a
+    # Responses `web_search_call` or `code_interpreter_call` without an item id,
+    # is new at every read, so it would otherwise pile up a copy per request.
+    # Counting dropped calls catches a pool that holds few such messages but
+    # large ones, which its size in messages wouldn't, and an eighth keeps a
+    # conversation whose messages never match to about an eighth more than its
+    # kept calls' requests. The kept calls' refs are renumbered to the trimmed
+    # pool.
     grown = len(conversation.pool) > 2 * max(conversation.pool_checked, POOL_CHECK_MIN)
-    if not grown and conversation.calls_dropped < kept:
+    if not grown and conversation.calls_dropped < max(1, kept // 8):
         return
     # calls of one turn share one list of refs, read once
     shared = {
@@ -500,7 +509,7 @@ class Made:
     """What the model was sent for the generate that made a tool call."""
 
     input_refs: list[tuple[int, int]]
-    """What the model was sent, as ranges of positions in `Conversation.pool` (`pool_input`). The call's result step is given it as its `input`."""
+    """What the model was sent, as ranges of positions in `Conversation.pool` (`condense_input`). The call's result step is given it as its `input`."""
     tools: list[ToolInfo]
     tool_choice: ToolChoice
     message_id: str
@@ -544,10 +553,10 @@ class Conversation:
     """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each, as refs into `pool`. The oldest are dropped past `MADE_KEPT`, and `keep_made` then lets go of messages no kept call names."""
 
     pool: list[ChatMessage] = field(default_factory=list[ChatMessage])
-    """Each distinct message that the requests which made tool calls sent the model, once, in the order first kept: what `Made.input_refs` name. As in inspect_ai's message pool, a message shares an entry only where it is the same, its id included, and a message with no id is never shared."""
+    """The messages that the requests which made tool calls sent the model, in the order first kept: what `Made.input_refs` name. A message a later request sends again shares its entry, as in inspect_ai's message pool, and one no kept call names any more is dropped (`keep_made`)."""
 
     pool_ids: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
-    """Positions in `pool`, by message id: where `pool_input` looks for a message already kept."""
+    """Positions in `pool`, by message id: where `condense_input` looks for a message already kept."""
 
     pool_checked: int = 0
     """How many messages `pool` held when it was last checked for messages no kept call names."""

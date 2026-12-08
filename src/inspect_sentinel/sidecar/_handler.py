@@ -137,10 +137,10 @@ from ._state import (
     State,
     Stopped,
     Tried,
+    condense_input,
     keep_made,
-    pool_input,
-    pooled_input,
     reached,
+    resolve_input,
 )
 from ._wire import (
     Amendment,
@@ -2373,7 +2373,7 @@ class Handler:
                 # a monitor must not take that for everything the tool returned
                 output=None,
                 view=self._view(call, run),
-                input=pooled_input(conversation, sent.input_refs)
+                input=resolve_input(conversation, sent.input_refs)
                 if sent is not None
                 else None,
                 agent_messages=None,
@@ -2540,14 +2540,16 @@ class Handler:
             run.answered.add(held.mark)
         if message is not None:
             # one kept input serves every call of the turn
-            kept = pool_input(conversation, held.input) if message.tool_calls else None
+            refs = (
+                condense_input(conversation, held.input) if message.tool_calls else None
+            )
             made: dict[str, Made] = {}
             for call in message.tool_calls or []:
                 assert message.id is not None
-                assert kept is not None
+                assert refs is not None
                 conversation.calls.add(call.id)
                 made[call.id] = Made(
-                    kept,
+                    refs,
                     held.offered.tools,
                     held.offered.tool_choice,
                     message.id,
