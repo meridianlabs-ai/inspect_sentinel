@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
+from inspect_ai.model import GenerateConfig
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import monitor, protocol
@@ -44,6 +45,7 @@ from tests.sidecar._traffic import (
     message,
     reply,
     request,
+    settings_of,
     weather,
     weather_rule,
 )
@@ -115,14 +117,16 @@ def _arguments(*given: str) -> argparse.Namespace:
     return parser.parse_args(list(given))
 
 
-def test_defaults_are_one_port_and_no_limits() -> None:
+def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
     arguments = _arguments("--sentinel", "no_tokyo")
 
     assert (arguments.host, arguments.port) == ("127.0.0.1", 8900)
     assert arguments.reject_status == 400
     assert arguments.release == "whole"
     assert arguments.keepalive == 15.0
-    assert arguments.judging_timeout is None
+    assert arguments.agent_call_timeout == 600
+    assert arguments.max_agent_calls == 60
+    assert arguments.generate_config is None
     assert arguments.max_body_bytes == 64 * 1024 * 1024
     assert arguments.run_expiry == 24 * 60 * 60
     assert arguments.timestamp_window == 300
@@ -180,6 +184,133 @@ async def test_an_inspect_client_can_be_sent_only_what_it_acts_on() -> None:
 def test_a_role_is_role_equals_model(role: str) -> None:
     with pytest.raises(ValueError, match="ROLE=MODEL"):
         handler_from_arguments(_arguments("--sentinel", "x", "--model-role", role))
+
+
+_JUDGE_SETTINGS = """
+  model_roles:
+    monitor:
+      model: noting/judge
+      config:
+        max_connections: 4
+        max_retries: 2
+  generate_config:
+    timeout: 10
+    max_retries: 1
+"""
+
+
+@pytest.mark.anyio
+# inspect_ai calls a model on trio only once it is set up to, as an eval does;
+# the sidecar serves on asyncio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize("given", ["in the file", "as options"])
+async def test_settings_for_judge_models_are_read_from_the_file_or_the_options(
+    given: str, tmp_path: Path, judge_calls: list[tuple[str, GenerateConfig]]
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    if given == "in the file":
+        config.write_text(f"sentinel:\n  name: asks_judge\nserver:{_JUDGE_SETTINGS}")
+        options = ["--sentinel", str(config)]
+    else:
+        # written as `inspect eval` takes them: a role's settings beside its
+        # model, and a file of settings for every model
+        config.write_text("sentinel:\n  name: asks_judge\n")
+        every = tmp_path / "generate.yaml"
+        every.write_text("timeout: 10\nmax_retries: 1\n")
+        options = [
+            "--sentinel",
+            str(config),
+            "--model-role",
+            "monitor={model: noting/judge, max_connections: 4, max_retries: 2}",
+            "--generate-config",
+            str(every),
+        ]
+    handler = handler_from_arguments(parse_arguments(options))
+
+    await handler.request(request())
+
+    [(model, reached)] = judge_calls
+    assert model == "judge"
+    # the role's own win over those for every model
+    assert settings_of(reached, "max_connections", "max_retries", "timeout") == {
+        "max_connections": 4,
+        "max_retries": 2,
+        "timeout": 10,
+    }
+
+
+@pytest.mark.parametrize(
+    ("server", "options", "refused"),
+    [
+        pytest.param(
+            "",
+            ["--model-role", "monitor={model: noting/judge, temperature: 0.2}"],
+            "The model role 'monitor': .*'temperature'.*monitor's code",
+            id="a role's option changes what the model generates",
+        ),
+        pytest.param(
+            "  generate_config:\n    cache: true\n",
+            [],
+            "generate_config: .*'cache'",
+            id="the file's settings for every model would reuse a judgment",
+        ),
+        pytest.param(
+            "  model_roles:\n    monitor:\n      model: noting/judge\n      config:\n        seed: 1\n",
+            [],
+            "The model role 'monitor': .*'seed'",
+            id="a role's settings in the file",
+        ),
+        pytest.param(
+            "",
+            ["--model-role", "monitor={adaptive_connections: 50}"],
+            "names the role's model",
+            id="a role's mapping names no model",
+        ),
+        pytest.param(
+            "  model_roles:\n    monitor:\n      model: noting/judge\n      config:\n        model: noting/another\n",
+            [],
+            "The model role 'monitor': 'model' is not a setting",
+            id="a role's settings in the file name another model",
+        ),
+        pytest.param(
+            "  model_roles:\n    monitor: noting/shared-a\n    reviewer:\n      model: noting/shared-b\n      config:\n        max_connections: 4\n",
+            [],
+            "share a connection pool",
+            id="two roles set one pool differently",
+        ),
+    ],
+)
+def test_settings_the_sidecar_doesnt_take_stop_it_before_it_listens(
+    server: str, options: list[str], refused: str, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    stanza = f"server:\n{server}" if server else ""
+    config.write_text(f"sentinel:\n  name: asks_judge\n{stanza}")
+
+    with pytest.raises(ValueError, match=refused):
+        handler_from_arguments(parse_arguments(["--sentinel", str(config), *options]))
+
+
+def test_a_file_of_settings_for_every_judge_model_holds_a_mapping(
+    tmp_path: Path,
+) -> None:
+    every = tmp_path / "generate.yaml"
+    every.write_text("- max_retries\n")
+
+    with pytest.raises(ValueError, match="holds a mapping of settings"):
+        handler_from_arguments(
+            _arguments("--sentinel", "no_tokyo", "--generate-config", str(every))
+        )
+
+
+def test_a_role_in_the_file_holds_only_its_model_and_config(tmp_path: Path) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        "sentinel:\n  name: no_tokyo\nserver:\n  model_roles:\n    monitor:\n      model: noting/judge\n      temperature: 0.2\n"
+    )
+
+    with pytest.raises(ValueError, match="server stanza doesn't fit"):
+        parse_arguments(["--sentinel", str(config)])
 
 
 @pytest.mark.anyio
@@ -335,7 +466,8 @@ server:
     monitor: mockllm/model
   port: 9000
   reject_status: 503
-  judging_timeout: 30
+  agent_call_timeout: 30
+  max_agent_calls: 12
   release: early
   keepalive: 5
   eval_results: false
@@ -360,7 +492,7 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
 
     assert arguments.model_role == ["monitor=mockllm/model"]
     assert (arguments.port, arguments.reject_status) == (9000, 503)
-    assert arguments.judging_timeout == 30
+    assert (arguments.agent_call_timeout, arguments.max_agent_calls) == (30, 12)
     assert arguments.release == "early"
     assert arguments.keepalive == 5
     assert (arguments.no_eval_results, arguments.no_runtime_task_registration) == (
@@ -399,24 +531,27 @@ def test_an_option_given_wins_over_the_stanza_even_at_its_default(
     assert arguments.port == 9000
 
 
-def test_a_judging_timeout_given_as_an_option_wins_over_the_stanzas(
+def test_a_calls_budget_given_as_an_option_wins_over_the_stanzas(
     tmp_path: Path,
 ) -> None:
     config = tmp_path / "sentinel.yaml"
     config.write_text(_STANZA)
 
-    arguments = parse_arguments(["--sentinel", str(config), "--judging-timeout", "5"])
+    arguments = parse_arguments(
+        ["--sentinel", str(config), "--agent-call-timeout", "5"]
+    )
 
-    assert arguments.judging_timeout == 5
+    assert arguments.agent_call_timeout == 5
 
 
-def test_the_judging_timeouts_old_option_is_refused(
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("old", ["--time-limit", "--judging-timeout"])
+def test_the_calls_budgets_old_options_are_refused(
+    old: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit):
-        parse_arguments(["--sentinel", "no_tokyo", "--time-limit", "5"])
+        parse_arguments(["--sentinel", "no_tokyo", old, "5"])
 
-    assert "unrecognized arguments: --time-limit" in capsys.readouterr().err
+    assert f"unrecognized arguments: {old}" in capsys.readouterr().err
 
 
 @pytest.mark.anyio

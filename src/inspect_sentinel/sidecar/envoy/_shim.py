@@ -13,6 +13,7 @@ from .._errors import bounded, error_body, refusal_for
 from .._exchange import Answer, Pass, Refuse, Replace, Reply, Request, succeeded
 from .._handler import Handler
 from .._json import read_json
+from .._load import SDK_HEADERS
 from .._reply_stream import (
     ERROR_BODY_BYTES,
     ErrorEvent,
@@ -42,12 +43,12 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
 
     Envoy opens one stream for each HTTP request on a route that has the filter, and sends the request's headers and body, then the reply's headers, body and trailers. The shim reads the request whole, puts it to the handler, and sends it on as it was, as the handler replaced it, or not at all, answering the client in the provider's own error format. It hands the reply to the handler's reply stream as it arrives, and sends Envoy what the stream gives: the whole reply once it is judged, or, with the handler's `release` set to `early`, the text and reasoning before the turn's first call as they arrive, and the rest once the turn is judged. While nothing has gone out, Envoy has sent the client nothing, the status included, so a refusal has a real status; after that, a refusal is an error event in the stream. Envoy's route says which API the request is written in and which provider it is for, in the gRPC metadata `sentinel-format` and `sentinel-provider`.
 
-    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the handler's judging timeout, and one with a content encoding other than `identity`. An exchange the shim itself fails on, or stops answering, ends with the gRPC status `INTERNAL`, which Envoy refuses the client for: a stream that ended without an error would have Envoy go on without the shim, and one that never ended would have it wait. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
+    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the budget of its model call, and one with a content encoding other than `identity`. An exchange the shim itself fails on, or stops answering, ends with the gRPC status `INTERNAL`, which Envoy refuses the client for: a stream that ended without an error would have Envoy go on without the shim, and one that never ended would have it wait. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
 
     Args:
         handler: Judges each request and each reply.
         max_body_bytes: The largest request or reply the shim holds.
-        headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name. A credential is never shown, whatever is listed.
+        headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name. A credential is never shown, whatever is listed. The handler is always handed the SDK's headers that give the client's timeout and retry count (`SDK_HEADERS`), which the sentinel is shown only if they are listed here.
     """
 
     def __init__(
@@ -174,6 +175,7 @@ class _Exchange:
         self._provider = given.get(PROVIDER_METADATA, "")
         self._id = uuid.uuid4().hex
         self._headers: dict[str, str] = {}
+        self._sdk_headers: dict[str, str] = {}
         self._model = ""
         self._status = 0
         self._content_type = ""
@@ -368,6 +370,10 @@ class _Exchange:
         self._headers = {
             name: value for name, value in received.items() if name in self._shown
         }
+        # the handler reads the client's timeout from these, whatever is shown
+        self._sdk_headers = {
+            name: received[name] for name in SDK_HEADERS if name in received
+        }
         self._request_encoding = received.get("content-encoding", "identity").lower()
         # Inspect's headers are the sidecar's, and never reach the provider
         answer = pb.ProcessingResponse(
@@ -417,6 +423,7 @@ class _Exchange:
             user=None,
             body=body,
             headers=self._headers,
+            sdk_headers=self._sdk_headers,
         )
         answer = await self._judge(
             self._handler.request(request), "request", reply=False
@@ -659,14 +666,16 @@ class _Exchange:
         # a refusal is an error, as the endpoint for proxies bounds it
         status = bounded(refused.status)
         error = error_body(self._format, status, refused.message)
+        headers = [_header("content-type", "application/json")]
+        if refused.retry_after is not None:
+            # a client's SDK waits this long before it sends the request again
+            headers.append(_header("retry-after", str(refused.retry_after)))
         return pb.ProcessingResponse(
             immediate_response=pb.ImmediateResponse(
                 status=http_status.HttpStatus(
                     code=cast("http_status.StatusCode.ValueType", status)
                 ),
-                headers=pb.HeaderMutation(
-                    set_headers=[_header("content-type", "application/json")]
-                ),
+                headers=pb.HeaderMutation(set_headers=headers),
                 body=json.dumps(error).encode(),
                 details="sentinel_refused",
             )

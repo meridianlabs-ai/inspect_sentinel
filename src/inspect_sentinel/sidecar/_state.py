@@ -21,6 +21,7 @@ from .._context import EvalContext, ProxyContext
 from ._exchange import Refuse, Request
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
+from ._load import Budget, CallKey
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
@@ -56,6 +57,7 @@ NotJudged: TypeAlias = Literal[
     "cancelled",
     "result_under_review",
     "expired",
+    "busy",
 ]
 """Why a request or its reply was not judged."""
 
@@ -288,7 +290,10 @@ class Attempt:
 
     def _unjudged(self) -> str | None:
         if self.state == "not_judged":
-            return self.reason
+            # A request refused as busy reached no stage: the sentinel was
+            # shown nothing of it, and it was not sent on. It is sent again,
+            # and that try's steps are the call's.
+            return None if self.reason == "busy" else self.reason
         if self.state == "awaiting_resend":
             # None unless the last exchange with the provider failed
             return self.reason
@@ -681,6 +686,10 @@ class Held:
     """For an eval's request, a digest that identifies the request. A request sent again under the same `x-irid` must have the same digest to count as a try of the same model call."""
     message_keys: tuple[str, ...] = ()
     """Each of the request's messages as the model is sent it (`sent_keys`): what a question before a generate compares, and what `Conversation.sent_to` counts once the request goes to the provider."""
+    budget: Budget | None = None
+    """The clock time left to the HTTP try that carried the request, which the judging of its reply is held to. None for a request kept by code that times nothing."""
+    call: CallKey = ()
+    """What tells the request's model call from every other, for the count of the calls being judged at once: a try of the same call has the same."""
 
     @property
     def sent(self) -> int:
@@ -742,6 +751,10 @@ class State(Protocol):
 
     async def release(self, id: str) -> Held | None:
         """The request a reply answers, no longer kept, or None if it isn't."""
+        ...
+
+    async def peek_held(self, id: str) -> Held | None:
+        """The request a reply will answer, still kept, or None if it isn't. Asking doesn't count as the request being named."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -931,6 +944,9 @@ class MemoryState:
 
     async def release(self, id: str) -> Held | None:
         return self._held.pop(id)
+
+    async def peek_held(self, id: str) -> Held | None:
+        return self._held.peek(id)
 
     async def pin(self, pinned: Pinned) -> None:
         self._runs.pin(pinned.run)

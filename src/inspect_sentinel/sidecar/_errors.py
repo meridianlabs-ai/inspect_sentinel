@@ -20,7 +20,10 @@ class UnauthorizedError(Exception):
 
 
 class JudgingTimeoutError(TimeoutError):
-    """The sentinel didn't finish judging a request or a reply within the handler's judging timeout, and was cancelled."""
+    """The sentinel didn't finish judging a request or a reply within the budget of its model call, and was cancelled. The budget is the handler's `agent_call_timeout`, or the client's own timeout where that is shorter.
+
+    The handler raises it only when the operator's own setting ran out. Where the client's shorter timeout did, the handler answers with a refusal instead, so that a proxy set to let through what isn't judged can't be made to by a header its client chose.
+    """
 
 
 def not_judged(ex: Exception) -> NotJudged:
@@ -144,7 +147,9 @@ def error_event(
 
 def _openai_code(status: int) -> str:
     # what a client tries again after, as for the provider's own errors: a
-    # server error, and not a refusal of what was asked
+    # server error or a rate limit, and not a refusal of what was asked
+    if status == 429:
+        return "rate_limit_exceeded"
     return "server_error" if status >= 500 else "invalid_request_error"
 
 

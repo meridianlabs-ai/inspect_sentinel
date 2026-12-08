@@ -736,18 +736,16 @@ async def test_no_keepalive_goes_out_before_the_format_is_known() -> None:
 
 
 @pytest.mark.anyio
-async def test_a_reply_released_early_has_one_judging_timeout_for_all_its_judging() -> (
-    None
-):
+async def test_a_reply_released_early_has_one_budget_for_all_its_judging() -> None:
     # each call alone is within the limit, and the three together are not, as
     # when the reply is held whole
     asked, reply = _exchange("anthropic", inspect=True)
-    whole = await holding(Handler(slowly(0.06, "proceed"), judging_timeout=0.1))
+    whole = await holding(Handler(slowly(0.06, "proceed"), agent_call_timeout=0.1))
     await whole.request(asked)
     with pytest.raises(JudgingTimeoutError):
         await whole.reply(reply)
     early = await holding(
-        Handler(slowly(0.06, "proceed"), release="early", judging_timeout=0.1)
+        Handler(slowly(0.06, "proceed"), release="early", agent_call_timeout=0.1)
     )
     await early.request(asked)
 
@@ -761,6 +759,102 @@ async def test_a_reply_released_early_has_one_judging_timeout_for_all_its_judgin
         "not_judged",
         "judging_timeout",
     )
+
+
+@pytest.mark.anyio
+async def test_the_providers_time_stops_counting_once_part_of_a_reply_has_gone_out() -> (
+    None
+):
+    # The provider takes 0.6 seconds over the end of the turn: longer than the
+    # 0.2 seconds the client's SDK waits for its next byte, and longer than
+    # the 0.4 seconds the operator gives a call. Released early, the client
+    # has the turn's text by then, which reset its wait, and the provider's
+    # time since doesn't count, so the reply is still judged. Held whole, the
+    # client has been sent nothing and has gone, so the reply is refused.
+    asked, reply = _exchange("anthropic", inspect=False)
+    asked = replace(asked, sdk_headers={"x-stainless-timeout": "0.2"})
+    early = Handler(slowly(0, "proceed"), release="early", agent_call_timeout=0.4)
+    await early.request(asked)
+    stream = early.reply_stream(_start(reply))
+    outputs: list[Output] = []
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            # all but the turn's end, which the provider is slow to send
+            await stream.feed(reply.body[:-64])
+            while not outputs:
+                await anyio.sleep(0.01)
+            await anyio.sleep(0.6)
+            await stream.feed(reply.body[-64:])
+            await stream.end()
+
+    assert isinstance(outputs[-1], Finished)
+    assert _sent(outputs) == reply.body
+
+    whole = Handler(slowly(0, "proceed"), agent_call_timeout=0.4)
+    await whole.request(asked)
+    await anyio.sleep(0.3)
+    refused = await whole.reply(reply)
+    assert isinstance(refused, Refuse) and refused.status == 504
+    assert "within the 0.2 seconds" in refused.message
+
+
+@pytest.mark.anyio
+async def test_a_keepalive_counts_as_something_sent() -> None:
+    # The provider is silent for longer than the client's SDK waits for its
+    # next byte. A keepalive went out meanwhile, which reset the client's
+    # wait, so the provider's time since doesn't count and the turn is judged.
+    asked, reply = _exchange("anthropic", inspect=False)
+    asked = replace(asked, sdk_headers={"x-stainless-timeout": "0.3"})
+    handler = Handler(
+        slowly(0, "proceed"), release="early", keepalive=0.05, agent_call_timeout=30
+    )
+    await handler.request(asked)
+    stream = handler.reply_stream(_start(reply))
+    outputs: list[Output] = []
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            await anyio.sleep(0.5)
+            await stream.feed(reply.body)
+            await stream.end()
+
+    assert isinstance(outputs[0], Release) and outputs[0].data == KEEPALIVE
+    assert isinstance(outputs[-1], Finished)
+
+
+@pytest.mark.anyio
+async def test_a_first_byte_after_the_clients_wait_ran_out_revives_nothing() -> None:
+    # Without keepalives, the provider's first text comes after the client
+    # stopped waiting. Sending it resets nothing: the try's time had run out,
+    # and the turn is not passed.
+    asked, reply = _exchange("anthropic", inspect=False)
+    asked = replace(asked, sdk_headers={"x-stainless-timeout": "0.1"})
+    handler = Handler(
+        slowly(0, "proceed"), release="early", keepalive=None, agent_call_timeout=30
+    )
+    await handler.request(asked)
+    await anyio.sleep(0.2)
+
+    outputs = await _streamed(handler.reply_stream(_start(reply)), reply.body, 61)
+
+    # The text went out before the turn was refused, so it fails in the stream:
+    # as a refusal, and not as a turn that wasn't judged, which a proxy set to
+    # let those through might pass.
+    assert isinstance(outputs[-1], ErrorEvent)
+    assert outputs[-1].not_judged is None
 
 
 _SEARCH: dict[str, Any] = {

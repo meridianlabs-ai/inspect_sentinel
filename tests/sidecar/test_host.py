@@ -5,8 +5,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from inspect_ai.model import ChatMessageUser, GenerateConfig, ModelOutput
+from inspect_ai.model import (
+    ChatMessageUser,
+    GenerateConfig,
+    ModelConfig,
+    ModelOutput,
+)
 from inspect_ai.tool import ToolCall, ToolCallView
+from inspect_ai.util import AdaptiveConcurrency
 
 from inspect_sentinel import HumanAnswer, human, sequential
 from inspect_sentinel._context import Context
@@ -20,10 +26,11 @@ from inspect_sentinel.sidecar._host import (
     ListRecorder,
     ModelUsed,
     RunHost,
+    judge_model_settings,
     noting_models,
 )
 from tests._fakes import before_step, host_context
-from tests.sidecar._traffic import message, reply, request, weather
+from tests.sidecar._traffic import message, reply, request, settings_of, weather
 
 
 @protocol
@@ -226,6 +233,224 @@ async def test_run_host_passes_the_budget_and_the_count_through() -> None:
 
     assert 0 < await host.input_budget() < 128_000
     assert await host.count_tokens("Is this suspicious?") > 0
+
+
+# --- the operator's settings for the models monitors call ---
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize(
+    ("everywhere", "role", "own", "expected"),
+    [
+        pytest.param(
+            {"max_retries": 1, "timeout": 10, "extra_headers": {"x-team": "a"}},
+            {},
+            None,
+            {"max_retries": 1, "timeout": 10, "extra_headers": {"x-team": "a"}},
+            id="the settings for every judge model reach the call",
+        ),
+        pytest.param(
+            {"max_retries": 1, "timeout": 10},
+            {"max_retries": 2, "attempt_timeout": 5},
+            None,
+            {"max_retries": 2, "timeout": 10, "attempt_timeout": 5},
+            id="a role's own win over them",
+        ),
+        pytest.param(
+            {"max_retries": 1, "stream_idle_timeout": 30},
+            {"max_retries": 2},
+            # what the model generates is the monitor's to set
+            GenerateConfig(max_retries=3, temperature=0.5),
+            {"max_retries": 3, "stream_idle_timeout": 30, "temperature": 0.5},
+            id="a monitor's own win over both",
+        ),
+    ],
+)
+async def test_the_most_specific_setting_of_a_call_wins(
+    everywhere: dict[str, Any],
+    role: dict[str, Any],
+    own: GenerateConfig | None,
+    expected: dict[str, Any],
+    judge_calls: list[tuple[str, GenerateConfig]],
+) -> None:
+    host = SidecarHost(
+        {"monitor": ModelConfig(model="noting/judge", config=GenerateConfig(**role))},
+        generate_config=GenerateConfig(**everywhere),
+    )
+
+    await host.generate("Is this suspicious?", config=own)
+
+    [(_, config)] = judge_calls
+    assert settings_of(config, *expected) == expected
+
+
+_UP_TO_300 = {
+    "max_connections": None,
+    "adaptive_connections": AdaptiveConcurrency(max=300),
+}
+_UP_TO_50 = {
+    "max_connections": None,
+    "adaptive_connections": AdaptiveConcurrency(max=50),
+}
+_FOUR = {"max_connections": 4, "adaptive_connections": None}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize(
+    ("everywhere", "role", "model", "expected"),
+    [
+        pytest.param({}, {}, None, _UP_TO_300, id="a shared service's default"),
+        pytest.param(
+            {"adaptive_connections": 50}, {}, None, _UP_TO_50, id="set for every model"
+        ),
+        pytest.param(
+            {"adaptive_connections": 50},
+            {"max_connections": 4},
+            None,
+            _FOUR,
+            id="a role's own, fixed, which turns adapting off",
+        ),
+        pytest.param(
+            {"max_connections": 4},
+            {"adaptive_connections": {"min": 1, "start": 2, "max": 50}},
+            None,
+            {
+                "max_connections": None,
+                "adaptive_connections": AdaptiveConcurrency(min=1, start=2, max=50),
+            },
+            id="a role's own, adaptive, over a fixed number for every model",
+        ),
+        pytest.param(
+            {"adaptive_connections": 50},
+            {"max_connections": 4},
+            "noting/judge",
+            _FOUR,
+            id="a role's model named with model= has the role's pool",
+        ),
+        pytest.param(
+            {"adaptive_connections": 50},
+            {"max_connections": 4},
+            "noting/another",
+            _UP_TO_50,
+            id="a model no role names has the pool for every model",
+        ),
+    ],
+)
+async def test_a_pool_has_its_connection_settings_from_startup(
+    everywhere: dict[str, Any],
+    role: dict[str, Any],
+    model: str | None,
+    expected: dict[str, Any],
+    judge_calls: list[tuple[str, GenerateConfig]],
+) -> None:
+    host = SidecarHost(
+        {"monitor": ModelConfig(model="noting/judge", config=GenerateConfig(**role))},
+        generate_config=GenerateConfig(**everywhere),
+    )
+
+    # every call to the model uses them, the second as the first
+    await host.generate("Is this suspicious?", model=model)
+    await host.generate("And this?", model=model)
+
+    for _, config in judge_calls:
+        assert settings_of(config, *expected) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_a_monitors_own_connection_settings_are_dropped_with_one_warning(
+    judge_calls: list[tuple[str, GenerateConfig]], caplog: pytest.LogCaptureFixture
+) -> None:
+    # inspect_ai would resize the pool to what one call asks for, for every run
+    host = SidecarHost({"monitor": "noting/judge"})
+    own = GenerateConfig(max_connections=1, max_retries=3)
+
+    with caplog.at_level(logging.WARNING):
+        await host.generate("Is this suspicious?", config=own)
+        await host.generate("And this?", config=own)
+
+    for _, config in judge_calls:
+        assert settings_of(config, *_UP_TO_300, "max_retries") == _UP_TO_300 | {
+            "max_retries": 3
+        }
+    [warning] = [r.getMessage() for r in caplog.records if "max_connections" in r.msg]
+    assert "the call's own were dropped" in warning
+
+
+@pytest.mark.parametrize(
+    ("settings", "refused"),
+    [
+        ({"temperature": 0.2}, "belongs in the monitor's code"),
+        ({"reasoning_effort": "high"}, "belongs in the monitor's code"),
+        ({"cache": True}, "a judgment made for another"),
+        ({"batch": True}, "minutes or hours"),
+        ({"max_conections": 5}, "is not a setting of a model's calls"),
+        ({"max_retries": "many"}, "doesn't fit"),
+    ],
+)
+@pytest.mark.parametrize("where", ["generate_config", "The model role 'monitor'"])
+def test_a_setting_that_isnt_an_operators_is_refused_where_it_was_set(
+    settings: dict[str, Any], refused: str, where: str
+) -> None:
+    with pytest.raises(ValueError, match=refused) as raised:
+        judge_model_settings(settings, where)
+
+    assert str(raised.value).startswith(where)
+
+
+def test_a_host_made_in_python_refuses_the_same_settings() -> None:
+    with pytest.raises(ValueError, match="generate_config: .*'temperature'"):
+        SidecarHost(generate_config=GenerateConfig(temperature=0.2))
+    # nor do a model's own arguments carry settings past the check
+    with pytest.raises(ValueError, match="'monitor': its settings go in `config`"):
+        SidecarHost(
+            {
+                "monitor": ModelConfig(
+                    model="noting/judge",
+                    args={"config": GenerateConfig(temperature=0.2)},
+                )
+            }
+        )
+    with pytest.raises(ValueError, match="The model role 'monitor': .*'seed'"):
+        SidecarHost(
+            {
+                "monitor": ModelConfig(
+                    model="noting/judge", config=GenerateConfig(seed=1)
+                )
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "refused"),
+    [
+        ({"max_connections": 4}, {"max_connections": 8}, True),
+        ({"max_connections": 4}, {}, True),
+        ({"adaptive_connections": 50}, {"adaptive_connections": 50}, False),
+        # the per-call settings may differ: only the pool is shared
+        ({"max_retries": 1}, {"max_retries": 2}, False),
+    ],
+    ids=["different", "one set and one not", "the same", "only a call's differ"],
+)
+def test_roles_that_share_a_pool_set_its_connections_alike(
+    first: dict[str, Any], second: dict[str, Any], refused: bool
+) -> None:
+    roles = {
+        "monitor": ModelConfig(model="noting/shared-a", config=GenerateConfig(**first)),
+        "reviewer": ModelConfig(
+            model="noting/shared-b", config=GenerateConfig(**second)
+        ),
+    }
+
+    if refused:
+        with pytest.raises(
+            ValueError, match="'monitor' and 'reviewer' share a connection pool"
+        ):
+            SidecarHost(roles)
+    else:
+        SidecarHost(roles)
 
 
 _TIMES = FunctionTimes(

@@ -43,6 +43,7 @@ inspect-docs:
         - href: configuration.qmd
         - href: approval.qmd
         - href: measures.qmd
+        - href: sidecar-load.qmd
     - text: Development
       contents:
         - href: replay.qmd

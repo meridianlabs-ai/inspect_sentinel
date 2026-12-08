@@ -460,6 +460,17 @@ Repositories: `inspect_sentinel`, and `inspect_ai` for Inspect's sidecar client.
   - **Headers:** both proxy integrations forward the SDK headers to the sidecar, and the sentinel sees only those the operator lists.
   - **Judge model settings:** `generate_config` reaches the judge models' calls; for the per-call settings, a role's `config` wins over it and a monitor's own `config` wins over both; a pool takes its connection settings from the role or `generate_config` at startup, and every call to its model uses them; a `model=` call to a role's model gets the role's settings, and one to a model no role names gets `generate_config`; the sidecar drops a monitor's runtime connection settings, with a warning, so they never resize a pool; other fields, and roles sharing a pool with different settings, are refused at startup.
 
+Settled while building, where the design left it open ([sidecar.md](sidecar.md), sections 5 and 10, say each in place):
+
+- **Which request is a retry.** An eval's try is told by its `x-irid`. Any other client's is one that sends the same request again, so identical requests sent at once by two clients share a place. A place is shared by three tries at once and no more, so that sending one request many times is no way past the limit.
+- **A client's own timeout running out is a refusal**, a 504 that every proxy hook carries out, and not the JSON-RPC error `judging_timeout`: a client chooses the header, and a hook set to let through what isn't judged would otherwise let its call through. The error is kept for the operator's own setting.
+- **A try refused as busy has no stages of its own**, in `request_result` or in its sample's totals.
+- **How the SDK's headers travel.** In a field of their own on `judge_request`, `sdk_headers`, apart from the `headers` the sentinel is shown.
+- **Role models are made at startup**, which the check of roles that share a pool needs. A model that can't be made, as without its provider's API key, stops the sidecar before it listens.
+- **A reply whose provider used all of its try's time is not judged**, and is answered as one the sentinel ran out of time on.
+- **Inspect's side** is [UKGovernmentBEIS/inspect_ai#7170](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7170): the busy 429 stands as a rate limit, retried by Inspect's own rules, with no retry of the sidecar client's own.
+- **The load test is run by hand.** It has no test in CI.
+
 Not in this PR:
 
 - **Sharing capacity fairly between evals**, so that one busy eval can't take most of the limit. It belongs with sentinels chosen by task (see "Not planned yet").

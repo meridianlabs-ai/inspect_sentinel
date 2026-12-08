@@ -36,7 +36,6 @@ from inspect_sentinel.sidecar import (
     _handler,
     _state,
 )
-from inspect_sentinel.sidecar._errors import JudgingTimeoutError
 from inspect_sentinel.sidecar._eval_endpoint import (
     JUDGED_REPLY_PATH,
     PATH,
@@ -1330,6 +1329,25 @@ async def _sent_on(
     await _answer(client, question["id"], "approve")
     await _result(client, irid, until="awaiting_resend")
     assert isinstance(await handler.request(replace(sent, id=f"{sent.id}2")), Pass)
+
+
+@pytest.mark.anyio
+async def test_a_resend_whose_time_ran_out_isnt_sent_on_and_the_next_one_is() -> None:
+    handler = _at_requests()
+    async with _serving(handler) as client:
+        question = await _paused_question_at_request(handler, client)
+        await _answer(client, question["id"], "approve")
+        await _result(client, until="awaiting_resend")
+
+        # its client stopped waiting before the sidecar could hand it on
+        late = replace(
+            _from_eval("x2"), sdk_headers={"x-stainless-timeout": "0.000001"}
+        )
+        refused = await handler.request(late)
+
+        assert isinstance(refused, Refuse) and refused.status == 504
+        # the approval is still there for the try that follows
+        assert isinstance(await handler.request(_from_eval("x3")), Pass)
 
 
 def _shown(question: dict[str, Any]) -> list[tuple[int, str, Any]]:
@@ -2798,16 +2816,16 @@ async def test_an_expired_question_where_reject_isnt_offered_ends_the_run() -> N
 
 
 @pytest.mark.anyio
-async def test_the_time_a_question_is_open_isnt_counted_against_the_judging_timeout() -> (
+async def test_the_time_a_question_is_open_isnt_counted_against_the_calls_budget() -> (
     None
 ):
-    # The judging timeout runs on the event loop's clock, which a test can't move
-    # forward. So the limit is 2 seconds: long enough for the sentinel's own
+    # The call's budget runs on the event loop's clock, which a test can't move
+    # forward. So the budget is 2 seconds: long enough for the sentinel's own
     # work, a few milliseconds, even on a busy machine.
-    handler = _reviewed(judging_timeout=2)
+    handler = _reviewed(agent_call_timeout=2)
     async with _serving(handler) as client:
         question = await _paused_question(handler, client)
-        # the person takes longer than the sentinel's judging timeout
+        # the person takes longer than the call's budget
         await anyio.sleep(2.2)
 
         await _answer(client, question["id"], "approve")
@@ -3411,6 +3429,26 @@ async def test_a_host_with_its_own_way_to_ask_a_person_is_still_asked() -> None:
         assert await handler.reviews.list_pending("eval_789") == []
 
 
+class _ApprovesSlowly(SidecarHost):
+    """A host that asks a person its own way, who takes a while to approve."""
+
+    async def ask_human(self, step: Any, escalations: Any, choices: Any) -> HumanAnswer:
+        await anyio.sleep(0.8)
+        return HumanAnswer(decision="approve", reason="The deployment's own reviewer.")
+
+
+@pytest.mark.anyio
+async def test_a_hosts_own_wait_for_a_person_isnt_counted_against_the_calls_budget() -> (
+    None
+):
+    # the person takes longer than the call's budget, which is long enough
+    # for the sentinel's own work on a busy machine
+    handler = _reviewed(host=_ApprovesSlowly(), agent_call_timeout=0.5)
+    await handler.request(request())
+
+    assert await handler.reply(reply(message(weather("Oslo")))) == Pass()
+
+
 async def desk_approves(question: HumanQuestion) -> HumanAnswer:
     """A team's own review tool, which approves every call."""
     return HumanAnswer(decision="approve", reason="Approved at the team's desk.")
@@ -3667,14 +3705,66 @@ async def test_a_sample_ended_while_a_request_is_prepared_asks_no_channel(
 
 
 @pytest.mark.anyio
-async def test_the_judging_timeout_withdraws_a_channels_question() -> None:
-    handler, desk = _waits_at_desk(judging_timeout=0.05)
+async def test_the_time_a_channel_waits_isnt_counted_against_the_calls_budget() -> None:
+    # a person's review is never cut short, at a team's own tool either. The
+    # budget is long enough for the sentinel's own work on a busy machine.
+    handler, desk = _waits_at_desk(agent_call_timeout=0.5)
     await handler.request(request())
+    answers: list[Answer] = []
 
-    with pytest.raises(JudgingTimeoutError):
-        await handler.reply(reply(message(weather("Oslo"))))
+    async def judge() -> None:
+        answers.append(await handler.reply(reply(message(weather("Oslo")))))
 
-    assert desk.withdrawn
+    async with anyio.create_task_group() as group:
+        group.start_soon(judge)
+        await desk.asked.wait()
+        # the person takes longer than the call's budget
+        await anyio.sleep(0.7)
+        desk.release.set()
+
+    assert answers == [Pass()]
+
+
+@pytest.mark.anyio
+async def test_a_call_waiting_at_a_channel_isnt_one_of_the_calls_being_judged() -> None:
+    # the sidecar takes one call at once, and has none while a person decides
+    handler, desk = _waits_at_desk(max_agent_calls=1)
+    await handler.request(request())
+    answers: list[Answer] = []
+    another: Answer | None = None
+
+    async def judge() -> None:
+        answers.append(await handler.reply(reply(message(weather("Oslo")))))
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(judge)
+            await desk.asked.wait()
+
+            another = await handler.request(request("y", user_text="And in Bergen?"))
+
+            desk.release.set()
+
+    assert another == Pass()
+    assert answers == [Pass()]
+
+
+@pytest.mark.anyio
+async def test_a_call_paused_for_a_person_isnt_one_of_the_calls_being_judged() -> None:
+    handler = _reviewed(max_agent_calls=1)
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+
+        # another call of the eval's is judged while the first one's question is open
+        other = replace(
+            request("y", user_text="And in Bergen?"),
+            headers=inspect_headers(irid="irid-2"),
+        )
+        assert await handler.request(other) == Pass()
+
+        await _answer(client, question["id"], "approve")
+        result = await _result(client, until="decided")
+    assert result["outcome"] == "proceed"
 
 
 # --- what the sidecar keeps of a question ---
@@ -3882,11 +3972,11 @@ async def test_a_try_passed_on_whose_proxy_disconnects_lets_one_more_try_through
 @pytest.mark.anyio
 async def test_the_sentinels_own_time_still_counts_after_a_person_answered() -> None:
     reached, go = anyio.Event(), anyio.Event()
-    # The judging timeout runs on the event loop's clock. It is 2 seconds, long
+    # The call's budget runs on the event loop's clock. It is 2 seconds, long
     # enough for the first question to be asked even on a busy machine.
     handler = Handler(
         sequential([waits_at("toolu_2", reached, go), human(stages=["tool_call"])]),
-        judging_timeout=2,
+        agent_call_timeout=2,
     )
     async with _serving(handler) as client:
         first = await _paused_question(

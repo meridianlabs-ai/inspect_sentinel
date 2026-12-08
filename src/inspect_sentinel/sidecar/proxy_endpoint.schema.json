@@ -112,7 +112,8 @@
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired"
+                "expired",
+                "busy"
               ],
               "type": "string"
             },
@@ -285,6 +286,14 @@
           "title": "Headers",
           "type": "object"
         },
+        "sdk_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sidecar reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
+          "title": "Sdk Headers",
+          "type": "object"
+        },
         "body": {
           "additionalProperties": true,
           "description": "The request's JSON body.",
@@ -453,6 +462,20 @@
           "description": "What the caller is told.",
           "title": "Message",
           "type": "string"
+        },
+        "retry_after": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How many seconds the caller is asked to wait before it sends the request again. A proxy hook sends it as the error's `Retry-After` header. It comes with the 429 of a request that arrived while the sidecar was judging as many model calls as it takes at once, which was not judged. Left out of any other refusal.",
+          "title": "Retry After"
         }
       },
       "required": [
@@ -704,7 +727,7 @@
     },
     "-32005": {
       "name": "judging_timeout",
-      "description": "The sentinel didn't finish judging within the sidecar's judging timeout, and was cancelled. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+      "description": "The sentinel didn't finish judging within the sidecar's `--agent-call-timeout`, and was cancelled. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through. Where the time that ran out was the caller's own shorter timeout, from its SDK's headers, the answer is not this error but a `refuse` result with status 504, which a proxy hook always carries out: the caller chose that timeout, and must not be let through unjudged by it."
     },
     "-32006": {
       "name": "unregistered",

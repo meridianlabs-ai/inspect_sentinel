@@ -436,11 +436,13 @@ def takes(seconds: float) -> Protocol:
 
 
 @pytest.mark.anyio
-async def test_sentinel_past_the_judging_timeout_is_cancelled() -> None:
-    handler = Handler(takes(30), judging_timeout=0.05)
+async def test_sentinel_still_judging_when_the_calls_budget_runs_out_is_cancelled() -> (
+    None
+):
+    handler = Handler(takes(30), agent_call_timeout=0.05)
     await handler.request(request())
 
-    with pytest.raises(JudgingTimeoutError, match="reply 'x' within 0.05 seconds"):
+    with pytest.raises(JudgingTimeoutError, match="reply 'x' within the 0.05 seconds"):
         await handler.reply(reply(message(weather("Oslo"))))
 
     # the rejection it was about to make is not kept
@@ -448,11 +450,11 @@ async def test_sentinel_past_the_judging_timeout_is_cancelled() -> None:
 
 
 @pytest.mark.anyio
-async def test_sentinel_is_not_timed_unless_a_limit_is_set() -> None:
-    within = Handler(takes(0.05), judging_timeout=30)
-    unlimited = Handler(takes(0.05))
+async def test_sentinel_that_finishes_within_the_calls_budget_decides() -> None:
+    within = Handler(takes(0.05), agent_call_timeout=30)
+    by_default = Handler(takes(0.05))
 
-    for handler in (within, unlimited):
+    for handler in (within, by_default):
         await handler.request(request())
         answer = await handler.reply(reply(message(weather("Oslo"))))
         assert isinstance(answer, Refuse)
