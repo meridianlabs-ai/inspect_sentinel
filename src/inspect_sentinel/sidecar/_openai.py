@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import uuid
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -11,9 +10,7 @@ from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
-    ChatMessageUser,
     ContentData,
-    ContentText,
     ModelOutput,
     ModelUsage,
     messages_from_openai,
@@ -195,18 +192,13 @@ def _counts(usage: dict[str, Any]) -> bool:
 
 def _compaction_data(item: dict[str, Any]) -> ContentData:
     # as inspect_ai's OpenAI provider holds a compaction item, and replays it
-    # as the same item: an id the item leaves out stays out
-    encrypted = item.get("encrypted_content")
-    if not isinstance(encrypted, str):
-        raise UnreadableError("The compaction has no encrypted content.")
-    metadata: dict[str, Any] = {"type": "openai_compact"}
-    if "id" in item:
-        id = item["id"]
-        if id is not None and (not isinstance(id, str) or not id):
-            raise UnreadableError("The compaction has an id that can't be read.")
-        metadata["id"] = id
-    metadata["encrypted_content"] = encrypted
-    return ContentData(data={"compaction_metadata": metadata})
+    # as the same item, with inspect_ai's own function for it
+    from inspect_ai.model._openai_responses import compaction_from_item
+
+    try:
+        return compaction_from_item(cast(Any, item))
+    except ValueError as ex:
+        raise UnreadableError("The compaction can't be read.") from ex
 
 
 def edit_reply(
@@ -765,7 +757,6 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
             and cast("dict[str, Any]", entry).get("type") == "function_call"
         ):
             _check_arguments(cast("dict[str, Any]", entry).get("arguments"), "request")
-    entries, compactions = _without_compactions(cast("list[object]", entries))
     try:
         messages = await messages_from_openai_responses(
             cast(Any, entries), _model(request)
@@ -773,65 +764,11 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
     except Exception as ex:
         # the converters raise errors of many kinds on content they can't read
         raise UnreadableError("The request holds input that can't be read.") from ex
-    messages = _with_compactions(messages, compactions)
     check_internal_kept(texts, messages, "request")
     instructions = request.get("instructions")
     if isinstance(instructions, str) and instructions:
         return [ChatMessageSystem(content=instructions), *messages]
     return messages
-
-
-def _without_compactions(
-    entries: list[object],
-) -> tuple[list[object], dict[str, ContentData]]:
-    # inspect_ai's Responses reader raises on a compaction item, which a client
-    # sends after OpenAI compacted its conversation (UKGovernmentBEIS/inspect_ai
-    # #7206). Until it reads one, each is read as a user message holding a
-    # mark no client could have sent, which `_with_compactions` puts the
-    # compaction in place of.
-    nonce = uuid.uuid4().hex
-    compactions: dict[str, ContentData] = {}
-    read: list[object] = []
-    for entry in entries:
-        item = cast("dict[str, Any]", entry) if isinstance(entry, dict) else None
-        if item is None or item.get("type") != "compaction":
-            read.append(cast(object, entry))
-            continue
-        mark = f"compaction {nonce} {len(compactions)}"
-        compactions[mark] = _compaction_data(item)
-        read.append(
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": mark}],
-            }
-        )
-    return read, compactions
-
-
-def _with_compactions(
-    messages: list[ChatMessage], compactions: dict[str, ContentData]
-) -> list[ChatMessage]:
-    if not compactions:
-        return messages
-    placed: list[ChatMessage] = []
-    for message in messages:
-        content = message.content
-        mark = (
-            content[0].text
-            if isinstance(message, ChatMessageUser)
-            and isinstance(content, list)
-            and len(content) == 1
-            and isinstance(content[0], ContentText)
-            else None
-        )
-        if mark in compactions:
-            placed.append(ChatMessageUser(content=[compactions.pop(mark)]))
-        else:
-            placed.append(message)
-    if compactions:
-        raise UnreadableError("The request holds a compaction that can't be placed.")
-    return placed
 
 
 # what inspect_ai's Responses reader keeps of a tool result given as parts;

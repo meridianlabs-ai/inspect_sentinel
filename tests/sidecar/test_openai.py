@@ -2236,11 +2236,11 @@ async def test_a_compaction_reply_is_read_as_the_compaction_alone() -> None:
             "'function_call'",
         ),
         ([_KEPT], _USAGE, "holds no compaction"),
-        ([{"id": "cmp_1", "type": "compaction"}], _USAGE, "no encrypted content"),
+        ([{"id": "cmp_1", "type": "compaction"}], _USAGE, "compaction can't be read"),
         (
             [{"id": "", "type": "compaction", "encrypted_content": "x"}],
             _USAGE,
-            "an id that can't be read",
+            "compaction can't be read",
         ),
         ([_COMPACTION], "lots", "usage can't be read"),
         ([_COMPACTION], {"input_tokens": "many"}, "usage can't be read"),
@@ -2363,13 +2363,10 @@ async def test_a_reply_is_read_as_the_format_its_request_named(
 
 @pytest.mark.anyio
 async def test_a_request_holding_a_compaction_is_read_with_it_in_its_place() -> None:
-    # a user's text that looks like how the sidecar marks a compaction it
-    # reads is still the user's text
-    said = "compaction 0123456789abcdef0123456789abcdef 0"
     entries: list[Any] = [
         {"role": "user", "content": "What's the weather in Paris?"},
         _COMPACTION,
-        {"role": "user", "content": said},
+        {"role": "user", "content": "And tomorrow?"},
         {"type": "compaction", "encrypted_content": "another"},
     ]
     body = json.dumps({"model": "gpt-test", "input": entries}).encode()
@@ -2378,7 +2375,7 @@ async def test_a_request_holding_a_compaction_is_read_with_it_in_its_place() -> 
 
     assert [type(message) for message in messages] == [ChatMessageUser] * 4
     assert messages[1].content == [_held_compaction(_COMPACTION)]
-    assert messages[2].text == said
+    assert messages[2].text == "And tomorrow?"
     assert messages[3].content == [_held_compaction(entries[3])]
 
 
