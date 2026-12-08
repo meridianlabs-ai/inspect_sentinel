@@ -20,9 +20,9 @@ class UnauthorizedError(Exception):
 
 
 class JudgingTimeoutError(TimeoutError):
-    """The sentinel didn't finish judging a request or a reply within the budget of its model call, and was cancelled. The budget is the handler's `agent_call_timeout`, or the client's own timeout where that is shorter.
+    """The sentinel didn't finish judging a request or a reply within the time its model call is given, and was cancelled. The handler's `judging_timeout` limits the judging of one try of the call, and the client's own timeout limits the whole try.
 
-    The handler raises it only when the operator's own setting ran out. Where the client's shorter timeout did, the handler answers with a refusal instead, so that a proxy set to let through what isn't judged can't be made to by a header its client chose.
+    The handler raises it only when the operator's own setting ran out. Where the client's timeout did, the handler answers with a refusal instead, so that a proxy set to let through what isn't judged can't be made to by a header its client chose, or by a slow provider.
     """
 
 

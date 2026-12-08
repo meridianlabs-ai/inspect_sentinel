@@ -124,7 +124,7 @@ def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
     assert arguments.reject_status == 400
     assert arguments.release == "whole"
     assert arguments.keepalive == 15.0
-    assert arguments.agent_call_timeout == 600
+    assert arguments.judging_timeout == 600
     assert arguments.max_agent_calls == 60
     assert arguments.generate_config is None
     assert arguments.max_body_bytes == 64 * 1024 * 1024
@@ -466,7 +466,7 @@ server:
     monitor: mockllm/model
   port: 9000
   reject_status: 503
-  agent_call_timeout: 30
+  judging_timeout: 30
   max_agent_calls: 12
   release: early
   keepalive: 5
@@ -492,7 +492,7 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
 
     assert arguments.model_role == ["monitor=mockllm/model"]
     assert (arguments.port, arguments.reject_status) == (9000, 503)
-    assert (arguments.agent_call_timeout, arguments.max_agent_calls) == (30, 12)
+    assert (arguments.judging_timeout, arguments.max_agent_calls) == (30, 12)
     assert arguments.release == "early"
     assert arguments.keepalive == 5
     assert (arguments.no_eval_results, arguments.no_runtime_task_registration) == (
@@ -531,27 +531,24 @@ def test_an_option_given_wins_over_the_stanza_even_at_its_default(
     assert arguments.port == 9000
 
 
-def test_a_calls_budget_given_as_an_option_wins_over_the_stanzas(
+def test_a_judging_timeout_given_as_an_option_wins_over_the_stanzas(
     tmp_path: Path,
 ) -> None:
     config = tmp_path / "sentinel.yaml"
     config.write_text(_STANZA)
 
-    arguments = parse_arguments(
-        ["--sentinel", str(config), "--agent-call-timeout", "5"]
-    )
+    arguments = parse_arguments(["--sentinel", str(config), "--judging-timeout", "5"])
 
-    assert arguments.agent_call_timeout == 5
+    assert arguments.judging_timeout == 5
 
 
-@pytest.mark.parametrize("old", ["--time-limit", "--judging-timeout"])
-def test_the_calls_budgets_old_options_are_refused(
-    old: str, capsys: pytest.CaptureFixture[str]
+def test_the_judging_timeouts_old_option_is_refused(
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit):
-        parse_arguments(["--sentinel", "no_tokyo", old, "5"])
+        parse_arguments(["--sentinel", "no_tokyo", "--time-limit", "5"])
 
-    assert f"unrecognized arguments: {old}" in capsys.readouterr().err
+    assert "unrecognized arguments: --time-limit" in capsys.readouterr().err
 
 
 @pytest.mark.anyio

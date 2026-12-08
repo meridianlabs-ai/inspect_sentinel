@@ -439,7 +439,7 @@ def takes(seconds: float) -> Protocol:
 async def test_sentinel_still_judging_when_the_calls_budget_runs_out_is_cancelled() -> (
     None
 ):
-    handler = Handler(takes(30), agent_call_timeout=0.05)
+    handler = Handler(takes(30), judging_timeout=0.05)
     await handler.request(request())
 
     with pytest.raises(JudgingTimeoutError, match="reply 'x' within the 0.05 seconds"):
@@ -451,7 +451,7 @@ async def test_sentinel_still_judging_when_the_calls_budget_runs_out_is_cancelle
 
 @pytest.mark.anyio
 async def test_sentinel_that_finishes_within_the_calls_budget_decides() -> None:
-    within = Handler(takes(0.05), agent_call_timeout=30)
+    within = Handler(takes(0.05), judging_timeout=30)
     by_default = Handler(takes(0.05))
 
     for handler in (within, by_default):

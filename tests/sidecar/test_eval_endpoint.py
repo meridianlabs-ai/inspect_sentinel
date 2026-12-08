@@ -913,13 +913,13 @@ def bills_then_hangs() -> Protocol:
 async def test_judging_cut_off_when_its_calls_budget_runs_out_is_still_counted() -> (
     None
 ):
-    # the sentinel is cancelled when the call's budget runs out, so its time and
+    # the sentinel is cancelled when the judging timeout runs out, so its time and
     # its billed judge call are kept only by what runs as it is cancelled
     handler = await holding(
         Handler(
             bills_then_hangs(),
             host=SidecarHost({"monitor": "mockllm/monitor"}),
-            agent_call_timeout=0.1,
+            judging_timeout=0.1,
         )
     )
     with pytest.raises(JudgingTimeoutError):

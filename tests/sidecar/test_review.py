@@ -2869,13 +2869,13 @@ async def test_an_expired_question_where_reject_isnt_offered_ends_the_run() -> N
 async def test_the_time_a_question_is_open_isnt_counted_against_the_calls_budget() -> (
     None
 ):
-    # The call's budget runs on the event loop's clock, which a test can't move
+    # The judging timeout runs on the event loop's clock, which a test can't move
     # forward. So the budget is 2 seconds: long enough for the sentinel's own
     # work, a few milliseconds, even on a busy machine.
-    handler = _reviewed(agent_call_timeout=2)
+    handler = _reviewed(judging_timeout=2)
     async with _serving(handler) as client:
         question = await _paused_question(handler, client)
-        # the person takes longer than the call's budget
+        # the person takes longer than the judging timeout
         await anyio.sleep(2.2)
 
         await _answer(client, question["id"], "approve")
@@ -3491,9 +3491,9 @@ class _ApprovesSlowly(SidecarHost):
 async def test_a_hosts_own_wait_for_a_person_isnt_counted_against_the_calls_budget() -> (
     None
 ):
-    # the person takes longer than the call's budget, which is long enough
+    # the person takes longer than the judging timeout, which is long enough
     # for the sentinel's own work on a busy machine
-    handler = _reviewed(host=_ApprovesSlowly(), agent_call_timeout=0.5)
+    handler = _reviewed(host=_ApprovesSlowly(), judging_timeout=0.5)
     await handler.request(request())
 
     assert await handler.reply(reply(message(weather("Oslo")))) == Pass()
@@ -3755,11 +3755,18 @@ async def test_a_sample_ended_while_a_request_is_prepared_asks_no_channel(
 
 
 @pytest.mark.anyio
-async def test_the_time_a_channel_waits_isnt_counted_against_the_calls_budget() -> None:
-    # a person's review is never cut short, at a team's own tool either. The
-    # budget is long enough for the sentinel's own work on a busy machine.
-    handler, desk = _waits_at_desk(agent_call_timeout=0.5)
-    await handler.request(request())
+@pytest.mark.parametrize(
+    ("judging_timeout", "sdk_headers"),
+    [(0.5, {}), (None, {"x-stainless-timeout": "0.5"})],
+    ids=["the judging timeout", "the client's timeout"],
+)
+async def test_the_time_a_channel_waits_isnt_counted_on_either_clock(
+    judging_timeout: float | None, sdk_headers: dict[str, str]
+) -> None:
+    # a person's review is never cut short, at a team's own tool either. Half
+    # a second is long enough for the sentinel's own work on a busy machine.
+    handler, desk = _waits_at_desk(judging_timeout=judging_timeout)
+    await handler.request(replace(request(), sdk_headers=sdk_headers))
     answers: list[Answer] = []
 
     async def judge() -> None:
@@ -3768,7 +3775,7 @@ async def test_the_time_a_channel_waits_isnt_counted_against_the_calls_budget() 
     async with anyio.create_task_group() as group:
         group.start_soon(judge)
         await desk.asked.wait()
-        # the person takes longer than the call's budget
+        # the person takes longer than either clock allows
         await anyio.sleep(0.7)
         desk.release.set()
 
@@ -4022,11 +4029,11 @@ async def test_a_try_passed_on_whose_proxy_disconnects_lets_one_more_try_through
 @pytest.mark.anyio
 async def test_the_sentinels_own_time_still_counts_after_a_person_answered() -> None:
     reached, go = anyio.Event(), anyio.Event()
-    # The call's budget runs on the event loop's clock. It is 2 seconds, long
+    # The judging timeout runs on the event loop's clock. It is 2 seconds, long
     # enough for the first question to be asked even on a busy machine.
     handler = Handler(
         sequential([waits_at("toolu_2", reached, go), human(stages=["tool_call"])]),
-        agent_call_timeout=2,
+        judging_timeout=2,
     )
     async with _serving(handler) as client:
         first = await _paused_question(

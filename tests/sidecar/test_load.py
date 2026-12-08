@@ -20,6 +20,7 @@ from inspect_sentinel.sidecar import (
     Request,
     _state,
 )
+from inspect_sentinel.sidecar._load import Budget
 from inspect_sentinel.sidecar._state import MemoryState
 from tests.sidecar._traffic import (
     Gate,
@@ -430,7 +431,7 @@ async def test_a_judging_that_ends_badly_gives_its_place_back(
     how: str, raised: type[Exception]
 ) -> None:
     # otherwise the count would only grow, until every request was refused
-    handler = Handler(fails_at_requests(how), max_agent_calls=1, agent_call_timeout=0.1)
+    handler = Handler(fails_at_requests(how), max_agent_calls=1, judging_timeout=0.1)
 
     with pytest.raises(raised):
         await handler.request(_asking("a"))
@@ -443,7 +444,7 @@ def test_the_sidecar_judges_at_least_one_call_at_once() -> None:
         Handler(weather_rule(), max_agent_calls=0)
 
 
-# --- how long a try of a call may take ---
+# --- how long judging a try may take, and how long its client waits ---
 
 
 @protocol
@@ -461,78 +462,193 @@ def takes(seconds: float) -> Protocol:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("setting", "sdk_headers", "budget"),
+    ("setting", "sdk_headers", "ran_out"),
     [
-        pytest.param(30, {"x-stainless-timeout": "0.05"}, 0.05, id="anthropic's"),
-        pytest.param(30, {"x-stainless-read-timeout": "0.05"}, 0.05, id="openai's"),
+        pytest.param(30, {"x-stainless-timeout": "0.05"}, "client", id="anthropic's"),
+        pytest.param(30, {"x-stainless-read-timeout": "0.05"}, "client", id="openai's"),
         pytest.param(
             30,
             {"x-stainless-timeout": "600", "x-stainless-read-timeout": "0.05"},
-            0.05,
+            "client",
             id="the shorter of the client's two",
         ),
+        # the client's is the deadline of the whole try, so it runs out no later
+        # than a setting of the same length, and the call is refused
+        pytest.param(0.05, {"x-stainless-timeout": "0.05"}, "client", id="both, alike"),
+        pytest.param(0.05, {}, "setting", id="the setting"),
         # a client's claim can't make the sidecar judge for longer than the
         # operator allows
-        pytest.param(0.05, {"x-stainless-timeout": "600"}, 0.05, id="the setting"),
-        pytest.param(30, {"x-stainless-timeout": "soon"}, 30, id="unreadable"),
-        pytest.param(30, {"x-stainless-timeout": "-1"}, 30, id="not a wait"),
-        pytest.param(30, {}, 30, id="no header"),
+        pytest.param(
+            0.05,
+            {"x-stainless-timeout": "600"},
+            "setting",
+            id="the setting, whatever longer the client waits",
+        ),
+        pytest.param(30, {"x-stainless-timeout": "soon"}, None, id="unreadable"),
+        pytest.param(30, {"x-stainless-timeout": "-1"}, None, id="not a wait"),
+        pytest.param(30, {}, None, id="no header"),
     ],
 )
-async def test_a_trys_budget_is_the_shorter_of_its_clients_timeout_and_the_setting(
-    setting: float, sdk_headers: dict[str, str], budget: float
+async def test_judging_is_cut_at_the_setting_and_a_try_at_its_clients_timeout(
+    setting: float, sdk_headers: dict[str, str], ran_out: str | None
 ) -> None:
-    handler = Handler(takes(0.3), agent_call_timeout=setting)
+    handler = Handler(takes(0.3), judging_timeout=setting)
     await handler.request(replace(request(), sdk_headers=sdk_headers))
 
-    if budget >= 0.3:
+    if ran_out is None:
         assert await handler.reply(reply(message(weather("Oslo")))) == Pass()
-    elif setting == budget:
+    elif ran_out == "setting":
         # the operator's own limit: the reply was not judged, and the proxy
         # does with it what its operator chose
-        with pytest.raises(JudgingTimeoutError, match=f"within the {budget:g} seconds"):
+        with pytest.raises(JudgingTimeoutError, match="0.05 seconds of judging"):
             await handler.reply(reply(message(weather("Oslo"))))
     else:
-        # The client chose the header, so its expiry is a refusal that every
-        # proxy carries out, and never a call a proxy may let through unjudged.
+        # The client's own deadline for the try: a refusal that every proxy
+        # carries out, and never a call a proxy may let through unjudged.
         refused = await handler.reply(reply(message(weather("Oslo"))))
         assert isinstance(refused, Refuse) and refused.status == 504
-        assert f"within the {budget:g} seconds" in refused.message
+        assert "within the 0.05 seconds its client said it waits" in refused.message
 
 
 @pytest.mark.anyio
-async def test_the_time_the_provider_takes_counts_and_a_try_sent_again_starts_afresh() -> (
-    None
-):
-    # a sentinel that never waits would finish however late, so the reply of a
-    # try with no time left is not judged at all
-    handler = Handler(weather_rule(), agent_call_timeout=0.5)
-    await handler.request(_asking("a"))
+@pytest.mark.parametrize(
+    "sdk_headers",
+    [{}, {"x-stainless-timeout": "30"}],
+    ids=["no client timeout", "a client that waits longer than the setting"],
+)
+async def test_the_time_the_provider_takes_doesnt_count_as_judging(
+    sdk_headers: dict[str, str],
+) -> None:
+    # The provider takes longer than the operator gives the judging of a call.
+    # That is the client's wait to bound, and the reply is judged when it comes.
+    handler = Handler(weather_rule(), judging_timeout=0.5)
+    await handler.request(replace(_asking("a"), sdk_headers=sdk_headers))
     await anyio.sleep(0.6)
 
-    with pytest.raises(JudgingTimeoutError):
-        await handler.reply(reply(message(weather("Tokyo")), id="a"))
+    answer = await handler.reply(reply(message(weather("Tokyo")), id="a"))
 
-    # the client's SDK sends the same call again, and this try's reply comes
-    # in time
-    await handler.request(replace(_asking("a"), id="b"))
-    answer = await handler.reply(reply(message(weather("Tokyo")), id="b"))
     assert isinstance(answer, Refuse) and "Tokyo is not allowed" in answer.message
 
 
 @pytest.mark.anyio
+async def test_the_time_the_provider_takes_counts_against_the_clients_timeout() -> None:
+    # The client waits 0.5 seconds, which is longer than the operator gives the
+    # judging, and the provider takes longer still. The client has gone, so the
+    # reply is refused: a sentinel that never waits would otherwise finish,
+    # however late. It is never left as not judged, which a proxy set to let
+    # those through would pass.
+    handler = Handler(weather_rule(), judging_timeout=0.2)
+    waits_half_a_second = {"x-stainless-timeout": "0.5"}
+    await handler.request(replace(_asking("a"), sdk_headers=waits_half_a_second))
+    await anyio.sleep(0.6)
+
+    refused = await handler.reply(reply(message(weather("Oslo")), id="a"))
+
+    assert isinstance(refused, Refuse) and refused.status == 504
+    assert "within the 0.5 seconds its client said it waits" in refused.message
+
+    # the client's SDK sends the same call again, and this try's reply comes
+    # in time
+    await handler.request(
+        replace(_asking("a"), id="b", sdk_headers=waits_half_a_second)
+    )
+    assert await handler.reply(reply(message(weather("Oslo")), id="b")) == Pass()
+
+
+@protocol
+def takes_over_requests(seconds: float) -> Protocol:
+    """Take `seconds` over each request before it goes to the model."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep(seconds)
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_judging_a_request_and_its_reply_share_the_setting() -> None:
+    # each judging alone is well within the limit, and the two together are not
+    handler = Handler([takes_over_requests(0.3), takes(0.3)], judging_timeout=0.5)
+    assert await handler.request(request()) == Pass()
+
+    with pytest.raises(JudgingTimeoutError):
+        await handler.reply(reply(message(weather("Oslo"))))
+
+
+@pytest.mark.anyio
+async def test_a_client_that_waits_longer_than_the_setting_can_still_run_out_first() -> (
+    None
+):
+    # The client waits 0.8 seconds, longer than the 0.6 the operator gives the
+    # judging. The provider takes 0.5 of the client's time and none of the
+    # operator's, so judging the reply meets the client's deadline first, after
+    # 0.3 seconds, and the call is refused. It is not left as not judged. The
+    # judging would take 0.45 seconds, so it would finish within the operator's
+    # time, and pass, if only that were watched.
+    handler = Handler(takes(0.45), judging_timeout=0.6)
+    assert (
+        await handler.request(
+            replace(request(), sdk_headers={"x-stainless-timeout": "0.8"})
+        )
+        == Pass()
+    )
+    await anyio.sleep(0.5)
+
+    refused = await handler.reply(reply(message(weather("Oslo"))))
+
+    assert isinstance(refused, Refuse) and refused.status == 504
+    assert "within the 0.8 seconds its client said it waits" in refused.message
+
+
+@pytest.mark.anyio
 async def test_a_providers_error_is_passed_on_however_late_it_comes() -> None:
-    handler = Handler(weather_rule(), agent_call_timeout=0.05)
-    await handler.request(request())
-    await anyio.sleep(0.1)
+    handler = Handler(weather_rule())
+    assert (
+        await handler.request(
+            replace(request(), sdk_headers={"x-stainless-timeout": "0.2"})
+        )
+        == Pass()
+    )
+    await anyio.sleep(0.3)
 
     assert await handler.reply(reply(b'{"error": {}}', status=529)) == Pass()
+
+
+@pytest.mark.parametrize(
+    ("before_the_wait", "run_out"),
+    [(2, False), (4, True)],
+    ids=["with time left", "after its time ran out"],
+)
+def test_something_sent_while_a_person_decides_resets_only_a_client_still_waiting(
+    before_the_wait: float, run_out: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A client that waits 3 seconds. Work that never waited took 2 or 4 of them
+    # before a person was asked, and a keepalive went out while the person
+    # decided. It resets the wait of a client that was still there, whose
+    # timeout then no longer applies, and brings back none that had gone,
+    # however long the person takes.
+    now = 100.0
+    monkeypatch.setattr(anyio, "current_time", lambda: now)
+    budget = Budget.begin(600, {"x-stainless-timeout": "3"})
+    now += before_the_wait
+
+    with budget.person_waited_for():
+        budget.reply_released()
+        assert budget.clients_ran_out == run_out
+        now += 60
+
+    # past the 3 seconds, had the keepalive not reset the wait
+    now += 2
+    assert (budget.clients_ran_out, budget.run_out) == (run_out, run_out)
 
 
 @pytest.mark.parametrize("seconds", [0, -5, float("nan")])
 def test_a_call_is_given_some_seconds(seconds: float) -> None:
     with pytest.raises(ValueError, match="given some seconds"):
-        Handler(weather_rule(), agent_call_timeout=seconds)
+        Handler(weather_rule(), judging_timeout=seconds)
 
 
 @protocol

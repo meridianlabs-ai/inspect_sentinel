@@ -393,7 +393,7 @@ async def test_the_sdks_headers_reach_the_sidecar_whatever_the_sentinel_is_shown
     # a proxy hook passes them apart from the headers its operator lists, and
     # the sidecar judges the call for no longer than its client waits
     seen: list[Any] = []
-    handler = Handler(notes_headers_slowly(seen, 0.3), agent_call_timeout=30)
+    handler = Handler(notes_headers_slowly(seen, 0.3), judging_timeout=30)
     asked = _REQUEST | {
         "headers": listed,
         "sdk_headers": {"X-Stainless-Timeout": "0.05", "x-stainless-retry-count": "1"},
@@ -430,7 +430,7 @@ async def test_the_sdks_headers_reach_the_sidecar_whatever_the_sentinel_is_shown
             id="a sentinel that raises",
         ),
         pytest.param(
-            Handler(never_finishes(), agent_call_timeout=0.05),
+            Handler(never_finishes(), judging_timeout=0.05),
             _reply(message(weather("Oslo"))),
             JUDGING_TIMEOUT,
             "within the 0.05 seconds",

@@ -506,8 +506,8 @@ class ReplyStream:
                 and isinstance(output, Release)
                 and not self._told
             ):
-                # the client now waits on a reply it is being sent, so the
-                # provider's time no longer counts against its call's budget
+                # the client now waits on a reply it is being sent, so its own
+                # timeout no longer limits the try
                 self._told = True
                 await self._handler.reply_released(self._start.id)
 

@@ -26,7 +26,7 @@ from ._exchange import MAX_BODY_BYTES
 from ._handler import Handler
 from ._host import SidecarHost, judge_model_settings
 from ._http import HEALTH_PATH, health_route
-from ._load import AGENT_CALL_TIMEOUT, MAX_AGENT_CALLS, RETRY_AFTER
+from ._load import JUDGING_TIMEOUT, MAX_AGENT_CALLS, RETRY_AFTER
 from ._proxy_endpoint import proxy_app
 from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_folder
 from ._reply_stream import KEEPALIVE_SECONDS
@@ -143,11 +143,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="The HTTP status a rejected turn is refused with. 400, the default, is final to a client. One a client retries by itself, such as 503, brings it back, and the model is then told of the rejection.",
     )
     parser.add_argument(
-        "--agent-call-timeout",
+        "--judging-timeout",
         type=float,
-        default=AGENT_CALL_TIMEOUT,
+        default=JUDGING_TIMEOUT,
         metavar="SECONDS",
-        help=f"How much clock time one HTTP try of an agent's model call may take, from when it reaches the sidecar: judging the request, waiting for the provider, and judging the reply. The timeout the client's SDK sends with the request is the budget where it is shorter. When this setting expires during judging, the proxy applies its policy for unjudged calls. When the client's shorter timeout expires, the proxy must refuse the call with a 504, or an error event if the stream has started. An approved resend that expires before dispatch receives a 504 under either limit and keeps its approval for the next try. The time a sentinel waits for a person doesn't count, and under --release early neither does the provider's time once the client has been sent anything. {AGENT_CALL_TIMEOUT:g} by default.",
+        help=f"How much clock time the sidecar may spend judging one HTTP try of an agent's model call: judging its request, and then its reply. The wait for the provider doesn't count, nor does the time a sentinel waits for a person. When it runs out the sentinel is cancelled, and the proxy applies its policy for calls that weren't judged. {JUDGING_TIMEOUT:g} by default, and inf for no limit. Separately, the timeout the client's SDK sends with the request is the deadline of the whole try, the provider's time included, whatever this setting: the sidecar never lengthens it, and when it runs out before the try is judged, the call is refused with a 504, or an error event if the stream has started. Under --release early it stops applying once the client has been sent anything. An approved resend whose client's timeout runs out before dispatch receives a 504 and keeps its approval for the next try.",
     )
     parser.add_argument(
         "--max-agent-calls",
@@ -223,7 +223,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         metavar="SECONDS",
-        help="How long a question waits for a person's answer before it expires, when the sentinel asks one during an Inspect eval, which shows the question in its approval UI. A question that expires is answered with caution: rejected if that was offered, otherwise the run is ended. The eval then stops waiting for the person, and its approval panel withdraws the prompt. A console prompt stays open until someone answers, and an ACP client may still show its card: an answer to either is not used. By default a question has no expiry, as a person may take days. The model request is answered at once and doesn't wait meanwhile: the eval keeps a separate request open at the sidecar to learn when the question closes. The wait is not counted against --agent-call-timeout.",
+        help="How long a question waits for a person's answer before it expires, when the sentinel asks one during an Inspect eval, which shows the question in its approval UI. A question that expires is answered with caution: rejected if that was offered, otherwise the run is ended. The eval then stops waiting for the person, and its approval panel withdraws the prompt. A console prompt stays open until someone answers, and an ACP client may still show its card: an answer to either is not used. By default a question has no expiry, as a person may take days. The model request is answered at once and doesn't wait meanwhile: the eval keeps a separate request open at the sidecar to learn when the question closes. The wait is not counted against --judging-timeout.",
     )
 
 
@@ -286,7 +286,7 @@ class ServerSettings(BaseModel):
     envoy: EnvoySettings | None = None
     tls: TlsSettings | None = None
     reject_status: int | None = None
-    agent_call_timeout: float | None = None
+    judging_timeout: float | None = None
     max_agent_calls: int | None = None
     eval_results: bool | None = None
     runtime_task_registration: bool | None = None
@@ -346,7 +346,7 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
             "health_port",
             "envoy_port",
             "reject_status",
-            "agent_call_timeout",
+            "judging_timeout",
             "max_agent_calls",
             "strictness",
             "task_expiry",
@@ -507,7 +507,7 @@ def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
         ),
         state=MemoryState(expiry=arguments.run_expiry),
         reject_status=arguments.reject_status,
-        agent_call_timeout=arguments.agent_call_timeout,
+        judging_timeout=arguments.judging_timeout,
         max_agent_calls=arguments.max_agent_calls,
         eval_results=not arguments.no_eval_results,
         tasks=read_tasks_folder(arguments.tasks_folder)

@@ -368,7 +368,7 @@ async def test_the_handler_is_handed_the_sdks_headers_whatever_the_sentinel_is_s
 ) -> None:
     # the client waits 0.05 seconds, so the sentinel has no longer
     seen: list[Any] = []
-    handler = Handler(notes_headers_slowly(seen, 0.3), agent_call_timeout=30)
+    handler = Handler(notes_headers_slowly(seen, 0.3), judging_timeout=30)
 
     answers = await _process(
         _asking(

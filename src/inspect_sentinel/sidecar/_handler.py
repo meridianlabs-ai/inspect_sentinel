@@ -91,7 +91,7 @@ from ._inspect_client import (
     signed_sample,
 )
 from ._load import (
-    AGENT_CALL_TIMEOUT,
+    JUDGING_TIMEOUT,
     MAX_AGENT_CALLS,
     Budget,
     CallKey,
@@ -215,7 +215,7 @@ _OVER = Refuse(
 )
 _RESEND_TOO_LATE = Refuse(
     504,
-    "This try of the model call ran out of time before the sidecar could send it on. The call still waits to be sent again.",
+    "This try of the model call ran out of the time its client said it waits before the sidecar could send it on. The call still waits to be sent again.",
 )
 FAILED_TRY = "x-sentinel-failed-try"
 """The header the sidecar adds when the judged-reply path returns a provider's error. Its value is the number of the failed try. The sidecar's own refusals never carry it, so an eval can tell a provider's error from a refusal by the sidecar."""
@@ -549,7 +549,7 @@ class Handler:
         host: HostNative | None = None,
         state: State | None = None,
         reject_status: int = 400,
-        agent_call_timeout: float = AGENT_CALL_TIMEOUT,
+        judging_timeout: float | None = JUDGING_TIMEOUT,
         max_agent_calls: int = MAX_AGENT_CALLS,
         eval_results: bool = True,
         tasks: Mapping[str, FileTask] | None = None,
@@ -571,7 +571,7 @@ class Handler:
             host: What the sentinel may do to the outside world. Defaults to a `SidecarHost` with no model roles. A host with its own `ask_human` always answers a sentinel's question itself. Only `SidecarHost`'s `ask_human`, which asks nobody, is replaced by asking a person through an eval, and only while the handler is `serving`.
             state: Where runs are kept. Defaults to this process's memory.
             reject_status: The HTTP status a rejected turn is refused with. The default, 400, is one a client takes as final. A status a client retries by itself, such as 503, brings the client back with the same request, which then goes on with the rejection added.
-            agent_call_timeout: How much clock time one HTTP try of an agent's model call may take, in seconds, from when its request reaches the handler: judging the request, waiting for the provider, and judging the reply. Expiry of this setting during judging raises `JudgingTimeoutError`. A shorter timeout in the client's `x-stainless-timeout` or `x-stainless-read-timeout` header causes a mandatory 504 refusal on expiry. A stream that has already started carries the refusal as an error event. An approved resend that expires before dispatch receives a 504 under either limit and keeps its approval for the next try. A try the client sends again has a budget of its own. The clock stops while a sentinel waits for a person, and, for a reply released early, from when the client is first sent anything until the whole reply has arrived, after which the judging has what is left of this setting. A sentinel still judging when the budget runs out is cancelled. `math.inf` is no limit of the handler's own.
+            judging_timeout: How much clock time the handler may spend judging one HTTP try of an agent's model call, in seconds: judging its request, and then its reply. The wait for the provider doesn't count, nor does the time a sentinel waits for a person. A sentinel still judging when it runs out is cancelled, and `JudgingTimeoutError` is raised. A try the client sends again has the whole time again. None, or `math.inf`, is no limit of the handler's own. Separately, the timeout the client's SDK declares in `x-stainless-timeout` or `x-stainless-read-timeout` is the deadline of the whole try, from when its request reaches the handler, the provider's time included. The handler never lengthens it, and when it runs out before the try's request or reply is judged, that is refused with a 504, whatever this setting. A stream that has already started carries the refusal as an error event. The client's timeout stops applying once the client has been sent part of a reply released early, which resets it. An approved resend whose client's timeout runs out before dispatch receives a 504 and keeps its approval for the next try.
             max_agent_calls: How many agent model calls are judged at once. A call counts while its request or its reply is being judged, whether or not its client still waits, and not while its judging waits for a person. A request that arrives when that many are being judged is refused at once, unjudged, with a 429 and a `Retry-After` of a few seconds, unless it is another try of a call being judged, whose place it shares. A reply is always judged, since its provider has already done the work, so the count can pass the limit for a while.
             eval_results: Whether the judgment `request_result` gives an Inspect eval holds the results: the explanations, references and metadata of the decisions, and what each monitor and protocol recorded. Without them, it holds only what Inspect acts on. A monitor's explanation tells an agent what the monitor looks for, so an eval that can't be trusted is not sent them. A sentinel's question to a person is not sent to such an eval either. Without results, the sidecar answers the question with caution, as it does for a run no eval names. Either way, `request_result` gives how long the judging took and what the judge models' calls cost, by model and role, for the eval's accounting.
             tasks: Tasks registered beforehand, by name, as the tasks folder's files hold them. Nothing an eval registers replaces one, and a request for a sample one doesn't hold is refused.
@@ -583,15 +583,17 @@ class Handler:
             release: How a streamed reply is passed on. `whole`, the default, holds every reply until the sentinel has judged it. `early` passes on the text and reasoning that come before the turn's first tool call as they arrive, holds the rest of the turn, and judges it once the turn has ended, as `whole` does. The sentinel is given the whole turn either way.
             keepalive: Under early release, the longest a client is sent nothing while a streamed reply is held, in seconds, after which it is sent a keepalive, an SSE comment that every provider SDK skips. The keepalive sends the status, so a turn refused after it is refused with an error event in the stream. None sends no keepalives.
             timestamp_window: How far, in seconds, the `timestamp` of an Inspect eval's model request or call to the endpoint for evals may be from this process's clock. One further is refused, so a `mac` copied from a log is of no use once the window has passed.
-            review_timeout: How long, in seconds, a question waits for a person's answer before it expires, when a sentinel asks a person during a run an Inspect eval names. The eval lists the question with `list_pending_questions` and answers it with `answer_question`. The sidecar answers an expired question with caution: `reject` if that was offered, otherwise `terminate`. The judging then continues. None, the default, means no expiry, because a person may take days. The time a question is open doesn't count against `agent_call_timeout`.
+            review_timeout: How long, in seconds, a question waits for a person's answer before it expires, when a sentinel asks a person during a run an Inspect eval names. The eval lists the question with `list_pending_questions` and answers it with `answer_question`. The sidecar answers an expired question with caution: `reject` if that was offered, otherwise `terminate`. The judging then continues. None, the default, means no expiry, because a person may take days. The time a question is open doesn't count against `judging_timeout`, nor against the client's own timeout.
             run_header: A request header whose value names the run of a request no eval names, such as an agent's id for its session. Conversations that send the same value are one run, however they open: a tally is kept for the run, and a sentinel that ends it ends them all. The caller sets the header, so the name is trusted as the caller is, and one not seen before starts a run. By default no header does, and such a run is named by how its conversation opens. An eval's `x-inspect-context` names its run whatever else the request carries.
 
         Raises:
-            ValueError: If `keepalive`, `timestamp_window`, `review_timeout` or `agent_call_timeout` isn't a positive number of seconds, or `max_agent_calls` isn't at least 1.
+            ValueError: If `keepalive`, `timestamp_window`, `review_timeout` or `judging_timeout` isn't a positive number of seconds, or `max_agent_calls` isn't at least 1.
         """
-        if not agent_call_timeout > 0:
+        if judging_timeout is None:
+            judging_timeout = math.inf
+        if not judging_timeout > 0:
             raise ValueError(
-                f"An agent's model call is given some seconds, not {agent_call_timeout}."
+                f"Judging an agent's model call is given some seconds, not {judging_timeout}."
             )
         if max_agent_calls < 1:
             raise ValueError(
@@ -642,7 +644,7 @@ class Handler:
         self._state: State = state if state is not None else MemoryState()
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
-        self._agent_call_timeout = agent_call_timeout
+        self._judging_timeout = judging_timeout
         self._judged_now = JudgedNow(max_agent_calls)
         # the budget of each reply being judged, by the proxy's id for its exchange
         self._replies_judged: dict[str, Budget] = {}
@@ -746,11 +748,11 @@ class Handler:
         Raises:
             UnreadableError: If the request can't be read, so neither it nor its reply could be judged.
             UnregisteredSampleError: If the request names a sample that a task registered beforehand doesn't hold, or the handler's strictness refuses a request it can't place.
-            JudgingTimeoutError: If the sentinel didn't finish within the handler's `agent_call_timeout`. Where the time that ran out was the client's own shorter timeout, the request is refused with a 504 instead.
+            JudgingTimeoutError: If the sentinel didn't finish within the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, the request is refused with a 504 instead.
         """
         received = time.time()
-        # the clock of the try starts as it reaches the sidecar
-        budget = Budget.begin(self._agent_call_timeout, request.sdk_headers)
+        # the client's clock starts as the try reaches the sidecar
+        budget = Budget.begin(self._judging_timeout, request.sdk_headers)
         try:
             signed = signed_sample(request.headers)
         except UnreadableError as ex:
@@ -889,7 +891,7 @@ class Handler:
         Raises:
             UnreadableError: If the reply can't be read, or answers a request this handler was never shown or no longer keeps.
             ModifyError: If the sentinel decides `modify` of a call the sidecar can't change, and rejects none of the turn's calls.
-            JudgingTimeoutError: If the sentinel didn't finish within what was left of the handler's `agent_call_timeout` for the reply's model call. Where the time that ran out was the client's own shorter timeout, the reply is refused with a 504 instead.
+            JudgingTimeoutError: If the sentinel didn't finish within what judging the request left of the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, which the provider's time counts against too, the reply is refused with a 504 instead.
         """
         received = time.time()
         held = await self._released(reply.id)
@@ -899,7 +901,7 @@ class Handler:
         budget = (
             held.budget
             if held is not None and held.budget is not None
-            else Budget.begin(self._agent_call_timeout, {})
+            else Budget.begin(self._judging_timeout, {})
         )
         call = held.call if held is not None and held.call else ("reply", reply.id)
         if attempt is not None:
@@ -981,7 +983,6 @@ class Handler:
 
         # A reply is judged however many calls are being judged, since its provider has
         # already done the work. Nothing is awaited from here until its judging begins.
-        budget.reply_arrived()
         self._judged_now.begin(call, budget)
         self._replies_judged[reply.id] = budget
         sample = held.proxy.inspect if held is not None else None
@@ -1144,8 +1145,9 @@ class Handler:
         if attempt.state != "awaiting_resend" or held is None or answer is None:
             return PENDING
         if budget.run_out:
-            # The try's time ran out before it could be sent on, so its client has
-            # gone. The call still waits for a resend, and the next try is sent on.
+            # The client's own timeout ran out before the try could be sent on, so its
+            # client has gone. The call still waits for a resend, and the next try is
+            # sent on.
             return _RESEND_TOO_LATE
         operation.held = None
         operation.current_try = operation.tries
@@ -1368,7 +1370,7 @@ class Handler:
     async def reply_released(self, id: str) -> None:
         """Record that the client has been sent part of the reply to a request as it arrives, a keepalive included, by the proxy's id for the exchange.
 
-        From then on the client keeps waiting, since each part it is sent resets its read timeout. So the provider's time stops counting against the budget of the request's model call, and the judging of the reply has what is left of the handler's `agent_call_timeout`, whatever shorter timeout the client's SDK sent.
+        From then on the client keeps waiting, since each part it is sent resets its read timeout. So the timeout the client's SDK sent no longer applies to the try, and the judging of the reply has what is left of the handler's `judging_timeout`.
         """
         budget = self._replies_judged.get(id)
         if budget is None:
@@ -1974,16 +1976,21 @@ class Handler:
         what: str,
         id: str,
     ) -> Answer:
-        # The sentinel's work on a request or a reply is cancelled when the budget of
-        # its model call runs out. The time a sentinel waits for a person doesn't
-        # count: whatever waits stops the budget's clock meanwhile. A reply whose
-        # provider took all the time its try had is not judged at all: a sentinel
-        # that never waits would otherwise finish, however late.
+        # The sentinel's work on a request or a reply is cancelled when either clock
+        # of its try runs out: the operator's, which counts only this judging, or the
+        # client's, which counts the whole try. The time a sentinel waits for a person
+        # counts on neither: whatever waits stops both meanwhile. A reply whose
+        # provider took all the time the client waits is not judged at all: a
+        # sentinel that never waits would otherwise finish, however late.
         if not budget.run_out:
             with budget.limiting():
                 return await judge()
+        if budget.clients_ran_out:
+            raise JudgingTimeoutError(
+                f"The {what} {id!r} wasn't judged within the {budget.client:g} seconds its client said it waits for the model call."
+            )
         raise JudgingTimeoutError(
-            f"The sentinel didn't finish judging the {what} {id!r} within the {budget.seconds:g} seconds its model call was given."
+            f"The sentinel didn't finish judging the {what} {id!r} within the {budget.judging:g} seconds of judging its model call is given."
         )
 
     def _stop(
@@ -3325,8 +3332,8 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
 def _person_waited_for(held: Held) -> Generator[None]:
     # The judging of the request, or of its reply, waits for a person in the block: at
     # a question put through the eval, or at a `human()` channel. A person's review is
-    # never cut short, so the clock of the call's budget is stopped meanwhile, and the
-    # call isn't counted among those being judged.
+    # never cut short, so both clocks of the call's budget are stopped meanwhile, and
+    # the call isn't counted among those being judged.
     if held.budget is None:
         yield
         return
@@ -3386,11 +3393,11 @@ _NOT_BOUND = frozenset({INSPECT_CONTEXT, "x-stainless-retry-count"})
 def _refused_if_the_clients(ex: JudgingTimeoutError, budget: Budget) -> Refuse:
     # The judging ran out of time. Where the operator's own setting ran out, the
     # request or reply was not judged, and the proxy does with it what its operator
-    # chose for those. Where the time that ran out was shorter, because the client's
-    # SDK said how long it waits, it is refused instead: a client chooses that
-    # header, and mustn't be able to have its call let through unjudged by a proxy
-    # that lets through what can't be judged.
-    if budget.seconds >= budget.ceiling:
+    # chose for those. Where the time that ran out was the client's, which its SDK
+    # said it waits, it is refused instead: a client chooses that header, and a slow
+    # provider uses that time up, and neither may have a call let through unjudged
+    # by a proxy that lets through what can't be judged.
+    if not budget.clients_ran_out:
         raise ex
     return Refuse(504, str(ex))
 

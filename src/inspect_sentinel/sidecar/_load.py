@@ -11,8 +11,8 @@ import anyio
 
 from ._exchange import Refuse
 
-AGENT_CALL_TIMEOUT = 600.0
-"""How much clock time one HTTP try of an agent's model call may take, in seconds, unless set otherwise. It is the default timeout of the Anthropic and OpenAI SDKs."""
+JUDGING_TIMEOUT = 600.0
+"""How much clock time the sidecar may spend judging one HTTP try of an agent's model call, in seconds, unless set otherwise."""
 
 MAX_AGENT_CALLS = 60
 """How many agent model calls the sidecar judges at once, unless set otherwise."""
@@ -46,25 +46,35 @@ def client_timeout(headers: Mapping[str, str]) -> float | None:
 
 @dataclass(eq=False)
 class Budget:
-    """The clock time one HTTP try of an agent's model call has left.
+    """The time one HTTP try of an agent's model call has left, on two clocks.
 
-    The clock starts when the try reaches the sidecar, and counts the judging of its request, the wait for the provider, and the judging of its reply. It is stopped while a sentinel waits for a person, and, for a reply released early, from when the client is first sent anything until the whole reply has arrived. The judging in progress is cancelled when the clock runs out.
+    The operator's clock counts the sidecar's own judging of the try: of its request, and then of its reply. It doesn't count the wait for the provider.
+
+    The client's clock counts the whole try from when it reaches the sidecar, the provider's time included, against the timeout the client's SDK declared. A client that declared none has no such limit. This clock no longer applies once the client has been sent part of a reply released early, since each part it is sent resets its read timeout.
+
+    Neither clock counts while a sentinel waits for a person. The judging in progress is cancelled when either runs out.
     """
 
-    seconds: float
-    """How much time the try has in all: the shorter of the client's own timeout and `ceiling`."""
+    judging: float
+    """How long the operator lets the sidecar judge one try, in seconds."""
 
-    ceiling: float
-    """The most the operator allows a try, whatever its client says."""
+    client: float | None
+    """How long the client said it waits, in seconds, or None where it didn't say."""
 
-    spent: float = 0.0
-    """How much time had been counted when the clock last stopped, or started."""
+    judged: float = 0.0
+    """How much judging the operator's clock had counted when the clocks were last read."""
 
-    since: float | None = None
-    """When the clock last started, by `anyio.current_time()`, or None while it is stopped."""
+    tried: float = 0.0
+    """How much of the try the client's clock had counted when the clocks were last read."""
+
+    read: float = 0.0
+    """When the clocks were last read, by `anyio.current_time()`."""
+
+    judgings: int = 0
+    """How many judgings of the try are in progress. The operator's clock runs while there is one."""
 
     stops: int = 0
-    """How many things the clock is stopped for now. It runs when there are none."""
+    """How many things both clocks are stopped for now. They run when there are none."""
 
     persons: int = 0
     """How many waits for a person the try's judging is in now."""
@@ -72,101 +82,127 @@ class Budget:
     released: bool = False
     """Whether the client has been sent part of the reply, as it arrives."""
 
-    reply_whole: bool = False
-    """Whether the whole reply has arrived, so that its judging is what spends the budget."""
-
     scope: anyio.CancelScope | None = None
-    """The scope that cancels the judging in progress when the clock runs out."""
+    """The scope that cancels the judging in progress when a clock runs out."""
+
+    clients_is_nearer: bool = False
+    """Whether the deadline `scope` was last given is the client's clock's, and not the operator's."""
+
+    cut_by_clients: bool = False
+    """Whether a judging was cancelled at a deadline that was the client's clock's."""
 
     @classmethod
-    def begin(cls, ceiling: float, headers: Mapping[str, str]) -> Budget:
-        """Start the clock of a try that has just reached the sidecar.
+    def begin(cls, judging: float, headers: Mapping[str, str]) -> Budget:
+        """Start the clocks of a try that has just reached the sidecar.
 
         Args:
-            ceiling: The most the operator allows a try, in seconds.
-            headers: The SDK's headers the proxy passed on, by lowercase name. A client's timeout shorter than `ceiling` is the budget: judging for longer than the client waits helps nobody. A longer one is not, so a client's claim can't make the sidecar judge for longer than the operator allows.
+            judging: How long the operator lets the sidecar judge one try, in seconds.
+            headers: The SDK's headers the proxy passed on, by lowercase name. A timeout the client declares there is the deadline of the whole try. It never lengthens the judging the operator allows.
         """
-        claimed = client_timeout(headers)
-        seconds = ceiling if claimed is None else min(claimed, ceiling)
-        return cls(seconds, ceiling, since=anyio.current_time())
+        return cls(judging, client_timeout(headers), read=anyio.current_time())
 
     @property
-    def left(self) -> float:
-        """How much time is left, in seconds. Less than nothing once the clock has run out."""
-        running = anyio.current_time() - self.since if self.since is not None else 0.0
-        return self.seconds - self.spent - running
+    def judging_left(self) -> float:
+        """How much judging the operator's clock has left, in seconds. Less than nothing once it has run out."""
+        running = self._unread() if self.judgings > 0 else 0.0
+        return self.judging - self.judged - running
+
+    @property
+    def clients_left(self) -> float:
+        """How much of the try the client's clock has left, in seconds. Less than nothing once it has run out, and without end where the clock doesn't apply."""
+        if self.client is None or self.released:
+            return math.inf
+        return self.client - self.tried - self._unread()
 
     @property
     def run_out(self) -> bool:
-        """Whether the clock is running and nothing is left."""
-        return self.since is not None and self.left <= 0
+        """Whether either clock has nothing left. A clock stopped for a person keeps what it had left when it stopped."""
+        return min(self.judging_left, self.clients_left) <= 0
+
+    @property
+    def clients_ran_out(self) -> bool:
+        """Whether the client's own timeout has run out, so that the client has stopped waiting for this try."""
+        return self.cut_by_clients or self.clients_left <= 0
 
     @property
     def waiting_for_person(self) -> bool:
         """Whether the try's judging is waiting for a person now."""
         return self.persons > 0
 
-    def stop(self) -> None:
-        """Stop the clock, until a `start` for each `stop`."""
-        self.stops += 1
-        if self.since is not None:
-            self.spent += anyio.current_time() - self.since
-            self.since = None
-        if self.scope is not None:
-            self.scope.deadline = math.inf
-
-    def start(self) -> None:
-        """Undo one `stop`. The clock runs again once every `stop` is undone."""
-        self.stops -= 1
-        if self.stops > 0 or self.since is not None:
-            return
-        self.since = anyio.current_time()
-        if self.scope is not None:
-            self.scope.deadline = self.since + self.seconds - self.spent
-
     @contextmanager
     def person_waited_for(self) -> Generator[None]:
-        """Stop the clock while the block waits for a person, whose review is never cut short."""
+        """Stop both clocks while the block waits for a person, whose review is never cut short."""
+        self._read()
         self.persons += 1
-        self.stop()
+        self.stops += 1
+        self._move_deadline()
         try:
             yield
         finally:
+            self._read()
             self.persons -= 1
-            self.start()
+            self.stops -= 1
+            self._move_deadline()
 
     def reply_released(self) -> None:
-        """The client has been sent part of the reply, as it arrives. From now on the client keeps waiting, since each part it is sent resets its read timeout. So the provider's time stops counting, until `reply_arrived`, and what is left for judging the reply is what is left of `ceiling`."""
-        if self.released or self.run_out:
-            # a try whose time ran out before anything was sent has lost its
-            # client, and a late first byte doesn't bring it back
+        """The client has been sent part of the reply, as it arrives. From now on the client keeps waiting, since each part it is sent resets its read timeout. So the client's clock no longer applies, and only the operator's limits the judging of the reply."""
+        if self.released or self.clients_ran_out:
+            # a try whose client's time ran out before anything was sent has lost
+            # its client, and a late first byte doesn't bring it back
             return
+        self._read()
         self.released = True
-        self.seconds = self.ceiling
-        if not self.reply_whole:
-            self.stop()
-        elif self.scope is not None and self.since is not None:
-            # the reply is being judged: its judging has longer
-            self.scope.deadline = self.since + self.seconds - self.spent
-
-    def reply_arrived(self) -> None:
-        """The whole reply has arrived, to be judged. The clock runs again if it was stopped while the reply was released."""
-        if self.reply_whole:
-            return
-        self.reply_whole = True
-        if self.released:
-            self.start()
+        self._move_deadline()
 
     @contextmanager
     def limiting(self) -> Generator[anyio.CancelScope]:
-        """Cancel the block when the clock runs out. The scope's `cancelled_caught` then says so."""
-        deadline = math.inf if self.since is None else anyio.current_time() + self.left
-        with anyio.CancelScope(deadline=deadline) as scope:
+        """Count the block as judging, and cancel it when either clock runs out. The scope's `cancelled_caught` then says so, and `clients_ran_out` which clock it was."""
+        self._read()
+        self.judgings += 1
+        with anyio.CancelScope() as scope:
             previous, self.scope = self.scope, scope
+            self._move_deadline()
             try:
                 yield scope
             finally:
+                self._read()
+                self.judgings -= 1
                 self.scope = previous
+        if scope.cancelled_caught and self.clients_is_nearer:
+            self.cut_by_clients = True
+
+    def _unread(self) -> float:
+        # the time the running clocks have counted since they were last read
+        return 0.0 if self.stops > 0 else anyio.current_time() - self.read
+
+    def _read(self) -> None:
+        # Bring `judged` and `tried` up to now. Called before anything changes which
+        # clocks run.
+        now = anyio.current_time()
+        if self.stops == 0:
+            self.tried += now - self.read
+            if self.judgings > 0:
+                self.judged += now - self.read
+        self.read = now
+
+    def _move_deadline(self) -> None:
+        # Give the judging in progress the deadline of whichever clock runs out
+        # first, or none while both are stopped. Called just after `_read`, so what
+        # each clock has left is what it had then. A tie is the client's: its try is
+        # over, whatever the operator allows.
+        if self.scope is None:
+            return
+        if self.stops > 0:
+            self.scope.deadline = math.inf
+            return
+        judging = self.judging - self.judged
+        clients = (
+            math.inf
+            if self.client is None or self.released
+            else self.client - self.tried
+        )
+        self.clients_is_nearer = clients <= judging and clients != math.inf
+        self.scope.deadline = self.read + min(clients, judging)
 
 
 TRIES_SHARING_A_PLACE = 3

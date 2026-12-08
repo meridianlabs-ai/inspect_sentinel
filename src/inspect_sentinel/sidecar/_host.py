@@ -455,7 +455,7 @@ class RunHost:
             host: The sidecar's host, which calls models. When no person can be asked, it gives the cautious answer.
             eval: The sample the run is, where its task was registered.
             ask: Asks a person about a step. It is given for a run that an Inspect eval names, because that eval's approval UI shows the question. None when nobody can be asked.
-            waiting: Entered around the sidecar's own host asking a person, where `ask` is None: a host with its own way to ask may wait for the person, and the handler stops the clock of the model call's budget meanwhile.
+            waiting: Entered around the sidecar's own host asking a person, where `ask` is None: a host with its own way to ask may wait for the person, and the handler stops the clocks of the model call's budget meanwhile.
         """
         self._host = host
         self._eval = eval
