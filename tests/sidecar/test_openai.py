@@ -1,10 +1,12 @@
 import base64
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, cast
 
 import pytest
 from inspect_ai.model import (
+    ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
     ContentReasoning,
@@ -1888,14 +1890,31 @@ async def test_a_conversation_with_two_calls_under_one_id_is_unreadable() -> Non
 
 
 @protocol
-def notes_what_the_model_was_sent() -> Protocol:
+def keeps_what_the_model_was_sent(
+    inputs: list[Sequence[ChatMessage] | None],
+) -> Protocol:
     async def decide(
         context: Context, step: AfterToolCall, escalations: Escalations
     ) -> Decision | None:
-        sent = step.input
-        return Decision.proceed("None" if sent is None else str(len(sent)))
+        inputs.append(step.input)
+        return None
 
     return decide
+
+
+def _sent(request: Request) -> list[tuple[str, str]]:
+    # each message the request sends the model, by its role and text
+    return [
+        (message["role"], message.get("content") or "")
+        for message in json.loads(request.body)["messages"]
+    ]
+
+
+def _given(input: Sequence[ChatMessage] | None) -> list[tuple[str, str]] | None:
+    # a step's input the same way, or None where it was given none
+    if input is None:
+        return None
+    return [(message.role, message.text) for message in input]
 
 
 def _chat_reply_calling(id: str, call: str = "call_1") -> Reply:
@@ -1918,35 +1937,66 @@ async def _explained(handler: Handler, id: str) -> list[str]:
     return [cast(Any, record.detail).report.explanation for record in records]
 
 
+async def _two_calls_then_a_changed_result(
+    inputs: list[Sequence[ChatMessage] | None],
+) -> list[Request]:
+    # the model is handed a call in each of two turns, and the client then
+    # changes the first call's result, so it is judged again
+    handler = await holding(Handler(keeps_what_the_model_was_sent(inputs)))
+    asked = [_chat_asked("a"), _chat_asked("b", _CALLED, _RESULT)]
+    await handler.request(asked[0])
+    await handler.reply(_chat_reply_calling("a"))
+    await handler.request(asked[1])
+    await handler.reply(_chat_reply_calling("b", "call_2"))
+    changed = _RESULT | {"content": "Written again."}
+    await handler.request(_chat_asked("c", _CALLED, changed, _CALLED_2, _RESULT_2))
+    return asked
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("kept", "explained"),
+    ("kept", "judged_again_with"),
     [
-        pytest.param(64, ["2", "4"], id="both kept"),
-        pytest.param(1, ["None", "4"], id="the older dropped"),
+        pytest.param(64, 0, id="both kept"),
+        pytest.param(1, None, id="the older dropped"),
     ],
 )
 async def test_each_result_is_judged_with_what_its_models_was_sent_while_kept(
-    kept: int, explained: list[str], monkeypatch: pytest.MonkeyPatch
+    kept: int, judged_again_with: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from inspect_sentinel.sidecar import _handler
 
     monkeypatch.setattr(_handler, "MADE_KEPT", kept)
-    handler = await holding(Handler(notes_what_the_model_was_sent()))
-    # the model is handed a call in each of two turns
-    await handler.request(_chat_asked("a"))
-    await handler.reply(_chat_reply_calling("a"))
-    await handler.request(_chat_asked("b", _CALLED, _RESULT))
-    await handler.reply(_chat_reply_calling("b", "call_2"))
+    inputs: list[Sequence[ChatMessage] | None] = []
 
-    # and the client changes the first call's result, so it is judged again
-    changed = _RESULT | {"content": "Written again."}
-    await handler.request(_chat_asked("c", _CALLED, changed, _CALLED_2, _RESULT_2))
+    asked = await _two_calls_then_a_changed_result(inputs)
 
-    # the first was made from what the model was sent for "a", the system
-    # prompt and the user's message, and the second from what "b" sent, unless
-    # the first was dropped to keep the second
-    assert await _explained(handler, "c") == explained
+    # The first call was made from what "a" sent the model, message by
+    # message, and the second from what "b" sent. The first result is given
+    # that again when it comes back changed, unless the call was dropped to
+    # keep the second.
+    again = None if judged_again_with is None else _sent(asked[judged_again_with])
+    assert [_given(input) for input in inputs] == [
+        _sent(asked[0]),
+        again,
+        _sent(asked[1]),
+    ]
+
+
+@pytest.mark.anyio
+async def test_requests_of_a_conversation_share_the_messages_they_have_in_common() -> (
+    None
+):
+    # each request is read afresh, and what it repeats of an earlier request
+    # is kept once: the steps are given the very same messages
+    inputs: list[Sequence[ChatMessage] | None] = []
+
+    await _two_calls_then_a_changed_result(inputs)
+
+    first, _, second = inputs
+    assert first is not None and second is not None
+    assert len(first) == 2 and len(second) == 4
+    assert all(ours is theirs for ours, theirs in zip(first, second[:2], strict=True))
 
 
 @pytest.mark.parametrize(

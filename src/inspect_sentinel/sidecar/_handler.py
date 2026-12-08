@@ -137,7 +137,10 @@ from ._state import (
     State,
     Stopped,
     Tried,
+    condense_input,
+    keep_made,
     reached,
+    resolve_input,
 )
 from ._wire import (
     Amendment,
@@ -2370,7 +2373,9 @@ class Handler:
                 # a monitor must not take that for everything the tool returned
                 output=None,
                 view=self._view(call, run),
-                input=sent.input if sent is not None else None,
+                input=resolve_input(conversation, sent.input_refs)
+                if sent is not None
+                else None,
                 agent_messages=None,
                 # as before the next generate: without what this request sends
                 history=list(conversation.sent),
@@ -2534,18 +2539,23 @@ class Handler:
         if not held.named:
             run.answered.add(held.mark)
         if message is not None:
+            # one kept input serves every call of the turn
+            refs = (
+                condense_input(conversation, held.input) if message.tool_calls else None
+            )
+            made: dict[str, Made] = {}
             for call in message.tool_calls or []:
                 assert message.id is not None
+                assert refs is not None
                 conversation.calls.add(call.id)
-                conversation.made[call.id] = Made(
-                    held.input,
+                made[call.id] = Made(
+                    refs,
                     held.offered.tools,
                     held.offered.tool_choice,
                     message.id,
                     produced if produced is not None else message,
                 )
-            while len(conversation.made) > MADE_KEPT:
-                del conversation.made[next(iter(conversation.made))]
+            keep_made(conversation, made, MADE_KEPT)
         return Pass()
 
     async def _edit(
