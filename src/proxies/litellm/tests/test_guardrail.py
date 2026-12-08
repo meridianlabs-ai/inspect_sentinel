@@ -1849,6 +1849,61 @@ def test_request_that_sends_litellms_thinking_back_is_read_and_goes_on_as_sent(
     assert data["input"][-1] == {"role": "user", "content": "A call was rejected."}
 
 
+def _compaction_whole() -> Any:
+    # the reply of OpenAI's compaction endpoint, as LiteLLM hands it on: the
+    # provider's JSON in LiteLLM's Responses type, as its transformation
+    # makes it
+    written: dict[str, Any] = {
+        "id": "resp_compaction_1",
+        "object": "response.compaction",
+        "created_at": 1,
+        "output": [
+            {
+                "id": "msg_1",
+                "type": "message",
+                "status": "completed",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "What's the weather?"}],
+            },
+            {
+                "id": "cmp_1",
+                "type": "compaction",
+                "encrypted_content": "not-a-real-compaction",
+            },
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+    try:
+        return _openai.ResponsesAPIResponse(**written)
+    except Exception:
+        return _openai.ResponsesAPIResponse.model_construct(**written)
+
+
+def test_openai_compaction_is_judged_as_a_responses_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    on = _On(
+        "acompact_responses",
+        "openai",
+        "openai-responses-compact",
+        {"model": "a-model", "input": [_QUESTION]},
+        _compaction_whole,
+        list,
+    )
+    passed = _result({"action": "pass"})
+
+    with _serving(_scripted(calls, passed, passed)) as url:
+        guardrail = _make(monkeypatch, url)
+        _exchange(guardrail, on, _data(on), False)
+
+    asked, held = calls
+    assert (asked["method"], held["method"]) == ("judge_request", "judge_reply")
+    assert asked["params"]["format"] == "openai-responses-compact"
+    reply = json.loads(base64.b64decode(held["params"]["body"]))
+    assert reply["object"] == "response.compaction"
+
+
 _INSPECT = {"X-Inspect-Context": '{"version": 1}', "x-irid": "request-1"}
 
 

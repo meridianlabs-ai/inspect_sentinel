@@ -496,6 +496,29 @@ async def test_a_providers_error_reaches_the_handler_whole() -> None:
 
 
 @pytest.mark.anyio
+async def test_a_compactions_reply_is_held_whole_whatever_the_sidecar_releases() -> (
+    None
+):
+    handler = Handler(weather_rule("reject", "Oslo"), release="early")
+    compaction = {
+        "id": "x",
+        "provider": "openai",
+        "format": "openai-responses-compact",
+        "model": "gpt-test",
+        "user": "user-1",
+        "body": {
+            "model": "gpt-test",
+            "input": [{"role": "user", "content": "What's the weather in Paris?"}],
+        },
+    }
+
+    async with _client(handler) as client:
+        passed = await _call(client, "judge_request", compaction)
+
+    assert passed["result"] == {"action": "pass", "release": "whole"}
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("release", ["whole", "early"])
 async def test_a_passed_request_is_answered_with_how_its_reply_is_released(
     release: Literal["whole", "early"],

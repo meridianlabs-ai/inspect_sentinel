@@ -2248,6 +2248,7 @@ class Handler:
             request=None if named or by_header is not None else request,
             binding=binding,
             message_keys=sent_keys(messages, body),
+            asked=request.format,
         )
         said = call_texts(request.provider, request.body, request.format)
         # a changed call's result is of the call that ran, whichever the client holds
@@ -2427,7 +2428,7 @@ class Handler:
             reply.provider,
             reply.content_type,
             reply.body,
-            reply.format,
+            _reply_format(held, reply),
             start=conversation.noted,
         )
         # kept whatever is decided: the provider continues from what it sent
@@ -2589,7 +2590,7 @@ class Handler:
             reply.provider,
             reply.content_type,
             reply.body,
-            reply.format,
+            _reply_format(held, reply),
             Edits(frozenset(reasons), modified),
             output,
             start=start,
@@ -3280,6 +3281,12 @@ def _time_left(name: str, value: str, waited: float) -> str:
     if not math.isfinite(asked) or asked < 0:
         return value
     return str(math.ceil(max(0.0, asked - waited * scale)))
+
+
+def _reply_format(held: Held, reply: Reply) -> Format | None:
+    # what the proxy said of the request it answers, before what it says of
+    # the reply, so that a reply is read as what was asked for
+    return held.asked if held.asked is not None else reply.format
 
 
 def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:

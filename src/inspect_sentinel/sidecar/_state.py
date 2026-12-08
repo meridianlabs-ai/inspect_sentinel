@@ -681,6 +681,8 @@ class Held:
     """For an eval's request, a digest that identifies the request. A request sent again under the same `x-irid` must have the same digest to count as a try of the same model call."""
     message_keys: tuple[str, ...] = ()
     """Each of the request's messages as the model is sent it (`sent_keys`): what a question before a generate compares, and what `Conversation.sent_to` counts once the request goes to the provider."""
+    asked: Format | None = None
+    """The API the proxy said the request is written in, which its reply is read as, whatever the reply's own `format` says: a compaction's reply is read as a compaction only when the request was one."""
 
     @property
     def sent(self) -> int:

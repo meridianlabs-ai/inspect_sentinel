@@ -58,6 +58,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("inspect_sentinel_litellm")
 
 _RESPONSES = "openai-responses"
+# OpenAI's native compaction: a Responses request with a reply of its own
+_COMPACT = "openai-responses-compact"
 _CHAT = "openai-chat"
 # LiteLLM's name for the route a request came in on, and what a body on that
 # route is written in whichever provider serves the model: whose API, and which
@@ -67,6 +69,8 @@ _APIS: dict[str, tuple[str, str]] = {
     "completion": ("openai", "openai-chat"),
     "aresponses": ("openai", _RESPONSES),
     "responses": ("openai", _RESPONSES),
+    "acompact_responses": ("openai", _COMPACT),
+    "compact_responses": ("openai", _COMPACT),
 }
 # the headers an Inspect eval puts on a model request: which sample it is for,
 # and an id for the request. The sidecar is always shown them, unread, and the
@@ -1653,7 +1657,7 @@ def _readable_request(
     A client that sends LiteLLM's `reasoning` item back as it got it sends one the sidecar can't read (`_readable`). The second value gives the item as the client sent it for each one that was put right, by how the item is written once put right.
     """
     entries: Any = sent.get("input")
-    if format != _RESPONSES or not isinstance(entries, list):
+    if format not in (_RESPONSES, _COMPACT) or not isinstance(entries, list):
         return sent, {}
     given = cast("list[Any]", entries)
     readable = [_readable(entry) for entry in given]

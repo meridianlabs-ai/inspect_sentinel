@@ -20,7 +20,8 @@
               "enum": [
                 "anthropic-messages",
                 "openai-chat",
-                "openai-responses"
+                "openai-responses",
+                "openai-responses-compact"
               ],
               "type": "string"
             },
@@ -29,7 +30,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, or `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
           "title": "Format"
         },
         "model": {
@@ -163,7 +164,8 @@
               "enum": [
                 "anthropic-messages",
                 "openai-chat",
-                "openai-responses"
+                "openai-responses",
+                "openai-responses-compact"
               ],
               "type": "string"
             },
@@ -172,7 +174,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, or `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
           "title": "Format"
         },
         "model": {
@@ -247,7 +249,8 @@
               "enum": [
                 "anthropic-messages",
                 "openai-chat",
-                "openai-responses"
+                "openai-responses",
+                "openai-responses-compact"
               ],
               "type": "string"
             },
@@ -256,7 +259,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, or `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
           "title": "Format"
         },
         "model": {

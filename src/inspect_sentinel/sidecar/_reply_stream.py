@@ -146,6 +146,9 @@ class ReplyStream:
             succeeded(start.status)
             and handler.release == "early"
             and start.content_type.startswith("text/event-stream")
+            # a compaction's reply is never a turn, and is held whole to be
+            # refused if it is a stream
+            and start.format != "openai-responses-compact"
         )
         self._consumed = 0
         self._sent = False

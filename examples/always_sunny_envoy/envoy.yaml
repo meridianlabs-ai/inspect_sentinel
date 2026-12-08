@@ -35,6 +35,24 @@ static_resources:
               - '*'
               routes:
               - match:
+                  path: /v1/responses/input_tokens
+                route:
+                  cluster: openai
+                  host_rewrite_literal: api.openai.com
+                  timeout: 0s
+                request_headers_to_add:
+                - header:
+                    key: accept-encoding
+                    value: identity
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                request_headers_to_remove:
+                - x-inspect-context
+                - x-irid
+                typed_per_filter_config:
+                  envoy.filters.http.ext_proc:
+                    '@type': type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+                    disabled: true
+              - match:
                   path: /v1/messages/count_tokens
                 route:
                   cluster: anthropic
@@ -119,6 +137,29 @@ static_resources:
                       grpc_initial_metadata:
                       - key: sentinel-format
                         value: openai-responses
+                      - key: sentinel-provider
+                        value: openai
+              - match:
+                  path: /v1/responses/compact
+                route:
+                  cluster: openai
+                  host_rewrite_literal: api.openai.com
+                  timeout: 0s
+                request_headers_to_add:
+                - header:
+                    key: accept-encoding
+                    value: identity
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                request_headers_to_remove:
+                - x-inspect-context
+                - x-irid
+                typed_per_filter_config:
+                  envoy.filters.http.ext_proc:
+                    '@type': type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+                    overrides:
+                      grpc_initial_metadata:
+                      - key: sentinel-format
+                        value: openai-responses-compact
                       - key: sentinel-provider
                         value: openai
               - match:

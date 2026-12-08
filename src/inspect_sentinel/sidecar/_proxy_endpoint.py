@@ -55,7 +55,7 @@ PATH = "/proxy/v1"
 """The one path the endpoint serves. The `v1` is the version of its methods."""
 
 _PROVIDER = "The provider whose format the body is in, such as `anthropic` or `openai`. Where `format` is given, the body is read by `format`, and this can be any name the proxy has for the provider."
-_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body."
+_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, or `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body."
 
 
 class JudgeRequestParams(BaseModel):
@@ -280,7 +280,11 @@ async def _judge(
         answer = await judging
         if what == "reply":
             return _reply_result(answer)
-        return _request_result(answer, handler.release)
+        # a compaction's reply is never released early
+        release = (
+            "whole" if given.format == "openai-responses-compact" else handler.release
+        )
+        return _request_result(answer, release)
     except Exception as ex:
         raise _not_judged(ex, what, id) from None
 
