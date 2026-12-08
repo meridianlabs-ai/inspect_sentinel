@@ -1,3 +1,4 @@
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -17,7 +18,9 @@ from inspect_sentinel.sidecar import (
     Pass,
     Refuse,
     Request,
+    _state,
 )
+from inspect_sentinel.sidecar._state import MemoryState
 from tests.sidecar._traffic import (
     Gate,
     holding,
@@ -310,6 +313,93 @@ async def test_a_later_attempt_whose_requests_are_all_refused_as_busy_still_begi
     # and a request of the first attempt that arrives late is refused, as
     # nobody waits for it
     late = await handler.request(_from_eval("a-late", "irid-3"))
+    assert isinstance(late, Refuse) and "replaced" in late.message
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "later_first", [True, False], ids=["later attempt first", "later attempt last"]
+)
+async def test_a_busy_attempt_seen_before_its_run_orders_only_its_evals_requests(
+    later_first: bool,
+) -> None:
+    gate = Gate()
+    handler = await holding(
+        Handler(waits_at_requests_that_say_hold(gate), max_agent_calls=1)
+    )
+    token = "other-eval-token-with-at-least-32-characters"
+    await holding(handler, "other_eval", token)
+    second = inspect_headers(irid="second", attempt="attempt_2", attempt_number=2)
+    other = inspect_headers(
+        eval_id="other_eval",
+        token=token,
+        irid="other",
+        attempt="attempt_3",
+        attempt_number=3,
+    )
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(handler.request, _asking("hold"))
+            await gate.holds(1)
+            # Whichever of the eval's two attempts is refused first, the later
+            # one is what is remembered.
+            first = inspect_headers(irid="first-busy")
+            mine = (second, first) if later_first else (first, second)
+            for headers in (other, *mine):
+                refused = await handler.request(
+                    _asking(headers["x-irid"], headers=headers)
+                )
+                assert isinstance(refused, Refuse) and refused.status == 429
+            gate.open.set()
+
+    late = await handler.request(_from_eval("late", "first"))
+    assert isinstance(late, Refuse) and "replaced" in late.message
+    result = await handler.request_result("first", "eval_789")
+    assert not isinstance(result, str) and result.latest.reason == "replaced_attempt"
+    assert await handler.request(_asking("on-time", headers=second)) == Pass()
+
+
+@pytest.mark.anyio
+async def test_a_busy_attempt_is_remembered_for_as_long_as_it_goes_on_being_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With a short run expiry, the second attempt is refused again just before
+    # what the sidecar remembers of it would have expired. A request of the
+    # first attempt that arrives after that is still refused.
+    now = [0.0]
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now[0]
+
+        @staticmethod
+        def time() -> float:
+            return time.time()
+
+    monkeypatch.setattr(_state, "time", Clock)
+    gate = Gate()
+    handler = await holding(
+        Handler(
+            waits_at_requests_that_say_hold(gate),
+            state=MemoryState(expiry=30),
+            max_agent_calls=1,
+        )
+    )
+    second = inspect_headers(irid="second", attempt="attempt_2", attempt_number=2)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(handler.request, _asking("hold"))
+            await gate.holds(1)
+            for at in (0.0, 28.0):
+                now[0] = at
+                refused = await handler.request(_asking("second", headers=second))
+                assert isinstance(refused, Refuse) and refused.status == 429
+            now[0] = 31.0
+            gate.open.set()
+
+    late = await handler.request(_from_eval("late", "first"))
     assert isinstance(late, Refuse) and "replaced" in late.message
 
 

@@ -12,6 +12,7 @@ import anyio
 import httpx
 import jsonschema
 import pytest
+from inspect_ai.model import ChatMessage
 from inspect_ai.tool import ToolCallContent
 from inspect_ai.tool._tool_call import substitute_tool_call_content
 from starlette.applications import Starlette
@@ -55,7 +56,7 @@ from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
 from inspect_sentinel.sidecar._reply_stream import ERROR_BODY_BYTES
 from inspect_sentinel.sidecar._review import UnknownQuestionError
 from inspect_sentinel.sidecar._state import ListRecorder, MemoryState
-from inspect_sentinel.sidecar._wire import UnreadableError
+from inspect_sentinel.sidecar._wire import Format, UnreadableError
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
@@ -1346,8 +1347,24 @@ async def test_a_resend_whose_time_ran_out_isnt_sent_on_and_the_next_one_is() ->
         refused = await handler.request(late)
 
         assert isinstance(refused, Refuse) and refused.status == 504
-        # the approval is still there for the try that follows
+        assert (await _result(client))["state"] == "awaiting_resend"
+        # A separate question still shows both messages as new. After a timely
+        # resend the next question reports that both have gone to the model.
+        before = await _paused_question_at_request(
+            handler, client, _from_eval("y", "before")
+        )
+        assert len(_shown(before)) == 2
+        assert await _cancel(client, "before")
         assert isinstance(await handler.request(_from_eval("x3")), Pass)
+        assert (
+            await handler.reply(reply(b'{"error": {}}', id="x3", status=529)) == Pass()
+        )
+        failed = await _result(client)
+        assert failed["failure"]["try_number"] == 3
+        after = await _paused_question_at_request(
+            handler, client, _from_eval("z", "after")
+        )
+        assert _shown(after) == []
 
 
 def _shown(question: dict[str, Any]) -> list[tuple[int, str, Any]]:
@@ -2534,6 +2551,39 @@ async def test_an_answer_repeated_after_its_sample_ended_gets_unknown_question()
 
         again = await _answer(client, question["id"], "approve")
     assert again["error"]["code"] == UNKNOWN_QUESTION
+
+
+@pytest.mark.anyio
+async def test_a_busy_attempt_leaves_a_newer_attempt_free_to_ask_for_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = _at_requests(max_agent_calls=1)
+    entered, resume = anyio.Event(), anyio.Event()
+    read_opening = _handler.read_opening
+
+    async def delayed_opening(
+        provider: str, body: bytes, format: Format | None = None
+    ) -> list[ChatMessage]:
+        entered.set()
+        await resume.wait()
+        return await read_opening(provider, body, format)
+
+    async with _serving(handler) as client:
+        await _paused_question_at_request(handler, client)
+        monkeypatch.setattr(_handler, "read_opening", delayed_opening)
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                handler.request,
+                _from_eval("third", "third", attempt="attempt_3", attempt_number=3),
+            )
+            await entered.wait()
+            busy = await handler.request(
+                _from_eval("second", "second", attempt="attempt_2", attempt_number=2)
+            )
+            assert isinstance(busy, Refuse) and busy.status == 429
+            resume.set()
+        assert (await _result(client, "third"))["state"] == "awaiting_review"
+        assert (await _result(client))["reason"] == "replaced_attempt"
 
 
 @pytest.mark.anyio

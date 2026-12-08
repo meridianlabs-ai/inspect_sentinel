@@ -139,6 +139,7 @@ from ._state import (
     MemoryState,
     NotJudged,
     Pinned,
+    RefusedSampleAttempts,
     Registered,
     Rejected,
     Run,
@@ -570,7 +571,7 @@ class Handler:
             host: What the sentinel may do to the outside world. Defaults to a `SidecarHost` with no model roles. A host with its own `ask_human` always answers a sentinel's question itself. Only `SidecarHost`'s `ask_human`, which asks nobody, is replaced by asking a person through an eval, and only while the handler is `serving`.
             state: Where runs are kept. Defaults to this process's memory.
             reject_status: The HTTP status a rejected turn is refused with. The default, 400, is one a client takes as final. A status a client retries by itself, such as 503, brings the client back with the same request, which then goes on with the rejection added.
-            agent_call_timeout: How much clock time one HTTP try of an agent's model call may take, in seconds, from when its request reaches the handler: judging the request, waiting for the provider, and judging the reply. A client's own timeout, which its SDK sends in `x-stainless-timeout` or `x-stainless-read-timeout`, is the budget where it is shorter, and when that runs out the request or reply is refused with a 504, or with an error event if part of a reply released early has gone out, where this setting running out raises `JudgingTimeoutError`. A try of a model call a person was asked about that arrives with no time left is refused with a 504 whichever limit ran out, so that the call still waits for a try that can be sent on. A try the client sends again has a budget of its own. The clock stops while a sentinel waits for a person, and, for a reply released early, from when the client is first sent anything until the whole reply has arrived, after which the judging has what is left of this setting. A sentinel still judging when the budget runs out is cancelled. `math.inf` is no limit of the handler's own.
+            agent_call_timeout: How much clock time one HTTP try of an agent's model call may take, in seconds, from when its request reaches the handler: judging the request, waiting for the provider, and judging the reply. Expiry of this setting during judging raises `JudgingTimeoutError`. A shorter timeout in the client's `x-stainless-timeout` or `x-stainless-read-timeout` header causes a mandatory 504 refusal on expiry. A stream that has already started carries the refusal as an error event. An approved resend that expires before dispatch receives a 504 under either limit and keeps its approval for the next try. A try the client sends again has a budget of its own. The clock stops while a sentinel waits for a person, and, for a reply released early, from when the client is first sent anything until the whole reply has arrived, after which the judging has what is left of this setting. A sentinel still judging when the budget runs out is cancelled. `math.inf` is no limit of the handler's own.
             max_agent_calls: How many agent model calls are judged at once. A call counts while its request or its reply is being judged, whether or not its client still waits, and not while its judging waits for a person. A request that arrives when that many are being judged is refused at once, unjudged, with a 429 and a `Retry-After` of a few seconds, unless it is another try of a call being judged, whose place it shares. A reply is always judged, since its provider has already done the work, so the count can pass the limit for a while.
             eval_results: Whether the judgment `request_result` gives an Inspect eval holds the results: the explanations, references and metadata of the decisions, and what each monitor and protocol recorded. Without them, it holds only what Inspect acts on. A monitor's explanation tells an agent what the monitor looks for, so an eval that can't be trusted is not sent them. A sentinel's question to a person is not sent to such an eval either. Without results, the sidecar answers the question with caution, as it does for a run no eval names. Either way, `request_result` gives how long the judging took and what the judge models' calls cost, by model and role, for the eval's accounting.
             tasks: Tasks registered beforehand, by name, as the tasks folder's files hold them. Nothing an eval registers replaces one, and a request for a sample one doesn't hold is refused.
@@ -639,6 +640,7 @@ class Handler:
         )
         self._host: HostNative = host if host is not None else SidecarHost()
         self._state: State = state if state is not None else MemoryState()
+        self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._agent_call_timeout = agent_call_timeout
         self._judged_now = JudgedNow(max_agent_calls)
@@ -1173,7 +1175,12 @@ class Handler:
         # reports. The run is read without being renewed or made: a refusal keeps
         # nothing alive.
         run = await self._state.peek_run(_run_key(True, sample.sample_uuid))
-        if run is None or run.closed or run.eval_id != sample.eval_id:
+        if run is None:
+            # Keep the ordering without letting a busy request claim the sample
+            # UUID for its eval. Another eval can sign a request for the same UUID.
+            self._refused_attempts.remember(sample)
+            return
+        if run.closed or run.eval_id != sample.eval_id:
             return
         # A later attempt at the sample begins here, as it would at a request the
         # sidecar took. Otherwise an attempt whose every request was refused would
@@ -1308,13 +1315,14 @@ class Handler:
 
         A call that is waiting for a resend or for the provider's reply, and that nothing has named for the expiry, is closed. `request_result` then reports it as not judged, with the reason `expired`, and it is never reopened. The expiry measures only how long the sidecar has had no contact about the call. It says nothing of whether the client has gone: a client that is still there asks about the call or sends a try of it, and either keeps the call. A call with an open question is never closed here, however long the person takes: a question closes when its own time is up (`--review-timeout`), or never.
 
-        A call that ended at least the expiry ago is forgotten. The sidecar kept it since its end for the eval to read, and reading it doesn't extend that time.
+        A call that ended at least the expiry ago is forgotten. The sidecar kept it since its end for the eval to read, and reading it doesn't extend that time. The sweep also drops expired sample attempts remembered after a busy refusal.
 
         Returns:
             How many calls were closed, and how many were forgotten.
         """
         now, expiry = time.monotonic(), self._state.expiry
         closed = forgotten = 0
+        self._refused_attempts.sweep()
         for key, operation in list(self._operations.items()):
             attempt = operation.attempt
             if operation.ended is not None:
@@ -2260,6 +2268,9 @@ class Handler:
         if sample is not None:
             if run.eval_id is None:
                 run.eval_id = sample.eval_id
+                previous = self._refused_attempts.take(sample)
+                if previous is not None:
+                    run.attempt_number, run.attempt = previous
             clash = self._begin_sample_attempt(run, sample)
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)

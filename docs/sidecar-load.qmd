@@ -8,7 +8,7 @@ llms-description: "A sentinel sidecar's settings for load: --agent-call-timeout 
 
 One sidecar judges the model calls of every eval and agent behind its proxy. A sentinel whose monitors ask a judge model takes seconds over each call, so when many agents call at once, the sidecar has more to judge than it can keep up with. It then does three things:
 
-1.  It gives each model call a budget of time, so that it doesn't go on judging a call for longer than its client waits.
+1.  It gives each HTTP try a time budget based on the operator's ceiling and the timeout the client declares.
 2.  It judges only so many calls at once, and refuses the rest at once with an error that clients retry.
 3.  It calls judge models with connection, retry and timeout settings that the operator chooses.
 
@@ -24,10 +24,12 @@ Each is also a key of the configuration file's `server` stanza, with underscores
 
 ## The Time a Call May Take
 
-Each try of an agent's model call has one budget of clock time, which starts when the request reaches the sidecar. It covers judging the request, waiting for the provider, and judging the reply. A sentinel still judging when the budget runs out is cancelled. Behind Envoy the client gets a 504. A proxy hook is told one of two things:
+Each try of an agent's model call has one budget of clock time, which starts when the request reaches the sidecar. It covers judging the request, waiting for the provider, and judging the reply. A sentinel still judging when the budget runs out is cancelled. Envoy returns a 504 while it can still set the HTTP status. Once the reply stream has started, it sends an error event. A proxy hook is told one of two things:
 
--   **Your setting ran out:** the call wasn't judged, and the hook refuses it unless you have set it to let such calls through (the LiteLLM guardrail's `unreachable_fallback: fail_open`).
+-   **When your setting runs out**, the hook refuses the unjudged call unless you have set it to let such calls through. If the stream has started, the sidecar sends the hook an `error_event` marked `not_judged="judging_timeout"`. With `unreachable_fallback: fail_open`, the LiteLLM guardrail can still pass the original reply after keepalives alone. Once it has sent model content, it delivers the error event.
 -   **The client's shorter timeout ran out:** the call is refused with a 504, or with an error event in the stream if part of the reply has already gone out, whatever the hook is set to. A client chooses that header, so it must not be a way to have a call let through unjudged.
+
+An approved request that uses up its budget while the sidecar prepares to send it again receives a 504 under either limit. The proxy must carry out the refusal. The approval stays available for the next try.
 
 The budget is the shorter of two times:
 

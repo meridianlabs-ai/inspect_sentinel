@@ -1,5 +1,7 @@
+import asyncio
 import contextlib
 import json
+import math
 import re
 from dataclasses import replace
 from typing import Any, Literal
@@ -9,6 +11,7 @@ import anyio
 import httpx2
 import openai
 import pytest
+import trio
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
@@ -840,14 +843,85 @@ async def test_a_keepalive_counts_as_something_sent() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("finishes", [True, False], ids=["within limit", "at limit"])
+async def test_a_keepalive_sent_while_a_reply_is_judged_gives_its_judging_the_operators_limit(
+    finishes: bool, anyio_backend_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The keepalive and the cancellation deadline use the same event loop clock.
+    # Advance it only after the stream or the sentinel acknowledges each step.
+    # A whole number, so that every step from it is exact: a start such as
+    # 65535.4 plus 2 seconds is not quite 2 seconds later, and a keepalive due
+    # after 2 seconds would then never be sent.
+    start = now = float(math.ceil(anyio.current_time()))
+    if anyio_backend_name == "asyncio":
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    else:
+        clock = trio.lowlevel.current_clock()
+        monkeypatch.setattr(type(clock), "current_time", staticmethod(lambda: now))
+
+    released, finish = anyio.Event(), anyio.Event()
+    report, deadlines = anyio.create_memory_object_stream[float]()
+
+    @protocol
+    def observes_deadlines() -> Protocol:
+        async def decide(
+            context: Context, step: BeforeToolCall, escalations: Escalations
+        ) -> Decision | None:
+            await report.send(anyio.current_effective_deadline())
+            await released.wait()
+            await report.send(anyio.current_effective_deadline())
+            await finish.wait()
+            return Decision.proceed()
+
+        return decide
+
+    asked, reply = _exchange("anthropic", inspect=False)
+    asked = replace(asked, sdk_headers={"x-stainless-timeout": "3"})
+    reply = replace(reply, body=anthropic_stream(weather("Oslo")))
+    handler = Handler(
+        observes_deadlines(), release="early", keepalive=2, agent_call_timeout=5
+    )
+    await handler.request(asked)
+    stream = handler.reply_stream(_start(reply))
+    await stream.feed(reply.body)
+    await stream.end()
+    async with report, deadlines, anyio.create_task_group() as group:
+        group.start_soon(stream.run)
+        assert await deadlines.receive() == start + 3
+        outputs = stream.__aiter__()
+        # The second keepalive proves the first handoff has finished. It comes
+        # after the client's own limit of 3 seconds, so the first is what moved
+        # the deadline: moved only by the second, the judging would be over.
+        for second in (2, 4):
+            now = start + second
+            assert await anext(outputs) == Release(KEEPALIVE)
+        released.set()
+        assert await deadlines.receive() == start + 5
+        if finishes:
+            finish.set()
+        else:
+            now = start + 5
+        rest = [output async for output in outputs]
+        if finishes:
+            assert rest[-1] == Finished()
+            assert b"tool_use" in _sent(rest)
+        else:
+            assert isinstance(rest[-1], ErrorEvent)
+            assert rest[-1].not_judged == "judging_timeout"
+
+
+@pytest.mark.anyio
 async def test_a_first_byte_after_the_clients_wait_ran_out_revives_nothing() -> None:
     # Without keepalives, the provider's first text comes after the client
     # stopped waiting. Sending it resets nothing: the try's time had run out,
     # and the turn is not passed.
-    asked, reply = _exchange("anthropic", inspect=False)
+    asked, reply = _exchange("anthropic", inspect=True)
     asked = replace(asked, sdk_headers={"x-stainless-timeout": "0.1"})
-    handler = Handler(
-        slowly(0, "proceed"), release="early", keepalive=None, agent_call_timeout=30
+    handler = await holding(
+        Handler(
+            slowly(0, "proceed"), release="early", keepalive=None, agent_call_timeout=30
+        )
     )
     await handler.request(asked)
     await anyio.sleep(0.2)
@@ -859,6 +933,13 @@ async def test_a_first_byte_after_the_clients_wait_ran_out_revives_nothing() -> 
     # let those through might pass.
     assert isinstance(outputs[-1], ErrorEvent)
     assert outputs[-1].not_judged is None
+    assert b"within the 0.1 seconds" in outputs[-1].data
+    result = await handler.request_result("request_456", "eval_789")
+    assert not isinstance(result, str)
+    assert (result.latest.state, result.latest.reason) == (
+        "not_judged",
+        "judging_timeout",
+    )
 
 
 _SEARCH: dict[str, Any] = {

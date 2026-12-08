@@ -147,7 +147,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=AGENT_CALL_TIMEOUT,
         metavar="SECONDS",
-        help=f"How much clock time one HTTP try of an agent's model call may take, from when it reaches the sidecar: judging the request, waiting for the provider, and judging the reply. The timeout the client's SDK sends with the request is the budget where it is shorter. A sentinel still judging when the time runs out is cancelled: the proxy is told the call couldn't be judged where this setting ran out, and to refuse it with a 504 where the client's own shorter timeout did. The time a sentinel waits for a person doesn't count, and under --release early neither does the provider's time once the client has been sent anything. {AGENT_CALL_TIMEOUT:g} by default.",
+        help=f"How much clock time one HTTP try of an agent's model call may take, from when it reaches the sidecar: judging the request, waiting for the provider, and judging the reply. The timeout the client's SDK sends with the request is the budget where it is shorter. When this setting expires during judging, the proxy applies its policy for unjudged calls. When the client's shorter timeout expires, the proxy must refuse the call with a 504, or an error event if the stream has started. An approved resend that expires before dispatch receives a 504 under either limit and keeps its approval for the next try. The time a sentinel waits for a person doesn't count, and under --release early neither does the provider's time once the client has been sent anything. {AGENT_CALL_TIMEOUT:g} by default.",
     )
     parser.add_argument(
         "--max-agent-calls",

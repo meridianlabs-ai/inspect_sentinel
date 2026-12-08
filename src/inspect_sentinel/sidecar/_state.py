@@ -17,7 +17,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util import Store
 from pydantic import BaseModel, JsonValue
 
-from .._context import EvalContext, ProxyContext
+from .._context import EvalContext, InspectSample, ProxyContext
 from ._exchange import Refuse, Request
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
@@ -951,7 +951,7 @@ class MemoryState:
     async def pin(self, pinned: Pinned) -> None:
         self._runs.pin(pinned.run)
         self._tokens.pin(pinned.eval_id)
-        self._attempts.pin(_request_key(pinned.request, pinned.eval_id))
+        self._attempts.pin(_eval_key(pinned.request, pinned.eval_id))
         for exchange in pinned.exchanges:
             self._recorders.pin(exchange)
         self._pinned_tasks[(pinned.eval_id, pinned.task)] += 1
@@ -959,7 +959,7 @@ class MemoryState:
     async def unpin(self, pinned: Pinned) -> None:
         self._runs.unpin(pinned.run)
         self._tokens.unpin(pinned.eval_id)
-        self._attempts.unpin(_request_key(pinned.request, pinned.eval_id))
+        self._attempts.unpin(_eval_key(pinned.request, pinned.eval_id))
         for exchange in pinned.exchanges:
             self._recorders.unpin(exchange)
         task = (pinned.eval_id, pinned.task)
@@ -1055,7 +1055,7 @@ class MemoryState:
         return True
 
     async def attempt(self, request: str, exchange: str, eval_id: str) -> Attempt:
-        key = _request_key(request, eval_id)
+        key = _eval_key(request, eval_id)
         attempts = self._attempts.get(key)
         if attempts is None:
             attempts = list[Attempt]()
@@ -1072,7 +1072,7 @@ class MemoryState:
     async def forget_attempt(
         self, request: str, eval_id: str, attempt: Attempt
     ) -> None:
-        key = _request_key(request, eval_id)
+        key = _eval_key(request, eval_id)
         attempts = self._attempts.peek(key)
         if attempts is None:
             return
@@ -1086,7 +1086,7 @@ class MemoryState:
     async def attempts(
         self, request: str, eval_id: str
     ) -> list[Attempt] | Dropped | None:
-        key = _request_key(request, eval_id)
+        key = _eval_key(request, eval_id)
         attempts = self._attempts.get(key)
         if attempts is not None:
             return attempts
@@ -1124,9 +1124,32 @@ class MemoryState:
                 del self._tasks[key]
 
 
-def _request_key(request: str, eval_id: str) -> str:
-    # the eval and the request's id, in a form no two pairs share
-    return json.dumps([eval_id, request])
+def _eval_key(id: str, eval_id: str) -> str:
+    # An ID is scoped to its eval, even if either string contains a separator.
+    return json.dumps([eval_id, id])
+
+
+class RefusedSampleAttempts:
+    """The latest authenticated attempt seen before an eval's sample has a run."""
+
+    def __init__(self, expiry: float) -> None:
+        self._attempts = _Expiring[tuple[int, str]](expiry)
+
+    def remember(self, sample: InspectSample) -> None:
+        """Keep the first ID at the highest number for this eval and sample. Another refusal of that same attempt renews its expiry."""
+        key = _eval_key(sample.sample_uuid, sample.eval_id)
+        previous = self._attempts.peek(key)
+        seen = (sample.attempt_number, sample.attempt)
+        if previous is None or seen == previous or sample.attempt_number > previous[0]:
+            self._attempts.put(key, seen)
+
+    def sweep(self) -> int:
+        """Drop what has expired, for a handler whose requests no longer come here, and return how many attempts are still remembered."""
+        return self._attempts.count()
+
+    def take(self, sample: InspectSample) -> tuple[int, str] | None:
+        """Transfer the remembered ordering to the run when this eval claims it."""
+        return self._attempts.pop(_eval_key(sample.sample_uuid, sample.eval_id))
 
 
 class _Expiring(Generic[V]):
@@ -1159,7 +1182,7 @@ class _Expiring(Generic[V]):
                 self.put(key, kept[1])
 
     def get(self, key: str) -> V | None:
-        self._expire()
+        self.sweep()
         kept = self._kept.get(key)
         if kept is None:
             return None
@@ -1168,29 +1191,29 @@ class _Expiring(Generic[V]):
 
     def peek(self, key: str) -> V | None:
         # what `get` gives, without counting as a use
-        self._expire()
+        self.sweep()
         kept = self._kept.get(key)
         return kept[1] if kept is not None else None
 
     def put(self, key: str, value: V) -> None:
         # swept here too: what is only ever put, such as a request whose reply
         # never comes, would otherwise be kept for good
-        self._expire()
+        self.sweep()
         self._kept[key] = (time.monotonic(), value)
         self._kept.move_to_end(key)
         if self._limit is not None and len(self._kept) > self._limit:
             self._kept.popitem(last=False)
 
     def pop(self, key: str) -> V | None:
-        self._expire()
+        self.sweep()
         kept = self._kept.pop(key, None)
         return kept[1] if kept is not None else None
 
     def count(self) -> int:
-        self._expire()
+        self.sweep()
         return len(self._kept)
 
-    def _expire(self) -> None:
+    def sweep(self) -> None:
         now = time.monotonic()
         # The loop looks at each entry at most once, because a pinned entry is
         # moved to the back.
