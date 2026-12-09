@@ -355,6 +355,48 @@ async def test_a_reply_that_is_not_a_stream_is_held_whole() -> None:
     assert b"toolu_2" not in outputs[0].data
 
 
+@pytest.mark.anyio
+async def test_a_compaction_reply_streamed_is_refused_with_nothing_released() -> None:
+    # A compaction's reply is never a stream, and never a turn, so nothing of
+    # one goes out early, whatever it holds.
+    handler = Handler(noting([], "reject", "Tokyo"), release="early")
+    asked = Request(
+        id="x",
+        provider="openai",
+        model="gpt-test",
+        user="user-1",
+        body=json.dumps(openai_request("responses")).encode(),
+        format="openai-responses-compact",
+    )
+    await handler.request(asked)
+    _, body = openai_recorded("responses stream")
+    start = ReplyStart(
+        id="x",
+        provider="openai",
+        model="gpt-test",
+        user="user-1",
+        status=200,
+        content_type=STREAM,
+        format="openai-responses-compact",
+    )
+    stream = handler.reply_stream(start)
+    outputs: list[Output] = []
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with pytest.raises(ExceptionGroup) as raised, anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            await stream.feed(body)
+            await stream.end()
+
+    assert raised.group_contains(UnreadableError, match="a stream, which it never is")
+    assert outputs == []
+
+
 @protocol
 def finished_turns() -> Protocol:
     """Look at each finished turn."""

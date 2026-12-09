@@ -1014,7 +1014,11 @@ def _reply_record(reply: JudgedReply) -> ReplyRecord:
         status=reply.status,
         headers=dict(reply.headers),
         body=base64.b64encode(reply.body).decode(),
-        format=reply.format,
+        # Inspect names no compaction's run, so an eval is never handed one;
+        # it is written in the Responses API
+        format="openai-responses"
+        if reply.format == "openai-responses-compact"
+        else reply.format,
         stream=reply.stream,
     )
 

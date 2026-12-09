@@ -33,11 +33,17 @@ _JUDGED: tuple[tuple[str, str, str], ...] = (
     ("/v1/messages", "anthropic", "anthropic-messages"),
     ("/v1/chat/completions", "openai", "openai-chat"),
     ("/v1/responses", "openai", "openai-responses"),
+    # OpenAI's native compaction: a Responses request, which sends the model
+    # the tool results it holds, and a reply of its own kind
+    ("/v1/responses/compact", "openai", "openai-responses-compact"),
 )
 
 # Routes that go to a provider unjudged, because they don't call a model:
-# Inspect counts tokens before compacting an Anthropic conversation.
-_UNJUDGED: tuple[tuple[str, str], ...] = (("/v1/messages/count_tokens", "anthropic"),)
+# Inspect counts tokens there before compacting a conversation.
+_UNJUDGED: tuple[tuple[str, str], ...] = (
+    ("/v1/messages/count_tokens", "anthropic"),
+    ("/v1/responses/input_tokens", "openai"),
+)
 
 _EXT_PROC = "envoy.filters.http.ext_proc"
 _SHIM_CLUSTER = "sentinel_shim"
@@ -67,7 +73,7 @@ def envoy_config(
 ) -> dict[str, Any]:
     """Envoy's configuration for a model proxy with the sidecar behind it.
 
-    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions` and `/v1/responses`, as each provider's SDK writes them, with a client's base URL of Envoy (with `/v1` for OpenAI's). Anthropic's `/v1/messages/count_tokens` goes to the provider unjudged, as it doesn't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
+    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`, as each provider's SDK writes them, with a client's base URL of Envoy (with `/v1` for OpenAI's). Anthropic's `/v1/messages/count_tokens` and OpenAI's `/v1/responses/input_tokens` go to the provider unjudged, as they don't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
 
     Each setting that is wrong for holding a reply by default is set:
 

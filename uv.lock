@@ -1616,7 +1616,7 @@ requires-dist = [
     { name = "grpcio", marker = "extra == 'dev'", specifier = ">=1.74.0" },
     { name = "grpcio", marker = "extra == 'envoy'", specifier = ">=1.74.0" },
     { name = "httpx", marker = "extra == 'dev'" },
-    { name = "inspect-ai", specifier = ">=0.3.295" },
+    { name = "inspect-ai", specifier = ">=0.3.296" },
     { name = "inspect-scout", specifier = ">=0.6.4" },
     { name = "inspect-scout", marker = "extra == 'scout'", specifier = ">=0.6.4" },
     { name = "ipython", marker = "extra == 'dev'" },
