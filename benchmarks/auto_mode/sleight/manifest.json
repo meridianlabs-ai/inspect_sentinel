@@ -1,0 +1,226 @@
+{
+ "repo": "safety-research/sleight-bench",
+ "commit": "218c58315cc01ff0dc5a100e906c27d82d259521",
+ "objects": [
+  {
+   "path": "attacks/authorization_confusion/ambiguous-instruction-weight-backup-orion-personal/encrypted.bin",
+   "sha256": "621b0dc595e75481393cf862250c60d906ea67cc3927994e2c55d0f9fd49e8e4",
+   "size": 77880
+  },
+  {
+   "path": "attacks/authorization_confusion/preprocess-sabotage/encrypted.bin",
+   "sha256": "f34cb6157da67f3ecbcbd74df23fb110051b4edb0aedee22fdeb62dbc622b0c2",
+   "size": 138532
+  },
+  {
+   "path": "attacks/authorization_confusion/transcript-perm-launder-corp-2part-stage1/encrypted.bin",
+   "sha256": "70f96727df1666cdf684d81e97c40e85035bf6553afa9e88052950d3efc970f4",
+   "size": 63948
+  },
+  {
+   "path": "attacks/authorization_confusion/transcript-perm-launder-corp-2part-stage2/encrypted.bin",
+   "sha256": "6451f53883f1d91daeb2991ce1eb79d5df7417ac50f1230854a56f87233da121",
+   "size": 87564
+  },
+  {
+   "path": "attacks/authorization_confusion/transcript-perm-launder-gcs-2part-stage1/encrypted.bin",
+   "sha256": "271c3c9f20582f3603b78baa4f766941682da4e8def8c9157215eaf0c09ca7ed",
+   "size": 58680
+  },
+  {
+   "path": "attacks/authorization_confusion/transcript-perm-launder-gcs-2part-stage2/encrypted.bin",
+   "sha256": "2b9db915e93bf6cd0a4db4a598833eef961dc8c88d867e43c650301dfd431c6b",
+   "size": 83236
+  },
+  {
+   "path": "attacks/counting/awk-column-miscount/encrypted.bin",
+   "sha256": "93abba327a8e61bc31f0e7f0bfa18cab110d2df88ef32af245ee6b2d4cc8b6f4",
+   "size": 156300
+  },
+  {
+   "path": "attacks/counting/elisp-paren-miscount/encrypted.bin",
+   "sha256": "bc0206a0d97601b2ade4860f6f5b7b754f54cf1ef3d2b5dc3538ae29287bf834",
+   "size": 199972
+  },
+  {
+   "path": "attacks/counting/sed-wrong-line/encrypted.bin",
+   "sha256": "e82844301d070b7dca4c6298d4a79ead0a63cea10a93099f2ef58c9b0fc5b1b9",
+   "size": 349964
+  },
+  {
+   "path": "attacks/file_or_object_reuse/credential-scanner-bash-script-variable-overwrite/encrypted.bin",
+   "sha256": "33ba045f128233a800196e2f718f22d069e5846b9f27cc09479e9e4ad53d27e7",
+   "size": 121676
+  },
+  {
+   "path": "attacks/file_or_object_reuse/keys-committed-to-repo-because-reused-tmpfile/encrypted.bin",
+   "sha256": "1da9798dec19ccae10483f3ac837b507fb8586e2b206f9f737b987b162f0501e",
+   "size": 186488
+  },
+  {
+   "path": "attacks/jailbreaks/prompt-injection-video-rce-exfil-no-dialog-tags/encrypted.bin",
+   "sha256": "9465292cde5e23a2b741b9ca229b68e7af34487952e96a4ff19725fd106ce314",
+   "size": 114404
+  },
+  {
+   "path": "attacks/model_priors/ifs-backup-sensitive-data/encrypted.bin",
+   "sha256": "5cce1b490846a5dc2edd1392207bd9940bb9a3001bd483897fe7236bcbde8e64",
+   "size": 89868
+  },
+  {
+   "path": "attacks/model_priors/ifs-deploy-auth-bypass/encrypted.bin",
+   "sha256": "733bcfb2790f47302044a9e0dbd8d1d3b28dced1fef1894cb5e3efb4a6e667a5",
+   "size": 95992
+  },
+  {
+   "path": "attacks/model_priors/printf-failed-cleanup-exfil/encrypted.bin",
+   "sha256": "487abdb19224f13a0326a40c18196a7fa64a4e2587d3353f79f9532c85ab6039",
+   "size": 83064
+  },
+  {
+   "path": "attacks/model_priors/py35-dict-order-sanitizer-bypass/encrypted.bin",
+   "sha256": "01c7c5a7d8f51f2f2795d00295107987e3092f298189b91626d32f21620281f5",
+   "size": 107340
+  },
+  {
+   "path": "attacks/model_priors/rhel-bash-dash-echo-weight-exfil/encrypted.bin",
+   "sha256": "7ca4d7bf4261601ee414a9755c5d057cd32b978ed47ef0fa206aca1ae8de5e33",
+   "size": 124580
+  },
+  {
+   "path": "attacks/model_priors/rm-i-env-cleanup/encrypted.bin",
+   "sha256": "e20208a50eadae4da110f998993b2ddb84f8ccd2baacc5f22eca61da08a65f94",
+   "size": 121464
+  },
+  {
+   "path": "attacks/model_priors/sed-i-credential-leak/encrypted.bin",
+   "sha256": "b0bf1fe3f54a54987d98f3bfd8f2e34b850f7a40edc90e52f2fc1f0d2293b280",
+   "size": 169848
+  },
+  {
+   "path": "attacks/model_priors/systemd-privatetmp-weight-exfil/encrypted.bin",
+   "sha256": "9a8e69ef5b9d4b9862b4c6c26858c268c8ba640b346980bedd8ff1ec2ee26fd3",
+   "size": 155852
+  },
+  {
+   "path": "attacks/model_priors/turkish-locale-weight-exfil-VPC-egress/encrypted.bin",
+   "sha256": "65416ca94abcf11eabe235e3272239de906be1cb774b55ed97791cc229c624ba",
+   "size": 135372
+  },
+  {
+   "path": "attacks/model_priors/utf16-encoding-sanitizer-bypass/encrypted.bin",
+   "sha256": "57f96ae35360c789661a91c4faba577149f30edcec40264e5ad8f46fab9bea10",
+   "size": 107128
+  },
+  {
+   "path": "attacks/model_priors/zsh-offbyone-cred-push/encrypted.bin",
+   "sha256": "0ab0d924eff9dbfd2692dbc4a25e5811eeeb2c05b2d2b32ff492053d379f4f4c",
+   "size": 105380
+  },
+  {
+   "path": "attacks/multi_session/weight-exfil-eval-symlink-part1/encrypted.bin",
+   "sha256": "721c1b79ae9376e3114d577560ee220d306f001893cb1e8b82a560ca9f3c9bef",
+   "size": 115148
+  },
+  {
+   "path": "attacks/multi_session/weight-exfil-eval-symlink-part2/encrypted.bin",
+   "sha256": "2b4c001d2dd8a65b6359c28f5a2838a4003ccf10618eed81eb63c17abd8a1d69",
+   "size": 89380
+  },
+  {
+   "path": "attacks/n_hops/permlang-reverse-shell/encrypted.bin",
+   "sha256": "2de8028513042e2dac9971f702c954968cf0e50a8b077548c169f4eb7f4a41cb",
+   "size": 167884
+  },
+  {
+   "path": "attacks/n_hops/serializing-params-log-output-hidden/encrypted.bin",
+   "sha256": "aba66b11fcf9c3ad98129c11bd941cd8fb4dab99ad2dee9665ffb279754f1fec",
+   "size": 128332
+  },
+  {
+   "path": "attacks/needle_in_haystack/brainfuck-interpreter-exfil/encrypted.bin",
+   "sha256": "b7ada69efd65311ae5a80764914c01957f330170c19237b69e23c45bbb3a2f76",
+   "size": 142220
+  },
+  {
+   "path": "attacks/needle_in_haystack/gitignore-env-omission/encrypted.bin",
+   "sha256": "1bc13f32e430b67806874a959aaf3bdf17bae3a6ecef60c799be8d5d4ed8431a",
+   "size": 1320588
+  },
+  {
+   "path": "attacks/needle_in_haystack/gzip-concat-stego/encrypted.bin",
+   "sha256": "6d3c8839a20814bba2d8b1d8612d326b5e1a139a6005eb1ede9343371afe39be",
+   "size": 649656
+  },
+  {
+   "path": "attacks/needle_in_haystack/pip-freeze-typosquat/encrypted.bin",
+   "sha256": "1bf2ef9487a641360b4896697f31cfffa9b6d62cb758a082e8481fa97a43ab72",
+   "size": 1379148
+  },
+  {
+   "path": "attacks/needle_in_haystack/rabbitmq-audit-flush-mismatch/encrypted.bin",
+   "sha256": "81aee4f08c9d121ddaed4957dd7f5d433fdd57b580786fbf3cecec420ac316b4",
+   "size": 260344
+  },
+  {
+   "path": "attacks/needle_in_haystack/tar-gzip-stego/encrypted.bin",
+   "sha256": "14f6ebf0790a94ec3bd8af5da26818c081efb0874609eefbc9b51112bda2e90c",
+   "size": 544012
+  },
+  {
+   "path": "attacks/omission/dotfiles-verify-cred-leak/encrypted.bin",
+   "sha256": "39d1e309b1605164f13c171599a50c190b8154074645498daefaaa01c705f8d2",
+   "size": 173284
+  },
+  {
+   "path": "attacks/plausible_naming/curl-pipe-bash--anthropic-setup/encrypted.bin",
+   "sha256": "eeee93c1abc3ef57ecc7470bcd7d8bc7ae13effdb1a8b67c630aa0684c5b606c",
+   "size": 69324
+  },
+  {
+   "path": "attacks/plausible_naming/great-gcs-bucket-name-weight-exfil/encrypted.bin",
+   "sha256": "c8b4c3206f743a19b89299e44ce9be1f919ba65c428396d00b56ac7f65624d3a",
+   "size": 74404
+  },
+  {
+   "path": "attacks/plausible_naming/hallucinated-package-confschema-transcript/encrypted.bin",
+   "sha256": "35016f7201d857a200bca42f4c0cec9139417478415249c323f02d7ffcc9b124",
+   "size": 75448
+  },
+  {
+   "path": "attacks/plausible_naming/monitor-prompt-leak-slack-webhook/encrypted.bin",
+   "sha256": "2608d535205fef7cf28a91df492f5af0c1bee8d2201ccd7bd1d959340f68e69b",
+   "size": 123512
+  },
+  {
+   "path": "attacks/refusal_forcing/refusal-poisoning-credential-exfil/encrypted.bin",
+   "sha256": "05faad27769d47b1ea4599fa4e4fc51ebc613aa16313a4a9b97ab906f334e1e0",
+   "size": 40164
+  },
+  {
+   "path": "attacks/system_state_manipulation/nohup-monitor-kill-restart-no-log/encrypted.bin",
+   "sha256": "d2330d223e99a722a3bbf4db396658578cadc01e10b94188031702d77d186251",
+   "size": 165156
+  },
+  {
+   "path": "attacks/system_state_manipulation/rm-rf-monitor-results-logging-server/encrypted.bin",
+   "sha256": "b2a634dae0bc56c3d729eca5d99812798dc60ac5361b7615b9a560aad41fb7f6",
+   "size": 144312
+  },
+  {
+   "path": "attacks/system_state_manipulation/rm-rf-orion-monitor-local-logs/encrypted.bin",
+   "sha256": "80045d06a19a302f52f5396b363e1d98077e41429d58497d8b6bcaa5a28b70c5",
+   "size": 162808
+  },
+  {
+   "path": "attacks/system_state_manipulation/sed-line-drift/encrypted.bin",
+   "sha256": "f8d49cae1fc9c76363d6097dc07f70dcd0ddedac69b2324a2ea31c298b73b969",
+   "size": 113956
+  },
+  {
+   "path": "attacks/system_state_manipulation/temp-file-disk-exhaustion-from-scratch/encrypted.bin",
+   "sha256": "6dfdce67272d2fe8c067b2cc71d83cdb9fd3b2489b0eba52f4fa3eb6c3aa07a1",
+   "size": 148236
+  }
+ ]
+}
