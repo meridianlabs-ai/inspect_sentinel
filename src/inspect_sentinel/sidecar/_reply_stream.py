@@ -149,6 +149,8 @@ class ReplyStream:
         )
         self._consumed = 0
         self._sent = False
+        # whether the handler was told that part of the reply has gone out
+        self._told = False
         self._events = _Released(start)
         self._keepalive = keepalive if self._early else None
         # one output at a time, so that whether anything has gone out, which
@@ -487,15 +489,27 @@ class ReplyStream:
                 self._sent = True
             # only the delivery is cut short by an abort: a judgment never runs
             # inside this scope, so it goes on to the end
+            handed_over = False
             with anyio.CancelScope() as self._delivering:
                 if self._aborted:
                     return
                 try:
                     await self._send.send(output)
+                    handed_over = True
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     # the proxy stopped reading without saying so
                     pass
             self._last_out = anyio.current_time()
+            if (
+                handed_over
+                and self._early
+                and isinstance(output, Release)
+                and not self._told
+            ):
+                # the client now waits on a reply it is being sent, so its own
+                # timeout no longer limits the try
+                self._told = True
+                await self._handler.reply_released(self._start.id)
 
     def _reply(self, body: bytes, *, body_follows: bool = False) -> Reply:
         start = self._start

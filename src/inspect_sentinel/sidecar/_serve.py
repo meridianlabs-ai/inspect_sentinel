@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import ssl
@@ -12,6 +13,8 @@ from typing import Any, Literal, Protocol, cast
 
 import anyio
 import uvicorn
+import yaml
+from inspect_ai.model import ModelConfig
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.applications import Starlette
 
@@ -21,8 +24,9 @@ from ..config import sentinel_from_config
 from ._eval_endpoint import TOKEN_VARIABLE, eval_routes
 from ._exchange import MAX_BODY_BYTES
 from ._handler import Handler
-from ._host import SidecarHost
+from ._host import SidecarHost, judge_model_settings
 from ._http import HEALTH_PATH, health_route
+from ._load import JUDGING_TIMEOUT, MAX_AGENT_CALLS, RETRY_AFTER
 from ._proxy_endpoint import proxy_app
 from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_folder
 from ._reply_stream import KEEPALIVE_SECONDS
@@ -47,7 +51,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         metavar="ROLE=MODEL",
-        help="The model a role generates with, e.g. monitor=anthropic/claude-haiku-4-5. May be repeated.",
+        help="The model a role generates with, e.g. monitor=anthropic/claude-haiku-4-5. With settings of its own for the role's calls, a mapping with them beside the model, as Inspect takes it: 'monitor={model: anthropic/claude-haiku-4-5, adaptive_connections: 50}'. The settings are those --generate-config takes. May be repeated.",
+    )
+    parser.add_argument(
+        "--generate-config",
+        default=None,
+        metavar="FILE",
+        help="A YAML or JSON file of settings for every model the sentinel's monitors call, written as Inspect's GenerateConfig: adaptive_connections, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout and extra_headers. Any other field stops the sidecar before it listens: one that changes what a judge model generates belongs in the monitor's code. A role's own settings win over these. Without connection settings, a judge model's connections adapt to its provider, up to 300 at once.",
     )
     parser.add_argument(
         "--host",
@@ -135,9 +145,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--judging-timeout",
         type=float,
-        default=None,
+        default=JUDGING_TIMEOUT,
         metavar="SECONDS",
-        help="The longest the sentinel may take to judge one request or one reply, after which it is cancelled and the proxy is told it couldn't be judged. There is no limit by default: the sentinel finishes however long it takes.",
+        help=f"How much clock time the sidecar may spend judging one HTTP try of an agent's model call: judging its request, and then its reply. The wait for the provider doesn't count, nor does the time a sentinel waits for a person. When it runs out the sentinel is cancelled, and the proxy applies its policy for calls that weren't judged. {JUDGING_TIMEOUT:g} by default, and inf for no limit. Separately, the timeout the client's SDK sends with the request is the deadline of the whole try, the provider's time included, whatever this setting: the sidecar never lengthens it, and when it runs out before the try is judged, the call is refused with a 504, or an error event if the stream has started. Under --release early it stops applying once the client has been sent anything. An approved resend whose client's timeout runs out before dispatch receives a 504 and keeps its approval for the next try.",
+    )
+    parser.add_argument(
+        "--max-agent-calls",
+        type=int,
+        default=MAX_AGENT_CALLS,
+        metavar="COUNT",
+        help=f"How many agent model calls the sidecar judges at once. A request that arrives while that many are being judged is refused at once with a 429 and a Retry-After of {RETRY_AFTER[0]} to {RETRY_AFTER[1]} seconds, which a client's SDK waits before it tries again. A reply is always judged, and a call waiting for a person doesn't count. {MAX_AGENT_CALLS} by default: lower it for a sentinel of many monitors that call a model, and raise it for one of plain rules.",
     )
     parser.add_argument(
         "--no-eval-results",
@@ -240,15 +257,28 @@ class TlsSettings(BaseModel):
     """Whether key exchange with a post-quantum component is preferred or required, `--tls-post-quantum`."""
 
 
+class RoleSettings(BaseModel):
+    """A model role with settings of its own, in the `server` stanza's `model_roles`, written as Inspect's run config file writes a role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str
+    """The model the role generates with."""
+
+    config: dict[str, Any] | None = None
+    """The operator's settings for the role's calls, as `generate_config` takes them."""
+
+
 class ServerSettings(BaseModel):
     """The `server` stanza of a configuration file: the server's own settings, beside the sentinel.
 
-    Each key is one of the command-line options, with underscores, and a `--no-` option is the setting turned off. Model roles are `model_roles`, as inspect_ai names them. The Envoy shim's settings are in a stanza of their own, `envoy`, and the certificates in another, `tls`.
+    Each key is one of the command-line options, with underscores, and a `--no-` option is the setting turned off. Model roles are `model_roles`, as inspect_ai names them, each a model's name or a model with a `config`. `generate_config` holds the settings for every judge model themselves, where `--generate-config` names a file of them. The Envoy shim's settings are in a stanza of their own, `envoy`, and the certificates in another, `tls`.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    model_roles: dict[str, str] | None = None
+    model_roles: dict[str, str | RoleSettings] | None = None
+    generate_config: dict[str, Any] | None = None
     host: str | None = None
     port: int | None = None
     eval_port: int | None = None
@@ -257,6 +287,7 @@ class ServerSettings(BaseModel):
     tls: TlsSettings | None = None
     reject_status: int | None = None
     judging_timeout: float | None = None
+    max_agent_calls: int | None = None
     eval_results: bool | None = None
     runtime_task_registration: bool | None = None
     strictness: Literal["open", "known_tasks", "registered_only"] | None = None
@@ -277,7 +308,13 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
     "model_roles": (
         "--model-role",
         "model_role",
-        lambda roles, _: [f"{role}={model}" for role, model in roles.items()],
+        lambda roles, _: [_role_option(role, model) for role, model in roles.items()],
+    ),
+    # the stanza holds the settings themselves, and the option a file of them
+    "generate_config": (
+        "--generate-config",
+        "generate_config",
+        lambda settings, _: dict(settings),
     ),
     "envoy_headers": ("--envoy-header", "envoy_header", lambda names, _: list(names)),
     # a file the stanza names is found beside the configuration file
@@ -310,6 +347,7 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
             "envoy_port",
             "reject_status",
             "judging_timeout",
+            "max_agent_calls",
             "strictness",
             "task_expiry",
             "max_task_registrations",
@@ -360,6 +398,18 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             if not overridden(option):
                 setattr(arguments, dest, convert(value, base))
     return arguments
+
+
+def _role_option(role: str, model: str | dict[str, Any]) -> str:
+    # a role of the stanza as `--model-role` takes it: its model's name, or a
+    # mapping with the role's settings beside the model
+    if isinstance(model, str):
+        return f"{role}={model}"
+    # checked here, where a stray `model` among them can still be told from
+    # the role's own
+    settings = dict(model.get("config") or {})
+    judge_model_settings(settings, f"The model role {role!r}")
+    return f"{role}={json.dumps(settings | {'model': model['model']})}"
 
 
 def _flat(settings: dict[str, Any]) -> Iterator[tuple[str, Any]]:
@@ -422,14 +472,21 @@ def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
         arguments: Parsed arguments that `add_arguments` defined.
 
     Raises:
-        ValueError: If a `--model-role` is not `ROLE=MODEL`, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
+        ValueError: If a `--model-role` is not `ROLE=MODEL` or `ROLE={model: MODEL, ...}`, a setting for a judge model is not one the sidecar takes, two roles give one connection pool different settings, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
     """
-    roles: dict[str, str] = {}
+    roles: dict[str, str | ModelConfig] = {}
     for role in arguments.model_role:
-        name, sep, model = str(role).partition("=")
-        if not sep or not name or not model:
-            raise ValueError(f"--model-role takes ROLE=MODEL, not {role!r}.")
+        name, model = _model_role(str(role))
         roles[name] = model
+    generate_config = arguments.generate_config
+    if isinstance(generate_config, str):
+        # the option names a file, where the stanza holds the settings
+        read = parse_config_file(generate_config)
+        if not isinstance(read, dict):
+            raise ValueError(
+                f"{generate_config}: a generate config file holds a mapping of settings."
+            )
+        generate_config = cast("dict[str, Any]", read)
     sentinel = sentinel_from_config(
         getattr(arguments, "sentinel_config", arguments.sentinel)
     )
@@ -442,10 +499,16 @@ def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
         )
     return Handler(
         sentinel,
-        host=SidecarHost(roles),
+        host=SidecarHost(
+            roles,
+            generate_config=judge_model_settings(generate_config, "generate_config")
+            if generate_config is not None
+            else None,
+        ),
         state=MemoryState(expiry=arguments.run_expiry),
         reject_status=arguments.reject_status,
         judging_timeout=arguments.judging_timeout,
+        max_agent_calls=arguments.max_agent_calls,
         eval_results=not arguments.no_eval_results,
         tasks=read_tasks_folder(arguments.tasks_folder)
         if arguments.tasks_folder
@@ -460,6 +523,35 @@ def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
         timestamp_window=arguments.timestamp_window,
         review_timeout=arguments.review_timeout,
         run_header=arguments.run_header,
+    )
+
+
+def _model_role(role: str) -> tuple[str, str | ModelConfig]:
+    # `ROLE=MODEL`, or `ROLE={model: MODEL, ...}` with the role's settings
+    # beside the model, in YAML or JSON, as `inspect eval --model-role` takes it
+    name, sep, model = role.partition("=")
+    model = model.strip()
+    if not sep or not name or not model:
+        raise ValueError(
+            f"--model-role takes ROLE=MODEL or ROLE={{model: MODEL, ...}}, not {role!r}."
+        )
+    if not model.startswith("{"):
+        return name, model
+    try:
+        given = yaml.safe_load(model)
+    except yaml.YAMLError as ex:
+        raise ValueError(
+            f"--model-role {name}: the mapping can't be read: {ex}"
+        ) from None
+    settings = dict(cast("dict[str, Any]", given)) if isinstance(given, dict) else {}
+    named = settings.pop("model", None)
+    if not isinstance(named, str) or not named:
+        raise ValueError(
+            f"--model-role {name}: a mapping names the role's model, as in {{model: MODEL}}."
+        )
+    return name, ModelConfig(
+        model=named,
+        config=judge_model_settings(settings, f"The model role {name!r}"),
     )
 
 

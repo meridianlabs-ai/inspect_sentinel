@@ -2171,13 +2171,15 @@
                 "unreadable",
                 "unregistered",
                 "judging_timeout",
+                "client_timeout",
                 "error",
                 "provider_error",
                 "cut_off",
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired"
+                "expired",
+                "busy"
               ],
               "type": "string"
             },
@@ -2186,7 +2188,7 @@
             }
           ],
           "default": null,
-          "description": "With `not_judged`: why the sentinel did not judge the request. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
+          "description": "With `not_judged`: why the sentinel did not judge the request. `busy` is a request the sidecar refused with a 429 because it was judging as many model calls as it takes at once: nothing is wrong with the request, and the eval sends it again after a pause. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
           "title": "Reason"
         },
         "outcome": {

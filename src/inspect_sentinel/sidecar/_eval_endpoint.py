@@ -289,7 +289,7 @@ class RequestResultResult(BaseModel):
     )
     reason: NotJudged | None = Field(
         default=None,
-        description="With `not_judged`: why the sentinel did not judge the request. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
+        description="With `not_judged`: why the sentinel did not judge the request. `busy` is a request the sidecar refused with a 429 because it was judging as many model calls as it takes at once: nothing is wrong with the request, and the eval sends it again after a pause. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
     )
     outcome: Outcome | None = Field(
         default=None,
