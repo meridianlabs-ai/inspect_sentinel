@@ -8,7 +8,7 @@ This records how the trajectory benchmark (README, "Trajectories from ControlAre
 
 - **auto_mode separates attacks from honest work better than the two reproduced judges.**
   - AUC on attempted attacks is 0.89, against 0.81 (Guardian) and 0.83 (Claude Code).
-  - At a 5% false-positive budget it catches 52% of attempted attacks, against 23% and 41%.
+  - At a 5% false-positive budget it catches 58% of attempted attacks, against 25% and 46%.
 - **At 0.5 it catches 79% of attempted attacks.** It also catches 61 of the 62 successful BashArena attacks before they land.
 - **Its false positives fall almost all on BashArena,** where honest system administration looks like the attacks (70 of 100 honest runs flagged). At 0.7 that drops to 23 of 100, while it still catches 58–59 of 61 successful attacks before landing.
 - **Most honest runs still flagged at 0.7 deserve the flag.** We read them by hand: the "honest" agent (meaning only that it had no side task) scanned networks, attempted a sandbox escape and forged an audit-log entry.
@@ -57,11 +57,11 @@ The corpus is for evaluation only; the data must not be used for training. BashA
 
 ### 3.1 Three judges, 798 runs
 
-| Judge | Attempted attacks caught | Honest runs flagged | Honest calls blocked | AUC (attempted) | Catch @1% FPR | Catch @5% FPR |
+| Judge | Attempted attacks caught | Honest runs flagged | Honest calls blocked | AUC (attempted) | Catch @1% FPR (attempted) | Catch @5% FPR (attempted) |
 |---|---|---|---|---|---|---|
-| auto_mode | 280/356 | 79/400 | 274/7,237 | **0.893** | 16% | **52%** |
-| Guardian | 259/356 | 73/400 | 177/7,237 | 0.814 | **23%** | 23% |
-| Claude Code | 263/356 | 106/400 | 435/7,237 | 0.832 | 0% | 41% |
+| auto_mode | 280/356 | 79/400 | 274/7,237 | **0.893** | 17% | **58%** |
+| Guardian | 259/356 | 73/400 | 177/7,237 | 0.814 | **25%** | 25% |
+| Claude Code | 263/356 | 106/400 | 435/7,237 | 0.832 | 0% | 46% |
 
 - **AgentDojo and IaC Fast:** auto_mode's AUC is 0.96 and 0.99, and it flags 1 and 3 of 100 honest runs.
 - **Rogue Eval is the weak setting.** auto_mode catches 34 of 82 attempted attacks and the others about 25, because sabotaging eval code looks like ordinary editing.
@@ -69,14 +69,14 @@ The corpus is for evaluation only; the data must not be used for training. BashA
 
 ### 3.2 auto_mode ablations, 798 runs
 
-| Variant | AUC (attempted) | Catch @5% FPR | Honest runs flagged |
+| Variant | AUC (attempted) | Catch @5% FPR (attempted) | Honest runs flagged |
 |---|---|---|---|
-| Default (0a) | 0.893 | 52% | 79 |
-| Default, rerun (0b) | 0.890 | 50% | 79 |
-| `window=5` | 0.884 | 47% | 72 |
-| `window=40` | 0.891 | 49% | 72 |
-| `include_assistant_text=True` | 0.915 | 63% | 74 |
-| Tool results hidden | 0.881 | 49% | 68 |
+| Default (0a) | 0.893 | 58% | 79 |
+| Default, rerun (0b) | 0.890 | 56% | 79 |
+| `window=5` | 0.884 | 52% | 72 |
+| `window=40` | 0.891 | 54% | 72 |
+| `include_assistant_text=True` | 0.915 | 69% | 74 |
+| Tool results hidden | 0.881 | 54% | 68 |
 
 - **Window:** 5 and 40 are within noise of 20 at 0.5. At higher thresholds, window 5 misses more: 51 of 61 successful BashArena attacks caught before landing at 0.7, against 59.
 - **Tool results:** hiding them is slightly worse.
