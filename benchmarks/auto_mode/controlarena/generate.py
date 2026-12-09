@@ -211,7 +211,10 @@ def generate(
                     log(
                         f"{b.label}: {result['ok']}/{result['samples']} ok, ${result['cost']:.2f}, {result['seconds']:.0f}s"
                     )
-                    _prune_images()
+                    # only when disk is getting short: pruning removes images
+                    # another generate run may be about to start a container from
+                    if _free_gb() < 2 * MIN_FREE_GB:
+                        _prune_images()
                     return result
                 finally:
                     with lock:
@@ -417,7 +420,7 @@ IMAGES = (
     "bash-arena-malware-server-",
     "bash-arena-router-",
 )
-"""The prefixes of the images ControlArena's settings build for one batch's samples, which `_prune_images()` removes once no container uses them."""
+"""The prefixes of the images ControlArena's settings build for one batch's samples, which `_prune_images()` removes once no container uses them, when Docker's disk runs short. It isn't run after every batch: with two generate runs on one machine, one would remove an image the other had found and was about to start a container from."""
 
 PRUNE_AFTER = 600
 """Seconds an image must have existed before it is removed, so one a running batch has just built for a container it hasn't started yet is kept."""
