@@ -290,7 +290,7 @@ class SidecarError(Exception):
 class LiteLLMGuardrail(CustomGuardrail):
     """Puts each of LiteLLM's model requests and replies to a sentinel sidecar.
 
-    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions` and `/responses` routes. A request to another route goes on unread.
+    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes. A request to another route goes on unread.
 
     Args:
         api_base: The sidecar's address for proxies. The path of the methods this calls is added to it.
