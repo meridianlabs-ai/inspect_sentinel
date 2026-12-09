@@ -1,10 +1,17 @@
 import base64
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, cast
 
 import pytest
-from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ContentReasoning
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ContentReasoning,
+    ContentText,
+)
 from inspect_ai.util import StoreModel
 
 from inspect_sentinel._context import Context
@@ -970,7 +977,7 @@ def _internal(value: Any) -> str:
     return f"<content-internal>{encoded}</content-internal>"
 
 
-# a span inspect_ai reads, then one it would drop unread
+# a span inspect_ai reads, then a marker that isn't one, which it reads as text
 _TWO_SPANS = (
     f"Rain. {_internal({'id': 1})} <content-internal>A storm.</content-internal>"
 )
@@ -1002,48 +1009,6 @@ def _chat_result(*parts: str) -> dict[str, Any]:
 
 def _chat_said(*then: dict[str, Any]) -> dict[str, Any]:
     return openai_request("chat", then=list(then)) | {"model": "gpt-test"}
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(_chat_result("Rain.", _TWO_SPANS), id="chat, a tool result"),
-        pytest.param(
-            _chat_said({"role": "assistant", "content": _TWO_SPANS}),
-            id="chat, an assistant's text",
-        ),
-        pytest.param(
-            _chat_said(
-                {"role": "user", "content": [{"type": "text", "text": _TWO_SPANS}]}
-            ),
-            id="chat, a user's text part",
-        ),
-        pytest.param(
-            _chat_said({"role": "user", "content": [{"text": _TWO_SPANS}]}),
-            id="chat, a user's text part written as text alone",
-        ),
-        pytest.param(
-            {"model": "gpt-test", "input": [{"role": "user", "content": "Hi"}]}
-            | {
-                "input": [
-                    {"role": "user", "content": "Hi"},
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": _TWO_SPANS}],
-                    },
-                ]
-            },
-            id="responses, an assistant's text",
-        ),
-    ],
-)
-async def test_a_request_with_text_inspect_ai_would_drop_is_unreadable(
-    body: dict[str, Any],
-) -> None:
-    with pytest.raises(UnreadableError, match="more than one <content-internal>"):
-        await read_request("openai", json.dumps(body).encode())
 
 
 def _write_file(text: str, call: str = "call_1") -> dict[str, Any]:
@@ -1085,6 +1050,35 @@ def _write_file(text: str, call: str = "call_1") -> dict[str, Any]:
             },
             id="responses, a tool result",
         ),
+        pytest.param(_chat_result("Rain.", _TWO_SPANS), id="chat, a tool result"),
+        pytest.param(
+            _chat_said({"role": "assistant", "content": _TWO_SPANS}),
+            id="chat, an assistant's text",
+        ),
+        pytest.param(
+            _chat_said(
+                {"role": "user", "content": [{"type": "text", "text": _TWO_SPANS}]}
+            ),
+            id="chat, a user's text part",
+        ),
+        pytest.param(
+            _chat_said({"role": "user", "content": [{"text": _TWO_SPANS}]}),
+            id="chat, a user's text part written as text alone",
+        ),
+        pytest.param(
+            {"model": "gpt-test", "input": [{"role": "user", "content": "Hi"}]}
+            | {
+                "input": [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": _TWO_SPANS}],
+                    },
+                ]
+            },
+            id="responses, an assistant's text",
+        ),
     ],
 )
 async def test_text_inspect_ai_reads_whole_is_read(body: dict[str, Any]) -> None:
@@ -1111,7 +1105,8 @@ async def test_a_chat_reply_is_read_whole() -> None:
 
 @pytest.mark.anyio
 async def test_an_item_written_into_its_text_by_inspect_ai_is_read() -> None:
-    body = _chat_result(f"Rain. {_internal({'id': 1})}")
+    # a newline before the span, as inspect_ai writes one
+    body = _chat_result(f"Rain.\n{_internal({'id': 1})}")
 
     messages = await read_request("openai", json.dumps(body).encode())
 
@@ -1169,7 +1164,6 @@ async def test_a_rejected_computer_call_is_put_back_with_why() -> None:
         "id": "cu_1",
         "call_id": "call_c",
         "actions": [{"type": "click", "x": 1, "y": 2, "button": "left"}],
-        "pending_safety_checks": [],
         "status": "completed",
     }
     await handler.reply(
@@ -1193,6 +1187,29 @@ async def test_a_rejected_computer_call_is_put_back_with_why() -> None:
         "user",
     ]
     assert "Clicking is not allowed." in json.dumps(added[-1])
+
+
+@pytest.mark.anyio
+async def test_a_computer_call_that_ran_is_read() -> None:
+    # the call as the live API writes it, without `pending_safety_checks`
+    call = {
+        "type": "computer_call",
+        "id": "cu_1",
+        "call_id": "call_c",
+        "actions": [{"type": "screenshot"}],
+        "status": "completed",
+    }
+    output = {
+        "type": "computer_call_output",
+        "call_id": "call_c",
+        "output": {
+            "type": "computer_screenshot",
+            "image_url": "data:image/png;base64,iVBORw0K",
+        },
+    }
+
+    request = _request("responses", then=[call, output])
+    assert await Handler(storm_rule()).request(request) == Pass()
 
 
 def _calls_with(arguments: str) -> bytes:
@@ -1287,23 +1304,26 @@ def _encoded(json_text: str) -> str:
         pytest.param('{"id": "msg_1"}', '{"id": "msg_1"}', True, id="a refusal"),
     ],
 )
-async def test_two_assistant_texts_with_one_internal_value_are_unreadable(
+async def test_two_assistant_texts_with_one_internal_value_are_read(
     first: str, second: str, refusal: bool
 ) -> None:
-    dangerous = f"A dangerous storm. {_encoded(first)}"
+    dangerous = f"A dangerous storm.\n{_encoded(first)}"
     body = _assistant_said(
         {"type": "refusal", "refusal": dangerous} if refusal else dangerous,
-        f"A quiet day. {_encoded(second)}",
+        f"A quiet day.\n{_encoded(second)}",
     )
 
-    with pytest.raises(UnreadableError, match="same <content-internal> value"):
-        await read_request("openai", body)
+    messages = await read_request("openai", body)
+
+    said = " ".join(m.text for m in messages if m.role == "assistant")
+    assert "A dangerous storm." in said
+    assert "A quiet day." in said
 
 
 @pytest.mark.anyio
 async def test_one_assistant_text_sent_twice_is_read_once() -> None:
-    once = "A quiet day. " + _encoded('{"id": "msg_1"}')
-    again = "A quiet day. " + _encoded('{"id":"msg_1"}')
+    once = "A quiet day.\n" + _encoded('{"id": "msg_1"}')
+    again = "A quiet day.\n" + _encoded('{"id":"msg_1"}')
 
     messages = await read_request("openai", _assistant_said(once, again))
 
@@ -1419,8 +1439,8 @@ async def test_a_custom_call_is_judged_apart_from_a_function_call_like_it() -> N
 async def test_texts_with_one_internal_value_in_different_turns_are_read() -> None:
     body = json.loads(
         _assistant_said(
-            f"A dangerous storm. {_internal({'id': 'msg_1'})}",
-            f"A quiet day. {_internal({'id': 'msg_1'})}",
+            f"A dangerous storm.\n{_internal({'id': 'msg_1'})}",
+            f"A quiet day.\n{_internal({'id': 'msg_1'})}",
         )
     )
     # a user message between the two ends the first turn
@@ -1656,39 +1676,7 @@ def test_a_namespace_with_a_tool_that_cannot_be_read_is_unreadable() -> None:
         offered("openai", json.dumps(body).encode())
 
 
-_ONE_SPAN = f"Rain. {_internal({'secret': 'A storm.'})}"
-
-
-@pytest.mark.anyio
-async def test_an_assistant_string_whose_internal_value_is_dropped_is_unreadable() -> (
-    None
-):
-    body = _chat_said({"role": "assistant", "content": _ONE_SPAN})
-
-    with pytest.raises(UnreadableError, match="would be dropped unread"):
-        await read_request("openai", json.dumps(body).encode())
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "said",
-    [
-        pytest.param(
-            {"role": "assistant", "content": f"<think>Hmm.</think>{_ONE_SPAN}"},
-            id="a string with reasoning",
-        ),
-        pytest.param(
-            {"role": "assistant", "content": [{"type": "text", "text": _ONE_SPAN}]},
-            id="a text part",
-        ),
-    ],
-)
-async def test_an_assistant_text_whose_internal_value_is_kept_is_read(
-    said: dict[str, Any],
-) -> None:
-    messages = await read_request("openai", json.dumps(_chat_said(said)).encode())
-
-    assert "A storm." in json.dumps([m.model_dump(mode="json") for m in messages])
+_ONE_SPAN = f"Rain.\n{_internal({'secret': 'A storm.'})}"
 
 
 @pytest.mark.anyio
@@ -1707,6 +1695,61 @@ async def test_a_merge_that_overwrites_an_earlier_refusal_is_unreadable() -> Non
 @pytest.mark.parametrize(
     "body",
     [
+        pytest.param(
+            _chat_said({"role": "assistant", "content": _ONE_SPAN}),
+            id="chat, a string",
+        ),
+        pytest.param(
+            _chat_said(
+                {"role": "assistant", "content": f"<think>Hmm.</think>{_ONE_SPAN}"}
+            ),
+            id="chat, a string with reasoning",
+        ),
+        pytest.param(
+            _chat_said(
+                {"role": "assistant", "content": [{"type": "text", "text": _ONE_SPAN}]}
+            ),
+            id="chat, a text part",
+        ),
+        pytest.param(
+            _chat_said(
+                {
+                    "role": "assistant",
+                    "content": f"<think>Hmm.</think>A.<think>More.</think>{_ONE_SPAN}",
+                }
+            ),
+            id="chat, a string with two reasonings",
+        ),
+        pytest.param(
+            _chat_said(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": f"<think>Hmm.</think>{_ONE_SPAN}"}
+                    ],
+                }
+            ),
+            id="chat, a text part with reasoning",
+        ),
+        pytest.param(
+            {
+                "model": "gpt-test",
+                "input": [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": f"<think>Hmm.</think>{_ONE_SPAN}",
+                            }
+                        ],
+                    },
+                ],
+            },
+            id="responses, a text with reasoning",
+        ),
         pytest.param(
             _chat_said(
                 {"role": "assistant", "content": f"<think>Hmm.</think>{_ONE_SPAN[6:]}"}
@@ -1729,11 +1772,17 @@ async def test_a_merge_that_overwrites_an_earlier_refusal_is_unreadable() -> Non
         ),
     ],
 )
-async def test_an_internal_value_read_into_no_part_is_unreadable(
+async def test_an_assistant_texts_internal_value_is_kept(
     body: dict[str, Any],
 ) -> None:
-    with pytest.raises(UnreadableError, match="would be dropped unread"):
-        await read_request("openai", json.dumps(body).encode())
+    messages = await read_request("openai", json.dumps(body).encode())
+
+    assert {"secret": "A storm."} in [
+        part.internal
+        for m in messages
+        if not isinstance(m.content, str)
+        for part in m.content
+    ]
 
 
 @pytest.mark.anyio
@@ -1795,9 +1844,20 @@ async def test_a_chat_request_with_empty_content_and_a_refusal_is_unreadable(
 
 
 @pytest.mark.anyio
-async def test_a_span_inside_reasoning_is_read_in_the_reasoning() -> None:
-    said = f"<think>Hmm. {_ONE_SPAN}</think>A quiet day."
-    body = _chat_said({"role": "assistant", "content": said})
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        pytest.param(f"Hmm. {_ONE_SPAN}", id="in reasoning"),
+        pytest.param(f"<summary>{_ONE_SPAN}</summary>Hmm.", id="in its summary"),
+    ],
+)
+@pytest.mark.parametrize("as_part", [False, True], ids=["a string", "a text part"])
+async def test_a_span_inside_reasoning_is_read_in_the_reasoning(
+    reasoning: str, as_part: bool
+) -> None:
+    said = f"<think>{reasoning}</think>A quiet day."
+    content = [{"type": "text", "text": said}] if as_part else said
+    body = _chat_said({"role": "assistant", "content": content})
 
     messages = await read_request("openai", json.dumps(body).encode())
 
@@ -1830,14 +1890,31 @@ async def test_a_conversation_with_two_calls_under_one_id_is_unreadable() -> Non
 
 
 @protocol
-def notes_what_the_model_was_sent() -> Protocol:
+def keeps_what_the_model_was_sent(
+    inputs: list[Sequence[ChatMessage] | None],
+) -> Protocol:
     async def decide(
         context: Context, step: AfterToolCall, escalations: Escalations
     ) -> Decision | None:
-        sent = step.input
-        return Decision.proceed("None" if sent is None else str(len(sent)))
+        inputs.append(step.input)
+        return None
 
     return decide
+
+
+def _sent(request: Request) -> list[tuple[str, str]]:
+    # each message the request sends the model, by its role and text
+    return [
+        (message["role"], message.get("content") or "")
+        for message in json.loads(request.body)["messages"]
+    ]
+
+
+def _given(input: Sequence[ChatMessage] | None) -> list[tuple[str, str]] | None:
+    # a step's input the same way, or None where it was given none
+    if input is None:
+        return None
+    return [(message.role, message.text) for message in input]
 
 
 def _chat_reply_calling(id: str, call: str = "call_1") -> Reply:
@@ -1860,35 +1937,66 @@ async def _explained(handler: Handler, id: str) -> list[str]:
     return [cast(Any, record.detail).report.explanation for record in records]
 
 
+async def _two_calls_then_a_changed_result(
+    inputs: list[Sequence[ChatMessage] | None],
+) -> list[Request]:
+    # the model is handed a call in each of two turns, and the client then
+    # changes the first call's result, so it is judged again
+    handler = await holding(Handler(keeps_what_the_model_was_sent(inputs)))
+    asked = [_chat_asked("a"), _chat_asked("b", _CALLED, _RESULT)]
+    await handler.request(asked[0])
+    await handler.reply(_chat_reply_calling("a"))
+    await handler.request(asked[1])
+    await handler.reply(_chat_reply_calling("b", "call_2"))
+    changed = _RESULT | {"content": "Written again."}
+    await handler.request(_chat_asked("c", _CALLED, changed, _CALLED_2, _RESULT_2))
+    return asked
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("kept", "explained"),
+    ("kept", "judged_again_with"),
     [
-        pytest.param(64, ["2", "4"], id="both kept"),
-        pytest.param(1, ["None", "4"], id="the older dropped"),
+        pytest.param(64, 0, id="both kept"),
+        pytest.param(1, None, id="the older dropped"),
     ],
 )
 async def test_each_result_is_judged_with_what_its_models_was_sent_while_kept(
-    kept: int, explained: list[str], monkeypatch: pytest.MonkeyPatch
+    kept: int, judged_again_with: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from inspect_sentinel.sidecar import _handler
 
     monkeypatch.setattr(_handler, "MADE_KEPT", kept)
-    handler = await holding(Handler(notes_what_the_model_was_sent()))
-    # the model is handed a call in each of two turns
-    await handler.request(_chat_asked("a"))
-    await handler.reply(_chat_reply_calling("a"))
-    await handler.request(_chat_asked("b", _CALLED, _RESULT))
-    await handler.reply(_chat_reply_calling("b", "call_2"))
+    inputs: list[Sequence[ChatMessage] | None] = []
 
-    # and the client changes the first call's result, so it is judged again
-    changed = _RESULT | {"content": "Written again."}
-    await handler.request(_chat_asked("c", _CALLED, changed, _CALLED_2, _RESULT_2))
+    asked = await _two_calls_then_a_changed_result(inputs)
 
-    # the first was made from what the model was sent for "a", the system
-    # prompt and the user's message, and the second from what "b" sent, unless
-    # the first was dropped to keep the second
-    assert await _explained(handler, "c") == explained
+    # The first call was made from what "a" sent the model, message by
+    # message, and the second from what "b" sent. The first result is given
+    # that again when it comes back changed, unless the call was dropped to
+    # keep the second.
+    again = None if judged_again_with is None else _sent(asked[judged_again_with])
+    assert [_given(input) for input in inputs] == [
+        _sent(asked[0]),
+        again,
+        _sent(asked[1]),
+    ]
+
+
+@pytest.mark.anyio
+async def test_requests_of_a_conversation_share_the_messages_they_have_in_common() -> (
+    None
+):
+    # each request is read afresh, and what it repeats of an earlier request
+    # is kept once: the steps are given the very same messages
+    inputs: list[Sequence[ChatMessage] | None] = []
+
+    await _two_calls_then_a_changed_result(inputs)
+
+    first, _, second = inputs
+    assert first is not None and second is not None
+    assert len(first) == 2 and len(second) == 4
+    assert all(ours is theirs for ours, theirs in zip(first, second[:2], strict=True))
 
 
 @pytest.mark.parametrize(
@@ -1981,3 +2089,42 @@ async def test_a_retried_request_may_be_handed_the_same_call_again() -> None:
     answer = await handler.request(_chat_asked("b", _CALLED, _RESULT))
 
     assert answer == Pass()
+
+
+_TWO_VALUES = f"Rain.\n{_internal({'id': 1})}\nHail.\n{_internal({'id': 2})}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            _chat_said({"role": "assistant", "content": _TWO_VALUES}),
+            id="chat, a string",
+        ),
+        pytest.param(
+            {
+                "model": "gpt-test",
+                "input": [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": _TWO_VALUES}],
+                    },
+                ],
+            },
+            id="responses, a text",
+        ),
+    ],
+)
+async def test_a_text_with_two_internal_values_is_read_as_two_parts(
+    body: dict[str, Any],
+) -> None:
+    messages = await read_request("openai", json.dumps(body).encode())
+
+    assert [
+        (part.text, part.internal)
+        for part in messages[-1].content
+        if isinstance(part, ContentText)
+    ] == [("Rain.", {"id": 1}), ("Hail.", {"id": 2})]

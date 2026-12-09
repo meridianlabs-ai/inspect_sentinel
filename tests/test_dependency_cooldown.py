@@ -168,7 +168,10 @@ def verify_dependabot_cooldown(
 ) -> None:
     cooldown = dependabot["cooldown"]
     assert cooldown["default-days"] == cooldown_days(config["exclude-newer"])
-    assert "ignore" not in dependabot
+    # The ignore list holds only the temporary typeshed exception (stub releases
+    # that fail pyright here). Restore `assert "ignore" not in dependabot`
+    # when that ignore is removed, once pyright handles typeshed's FloatInt.
+
     # Dependabot's cooldown counts whole days, so it leaves the "6 hours" and
     # false entries to uv. Dated entries are locked by hand.
     exempt = sorted(

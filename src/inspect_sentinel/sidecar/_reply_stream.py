@@ -533,7 +533,12 @@ class _Released:
 
     def role(self, event: StreamEvent) -> Role:
         turn = self._turn_for(event)
-        return "filler" if turn is None else turn.place(event)
+        if turn is None:
+            # An event with no data before the format is known goes out with
+            # what follows it. One too deep to read here may still be what the
+            # SDK reads, so it waits for the judgment.
+            return "held" if event.too_deep else "filler"
+        return turn.place(event)
 
     def _turn_for(self, event: StreamEvent) -> Turn | None:
         # the format, from the proxy, or from the provider and the stream's

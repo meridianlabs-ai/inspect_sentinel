@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import httpx
 import uvicorn
@@ -25,6 +26,14 @@ from starlette.applications import Starlette
 
 from inspect_sentinel.sidecar import Answer, Handler, Reply, Request
 from inspect_sentinel.sidecar._eval_endpoint import eval_routes
+from inspect_sentinel.sidecar._tls import read_tls
+from inspect_sentinel.sidecar.certs import (
+    CA_FILE,
+    ENVOY_CERT,
+    ENVOY_KEY,
+    SIDECAR_CERT,
+    SIDECAR_KEY,
+)
 from inspect_sentinel.sidecar.envoy import ENVOY_VERSION, envoy_yaml
 from inspect_sentinel.sidecar.envoy._shim import bind_envoy_server
 
@@ -171,9 +180,11 @@ class Switched:
     def __init__(self) -> None:
         self.handler: Handler | None = None
 
-    async def request(self, request: Request) -> Answer:
+    def request(self, request: Request) -> Awaitable[Answer]:
+        # handed on as it is called, so that a handler that raises before it
+        # gives anything to await does so here too
         assert self.handler is not None
-        return await self.handler.request(request)
+        return self.handler.request(request)
 
     async def reply(self, reply: Reply) -> Answer:
         assert self.handler is not None
@@ -191,6 +202,9 @@ class Stack:
 
     url: str
     """Envoy's listener, as the test process reaches it."""
+
+    verify: ssl.SSLContext | None
+    """Under TLS, what a client reaching Envoy's listener trusts and presents."""
 
     provider: _Provider
     switched: Switched
@@ -231,6 +245,8 @@ def envoy_stack(
     max_body_bytes: int = 64 * 1024 * 1024,
     message_timeout: float = 60.0,
     shim: bool = True,
+    tls: Path | None = None,
+    post_quantum: Literal["preferred", "required"] = "preferred",
 ) -> Generator[Stack]:
     """Start Envoy, the shim, the sidecar's endpoints and a stand-in provider, and stop them after.
 
@@ -238,7 +254,19 @@ def envoy_stack(
         max_body_bytes: What the shim holds, and Envoy holds of a request.
         message_timeout: How long Envoy waits for a request to be judged.
         shim: Whether to start the shim, or put in its place a listener that closes each connection Envoy makes.
+        tls: A folder `python -m inspect_sentinel.sidecar.certs` made, with `host.docker.internal` and `127.0.0.1` among the sidecar's names, to put mutual TLS between Envoy and the sidecar, and on Envoy's listener, which takes the sidecar's certificate and requires Envoy's of a client.
+        post_quantum: Whether the sidecar and Envoy, under `tls`, prefer or require key exchange with a post-quantum component. `required` needs Python 3.15.
     """
+    served = (
+        read_tls(
+            str(tls / SIDECAR_CERT),
+            str(tls / SIDECAR_KEY),
+            str(tls / CA_FILE),
+            post_quantum,
+        )
+        if tls is not None
+        else None
+    )
     loop = asyncio.new_event_loop()
     ready = threading.Event()
     stop: asyncio.Event | None = None
@@ -263,6 +291,7 @@ def envoy_stack(
                 host="0.0.0.0",
                 port=0,
                 max_body_bytes=max_body_bytes,
+                tls=served,
             )
             await server.start()
             stop_shim = lambda: server.stop(0)  # noqa: E731
@@ -278,14 +307,28 @@ def envoy_stack(
                 await refusing.wait_closed()
 
             stop_shim = stop_refusing
-        sidecar = uvicorn.Server(
-            uvicorn.Config(
-                Starlette(routes=eval_routes(switched, max_body_bytes=max_body_bytes)),  # type: ignore[arg-type]
-                host="0.0.0.0",
-                port=0,
-                log_level="warning",
-            )
+        config = uvicorn.Config(
+            Starlette(routes=eval_routes(switched, max_body_bytes=max_body_bytes)),  # type: ignore[arg-type]
+            host="0.0.0.0",
+            port=0,
+            log_level="warning",
+            ssl_certfile=served.cert if served else None,
+            ssl_keyfile=served.key if served else None,
+            ssl_cert_reqs=ssl.CERT_REQUIRED
+            if served and served.client_ca_certs is not None
+            else ssl.CERT_NONE,
+            ssl_ciphers=None,
         )
+        if served is not None:
+            # as the sidecar holds its context to `post_quantum`
+            config.load()
+            assert config.ssl is not None
+            if served.client_ca_certs is not None:
+                config.ssl.load_verify_locations(
+                    cadata=served.client_ca_certs.decode("ascii")
+                )
+            served.restrict(config.ssl)
+        sidecar = uvicorn.Server(config)
         serving = asyncio.ensure_future(sidecar.serve())
         while not sidecar.started:
             await asyncio.sleep(0.01)
@@ -311,7 +354,25 @@ def envoy_stack(
         raise failed[0]
     folder = Path(tempfile.mkdtemp())
     container = ""
+    verify: ssl.SSLContext | None = None
     try:
+        settings: dict[str, Any] = {}
+        if tls is not None:
+            # Envoy runs as a user of its own, which must read the keys too
+            shutil.copytree(tls, folder / "tls")
+            (folder / "tls").chmod(0o755)
+            for copied in (folder / "tls").iterdir():
+                copied.chmod(0o644)
+            settings = {
+                "sidecar_ca": f"/etc/sentinel/tls/{CA_FILE}",
+                "sidecar_client_cert": f"/etc/sentinel/tls/{ENVOY_CERT}",
+                "sidecar_client_key": f"/etc/sentinel/tls/{ENVOY_KEY}",
+                "listener_cert": f"/etc/sentinel/tls/{SIDECAR_CERT}",
+                "listener_key": f"/etc/sentinel/tls/{SIDECAR_KEY}",
+                "listener_client_ca": f"/etc/sentinel/tls/{CA_FILE}",
+            }
+            verify = ssl.create_default_context(cafile=tls / CA_FILE)
+            verify.load_cert_chain(tls / ENVOY_CERT, tls / ENVOY_KEY)
         config = folder / "envoy.yaml"
         config.write_text(
             envoy_yaml(
@@ -323,6 +384,8 @@ def envoy_stack(
                 openai=f"http://host.docker.internal:{ports['provider']}",
                 max_body_bytes=max_body_bytes,
                 message_timeout=message_timeout,
+                post_quantum=post_quantum,
+                **settings,
             )
         )
         # Envoy runs as a user of its own, which Docker Desktop hides
@@ -354,9 +417,9 @@ def envoy_stack(
             text=True,
             check=True,
         ).stdout.split()[0]
-        url = f"http://{published}"
-        _wait_for(url, container)
-        yield Stack(url, provider, switched, loop, container)
+        url = f"{'https' if tls is not None else 'http'}://{published}"
+        _wait_for(url, container, verify)
+        yield Stack(url, verify, provider, switched, loop, container)
     finally:
         if container:
             subprocess.run(["docker", "rm", "--force", container], capture_output=True)
@@ -367,12 +430,13 @@ def envoy_stack(
         loop.close()
 
 
-def _wait_for(url: str, container: str) -> None:
+def _wait_for(url: str, container: str, verify: ssl.SSLContext | None) -> None:
     # Envoy answers a path it has no route for with a 404 once it listens
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         try:
-            if httpx.get(f"{url}/ready", timeout=1).status_code == 404:
+            answered = httpx.get(f"{url}/ready", timeout=1, verify=verify or True)
+            if answered.status_code == 404:
                 return
         except httpx.HTTPError:
             pass

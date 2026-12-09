@@ -15,13 +15,13 @@ from inspect_ai.model import (
 )
 
 from ._inspect_ai import anthropic_message
+from ._json import ARGUMENTS_DEPTH, deeper_than
 from ._wire import (
     Edits,
     Spliced,
     StreamEvent,
     UnreadableError,
     check_found,
-    check_internal,
     check_internal_kept,
     json_object,
     made_event,
@@ -51,13 +51,14 @@ _BLOCKS = frozenset(
         "text_editor_code_execution_tool_result",
         "compaction",
         "fallback",
+        "advisor_tool_result",
     }
 )
 
 # The kinds of content delta that the SDK's stream accumulator applies. It
-# drops any other kind without an error, such as the delta that carries a
-# compaction block's summary, so a stream holding one is unreadable here.
-# Kept in step with accumulate_event() in the SDK's
+# drops any other kind without an error, so a stream holding one is unreadable
+# here, but for the delta that carries a compaction block's summary, which
+# _stream() applies itself. Kept in step with accumulate_event() in the SDK's
 # anthropic/lib/streaming/_messages.py.
 _DELTAS = frozenset(
     {
@@ -78,7 +79,6 @@ async def read_reply(content_type: str, body: bytes) -> ModelOutput:
     _check_blocks(getattr(message, "content", None), "reply")
     blocks = cast("list[object]", getattr(message, "content", None) or [])
     texts = [getattr(block, "text", None) for block in blocks]
-    check_internal(texts, "reply")
     try:
         # an object, not a dict, so that the converter doesn't validate it again
         output = await model_output_from_anthropic(cast(Any, message))
@@ -102,7 +102,6 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
             _check_blocks(entry["content"], "request")
         _check_documents(entry.get("content"))
         texts.extend(_texts(entry))
-    check_internal(texts, "request")
     try:
         read = await messages_from_anthropic(
             cast(Any, messages), _system(request.get("system"))
@@ -356,6 +355,19 @@ def _check_blocks(content: object, what: str) -> None:
             raise UnreadableError(
                 f"The {what} holds content of a kind that can't be read: {kind!r}."
             )
+        # A call's input, a server tool's too, which the model writes and a
+        # stream sends in fragments that no event's depth shows. inspect_ai
+        # turns a server tool's call into content, not a tool call, so the
+        # check after reading doesn't see it.
+        given: object = (
+            cast("dict[str, object]", block).get("input")
+            if isinstance(block, dict)
+            else getattr(block, "input", None)
+        )
+        if deeper_than(given, ARGUMENTS_DEPTH):
+            raise UnreadableError(
+                f"The {what} holds a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep."
+            )
 
 
 def _texts(message: dict[str, Any]) -> list[object]:
@@ -445,9 +457,9 @@ def _system(system: object) -> str | None:
 def _stream(body: bytes) -> object:
     # The SDK's own accumulator, which inspect_ai's Anthropic provider also
     # relies on. inspect_ai has no public function that turns a stream into a
-    # ModelOutput, so the provider's own repairs on top of the accumulator
-    # (compaction content and the code execution container) are not applied
-    # here. The accumulator is in a private module of the SDK, and newer
+    # ModelOutput, so the provider's own repairs on top of the accumulator are
+    # not applied here. What the accumulator drops of a compaction is applied
+    # below. The accumulator is in a private module of the SDK, and newer
     # releases take the caller's `json_bufs`.
     from anthropic._models import construct_type
     from anthropic.lib.streaming import (
@@ -499,10 +511,17 @@ def _stream(body: bytes) -> object:
             elif kind == "content_block_stop":
                 done.add(index)
         stopped = kind == "message_stop"
+        summary: dict[str, Any] | None = None
         if kind == "content_block_delta":
             delta: object = event.get("delta")
             delta_kind = _kind(delta)
-            if delta_kind not in _DELTAS:
+            if delta_kind == "compaction_delta":
+                if _kind(snapshot.content[event["index"]]) != "compaction":
+                    raise UnreadableError(
+                        "The reply stream gives a compaction's summary to a block of another kind."
+                    )
+                summary = cast("dict[str, Any]", delta)
+            elif delta_kind not in _DELTAS:
                 raise UnreadableError(
                     f"The reply stream holds content of a kind that can't be read: {delta_kind!r}."
                 )
@@ -515,6 +534,31 @@ def _stream(body: bytes) -> object:
         except Exception as ex:
             # the accumulator raises errors of many kinds on events out of order
             raise UnreadableError("The reply stream can't be read.") from ex
+        if summary is not None:
+            # The accumulator drops this delta, so the block would be judged
+            # with no summary while the client receives all of it. The delta
+            # carries the whole summary, and gives the block both fields, as
+            # the SDK's accumulator for its beta endpoint applies it.
+            block = snapshot.content[event["index"]]
+            block.content = summary.get("content")
+            block.encrypted_content = summary.get("encrypted_content")
+        if kind == "message_delta":
+            # The accumulator drops these three as well, and the SDK's
+            # accumulator for its beta endpoint keeps them. Each replaces what
+            # the message started with only where this event gives it. A
+            # compaction's tokens are counted only in `iterations`, so without
+            # it the reply would be judged as having used fewer, or none.
+            usage: object = event.get("usage")
+            iterations = (
+                cast("dict[str, Any]", usage).get("iterations")
+                if isinstance(usage, dict)
+                else None
+            )
+            if iterations is not None:
+                snapshot.usage.iterations = iterations
+            for field in ("context_management", "input_transformations"):
+                if event.get(field) is not None:
+                    setattr(snapshot, field, event[field])
     if snapshot is None or not stopped:
         raise UnreadableError("The reply stream is not a complete message.")
     return cast(object, snapshot)

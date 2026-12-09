@@ -1,11 +1,29 @@
 import gc
 import weakref
+from collections.abc import Sequence
+from typing import Any
 
 import anyio
 import pytest
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageTool,
+    ChatMessageUser,
+    ContentText,
+)
+from inspect_ai.tool import ToolCall
 
 from inspect_sentinel.sidecar import Handler, Pass, UnreadableError, _state
-from inspect_sentinel.sidecar._state import MemoryState
+from inspect_sentinel.sidecar._handler import Call, sample_totals
+from inspect_sentinel.sidecar._host import Stage
+from inspect_sentinel.sidecar._state import (
+    Attempt,
+    MemoryState,
+    StageOutcome,
+    reached,
+)
 from tests.sidecar._traffic import message, reply, request, weather, weather_rule
 
 
@@ -145,3 +163,519 @@ async def test_a_pin_is_undone_by_as_many_unpins(
     now[0] += 0.2
 
     assert await state.existing_run("run") is run
+
+
+_WATCHED: frozenset[Stage] = frozenset(
+    {"model_input", "model_output", "tool_call", "tool_result"}
+)
+
+
+def _judged(stage: Stage, call: str | None = None) -> StageOutcome:
+    return StageOutcome(stage, call, judged=True)
+
+
+def _began(stage: Stage, call: str | None = None) -> StageOutcome:
+    return StageOutcome(stage, call)
+
+
+def _attempt(number: int, *stages: StageOutcome, **stands: Any) -> Attempt:
+    # an attempt that began the steps, and then came to stand as given
+    attempt = Attempt("exchange", "eval_789")
+    attempt.tried.number = number
+    attempt.stages.extend(stages)
+    for name, value in stands.items():
+        setattr(attempt, name, value)
+    return attempt
+
+
+def _steps(steps: list[StageOutcome]) -> list[tuple[str, str | None, bool, str | None]]:
+    return [(s.stage, s.call, s.judged, s.reason) for s in steps]
+
+
+@pytest.mark.parametrize(
+    ("stages", "stands", "steps"),
+    [
+        # the provider failed after the request was judged
+        (
+            [_judged("model_input")],
+            {
+                "state": "awaiting_reply",
+                "reason": "provider_error",
+                "then": "not_judged",
+            },
+            [
+                ("model_input", None, True, None),
+                ("model_output", None, False, "provider_error"),
+            ],
+        ),
+        # the judging of a step failed: the step it stopped at wasn't judged
+        (
+            [_judged("tool_result", "c1"), _began("model_input")],
+            {"reason": "error", "then": "not_judged"},
+            [("tool_result", "c1", True, None), ("model_input", None, False, "error")],
+        ),
+        # the client went away before any step of the request began
+        (
+            [],
+            {"reason": "cut_off", "then": "not_judged"},
+            [("model_input", None, False, "cut_off")],
+        ),
+        # still being judged: the step under way isn't listed yet
+        (
+            [_judged("model_input"), _began("model_output")],
+            {},
+            [("model_input", None, True, None)],
+        ),
+        # a reply that arrived after another request ended the run
+        (
+            [_judged("model_input")],
+            {"state": "awaiting_reply", "outcome": "terminate", "then": "decided"},
+            [
+                ("model_input", None, True, None),
+                ("model_output", None, False, "run_ended"),
+            ],
+        ),
+    ],
+)
+def test_an_attempt_s_steps_follow_where_it_stands(
+    stages: list[StageOutcome],
+    stands: dict[str, Any],
+    steps: list[tuple[str, str | None, bool, str | None]],
+) -> None:
+    stands = dict(stands)
+    then = stands.pop("then", None)
+    attempt = _attempt(1, *stages, **stands)
+    if then is not None:
+        attempt.state = then
+
+    assert _steps(attempt.tried.steps(_WATCHED)) == steps
+
+
+def test_a_failure_s_reason_follows_the_attempt_as_it_changes() -> None:
+    # a model call a person was asked about, whose provider failed twice
+    attempt = _attempt(1, _judged("model_input"), state="awaiting_reply")
+    attempt.state, attempt.reason = "awaiting_resend", "provider_error"
+    assert _steps(attempt.tried.steps(_WATCHED))[-1] == (
+        "model_output",
+        None,
+        False,
+        "provider_error",
+    )
+    # a sentinel that doesn't watch replies has no step there to miss
+    assert _steps(attempt.tried.steps(frozenset({"model_input"}))) == [
+        ("model_input", None, True, None)
+    ]
+
+    # the eval cancels the call instead of sending it again: the reply that
+    # came was the provider's error, and that is still why it wasn't judged
+    cancelled = _attempt(1, _judged("model_input"), state="awaiting_reply")
+    cancelled.state, cancelled.reason = "awaiting_resend", "provider_error"
+    cancelled.not_judged("cancelled")
+    assert _steps(cancelled.tried.steps(_WATCHED))[-1] == (
+        "model_output",
+        None,
+        False,
+        "provider_error",
+    )
+
+    # sent to the provider again, and cut off before any reply came: nothing
+    # of the reply before is left, its time included
+    attempt.reply_received = 1794182400.0
+    attempt.state, attempt.reason = "awaiting_reply", None
+    assert attempt.reply_received is None
+    assert _steps(attempt.tried.steps(_WATCHED)) == [("model_input", None, True, None)]
+    attempt.state, attempt.reason = "awaiting_resend", "cut_off"
+    assert _steps(attempt.tried.steps(_WATCHED))[-1] == (
+        "model_output",
+        None,
+        False,
+        "cut_off",
+    )
+
+
+@pytest.mark.parametrize(
+    ("stands", "step"),
+    [
+        (
+            {
+                "state": "not_judged",
+                "reason": "provider_error",
+                "reply_received": 1794182400.0,
+            },
+            ("model_output", None, False, "provider_error"),
+        ),
+        # it waits to be sent again only after the provider was sent it,
+        # though no reply came to say so
+        (
+            {"state": "awaiting_resend", "reason": "cut_off"},
+            ("model_output", None, False, "cut_off"),
+        ),
+    ],
+)
+def test_an_attempt_built_where_it_already_stands_has_its_steps(
+    stands: dict[str, Any], step: tuple[str, str | None, bool, str | None]
+) -> None:
+    # as a state that keeps attempts elsewhere builds one it reads back
+    attempt = Attempt("exchange", "eval_789", **stands)
+
+    assert _steps(attempt.tried.steps(_WATCHED)) == [step]
+
+
+def test_a_caller_lost_before_the_provider_was_called_is_no_provider_failure() -> None:
+    attempt = _attempt(1, _began("model_input"))
+    attempt.not_judged("cut_off")
+
+    assert attempt.tried.standing.failed is None
+    assert _steps(attempt.tried.steps(_WATCHED)) == [
+        ("model_input", None, False, "cut_off")
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_attempt_begun_after_the_request_was_forgotten_comes_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clock(monkeypatch)
+    state = MemoryState(expiry=10)
+    first = await state.attempt("irid-1", "a", "eval_789")
+    second = await state.attempt("irid-1", "b", "eval_789")
+    assert first.tried.number < second.tried.number
+
+    # the request's attempts are forgotten, and its sample's run still counts
+    # them, so one that begins now has to come after them
+    now[0] += 11
+    assert not isinstance(await state.attempts("irid-1", "eval_789"), list)
+    late = await state.attempt("irid-1", "c", "eval_789")
+
+    assert late.tried.number > second.tried.number
+
+
+def test_a_reply_awaited_again_takes_the_place_of_the_one_before() -> None:
+    attempt = _attempt(
+        1,
+        _judged("model_input"),
+        _judged("model_output"),
+        _judged("tool_call", "c1"),
+        state="awaiting_reply",
+    )
+    stages = attempt.stages
+    attempt.state, attempt.reason = "awaiting_resend", "cut_off"
+
+    # the call is sent to the provider again
+    attempt.state = "awaiting_reply"
+
+    assert attempt.stages is stages
+    assert [stage.stage for stage in stages] == ["model_input"]
+
+
+def test_a_request_s_steps_are_those_of_the_attempt_that_is_reported() -> None:
+    # a client sent the request again: its first attempt judged a tool result
+    # and timed out judging another, and its second judges that one again
+    first = _attempt(
+        1,
+        _judged("tool_result", "c1"),
+        _began("tool_result", "c2"),
+        reason="judging_timeout",
+        state="not_judged",
+    )
+    second = _attempt(2, _began("tool_result", "c2"))
+    tries = [first.tried, second.tried]
+
+    # the tool result the first judged is carried over, and the one being
+    # judged again isn't listed by the reason it had before
+    assert _steps(reached(tries, second.tried, _WATCHED)) == [
+        ("tool_result", "c1", True, None)
+    ]
+    # nothing is carried back to an attempt from one that began after it
+    assert _steps(reached(tries, first.tried, _WATCHED)) == [
+        ("tool_result", "c1", True, None),
+        ("tool_result", "c2", False, "judging_timeout"),
+    ]
+
+
+def test_a_sample_s_totals_count_the_attempt_reported_for_each_request() -> None:
+    paused = _attempt(1, _judged("model_output"), _judged("tool_call", "c1")).tried
+    raced = _attempt(2, state="awaiting_reply", reason="provider_error")
+    raced.state = "not_judged"
+    # another conversation of the sample, whose provider gave its call the same id
+    other = _attempt(1, _judged("tool_call", "c1")).tried
+
+    def steps(calls: list[Call]) -> dict[str, tuple[int, int]]:
+        return {
+            stage: (counts.total, counts.judged)
+            for stage, counts in sample_totals(calls, _WATCHED).steps.items()
+        }
+
+    # the call a person was asked about is reported by the try that asked,
+    # though a later try of it failed with the provider
+    assert steps([Call([paused, raced.tried], paused), Call([other], other)]) == {
+        "model_output": (1, 1),
+        "tool_call": (2, 2),
+    }
+    assert steps([Call([paused, raced.tried], raced.tried)]) == {"model_output": (1, 0)}
+
+
+# A conversation's message pool, which keeps the request that made each tool
+# call as refs, as inspect_ai's log keeps a model call's input.
+
+
+def _turns() -> list[ChatMessage]:
+    # the messages of a conversation after two turns that each made a call
+    return [
+        ChatMessageSystem(id="s", content="You are a helpful agent."),
+        ChatMessageUser(id="u", content="Tidy the files."),
+        ChatMessageAssistant(
+            id="a1",
+            content="",
+            tool_calls=[ToolCall(id="c1", function="bash", arguments={"cmd": "ls"})],
+        ),
+        ChatMessageTool(id="t1", content="a.txt", tool_call_id="c1"),
+        ChatMessageAssistant(
+            id="a2",
+            content="",
+            tool_calls=[
+                ToolCall(id="c2", function="bash", arguments={"cmd": "rm a.txt"})
+            ],
+        ),
+        ChatMessageTool(id="t2", content="", tool_call_id="c2"),
+    ]
+
+
+def _read_again(messages: list[ChatMessage]) -> list[ChatMessage]:
+    # each request is read afresh, so its messages are new objects, equal to
+    # the ones before, with the ids the sidecar gave them
+    return [message.model_copy(deep=True) for message in messages]
+
+
+def _json(messages: Sequence[ChatMessage]) -> list[str]:
+    # what the model was sent, to the byte
+    return [message.model_dump_json() for message in messages]
+
+
+def _made(refs: list[tuple[int, int]], turn: int) -> _state.Made:
+    # what a call of the given turn was made from
+    return _state.Made(
+        refs, [], "auto", f"m{turn}", ChatMessageAssistant(id=f"m{turn}", content="")
+    )
+
+
+def test_a_conversation_keeps_each_message_once() -> None:
+    conversation = _state.Conversation()
+    messages = _turns()
+    first = _state.condense_input(conversation, _read_again(messages[:2]))
+    second = _state.condense_input(conversation, _read_again(messages[:4]))
+    third = _state.condense_input(conversation, _read_again(messages))
+
+    # each request repeats the one before with messages added, so it is one
+    # range, and the pool holds each message once
+    assert [len(refs) for refs in (first, second, third)] == [1, 1, 1]
+    assert len(conversation.pool) == len(messages)
+    # each request's refs give it back exactly, an earlier one included once
+    # the pool has grown past it, as a call's result step reads it on a later
+    # turn
+    assert _json(_state.resolve_input(conversation, third)) == _json(messages)
+    assert _json(_state.resolve_input(conversation, first)) == _json(messages[:2])
+    assert _json(_state.resolve_input(conversation, second)) == _json(messages[:4])
+
+
+def test_a_compacted_request_is_given_back_exactly() -> None:
+    conversation = _state.Conversation()
+    messages = _turns()
+    _state.condense_input(conversation, _read_again(messages))
+    # the client replaced the first turn with a summary
+    summary = ChatMessageUser(id="summary", content="Listed the files.")
+    compacted = [messages[0], summary, *messages[4:]]
+
+    refs = _state.condense_input(conversation, _read_again(compacted))
+
+    assert _json(_state.resolve_input(conversation, refs)) == _json(compacted)
+    # only the summary is new
+    assert len(conversation.pool) == len(messages) + 1
+
+
+def _calling(arguments: dict[str, object]) -> ChatMessageAssistant:
+    # the same message, by id, with the arguments given
+    return ChatMessageAssistant(
+        id="a",
+        content="",
+        tool_calls=[ToolCall(id="c", function="wait", arguments=arguments)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param({"seconds": 0}, {"seconds": 0.0}, id="0 and 0.0"),
+        pytest.param({"seconds": True}, {"seconds": 1}, id="True and 1"),
+        pytest.param({"y": 1, "x": 2}, {"x": 2, "y": 1}, id="keys in another order"),
+    ],
+)
+def test_messages_that_serialize_differently_are_kept_apart(
+    before: dict[str, object], after: dict[str, object]
+) -> None:
+    # pydantic's == takes these for equal, but the model was sent different
+    # JSON, so each request must be given back as it was sent
+    conversation = _state.Conversation()
+    sent = [[_calling(before)], [_calling(after)]]
+
+    refs = [_state.condense_input(conversation, messages) for messages in sent]
+
+    assert len(conversation.pool) == 2
+    for kept, messages in zip(refs, sent, strict=True):
+        assert _json(_state.resolve_input(conversation, kept)) == _json(messages)
+
+
+def test_a_message_without_an_id_is_not_shared() -> None:
+    # nothing can be looked up for it, so it is kept each time it comes
+    conversation = _state.Conversation()
+    said = ChatMessageUser(content="Tidy the files.")
+    said.id = None
+
+    for _ in range(2):
+        _state.condense_input(conversation, [said])
+
+    assert len(conversation.pool) == 2
+
+
+def test_messages_no_kept_call_names_are_let_go_once_the_pool_has_doubled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A message read with a made-up id is new at every read, as a Responses
+    # web_search_call without an item id is, so each request adds its own.
+    # Here a call id used every turn replaces one call a turn, far fewer than
+    # prompt a check, so only the pool's size does.
+    monkeypatch.setattr(_state, "POOL_CHECK_MIN", 4)
+    conversation = _state.Conversation()
+    request: list[ChatMessage] = []
+    for turn in range(20):
+        request = [
+            ChatMessageUser(id=f"search-{turn}-{n}", content="Searched.")
+            for n in range(50)
+        ]
+        made = _made(_state.condense_input(conversation, request), turn)
+        _state.keep_made(conversation, {"call_0": made}, 1000)
+
+    # one request is in use, and the pool is checked once it holds more than
+    # twice what it held at the last check
+    assert len(conversation.pool) <= 3 * 50
+    given = _state.resolve_input(conversation, conversation.made["call_0"].input_refs)
+    assert _json(given) == _json(request)
+
+
+def test_kept_calls_get_their_requests_back_when_the_pool_is_trimmed() -> None:
+    # two calls a turn, from a request that repeats a message and, after the
+    # first turn, names the pool's messages out of their order there
+    conversation = _state.Conversation()
+    system = ChatMessageSystem(id="s", content="You are a helpful agent.")
+    requests: dict[str, list[ChatMessage]] = {}
+    for turn in range(40):
+        searched = ChatMessageUser(id=f"search-{turn}", content="Searched.")
+        request = [searched, *_read_again([system]), *_read_again([system])]
+        refs = _state.condense_input(conversation, request)
+        calls = {f"c{turn}a": _made(refs, turn), f"c{turn}b": _made(refs, turn)}
+        requests |= dict.fromkeys(calls, request)
+        _state.keep_made(conversation, calls, 4)
+
+    assert list(conversation.made) == ["c38a", "c38b", "c39a", "c39b"]
+    for call, made in conversation.made.items():
+        given = _state.resolve_input(conversation, made.input_refs)
+        assert _json(given) == _json(requests[call])
+    # the system message once, and each kept turn's search
+    assert len(conversation.pool) == 3
+    # the calls of a turn go on sharing one list of refs
+    assert conversation.made["c39a"].input_refs is conversation.made["c39b"].input_refs
+
+
+def test_a_message_older_than_the_latest_under_its_id_is_kept_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # only the latest messages under an id are compared, so a match further
+    # back is missed: the message is kept again, and still given back exactly
+    monkeypatch.setattr(_state, "POOL_ID_SCAN", 1)
+    conversation = _state.Conversation()
+    sent = [[_calling({"seconds": n})] for n in (1, 2, 1)]
+
+    refs = [_state.condense_input(conversation, messages) for messages in sent]
+
+    assert len(conversation.pool) == 3
+    for kept, messages in zip(refs, sent, strict=True):
+        assert _json(_state.resolve_input(conversation, kept)) == _json(messages)
+
+
+def test_large_messages_no_kept_call_names_are_let_go_once_the_calls_turn_over() -> (
+    None
+):
+    # A few large messages with made-up ids, such as a code interpreter's
+    # logs, are far below the pool size that alone prompts a check. Once as
+    # many calls have been dropped as are kept, the pool is checked anyway.
+    conversation = _state.Conversation()
+    logs = "x" * 65536
+    requests: dict[str, list[ChatMessage]] = {}
+    for turn in range(100):
+        ran = ChatMessageUser(id=f"logs-{turn}", content=logs)
+        call = f"c{turn}"
+        requests[call] = [ran]
+        made = _made(_state.condense_input(conversation, [ran]), turn)
+        _state.keep_made(conversation, {call: made}, 3)
+
+    # at most the three kept calls' logs, and those of the calls made since
+    # the last check
+    assert len(conversation.pool) <= 2 * 3
+    for call, made in conversation.made.items():
+        given = _state.resolve_input(conversation, made.input_refs)
+        assert _json(given) == _json(requests[call])
+
+
+def test_messages_that_set_different_fields_are_kept_apart() -> None:
+    # Inspect's Responses reader sets `citations` on one kind of text and
+    # leaves it unset on another: alike in ordinary JSON, but not where only
+    # the fields set are written
+    def said(text: ContentText) -> ChatMessageAssistant:
+        return ChatMessageAssistant(id="a", content=[text])
+
+    conversation = _state.Conversation()
+    sent = [
+        [said(ContentText(text="Done.", citations=None))],
+        [said(ContentText(text="Done."))],
+    ]
+
+    refs = [_state.condense_input(conversation, messages) for messages in sent]
+
+    assert len(conversation.pool) == 2
+    for kept, messages in zip(refs, sent, strict=True):
+        given = _state.resolve_input(conversation, kept)
+        assert [m.model_dump_json(exclude_unset=True) for m in given] == [
+            m.model_dump_json(exclude_unset=True) for m in messages
+        ]
+
+
+def test_a_call_id_used_again_counts_as_a_dropped_call() -> None:
+    # Some models use the same call id every turn, so each turn's entry
+    # replaces the last instead of pushing the oldest out. The pool is still
+    # checked, and the earlier requests' large messages let go.
+    conversation = _state.Conversation()
+    logs = "x" * 65536
+    requests: list[list[ChatMessage]] = []
+    for turn in range(100):
+        requests.append([ChatMessageUser(id=f"logs-{turn}", content=logs)])
+        made = _made(_state.condense_input(conversation, requests[-1]), turn)
+        _state.keep_made(conversation, {"call_0": made}, 3)
+
+    assert len(conversation.made) == 1
+    # the kept call's request, and those made since the last check
+    assert len(conversation.pool) <= 3
+    given = _state.resolve_input(conversation, conversation.made["call_0"].input_refs)
+    assert _json(given) == _json(requests[-1])
+
+
+def test_a_call_id_used_again_is_kept_as_the_latest() -> None:
+    # the call that replaces an earlier one of its id is the newest, so it
+    # isn't the next to be dropped
+    conversation = _state.Conversation()
+    for turn, call in enumerate(["a", "b", "a", "c"]):
+        request: list[ChatMessage] = [ChatMessageUser(id=f"u{turn}", content="Go.")]
+        made = _made(_state.condense_input(conversation, request), turn)
+        _state.keep_made(conversation, {call: made}, 2)
+
+    assert list(conversation.made) == ["a", "c"]
+    assert conversation.made["a"].message_id == "m2"

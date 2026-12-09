@@ -1,3 +1,4 @@
+import contextlib
 import json
 import re
 from dataclasses import replace
@@ -29,12 +30,14 @@ from inspect_sentinel.sidecar import (
 )
 from inspect_sentinel.sidecar._errors import JudgingTimeoutError
 from inspect_sentinel.sidecar._handler import RequestResult
+from inspect_sentinel.sidecar._json import MAX_DEPTH
 from inspect_sentinel.sidecar._reply_stream import KEEPALIVE
 from inspect_sentinel.sidecar._wire import Format, UnreadableError
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
     anthropic_recorded,
+    anthropic_stream,
     holding,
     inspect_headers,
     message,
@@ -457,6 +460,63 @@ async def test_a_stream_that_stops_short_after_content_went_out_fails_in_the_str
 
 
 @pytest.mark.anyio
+async def test_a_first_event_nested_too_deeply_is_refused_before_anything_goes_out() -> (
+    None
+):
+    # Without a format, the first event's data says which API the stream is
+    # in, and an event with none, as OpenAI's last, is filler, which goes out
+    # with the next text released. One nested too deeply to read isn't filler.
+    asked, reply = _exchange("chat", inspect=True)
+    handler = await holding(Handler(noting([], "reject", "Cairo"), release="early"))
+    await handler.request(asked)
+    stream = handler.reply_stream(replace(_start(reply), format=None))
+    deep = b"data: " + b"[" * (MAX_DEPTH + 1) + b"]" * (MAX_DEPTH + 1) + b"\n\n"
+    # text, which is released as it arrives, and what was ahead of it with it
+    chunks = [{"role": "assistant", "content": "Sunny"}, {"content": " in Paris."}, {}]
+    text = b"".join(
+        b"data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": None if delta else "stop",
+                    }
+                ],
+            }
+        ).encode()
+        + b"\n\n"
+        for delta in chunks
+    )
+    outputs: list[Output] = []
+    raised: list[UnreadableError] = []
+
+    async def read() -> None:
+        try:
+            async for output in stream:
+                outputs.append(output)
+        except UnreadableError as ex:
+            raised.append(ex)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            with contextlib.suppress(UnreadableError):
+                for part in (deep, text, b"data: [DONE]\n\n"):
+                    await stream.feed(part)
+                await stream.end()
+
+    assert outputs == [] and raised
+    assert await _result(handler) == ("not_judged", "unreadable")
+
+
+@pytest.mark.anyio
 async def test_a_turn_too_large_to_hold_before_anything_went_out_is_raised() -> None:
     # as when held whole: not judged, for a proxy to refuse with a real status
     # or let through, rather than refused as if decided
@@ -703,64 +763,6 @@ async def test_a_reply_released_early_has_one_judging_timeout_for_all_its_judgin
     )
 
 
-def _anthropic_stream(*blocks: dict[str, Any], stop_reason: str = "tool_use") -> bytes:
-    # an Anthropic stream of these blocks, each whole in its start but a call's
-    # arguments and a text's text, which arrive as deltas
-    opened = json.loads(message(stop_reason=stop_reason))
-    events: list[dict[str, Any]] = [
-        {
-            "type": "message_start",
-            "message": opened | {"content": [], "stop_reason": None},
-        }
-    ]
-    for index, block in enumerate(blocks):
-        if block["type"] == "tool_use":
-            events += [
-                {
-                    "type": "content_block_start",
-                    "index": index,
-                    "content_block": block | {"input": {}},
-                },
-                {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": json.dumps(block["input"]),
-                    },
-                },
-            ]
-        elif block["type"] == "text":
-            events += [
-                {
-                    "type": "content_block_start",
-                    "index": index,
-                    "content_block": {"type": "text", "text": ""},
-                },
-                {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "text_delta", "text": block["text"]},
-                },
-            ]
-        else:
-            events.append(
-                {"type": "content_block_start", "index": index, "content_block": block}
-            )
-        events.append({"type": "content_block_stop", "index": index})
-    events += [
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-            "usage": {"output_tokens": 5},
-        },
-        {"type": "message_stop"},
-    ]
-    return "".join(
-        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
-    ).encode()
-
-
 _SEARCH: dict[str, Any] = {
     "type": "server_tool_use",
     "id": "srvtoolu_1",
@@ -799,7 +801,7 @@ async def test_a_server_tool_answered_in_a_reply_released_early_is_read() -> Non
             }
         ],
     }
-    body = _anthropic_stream(
+    body = anthropic_stream(
         result, {"type": "text", "text": "Rain."}, weather("Lima", "toolu_2")
     )
     second = reply(body, id="b", content_type=STREAM)

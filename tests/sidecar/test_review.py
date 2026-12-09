@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 import anyio
@@ -15,7 +16,7 @@ from inspect_ai.tool import ToolCallContent
 from inspect_ai.tool._tool_call import substitute_tool_call_content
 from starlette.applications import Starlette
 
-from inspect_sentinel import Sentinel, human, preprocess_step, sequential
+from inspect_sentinel import Sentinel, _times, human, preprocess_step, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
@@ -2831,6 +2832,10 @@ def _clocks(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
     monkeypatch.setattr(_state, "time", Clock)
     monkeypatch.setattr(_handler, "time", Clock)
+    # and the runner's, which times each monitor and protocol on it
+    monkeypatch.setattr(
+        _times, "now", lambda: _times.Instant(datetime.now(timezone.utc), now[0])
+    )
     return now
 
 
@@ -3167,6 +3172,68 @@ async def test_the_time_a_person_takes_isnt_judging_time(
     # `judging_time` stops when the handler answers "pending review". It holds
     # the sentinel's three seconds and none of the person's ten minutes.
     assert result["judging_time"] == pytest.approx(3)
+
+
+@pytest.mark.anyio
+async def test_the_time_a_person_takes_isnt_a_record_s_working_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clocks(monkeypatch)
+    handler = Handler(sequential([takes(now, 3), human(stages=["tool_call"])]))
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        # the person takes ten minutes
+        now[0] += 600
+        await _answer(client, question["id"], "approve")
+        result = await _result(client, until="decided")
+
+    records = {record["path"]: record for record in result["recorded"]}
+    # the protocol that ran before the person was asked took its three seconds,
+    # and reported before the question was asked
+    assert records["takes"]["working_time"] == pytest.approx(3)
+    [review] = result["reviews"]
+    assert records["takes"]["completed"] <= review["asked"]
+    # human() waited ten minutes for the person, which is not its work, nor
+    # that of the protocol it ran inside
+    assert records["human"]["working_time"] == pytest.approx(0)
+    assert records[""]["working_time"] == pytest.approx(3)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("ends", "counted"),
+    [
+        ("open", {"answered": 0, "cancelled": {}}),
+        ("answered", {"answered": 1, "cancelled": {}}),
+        ("cancelled", {"answered": 0, "cancelled": {"cancelled": 1}}),
+    ],
+)
+async def test_a_sample_s_questions_are_counted_by_how_they_ended(
+    ends: str, counted: dict[str, Any]
+) -> None:
+    handler = _reviewed()
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        if ends == "answered":
+            await _answer(client, question["id"], "approve")
+            await _result(client, until="decided")
+        elif ends == "cancelled":
+            assert await _cancel(client)
+        answered = await _call(
+            client,
+            "sample_result",
+            eval_call("sample_result") | {"sample_uuid": "sample_123"},
+        )
+
+    # a question still open is counted as asked, and by no ending yet
+    assert (
+        answered["result"]["human_reviews"]
+        == {
+            "total": 1,
+            "timed_out": 0,
+        }
+        | counted
+    )
 
 
 # --- who is asked, and who may answer ---

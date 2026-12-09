@@ -7,7 +7,10 @@ from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageUser,
+    ContentData,
     ContentDocument,
+    ContentText,
+    ModelOutput,
 )
 
 from inspect_sentinel.sidecar import UnreadableError, read_reply, read_request
@@ -34,6 +37,28 @@ async def test_recorded_stream_is_read(
     assert [call.function for call in calls] == ["get_weather"] * len(locations)
     assert [call.arguments["location"] for call in calls] == locations
     assert output.message.text.startswith(text)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("name", "text", "tokens"),
+    [
+        ("compaction-paused", "", (55_881, 306)),
+        ("compaction-then-reply", "The diary covers 20 weeks.", (56_146, 376)),
+    ],
+)
+async def test_recorded_compaction_stream_is_read_with_its_summary_and_tokens(
+    name: str, text: str, tokens: tuple[int, int]
+) -> None:
+    output = await read_reply("anthropic", STREAM, anthropic_recorded(name))
+
+    summary = _summary(output)
+    assert isinstance(summary, str)
+    assert "weeks 1 through 20" in summary.lower()
+    assert output.message.text == text
+    # the compaction's own tokens, which the stream gives only in `iterations`
+    assert output.usage is not None
+    assert (output.usage.input_tokens, output.usage.output_tokens) == tokens
 
 
 @pytest.mark.anyio
@@ -207,6 +232,162 @@ async def test_a_stream_that_changes_what_the_sdk_gave_as_done_is_refused(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    ("summary", "after", "stop_reason"),
+    [
+        pytest.param(
+            {"content": "Oslo had a storm."}, [], "compaction", id="paused after it"
+        ),
+        pytest.param(
+            {"content": "Oslo had a storm."},
+            [{"type": "text", "text": "Carrying on."}],
+            "end_turn",
+            id="with the reply after it",
+        ),
+        pytest.param({"content": None}, [], "refusal", id="that failed"),
+    ],
+)
+async def test_a_streamed_compaction_is_read_as_the_same_reply_not_streamed(
+    summary: dict[str, Any], after: list[dict[str, Any]], stop_reason: str
+) -> None:
+    # As the Anthropic API streams a compaction (measured, claude-haiku-5-5):
+    # the block starts with no summary, and one delta carries all of it. The
+    # SDK's accumulator drops that delta, and what the final `message_delta`
+    # says of the compaction's tokens and of the edits applied.
+    said: dict[str, Any] = {
+        "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "iterations": [
+                {"type": "compaction", "input_tokens": 500, "output_tokens": 20}
+            ],
+        },
+        "context_management": {"applied_edits": []},
+    }
+    events: list[dict[str, Any]] = [
+        _START,
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "compaction", "content": None},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "compaction_delta", **summary},
+        },
+        {"type": "content_block_stop", "index": 0},
+    ]
+    for index, block in enumerate(after, start=1):
+        events += [
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "text_delta", "text": block["text"]},
+            },
+            {"type": "content_block_stop", "index": index},
+        ]
+    events += [
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+            **said,
+        },
+        {"type": "message_stop"},
+    ]
+    whole = json.loads(
+        message({"type": "compaction", **summary}, *after, stop_reason=stop_reason)
+    )
+
+    streamed = await read_reply("anthropic", STREAM, _stream(*events))
+    unstreamed = await read_reply("anthropic", JSON, json.dumps(whole | said).encode())
+
+    assert _summary(streamed) == summary["content"]
+    assert _said(streamed) == _said(unstreamed)
+    assert streamed.stop_reason == unstreamed.stop_reason
+    assert streamed.usage == unstreamed.usage
+    assert streamed.usage is not None and streamed.usage.input_tokens == 500
+    assert streamed.metadata == unstreamed.metadata
+
+
+_DROPPED: dict[str, Any] = {
+    "type": "thinking_dropped",
+    "path": "messages.1.content.0",
+    "reason": "model_binding_mismatch",
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("opening", "final", "expected"),
+    [
+        pytest.param([], [_DROPPED], [_DROPPED], id="a change named at the end"),
+        pytest.param([_DROPPED], [], [], id="none named at the end"),
+        pytest.param([_DROPPED], None, [_DROPPED], id="nothing said at the end"),
+    ],
+)
+async def test_a_streams_final_delta_replaces_the_input_changes_its_start_named(
+    opening: list[dict[str, Any]],
+    final: list[dict[str, Any]] | None,
+    expected: list[dict[str, Any]],
+) -> None:
+    # The final `message_delta` names them again only after the reply moved to
+    # another model mid-stream, and the SDK's accumulator drops what it names.
+    named = {} if final is None else {"input_transformations": final}
+    events: list[dict[str, Any]] = [
+        _START | {"message": _START["message"] | {"input_transformations": opening}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        },
+        _TEXT_DELTA,
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 1},
+            **named,
+        },
+        {"type": "message_stop"},
+    ]
+    whole = json.loads(
+        message({"type": "text", "text": "Hello"}, stop_reason="end_turn")
+    )
+
+    streamed = await read_reply("anthropic", STREAM, _stream(*events))
+    unstreamed = await read_reply(
+        "anthropic",
+        JSON,
+        json.dumps(whole | {"input_transformations": expected}).encode(),
+    )
+
+    assert streamed.metadata == unstreamed.metadata
+    assert streamed.metadata is not None
+    assert streamed.metadata["extra_body"]["input_transformations"] == expected
+
+
+def _said(output: ModelOutput) -> list[Any]:
+    content = output.message.content
+    assert isinstance(content, list)
+    return [block.model_dump(exclude={"id"}) for block in content]
+
+
+def _summary(output: ModelOutput) -> object:
+    # where inspect_ai keeps a compaction block's summary
+    block = output.message.content[0]
+    assert isinstance(block, ContentData)
+    metadata = block.data["compaction_metadata"]
+    assert isinstance(metadata, dict)
+    return metadata["content"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     ("content_type", "body", "says"),
     [
         pytest.param(JSON, b"not json", "not JSON", id="not JSON"),
@@ -230,7 +411,27 @@ async def test_a_stream_that_changes_what_the_sdk_gave_as_done_is_refused(
                 {
                     "type": "content_block_start",
                     "index": 0,
-                    "content_block": {"type": "compaction", "content": ""},
+                    "content_block": {"type": "text", "text": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "future_delta", "text": "Oslo had a storm."},
+                },
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_stop"},
+            ),
+            "'future_delta'",
+            id="streamed content the SDK's accumulator drops",
+        ),
+        pytest.param(
+            STREAM,
+            _stream(
+                _START,
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
                 },
                 {
                     "type": "content_block_delta",
@@ -243,8 +444,8 @@ async def test_a_stream_that_changes_what_the_sdk_gave_as_done_is_refused(
                 {"type": "content_block_stop", "index": 0},
                 {"type": "message_stop"},
             ),
-            "'compaction_delta'",
-            id="streamed content the SDK's accumulator drops",
+            "to a block of another kind",
+            id="a compaction's summary streamed to a text block",
         ),
         pytest.param(
             STREAM, _stream(_START), "not a complete message", id="stream cut short"
@@ -413,7 +614,7 @@ async def test_request_that_cannot_be_read(body: bytes, says: str) -> None:
 
 _NO_INPUT: dict[str, Any] = {}
 
-# a span inspect_ai reads, then one it would drop unread
+# a span inspect_ai reads, then a marker that isn't one, which it reads as text
 _TWO_SPANS = (
     "Rain. <content-internal>eyJpZCI6IDF9</content-internal>"
     " <content-internal>A storm.</content-internal>"
@@ -421,7 +622,7 @@ _TWO_SPANS = (
 
 
 @pytest.mark.anyio
-async def test_a_request_with_text_inspect_ai_would_drop_is_unreadable() -> None:
+async def test_a_tool_results_text_blocks_are_read_whole() -> None:
     body = _asked(
         {
             "type": "tool_result",
@@ -433,16 +634,18 @@ async def test_a_request_with_text_inspect_ai_would_drop_is_unreadable() -> None
         }
     )
 
-    with pytest.raises(UnreadableError, match="more than one <content-internal>"):
-        await read_request("anthropic", body)
+    messages = await read_request("anthropic", body)
+
+    assert "A storm." in messages[-1].text
 
 
 @pytest.mark.anyio
-async def test_a_reply_with_text_inspect_ai_would_drop_is_unreadable() -> None:
+async def test_a_replys_text_is_read_whole() -> None:
     body = message({"type": "text", "text": _TWO_SPANS}, stop_reason="end_turn")
 
-    with pytest.raises(UnreadableError, match="more than one <content-internal>"):
-        await read_reply("anthropic", JSON, body)
+    output = await read_reply("anthropic", JSON, body)
+
+    assert "A storm." in output.message.text
 
 
 @pytest.mark.anyio
@@ -493,15 +696,14 @@ async def test_a_reply_with_text_inspect_ai_would_drop_is_unreadable() -> None:
         ),
     ],
 )
-async def test_more_text_inspect_ai_would_drop_is_unreadable(
-    then: list[dict[str, Any]],
-) -> None:
+async def test_more_text_is_read_whole(then: list[dict[str, Any]]) -> None:
     body = json.dumps(
         {"messages": [{"role": "user", "content": "Hello"}, *then]}
     ).encode()
 
-    with pytest.raises(UnreadableError, match="more than one <content-internal>"):
-        await read_request("anthropic", body)
+    messages = await read_request("anthropic", body)
+
+    assert "A storm." in json.dumps([m.model_dump(mode="json") for m in messages])
 
 
 @pytest.mark.anyio
@@ -556,3 +758,27 @@ async def test_a_document_of_plain_text_is_read_whole() -> None:
     read = messages[-1].content[0]
     assert isinstance(read, ContentDocument)
     assert base64.b64decode(read.document.split(",", 1)[1]).decode() == _TWO_SPANS
+
+
+@pytest.mark.anyio
+async def test_a_text_with_two_internal_values_is_read_as_two_parts() -> None:
+    two = (
+        "Rain.\n<content-internal>eyJpZCI6IDF9</content-internal>"
+        "\nHail.\n<content-internal>eyJpZCI6IDJ9</content-internal>"
+    )
+    body = json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": [{"type": "text", "text": two}]},
+            ]
+        }
+    ).encode()
+
+    messages = await read_request("anthropic", body)
+
+    assert [
+        (part.text, part.internal)
+        for part in messages[-1].content
+        if isinstance(part, ContentText)
+    ] == [("Rain.", {"id": 1}), ("Hail.", {"id": 2})]

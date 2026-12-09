@@ -2,6 +2,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 import anyio
@@ -14,6 +15,7 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCallError
 from inspect_ai.util import StoreModel
 
+from inspect_sentinel import _times
 from inspect_sentinel._context import Context, InspectSample, ProxyContext
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._protocols import concurrent
@@ -39,7 +41,7 @@ from inspect_sentinel.sidecar import (
     _state,
     read_reply,
 )
-from inspect_sentinel.sidecar._handler import _ENDED, RequestResult, SampleResult
+from inspect_sentinel.sidecar._handler import _ENDED, RequestResult
 from inspect_sentinel.sidecar._host import ListRecorder, SidecarHost
 from inspect_sentinel.sidecar._inspect_client import judgment, withheld_turn
 from inspect_sentinel.sidecar._state import MemoryState
@@ -416,7 +418,11 @@ async def test_the_rejection_that_ends_the_run_says_the_run_ended() -> None:
 
 
 @pytest.mark.anyio
-async def test_a_run_ended_at_a_result_is_refused_with_the_result_step() -> None:
+async def test_a_run_ended_at_a_result_is_refused_with_the_result_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    at = datetime.fromtimestamp(1000, timezone.utc)
+    monkeypatch.setattr(_times, "now", lambda: _times.Instant(at, 0.0))
     handler = await holding(Handler(storm_rule()))
     asked = _from_inspect(request(then=ran("Oslo", "A storm.")))
 
@@ -440,6 +446,9 @@ async def test_a_run_ended_at_a_result_is_refused_with_the_result_step() -> None
                         "function": "decide",
                         "report": {"action": "terminate", "explanation": "a storm"},
                         "call": "toolu_1",
+                        "timestamp": 1000.0,
+                        "completed": 1000.0,
+                        "working_time": 0.0,
                     }
                 ],
             }
@@ -696,7 +705,12 @@ async def test_a_new_attempt_starts_the_runs_store_and_its_end_afresh() -> None:
     assert ended is not None
     assert ended.outcome == "terminate"
     assert afresh == Pass()
-    assert latest == SampleResult("proceed", {})
+    assert latest is not None
+    assert (latest.outcome, latest.store) == ("proceed", {})
+    # and its totals: the attempt before had the decision that ended it, and
+    # this one has none
+    assert ended.totals.actions == {"terminate": 1}
+    assert latest.totals.actions == {}
 
 
 @pytest.mark.anyio
@@ -1696,7 +1710,6 @@ _COMPUTER_CALL = {
     "id": "cu_1",
     "call_id": "call_c",
     "actions": [{"type": "click", "x": 1, "y": 2, "button": "left"}],
-    "pending_safety_checks": [],
     "status": "completed",
 }
 
@@ -1760,6 +1773,9 @@ async def test_a_computer_call_the_eval_was_never_handed_goes_back_as_made(
         for item in sent
         if item.get("call_id") == "call_c"
     ] == [("computer_call", _COMPUTER_CALL["actions"]), ("computer_call_output", None)]
+    assert next(item for item in sent if item.get("type") == "computer_call") == (
+        _COMPUTER_CALL
+    )
     # every call of the turn is answered once, the computer call's output
     # first, as its call came first
     answers = [str(item.get("type")).endswith("_output") for item in sent]
@@ -1982,9 +1998,9 @@ async def test_a_header_changed_after_it_was_signed_is_refused(
     assert matching["mac"] not in answer.message
     assert not await _kept(handler, "irid-b")
     # the run is as it was: still ended, and no other run was begun
-    assert (await handler.sample_result("sample_123", "eval_789")) == SampleResult(
-        "terminate", {}
-    )
+    unchanged = await handler.sample_result("sample_123", "eval_789")
+    assert unchanged is not None
+    assert (unchanged.outcome, unchanged.store) == ("terminate", {})
     assert await handler.sample_result("sample_999", "eval_789") is None
     still = await handler.request(_from_inspect(request("c"), "irid-c"))
     assert isinstance(still, Refuse)

@@ -1,0 +1,174 @@
+---
+title: "Measures"
+description: "Measuring what a sentinel did over many evals, from their logs: coverage, how often it stepped in, and how long its monitors and people took."
+llms-description: "sentinel_steps() makes a table with a row for each step a sentinel saw at each stage, and summarize_sentinel() the coverage, rates and times, from the frames inspect_ai's events_df() (SentinelEventColumns) and samples_df() (SampleSentinelStats) read; the same for a sentinel inside Inspect and in a sidecar; coverage that is withheld or unknown, samples whose stats are incomplete, model calls that are not verifiable or have no record in the log, and joining its rows to Scout's replay results by sample and stage (and conversation, for read mode), not by step id."
+---
+
+## Overview
+
+Once a sentinel runs over many evals, you need to say how much oversight it gives: what share of the agents' actions it judged, how often it stepped in, and how long that took. The log of each eval holds what its sentinel did, as events and as a summary of each sample. The functions in `inspect_sentinel.analysis` add it up over as many logs as you read:
+
+1.  `sentinel_steps()` gives a table with a row for each step a sentinel saw.
+2.  `summarize_sentinel()` gives the measures over that table, and the sentinel's own totals beside them.
+
+Both work the same way for a sentinel inside Inspect and for one in a sidecar. Both take data frames that Inspect's [`events_df()` and `samples_df()`](https://inspect.aisi.org.uk/dataframe.html) read, with the `SentinelEventColumns` and `SampleSentinelStats` columns. Those columns need inspect_ai 0.3.295 or later ([inspect_ai#6893](https://github.com/UKGovernmentBEIS/inspect_ai/pull/6893)).
+
+To measure how good a monitor is, rather than what it did, see [Replay](replay.qmd).
+
+## Measuring a Sentinel
+
+This script measures the sentinels in the logs in `./logs`:
+
+```{.python filename="measure.py"}
+from inspect_ai.analysis import (
+    EventInfo,
+    EventTiming,
+    SampleSentinelStats,
+    SentinelEventColumns,
+    events_df,
+    samples_df,
+)
+from inspect_sentinel.analysis import sentinel_steps, summarize_sentinel
+
+events = events_df( # <1>
+    "./logs",
+    columns=EventInfo + EventTiming + SentinelEventColumns,
+    filter=lambda event: event.event == "sentinel",
+)
+samples = samples_df("./logs", columns=SampleSentinelStats) # <2>
+
+steps = sentinel_steps(events, samples) # <3>
+summary = summarize_sentinel(steps, samples, by=["sentinel", "stage"]) # <4>
+
+print(summary.events[["sentinel", "stage", "steps", "coverage_rate", "reject_rate", "human_review_rate"]])
+print(summary.stats[["sentinel", "samples", "incomplete_samples", "steps"]])
+```
+
+1. Every sentinel event in the logs, with its times. This reads the samples' events, so it takes a while over many logs.
+2. Each sample's `sentinel_stats`, from its summary, without loading the sample.
+3. One row for each step at each stage.
+4. The measures for each sentinel at each stage. `by` takes any of `"sentinel"`, `"stage"` and `"eval_id"`, and an empty list gives one row.
+
+Run it with Python:
+
+``` bash
+python measure.py
+```
+
+### Steps
+
+A step is a model call or a tool call, at one stage. At the generate stages a row is one generate, whatever was retried, and at the tool stages one tool call. The columns of the table:
+
+| Column | Description |
+|---------------------------|---------------------------------------------|
+| `log`, `eval_id`, `sample_id` | The eval and sample the step belongs to. |
+| `sentinel` | The sentinel's key in the sample's `sentinel_stats`, which the totals are by too. Its root's name where the sample has no stats, and `None` where several sidecars at one address can't be told apart. |
+| `root` | The factory of the sentinel's root. `None` where it wasn't recorded, as for a step that wasn't judged. |
+| `proxy_url`, `request_id` | Through a sidecar, its proxy's address and the `x-irid` of the model call whose judgment the row holds. `None` inside Inspect. |
+| `conversation`, `step_id`, `execution_id`, `stage` | The step, as its events name it. |
+| `reports` | What each monitor and protocol reported: a list of dicts with its `path`, `factory`, `function`, `kind`, `status`, `action`, `suspicion` and `working_time`. |
+| `action` | What the step came to. An escalation nobody handled is the `terminate` it becomes. `None` where no protocol decided. |
+| `judged`, `reason` | Whether the step was judged and, where it wasn't, why. |
+| `audit` | Whether a report asked for an audit. |
+| `trimmed` | Whether a sidecar sent only what Inspect acts on. |
+| `timestamp`, `completed`, `working_time` | The root's times. `None` where the log has none. |
+| `recorded` | When the log's first record of the step began or, in an older log, was written. |
+| `human_reviews` | The questions the step asked a person: a list of dicts with the `id`, when it was `asked` and `answered`, the `decision`, its `resolution` and, where it was cancelled, the `reason`. |
+| `coverage` | Whether the step counts towards coverage: `"counted"`, `"withheld"` or `"unknown"` (see [Coverage](#coverage)). |
+
+### Summary
+
+`summary.events`, read from the sentinel events, has a row for each group:
+
+| Column | Description |
+|---------------------------|---------------------------------------------|
+| `steps` | The steps in the group. |
+| `counted_steps`, `judged`, `unjudged` | The steps that count towards coverage, and how many of them were judged and not. `unjudged` is a count here, where `sentinel_stats` gives it by reason. |
+| `coverage_rate` | `judged` out of `counted_steps`. `None` where no step counts. |
+| `withheld_steps`, `unknown_steps` | The steps that don't count, and why. |
+| `reject_rate`, `modify_rate`, `terminate_rate`, `human_review_rate` | The share of all the group's steps that the sentinel rejected, changed, ended the run at, or asked a person about. |
+| `monitor_working_time_median`, `monitor_working_time_p95` | The median and the 95th percentile of a monitor's working time, in seconds, a person's wait taken out and one that raised included. |
+| `human_time_median`, `human_time_p95` | The same for the time a person took to answer, over the questions that were answered. |
+
+`summary.stats`, read from the samples' `sentinel_stats`, has a row for each key of the samples' `sentinel_stats` (for each eval, where `by` has `"eval_id"`), with the counts the sentinel kept itself:
+
+| Column | Description |
+|---------------------------|---------------------------------------------|
+| `sentinel` | The key: the sentinel's name, with its proxy's address through a sidecar. |
+| `samples` | The samples added up, whose stats are complete. |
+| `incomplete_samples`, `incomplete_reasons` | The samples left out, and how many for each reason. |
+| `withheld_samples`, `unknown_samples` | The samples through a sidecar that withheld its results, and through one that didn't say. |
+| `steps`, `actions`, `human_reviews` | Over the samples added up: the steps at each stage, judged and not, the decisions by action, and the questions asked of a person. |
+| `model_calls`, `unrecorded_calls` | Over the samples added up: the model calls Inspect sent through the sidecar, and those that are not verifiable, as the sidecar keeps no record of them. |
+| `model_calls_all_samples`, `unrecorded_calls_all_samples`, `missing_calls` | Over every sample, complete or not: the model calls Inspect sent through the sidecar, those that are not verifiable, and how many more of them there are than calls the table's steps name by `x-irid` (see [Data That Is Missing](#data-that-is-missing)). |
+| `unattributed_samples` | The samples `missing_calls` leaves out, as several sidecars at one address can't be told apart in them. |
+
+The two frames are reported side by side and never added together. A sidecar's totals count a model call by its `x-irid`, so a generate Inspect retried is several, where the table has one row for it.
+
+### A Period
+
+`summarize_sentinel()` sums up everything it is given. To sum up a period, filter both frames the same way before the call, so that `events` and `stats` cover the same samples. `stats` has no times, so choose the samples by a column you trust for the period, such as when their eval was created, and keep the steps of those samples:
+
+``` python
+from datetime import datetime, timezone
+
+from inspect_ai.analysis import evals_df
+
+evals = evals_df("./logs")
+since = datetime(2026, 11, 1, tzinfo=timezone.utc)
+samples = samples[samples["eval_id"].isin(evals.loc[evals["created"] >= since, "eval_id"])]
+steps = steps[steps["sample_id"].isin(samples["sample_id"])]
+summary = summarize_sentinel(steps, samples)
+```
+
+Don't filter the steps by their own times as well (`timestamp`, or `recorded` where the log doesn't have when a step began). A sample whose steps are left out is still in `stats`, so `events` and `stats` would cover different steps, and a sidecar's call none of whose steps is kept would be counted in `missing_calls`.
+
+## Reading the Measures
+
+### Coverage
+
+Coverage is the share of the steps a sentinel judged, out of the steps that reached it. It says nothing about an action that went another way. A step the log can't say this of is left out of the share, and counted beside it:
+
+- **Withheld.** A sidecar started with `--no-eval-results` sends an eval its decisions alone, with no step that wasn't judged and no times. Its decisions are rows of the table, with `trimmed` set, and don't count towards coverage.
+- **Unknown.** An older sidecar doesn't say whether it withholds its results, and a log from before Inspect recorded which steps weren't judged can't say of any step that it was. Their steps don't count either.
+
+Where no step counts, `coverage_rate` is `None`. That isn't a coverage of zero.
+
+### Data That Is Missing
+
+- **An incomplete sample** has counts that don't cover it, or none: it was cancelled before it was scored, say, or resumed from a checkpoint. Its steps are in the table. Its counts are left out of the totals, with the reason.
+- **A call that is not verifiable** is one the sidecar answers it keeps no record of. It may have been refused before anything was kept, or forgotten since. It isn't counted as judged, as not judged, or as having gone round the sidecar.
+- **Missing calls** are counted, not named: `missing_calls` is how many more calls Inspect sent through a sidecar in a sample than the table's steps name by `x-irid`. A missing call isn't a step that wasn't judged, and it isn't always a record that was lost. A call has no step where it had nothing to judge: it reached no stage the sentinel watches, such as a reply with no tool calls to a sentinel that watches only `BeforeToolCall`, or, from a sidecar that sends its full results, it was judged and every monitor and protocol abstained at each stage it reached. It has none either where the sidecar refused it before keeping anything, which is also a call that is not verifiable, where a sidecar that withholds its results ended it without a judgment, or where its steps were filtered out (see [A Period](#a-period)). So `missing_calls` can be above zero with nothing lost, and the count alone doesn't tell these calls from lost ones, such as those of an attempt Inspect retried. In a sample resumed from a checkpoint, the table has the steps of the attempts before it, while the calls sent are only the last attempt's, so those steps can hide a missing call.
+- **A log from before these fields** gives rows with no times, and no totals.
+
+### Limits
+
+- **Some of a sidecar's records aren't in the log.** Inspect doesn't log the records of a model call that ended not judged, or of an attempt it retried. A step judged on such a call is in the sidecar's totals and not in the table. Where the sidecar said which stages weren't judged, those have rows, with the reason and any question asked, so the call isn't missing though its other stages are.
+- **Totals of two sidecars at one address can mix.** Sidecars reached at one proxy address with other credentials are told apart by a number, in the order each task found them, which can differ between evals and in a retry ([inspect_ai#6892](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6892)). Group by `"eval_id"` to keep evals apart. Within a sample their events can't be told apart either, so `sentinel` is `None` for their steps, and their coverage is unknown where they differ in whether they withhold results.
+- **What a question inside Inspect came to** isn't in its events: a prompt that was closed gets a decision too, which isn't the person's. It is known where the sample's counts tell. Otherwise its `answered`, `decision` and `resolution` are `None`, and it has no part in the time a person took. One that ended with no decision is counted only where the counts show it was asked, and which step asked it.
+- **A question a sidecar's `human(channel=)` asked** has no record in the eval's log, so it isn't counted as asked, and has no part in the time a person took.
+- **A call id two tool calls share** names one step of a sidecar's where no protocol decided on the first, as the events of both look alike. So it does inside Inspect where their steps overlap, in a log from before executions had ids.
+- **A judged step at which every monitor and protocol abstained** has no events and so no row, though the totals count it. From a sidecar that withholds its results, such a step is a row, a `proceed` with `trimmed` set.
+- **An agent with no eval** has no log to read.
+
+## Joining Replay's Results
+
+A row's `step_id` is the id its events name. [Replay](replay.qmd) keys a step its own way, by the `metadata.step_id` of a row of `as_scanner()` and the `metadata.replay_step_id` of a row of `as_reader()`, so the table's rows don't join Scout's results on `step_id`. For example:
+
+- **A call id that runs again**, as in a retry after a tool error, has, in a log that records execution ids, one `step_id` here for each run, told apart by `execution_id`. Replay keeps the call id for the first run it builds, which an earlier run it didn't build can come before, and gives a later run its execution id, so neither `step_id` nor `execution_id` matches replay's key for every run.
+- **A tool call of an agent run through an agent bridge** is `<model call id>/<call id>` in replay, so no tool row of the table joins it.
+
+They do join by sample, and within a sample by stage and, with `as_reader()`, by conversation:
+
+| `sentinel_steps()` | Scout's results |
+|---------------------------|---------------------------------------------|
+| `sample_id` | `transcript_id` |
+| `eval_id` | `transcript_source_id` |
+| `stage` | `metadata.stage` |
+| `conversation` | `metadata.conversation` of `as_reader()` |
+
+A replay's `metadata.conversation` isn't always the table's, even where its `metadata.turns` is `"recorded"`: replay puts a tool call in the conversation of the model call that proposed it, and the table in the one where the sentinel checked it, which can differ, as for a call an agent proposed and its caller ran.
+
+These keys name a group of steps, not one step. Add up each side by them before you merge, or the merge pairs each row of one side with each row of the other.
+
+See the [reference](reference/analysis.qmd) for the functions' arguments.

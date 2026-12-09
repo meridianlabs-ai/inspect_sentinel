@@ -23,4 +23,4 @@ jobs:
     permissions:
       issues: write # create and update labels
     steps:
-      - uses: meridianlabs-ai/actions/sync-labels@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+      - uses: meridianlabs-ai/actions/sync-labels@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main

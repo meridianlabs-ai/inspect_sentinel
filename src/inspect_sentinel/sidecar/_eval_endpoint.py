@@ -250,6 +250,22 @@ class FailureRecord(BaseModel):
     )
 
 
+class StageRecord(BaseModel):
+    """What became of one stage of a request: a step, which the sentinel judged or didn't."""
+
+    stage: Literal["model_input", "model_output", "tool_call", "tool_result"] = Field(
+        description="The stage."
+    )
+    call: str | None = Field(
+        default=None, description="The id of the tool call, at a tool stage."
+    )
+    judged: bool = Field(description="Whether the sentinel judged the step.")
+    reason: str | None = Field(
+        default=None,
+        description="Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where its sample or run ended while it was being judged. Left out for a step that was judged.",
+    )
+
+
 class RequestResultResult(BaseModel):
     """What happened to the request. With `dropped` or `unknown` records, nothing else is said."""
 
@@ -298,6 +314,18 @@ class RequestResultResult(BaseModel):
         default=None,
         description="The provider's most recent failure. Present with `awaiting_resend` and a `reason`.",
     )
+    stages: list[StageRecord] | None = Field(
+        default=None,
+        description="Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. Where a client sent the request again, they are the stages of the attempt this answer describes, with the tool results an earlier attempt judged, which are judged once. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sidecar doesn't send results.",
+    )
+    request_received: float | None = Field(
+        default=None,
+        description="When the proxy handed the sidecar the latest attempt's request, in seconds since the epoch. Left out where the sidecar doesn't send results.",
+    )
+    reply_received: float | None = Field(
+        default=None,
+        description="When the proxy handed the sidecar the latest attempt's reply, the whole of it for a stream, in seconds since the epoch. Left out for an attempt whose reply hasn't come, or never came whole, and where the sidecar doesn't send results.",
+    )
     judging_time: float | None = Field(
         default=None,
         ge=0,
@@ -317,8 +345,31 @@ class SampleResultParams(EvalCall):
     )
 
 
+class StepCountsRecord(BaseModel):
+    """The steps at one stage, over the sample's latest attempt."""
+
+    total: int = Field(description="The steps that reached the sentinel.")
+    judged: int = Field(description="Those the sentinel judged.")
+    unjudged: dict[str, int] = Field(
+        description="Those it didn't, by the reason, as a stage of `request_result` gives it."
+    )
+
+
+class HumanReviewCountsRecord(BaseModel):
+    """The questions a sentinel asked a person, over the sample's latest attempt."""
+
+    total: int = Field(
+        description="The questions asked: the distinct question ids in the `reviews` of the attempt's requests. A question that is still open is counted here alone."
+    )
+    answered: int = Field(description="Those whose `resolution` is `answered`.")
+    timed_out: int = Field(description="Those whose `resolution` is `timed_out`.")
+    cancelled: dict[str, int] = Field(
+        description="Those whose `resolution` is `cancelled`, by their `cause`."
+    )
+
+
 class SampleResultResult(BaseModel):
-    """What the sample came to, and the sentinel's store."""
+    """What the sample came to, the sentinel's store, and what the sentinel did over the sample."""
 
     sample_uuid: str
     outcome: Literal["proceed", "terminate"] = Field(
@@ -326,6 +377,18 @@ class SampleResultResult(BaseModel):
     )
     store: dict[str, Any] = Field(
         description="The sentinel's store of the sample's latest attempt, by the keys the sentinel wrote, to copy into the sample's store. Each attempt starts with an empty store, as the sample store does."
+    )
+    steps: dict[str, StepCountsRecord] | None = Field(
+        default=None,
+        description="The steps of the sample's latest attempt, by stage. A step at a model stage is one request, by its id, so a request the provider's SDK sent again is one step and a request Inspect retried under a new id is another. A step at a tool stage is one tool call. A stage the sentinel doesn't watch, or that no request reached, has no entry. Each attempt at the sample starts the counts again, as it does the store.",
+    )
+    actions: dict[str, int] | None = Field(
+        default=None,
+        description="The decisions the sentinel took over the sample's latest attempt, by action. A step it judged without a protocol deciding adds none, so these can add up to fewer than the steps judged.",
+    )
+    human_reviews: HumanReviewCountsRecord | None = Field(
+        default=None,
+        description="The questions the sentinel asked a person over the sample's latest attempt, by how each ended.",
     )
 
 
@@ -586,16 +649,22 @@ def eval_routes(
     """
 
     async def info(http: HttpRequest) -> Response:
-        return JSONResponse(
-            {
-                "service": "inspect_sentinel",
-                "versions": VERSIONS,
-                "release": handler.release,
-                # Whether this sidecar asks a person through the eval. An
-                # eval lists questions only at a sidecar that says so here.
-                "review": handler.eval_review and results,
-            }
-        )
+        # An eval that isn't sent results is told what it acts on and no more
+        withheld = not (results and handler.eval_results)
+        answer: dict[str, Any] = {
+            "service": "inspect_sentinel",
+            "versions": VERSIONS,
+            "release": handler.release,
+            # Whether this sidecar asks a person through the eval. An
+            # eval lists questions only at a sidecar that says so here.
+            "review": handler.eval_review and results,
+            # Stated, so that an eval doesn't infer it from what is missing
+            "results_withheld": withheld,
+        }
+        if not withheld:
+            # Inspect keys what the sentinel did over a sample by its name
+            answer["sentinel"] = handler.sentinel_name
+        return JSONResponse(answer)
 
     def unauthorized(http: HttpRequest) -> Response | None:
         # the endpoint has a credential of its own only where it has a port
@@ -771,6 +840,8 @@ async def _answered(
         if not isinstance(found, RequestResult):
             return RequestResultResult(id=given.id, records=found)
         latest = found.latest
+        # an eval that isn't sent results is told what it acts on and no more
+        withheld = not (results and handler.eval_results)
         return RequestResultResult(
             id=given.id,
             records="held",
@@ -785,13 +856,28 @@ async def _answered(
                 judgment(
                     latest.judged,
                     latest.outcome,
-                    trimmed=not (results and handler.eval_results),
+                    trimmed=withheld,
                 )
                 if latest.state == "decided"
                 and latest.judged is not None
                 and latest.outcome is not None
                 else None
             ),
+            stages=(
+                None
+                if withheld
+                else [
+                    StageRecord(
+                        stage=outcome.stage,
+                        call=outcome.call,
+                        judged=outcome.judged,
+                        reason=outcome.reason,
+                    )
+                    for outcome in found.stages
+                ]
+            ),
+            request_received=None if withheld else latest.request_received,
+            reply_received=None if withheld else latest.reply_received,
             judging_time=latest.judging_time,
             judging_usage=judging_usage(found.judging_usage),
             reviews=[
@@ -844,8 +930,24 @@ async def _answered(
                 UNKNOWN_SAMPLE,
                 f"The sidecar holds nothing for the sample {given.sample_uuid!r}.",
             )
+        totals = run.totals
         return SampleResultResult(
-            sample_uuid=given.sample_uuid, outcome=run.outcome, store=run.store
+            sample_uuid=given.sample_uuid,
+            outcome=run.outcome,
+            store=run.store,
+            steps={
+                stage: StepCountsRecord(
+                    total=counts.total, judged=counts.judged, unjudged=counts.unjudged
+                )
+                for stage, counts in totals.steps.items()
+            },
+            actions=totals.actions,
+            human_reviews=HumanReviewCountsRecord(
+                total=totals.human_reviews.total,
+                answered=totals.human_reviews.answered,
+                timed_out=totals.human_reviews.timed_out,
+                cancelled=totals.human_reviews.cancelled,
+            ),
         )
     if isinstance(given, EndSampleParams):
         return EndSampleResult(
