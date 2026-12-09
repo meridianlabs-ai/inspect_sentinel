@@ -76,6 +76,14 @@ _APIS: dict[str, tuple[str, str]] = {
 # and an id for the request. The sidecar is always shown them, unread, and the
 # provider never is.
 _INSPECT_HEADERS = frozenset({"x-inspect-context", "x-irid"})
+# the headers a provider's SDK says how long it waits in, and how often it has
+# tried. The sidecar is always handed them, apart from the headers it shows
+# its sentinel, so that it judges a call for no longer than its caller waits.
+_SDK_HEADERS = (
+    "x-stainless-timeout",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+)
 # never shown to the sidecar, whatever is listed. LiteLLM leaves the caller's
 # own key out of the headers it keeps, but not a provider's key that a caller
 # sent along.
@@ -393,6 +401,9 @@ class LiteLLMGuardrail(CustomGuardrail):
                         name: value
                         for name, value in headers.items()
                         if self._shows(name)
+                    },
+                    "sdk_headers": {
+                        name: headers[name] for name in _SDK_HEADERS if name in headers
                     },
                     "body": shown,
                 },
@@ -1826,6 +1837,13 @@ def _refusal(answer: dict[str, Any]) -> HTTPException:
         # whatever `unreachable_fallback` says of a failure
         logger.warning("The sentinel sidecar's refusal could not be read.")
         return HTTPException(503, "The sentinel sidecar's refusal could not be read.")
+    retry_after = answer.get("retry_after")
+    if isinstance(retry_after, int) and not isinstance(retry_after, bool):
+        # the sidecar is judging as many calls as it takes at once, and says
+        # when the caller's SDK should send the request again
+        return HTTPException(
+            status, message, headers={"retry-after": str(max(0, retry_after))}
+        )
     return HTTPException(status, message)
 
 

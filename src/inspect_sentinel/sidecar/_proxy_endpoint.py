@@ -74,6 +74,10 @@ class JudgeRequestParams(BaseModel):
         default_factory=dict[str, str],
         description="The caller's request headers the proxy passes on, without credentials. They are the caller's claims.",
     )
+    sdk_headers: dict[str, str] = Field(
+        default_factory=dict[str, str],
+        description="The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sidecar reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
+    )
     body: dict[str, Any] = Field(description="The request's JSON body.")
 
 
@@ -137,6 +141,11 @@ class RefuseResult(BaseModel):
     action: Literal["refuse"] = "refuse"
     status: int = Field(ge=400, le=599, description="The HTTP status of the error.")
     message: str = Field(description="What the caller is told.")
+    retry_after: int | None = Field(
+        default=None,
+        ge=0,
+        description="How many seconds the caller is asked to wait before it sends the request again. A proxy hook sends it as the error's `Retry-After` header. It comes with the 429 of a request that arrived while the sidecar was judging as many model calls as it takes at once, which was not judged. Left out of any other refusal.",
+    )
 
 
 _NOT_JUDGED = "A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
@@ -152,7 +161,7 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     JUDGING_TIMEOUT: (
         "judging_timeout",
-        f"The sentinel didn't finish judging within the sidecar's judging timeout, and was cancelled. {_NOT_JUDGED}",
+        f"The sentinel didn't finish judging within the sidecar's `--judging-timeout`, which counts only the judging of the call's request and reply, and was cancelled. {_NOT_JUDGED} After a release, the stream ends with an `error_event` whose `not_judged` is `judging_timeout`. A hook set to pass unjudged replies can still do so if only keepalives went out. The caller's own SDK timeout is the deadline of the whole try, the provider's time included: when it runs out before a request, or a reply in a 2xx status to a request the sidecar still holds, is judged, the answer is a 504 refusal and not this error, or, where a first part of the reply was handed over after it ran out, an `error_event` with no `not_judged` reason. An approved resend whose caller's timeout runs out before dispatch receives a 504 refusal too. The call stays at `awaiting_resend`.",
     ),
     UNREGISTERED: (
         "unregistered",
@@ -196,7 +205,7 @@ def proxy_app(
 
     A proxy hook that hands over a streamed reply as it arrives uses a reply stream instead of `judge_reply`: `begin_reply` with the reply's status and headers, `reply_chunk` with each part of its body in order, and `end_reply` once it has ended, or `abort_reply` if its caller goes. Meanwhile it calls `next_release` again and again, and sends the caller what each answer gives: bytes to send, a refusal with a status, which comes only while nothing has been sent, an error event to send once something has, or the reply's end. Every call can be sent again safely. The reply is held whole, or released as it arrives, as the handler's `release` says. A reply stream runs in the app's lifespan.
 
-    A refusal is a result, because it is a decision. A request or reply that was not judged is answered with a JSON-RPC error: one that couldn't be read, one the sentinel failed on, and one the sentinel didn't finish judging within the handler's judging timeout each have a code of their own, which the schema lists under `errors`. A proxy hook refuses the call on any of them, unless its operator has chosen to let calls that weren't judged through, as Inspect fails a sample whose sentinel fails. A call larger than `max_body_bytes` is not read, and is answered with an HTTP 413.
+    A refusal is a result, because it is a decision. A request or reply that was not judged is answered with a JSON-RPC error: one that couldn't be read, one the sentinel failed on, and one the sentinel didn't finish judging within the handler's `judging_timeout` each have a code of their own, which the schema lists under `errors`. A proxy hook refuses the call on any of them, unless its operator has chosen to let calls that weren't judged through, as Inspect fails a sample whose sentinel fails. A call larger than `max_body_bytes` is not read, and is answered with an HTTP 413.
 
     The app also answers a health check at `/health`, which a proxy doesn't call.
 
@@ -318,6 +327,7 @@ def _request(given: JudgeRequestParams) -> Request:
         user=given.user,
         body=json.dumps(given.body).encode(),
         headers={name.lower(): value for name, value in given.headers.items()},
+        sdk_headers={name.lower(): value for name, value in given.sdk_headers.items()},
     )
 
 
@@ -348,7 +358,11 @@ def _request_result(answer: Answer, release: Literal["whole", "early"]) -> BaseM
     # sidecar will release the reply. A proxy hook that hands a streamed reply
     # over as it arrives needs to know that.
     if isinstance(answer, Refuse):
-        return RefuseResult(status=answer.status, message=answer.message)
+        return RefuseResult(
+            status=answer.status,
+            message=answer.message,
+            retry_after=answer.retry_after,
+        )
     if isinstance(answer, Pass):
         return PassRequestResult(release=release)
     return ReplaceRequestResult(body=json.loads(answer.body), release=release)

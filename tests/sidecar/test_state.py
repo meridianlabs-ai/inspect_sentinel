@@ -18,13 +18,40 @@ from inspect_ai.tool import ToolCall
 from inspect_sentinel.sidecar import Handler, Pass, UnreadableError, _state
 from inspect_sentinel.sidecar._handler import Call, sample_totals
 from inspect_sentinel.sidecar._host import Stage
+from inspect_sentinel.sidecar._inspect_client import signed_sample
 from inspect_sentinel.sidecar._state import (
     Attempt,
     MemoryState,
+    RefusedSampleAttempts,
     StageOutcome,
     reached,
 )
-from tests.sidecar._traffic import message, reply, request, weather, weather_rule
+from tests.sidecar._traffic import (
+    inspect_headers,
+    message,
+    reply,
+    request,
+    weather,
+    weather_rule,
+)
+
+
+def test_a_sweep_drops_the_refused_attempts_that_have_expired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # nothing else reads them once their samples' requests stop coming
+    now = _clock(monkeypatch)
+    refused = RefusedSampleAttempts(expiry=30)
+    for at, sample_uuid in ((0.0, "sample_1"), (20.0, "sample_2")):
+        now[0] = at
+        signed = signed_sample(inspect_headers(sample_uuid=sample_uuid))
+        assert signed is not None
+        refused.remember(signed.sample)
+
+    now[0] = 35.0
+    assert refused.sweep() == 1
+    now[0] = 50.0
+    assert refused.sweep() == 0
 
 
 def _clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:

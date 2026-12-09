@@ -1053,6 +1053,78 @@ def test_request_is_put_as_it_will_go_to_the_provider(
     assert calls[0]["params"]["body"]["messages"] == data["messages"]
 
 
+@pytest.mark.parametrize(
+    ("listed", "shown"),
+    [
+        (None, {}),
+        (["x-stainless-timeout"], {"x-stainless-timeout": "30"}),
+    ],
+    ids=["not listed by the operator", "listed by the operator"],
+)
+def test_the_sdks_timeout_and_retry_count_reach_the_sidecar_whatever_is_listed(
+    monkeypatch: pytest.MonkeyPatch, listed: list[str] | None, shown: dict[str, str]
+) -> None:
+    # the sidecar judges a call for no longer than its caller waits, so it is
+    # told how long that is, apart from the headers it shows its sentinel
+    calls: list[Any] = []
+    headers = {
+        "X-Stainless-Timeout": "30",
+        "x-stainless-read-timeout": "20",
+        "x-stainless-retry-count": "2",
+        "x-stainless-lang": "python",
+    }
+
+    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+        guardrail = _make(monkeypatch, url, sidecar_headers=listed)
+        asyncio.run(
+            guardrail.async_pre_call_hook(
+                _USER, None, _data(_CHAT, headers), "acompletion"
+            )
+        )
+
+    request = calls[0]["params"]
+    _fits(_METHODS["judge_request"]["params"], request)
+    assert request["sdk_headers"] == {
+        "x-stainless-timeout": "30",
+        "x-stainless-read-timeout": "20",
+        "x-stainless-retry-count": "2",
+    }
+    assert request["headers"] == shown
+
+
+def test_a_request_refused_as_busy_is_refused_with_the_sidecars_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    busy = {"action": "refuse", "status": 429, "message": "Busy.", "retry_after": 5}
+    _fits(_METHODS["judge_request"]["result"], busy)
+
+    with _serving(_scripted([], _result(busy), _result(_REFUSAL))) as url:
+        guardrail = _make(monkeypatch, url)
+
+        async def run() -> tuple[Any, Any]:
+            try:
+                with pytest.raises(HTTPException) as told_to_wait:
+                    await guardrail.async_pre_call_hook(
+                        _USER, None, _data(_CHAT), "acompletion"
+                    )
+                with pytest.raises(HTTPException) as refused:
+                    await guardrail.async_pre_call_hook(
+                        _USER, None, _data(_CHAT), "acompletion"
+                    )
+                return told_to_wait, refused
+            finally:
+                await guardrail.aclose()
+
+        told_to_wait, refused = asyncio.run(run())
+
+    # LiteLLM answers its caller with the exception's status and headers, and
+    # the caller's SDK waits that long before it sends the request again
+    assert (told_to_wait.value.status_code, told_to_wait.value.detail) == (429, "Busy.")
+    assert told_to_wait.value.headers == {"retry-after": "5"}
+    # any other refusal asks for no retry
+    assert refused.value.headers is None
+
+
 def test_request_is_replaced_in_place_and_refused_as_asked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

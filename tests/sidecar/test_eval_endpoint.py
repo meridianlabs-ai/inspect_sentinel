@@ -910,9 +910,11 @@ def bills_then_hangs() -> Protocol:
 # inspect_ai calls a model on trio only once it is set up to, as an eval does;
 # the sidecar serves on asyncio
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
-async def test_judging_cut_off_by_the_judging_timeout_is_still_counted() -> None:
-    # the sentinel is cancelled at the judging timeout, so its time and its billed
-    # judge call are kept only by what runs as it is cancelled
+async def test_judging_cut_off_when_its_calls_budget_runs_out_is_still_counted() -> (
+    None
+):
+    # the sentinel is cancelled when the judging timeout runs out, so its time and
+    # its billed judge call are kept only by what runs as it is cancelled
     handler = await holding(
         Handler(
             bills_then_hangs(),
