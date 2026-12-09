@@ -527,6 +527,8 @@ class SampleResult:
     """The sentinel's store, by the keys the sentinel wrote."""
     totals: SampleTotals
     """What the sentinel did over the latest attempt at the sample."""
+    attempt: str
+    """The attempt at the sample that the outcome, the store and the totals are of: the latest the sidecar took a request of, or refused one of as busy, as `x-inspect-context` names it."""
 
 
 class ModifyError(Exception):
@@ -1946,6 +1948,7 @@ class Handler:
             "terminate" if kept.refusal is not None else "proceed",
             dict(kept.store.items()),
             sample_totals(calls, self._watched_stages),
+            kept.attempt,
         )
 
     async def end_sample(

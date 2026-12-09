@@ -1786,7 +1786,7 @@ Inside Inspect, monitor state is already in the sample store, where a scorer can
 
 A sample saved without scoring, such as a failed sample, is copied before it is saved, so its log holds the monitor state as inside Inspect.
 
-The copy fails when the sidecar lost the sample (as after a restart), never saw it (`unknown_sample`) or didn't answer in time, when two sentinels keep the same key ("Models behind more than one proxy" below), or when the copy didn't finish. A cancelled sample's teardown skips the copy and leaves the marker, so rescoring it later skips it too.
+The copy fails when the sidecar lost the sample (as after a restart), never saw it (`unknown_sample`), answered for another attempt at it, or didn't answer in time, when two sentinels keep the same key ("Models behind more than one proxy" below), or when the copy didn't finish. A cancelled sample's teardown skips the copy and leaves the marker, so rescoring it later skips it too.
 
 - **Why Inspect makes the check.** A scorer can't, because a plain `store_as()` reads defaults when monitor state is missing, and those look like nothing was flagged. Inspect can't mark the missing keys either, because it never learns their names. So scorers need no special call, and there is no helper for reading monitor state. Meridian's design docs note that a scorer can read what a monitor keeps ([sentinel.md, State](sentinel.md#state); also [sentinel-reference.md, State](sentinel-reference.md#state) and sentinel-deployment.md). `sample_result` keeps that working through a sidecar.
 - **Withheld monitor state is not a failure.** A sidecar started with `--no-eval-results` withholds it on purpose, for a client the operator doesn't trust, and doesn't serve `sample_result`. Inspect scores such samples as usual, and warns once per task that monitor state is withheld, so a scorer reading it is known to read defaults.
@@ -2148,6 +2148,7 @@ A request is kept under its eval and its `x-irid` together, only once its `x-ins
   "id": 3,
   "result": {
     "sample_uuid": "smp-4Xk2",
+    "attempt": "att-7Qn1",
     "outcome": "proceed",
     "store": {
       "Tally:always_sunny:instance": "always_sunny",
@@ -2163,6 +2164,8 @@ A request is kept under its eval and its `x-irid` together, only once its `x-ins
 ```
 
 The eval copies `store` into the sample store, where scorers read it. Its keys are the ones the sentinel wrote, which name the monitor or protocol that owns each value. `outcome` is `terminate` if a sentinel ended the sample.
+
+`attempt` names the attempt at the sample that the answer is of, as the `attempt` in its requests' `x-inspect-context`. The sidecar keeps one attempt's state for each sample: that of the latest attempt it took a request of, or refused one of as busy, which begins the attempt as well (section 5). A retry whose requests the sidecar never took, because it couldn't read them or because they never reached it, leaves it holding the attempt before. So the eval copies the answer only when it names the attempt being scored ([UKGovernmentBEIS/inspect_ai#6891](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6891)).
 
 The other three members add up what the sentinel did over the sample (section 12, "What each quantity is counted from"):
 
