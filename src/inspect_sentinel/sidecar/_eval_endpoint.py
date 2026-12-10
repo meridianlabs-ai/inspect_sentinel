@@ -290,7 +290,7 @@ class RequestResultResult(BaseModel):
     )
     reason: NotJudged | None = Field(
         default=None,
-        description="With `not_judged`: why the sentinel did not judge the request. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
+        description="With `not_judged`: why the sentinel did not judge the request. `busy` is a request the sidecar refused with a 429 because it was judging as many model calls as it takes at once: nothing is wrong with the request, and the eval sends it again after a pause. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
     )
     outcome: Outcome | None = Field(
         default=None,
@@ -373,6 +373,9 @@ class SampleResultResult(BaseModel):
     """What the sample came to, the sentinel's store, and what the sentinel did over the sample."""
 
     sample_uuid: str
+    attempt: str = Field(
+        description="The attempt at the sample that the outcome, the store and the counts are of, as the `attempt` in its requests' `x-inspect-context`: the latest attempt the sidecar took a request of, or refused one of as busy. The sidecar keeps one attempt's state for each sample, so where it took no request of the attempt an eval is scoring, this names an earlier one, and the eval doesn't copy its store."
+    )
     outcome: Literal["proceed", "terminate"] = Field(
         description="`terminate` if a sentinel ended the sample's latest attempt."
     )
@@ -963,6 +966,7 @@ async def _answered(
         totals = run.totals
         return SampleResultResult(
             sample_uuid=given.sample_uuid,
+            attempt=run.attempt,
             outcome=run.outcome,
             store=run.store,
             steps={
@@ -1044,7 +1048,11 @@ def _reply_record(reply: JudgedReply) -> ReplyRecord:
         status=reply.status,
         headers=dict(reply.headers),
         body=base64.b64encode(reply.body).decode(),
-        format=reply.format,
+        # Inspect names no compaction's run, so an eval is never handed one;
+        # it is written in the Responses API
+        format="openai-responses"
+        if reply.format == "openai-responses-compact"
+        else reply.format,
         stream=reply.stream,
     )
 

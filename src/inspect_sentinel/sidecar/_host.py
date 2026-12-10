@@ -2,27 +2,36 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Literal, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias
 
 from inspect_ai.model import (
     ChatMessage,
     GenerateConfig,
     Model,
+    ModelConfig,
     ModelOutput,
     ModelUsage,
     get_model,
 )
 from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_ai.util import AdaptiveConcurrency
+from pydantic import ValidationError
 
 from .._context import Context, EvalContext
 from .._host import HostNative, HumanAnswer
 from .._report import Decision, Escalations, Failed, Report, Reported
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall, Step
 from .._times import FunctionTimes
-from ._inspect_ai import Billed, billing, get_model_input_budget
+from .._unhandled import current_invocation
+from ._inspect_ai import (
+    Billed,
+    billing,
+    connection_pool_key,
+    get_model_input_budget,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,24 +121,174 @@ def noting_models(
         _models_used.reset(token)
 
 
+CONNECTION_SETTINGS = ("adaptive_connections", "max_connections")
+"""The settings of a judge model's connection pool: how many of its calls run at once. A pool has them from when the sidecar starts, and every call to its model uses them."""
+
+CALL_SETTINGS = (
+    "max_retries",
+    "timeout",
+    "attempt_timeout",
+    "stream_idle_timeout",
+    "extra_headers",
+)
+"""The settings an operator may give each call to a judge model: its retries, its time limits and its extra HTTP headers. For these the most specific wins: a monitor's own, then its role's, then the settings for every judge model."""
+
+JUDGE_MODEL_SETTINGS = (*CONNECTION_SETTINGS, *CALL_SETTINGS)
+"""The `GenerateConfig` fields an operator may set for the models a sidecar's monitors call."""
+
+ADAPTIVE_CONNECTIONS = 300
+"""The most connections at once that a judge model's pool adapts up to, unless the operator sets its connections. inspect_ai's own ceiling of 100 suits one researcher's eval, and a shared sidecar judging 60 agent calls with two monitors on one judge model can use 120."""
+
+# why a field an operator might reach for isn't one of theirs to set
+_NOT_AN_OPERATORS = {
+    "cache": "it would answer a call with a judgment made for another",
+    "batch": "a batch takes minutes or hours, and a model call waits on its judging",
+}
+
+
+def judge_model_settings(
+    settings: Mapping[str, Any] | GenerateConfig, where: str
+) -> GenerateConfig:
+    """Read an operator's settings for the models a sidecar's monitors call.
+
+    Args:
+        settings: `GenerateConfig` fields by name, as a configuration file holds them, or a `GenerateConfig`.
+        where: What holds the settings, for the error, e.g. `generate_config`.
+
+    Raises:
+        ValueError: If a field is not one of `JUDGE_MODEL_SETTINGS`, or its value doesn't fit. A field that changes what a judge model generates, such as `temperature`, changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged.
+    """
+    given = (
+        settings.model_dump(exclude_none=True)
+        if isinstance(settings, GenerateConfig)
+        else dict(settings)
+    )
+    for name in given:
+        if name in JUDGE_MODEL_SETTINGS:
+            continue
+        accepted = ", ".join(JUDGE_MODEL_SETTINGS)
+        if name not in GenerateConfig.model_fields:
+            raise ValueError(
+                f"{where}: {name!r} is not a setting of a model's calls. The sidecar takes {accepted}."
+            )
+        why = _NOT_AN_OPERATORS.get(
+            name,
+            "a setting that changes what a judge model generates changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged",
+        )
+        raise ValueError(
+            f"{where}: the sidecar doesn't take {name!r} for a judge model: {why}. It takes {accepted}."
+        )
+    if isinstance(settings, GenerateConfig):
+        return settings
+    try:
+        return GenerateConfig(**given)
+    except ValidationError as ex:
+        raise ValueError(f"{where} doesn't fit: {ex}") from None
+
+
+class _Connections(NamedTuple):
+    """A connection pool's two settings, as `GenerateConfig` names them, so that two pools set alike compare equal."""
+
+    max_connections: int | None
+    adaptive_connections: AdaptiveConcurrency | Literal[False] | None
+
+    @classmethod
+    def of(cls, config: GenerateConfig) -> _Connections | None:
+        # the pool's settings a config gives, or None if it gives neither
+        fixed, adaptive = config.max_connections, config.adaptive_connections
+        if fixed is not None:
+            # a fixed number of connections turns adaptive concurrency off
+            return cls(fixed, None)
+        if adaptive is None:
+            return None
+        if adaptive is False:
+            return cls(None, False)
+        if isinstance(adaptive, AdaptiveConcurrency):
+            return cls(None, adaptive)
+        if adaptive is True:
+            # inspect_ai's own bounds
+            return cls(None, AdaptiveConcurrency())
+        # a number is the most the pool may reach
+        return cls(None, AdaptiveConcurrency(max=adaptive))
+
+    def config(self) -> GenerateConfig:
+        return GenerateConfig(
+            max_connections=self.max_connections,
+            adaptive_connections=self.adaptive_connections,
+        )
+
+
+def _call_settings(config: GenerateConfig) -> GenerateConfig:
+    # a config's settings for each call, without those of the pool
+    settings: dict[str, Any] = {name: getattr(config, name) for name in CALL_SETTINGS}
+    return GenerateConfig(**settings)
+
+
+@dataclass(frozen=True)
+class _Role:
+    model: Model
+    settings: GenerateConfig
+    """The operator's settings for each call the role makes."""
+
+
 class SidecarHost:
     """What a sentinel in a sidecar may do to the outside world: the sidecar's `HostNative`.
 
     A proxy's requests are not an eval's samples, so the sentinel is told of no eval. Models are called by the sidecar itself, never through the proxy it sits beside. This host asks no person itself. A run that an Inspect eval names asks through `RunHost`, and the eval shows the question in its approval UI. For any other run, this host answers with the most cautious choice offered, so the step fails closed: `reject` for a tool call that hasn't run, `terminate` for a tool's result, a model's request or a model's turn.
+
+    The operator sets how the models its monitors call are reached: `generate_config` for every judge model, and a role's own `config`. A judge model's connection pool has its settings from when the host is created: its role's, or `generate_config`'s where the role sets none, or `ADAPTIVE_CONNECTIONS` where neither does. Every call to the model uses that pool, a call that names the model with `model=` included, and a model first named at runtime has `generate_config`'s. So a monitor's own `max_connections` or `adaptive_connections` never applies: the host drops it, with a warning, since inspect_ai would otherwise resize the pool for every run. For the other settings the most specific wins: a monitor's own `config`, then its role's, then `generate_config`.
     """
 
-    def __init__(self, roles: Mapping[str, str] | None = None) -> None:
-        """Create the host.
+    def __init__(
+        self,
+        roles: Mapping[str, str | ModelConfig] | None = None,
+        *,
+        generate_config: GenerateConfig | None = None,
+    ) -> None:
+        """Create the host, and each role's model.
 
         Args:
-            roles: The model each role generates with, e.g. `{"monitor": "anthropic/claude-haiku-4-5"}`.
+            roles: The model each role generates with, e.g. `{"monitor": "anthropic/claude-haiku-4-5"}`, or the model with the operator's settings for it, as a `ModelConfig`.
+            generate_config: The operator's settings for every judge model.
+
+        Raises:
+            ValueError: If a setting is not one of `JUDGE_MODEL_SETTINGS`, or two roles whose models share a connection pool give the pool different settings.
         """
-        self._roles = dict(roles or {})
+        everywhere = judge_model_settings(
+            generate_config or GenerateConfig(), "generate_config"
+        )
+        self._settings = _call_settings(everywhere)
+        self._connections = _Connections.of(everywhere) or _Connections(
+            None, AdaptiveConcurrency(max=ADAPTIVE_CONNECTIONS)
+        )
+        self._roles: dict[str, _Role] = {}
+        # each pool's settings, by inspect_ai's key for the pool, and the role
+        # that gave them
+        self._pools: dict[str, tuple[_Connections, str | None]] = {}
+        # the monitors already warned that their connection settings are dropped
+        self._warned: set[str | None] = set()
+        for name, role in (roles or {}).items():
+            given = ModelConfig(model=role) if isinstance(role, str) else role
+            own = judge_model_settings(given.config, f"The model role {name!r}")
+            if "config" in given.args:
+                # it would reach the model as settings of its own, unchecked
+                raise ValueError(
+                    f"The model role {name!r}: its settings go in `config`, not in `args`."
+                )
+            model = get_model(given.model, base_url=given.base_url, **given.args)
+            connections = _Connections.of(own) or self._connections
+            key = connection_pool_key(model)
+            pool = self._pools.setdefault(key, (connections, name))
+            if pool[0] != connections:
+                raise ValueError(
+                    f"The model roles {pool[1]!r} and {name!r} share a connection pool, as their provider has it, and set its connections differently. A pool has one setting: give both roles the same adaptive_connections or max_connections, or set it once in generate_config."
+                )
+            self._roles[name] = _Role(model, _call_settings(own))
 
     @property
     def roles(self) -> dict[str, str]:
         """The model each role generates with."""
-        return dict(self._roles)
+        return {name: str(role.model) for name, role in self._roles.items()}
 
     @property
     def eval(self) -> EvalContext | None:
@@ -158,7 +317,7 @@ class SidecarHost:
             tool_choice: Which of `tools` the model may or must call.
             config: Generation configuration.
         """
-        resolved = self._resolve(model, role)
+        resolved, settings = self._resolve(model, role)
         noted = _models_used.get()
         used = ModelUsed(_asked(model, role), str(resolved))
         if noted is not None and used not in noted.called:
@@ -175,7 +334,7 @@ class SidecarHost:
                     input,
                     tools=tools or [],
                     tool_choice=tool_choice,
-                    config=config or GenerateConfig(),
+                    config=self._call_config(resolved, settings, config),
                 )
         finally:
             if noted is not None and billed.usage is not None:
@@ -189,7 +348,10 @@ class SidecarHost:
         config: GenerateConfig | None = None,
     ) -> int:
         """The input budget of the role's model if the sidecar has one configured, otherwise of `model`; resolved as `generate` resolves it."""
-        return get_model_input_budget(self._resolve(model, role), config)
+        resolved, settings = self._resolve(model, role)
+        return get_model_input_budget(
+            resolved, self._call_config(resolved, settings, config)
+        )
 
     async def count_tokens(
         self,
@@ -200,19 +362,56 @@ class SidecarHost:
         config: GenerateConfig | None = None,
     ) -> int:
         """The token count of `input` for the role's model if the sidecar has one configured, otherwise for `model`; resolved as `generate` resolves it."""
-        return await self._resolve(model, role).count_tokens(input, config)
+        resolved, settings = self._resolve(model, role)
+        return await resolved.count_tokens(
+            input, self._call_config(resolved, settings, config)
+        )
 
-    def _resolve(self, model: str | None, role: str | None) -> Model:
-        # the model a host call names, the way `generate` resolves it: the
-        # role's configured model wins, otherwise `model`; with neither it
-        # raises, since a sidecar has no agent's model to fall back on
+    def _resolve(
+        self, model: str | None, role: str | None
+    ) -> tuple[Model, GenerateConfig]:
+        # the model a host call names, the way `generate` resolves it, and the
+        # operator's settings for each of its calls: the role's configured
+        # model wins, with the role's settings over those for every judge
+        # model, otherwise `model`; with neither it raises, since a sidecar
+        # has no agent's model to fall back on
         asked = _asked(model, role)
         resolved = self._roles.get(asked) if asked is not None else None
-        if resolved is None and model is None:
+        if resolved is not None:
+            return resolved.model, self._settings.merge(resolved.settings)
+        if model is None:
             raise ValueError(
                 f"The sidecar has no model for role {asked!r}. Configure one, or pass model=."
             )
-        return get_model(resolved if resolved is not None else model)
+        return get_model(model), self._settings
+
+    def _call_config(
+        self, model: Model, settings: GenerateConfig, config: GenerateConfig | None
+    ) -> GenerateConfig:
+        # The config a call to a judge model goes to inspect_ai with: the
+        # monitor's own over the operator's, and the connection settings of
+        # the model's pool in place of the monitor's.
+        own = config or GenerateConfig()
+        if own.max_connections is not None or own.adaptive_connections is not None:
+            # inspect_ai would resize a fixed pool to what this one call asks
+            # for, and with it the pool of every run the sidecar judges
+            invocation = current_invocation()
+            monitor = invocation.path if invocation is not None else None
+            if monitor not in self._warned:
+                self._warned.add(monitor)
+                logger.warning(
+                    "%s set max_connections or adaptive_connections on a call to %s. The sidecar's operator sets a judge model's connections, in generate_config or the model's role, so the call's own were dropped.",
+                    f"The monitor at {monitor!r}" if monitor else "A monitor",
+                    model,
+                )
+            own = own.model_copy(
+                update={"max_connections": None, "adaptive_connections": None}
+            )
+        # a model first named at runtime has the settings for every judge model
+        pool, _ = self._pools.setdefault(
+            connection_pool_key(model), (self._connections, None)
+        )
+        return settings.merge(own).merge(pool.config())
 
     async def ask_human(
         self, step: Step, escalations: Escalations, choices: Sequence[str]
@@ -252,6 +451,8 @@ class RunHost:
         host: HostNative,
         eval: EvalContext | None,
         ask: AskHuman | None = None,
+        *,
+        waiting: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         """Wrap the sidecar's host for a run.
 
@@ -259,10 +460,12 @@ class RunHost:
             host: The sidecar's host, which calls models. When no person can be asked, it gives the cautious answer.
             eval: The sample the run is, where its task was registered.
             ask: Asks a person about a step. It is given for a run that an Inspect eval names, because that eval's approval UI shows the question. None when nobody can be asked.
+            waiting: Entered around the sidecar's own host asking a person, where `ask` is None: a host with its own way to ask may wait for the person, and the handler stops the clocks of the model call's budget meanwhile.
         """
         self._host = host
         self._eval = eval
         self._ask = ask
+        self._waiting = waiting
 
     @property
     def eval(self) -> EvalContext | None:
@@ -319,7 +522,10 @@ class RunHost:
         if self._ask is not None:
             check_choices(step, choices)
             return await self._ask(step, escalations, choices)
-        return await self._host.ask_human(step, escalations, choices)
+        if self._waiting is None:
+            return await self._host.ask_human(step, escalations, choices)
+        with self._waiting():
+            return await self._host.ask_human(step, escalations, choices)
 
 
 def check_choices(step: Step, choices: Sequence[str]) -> None:

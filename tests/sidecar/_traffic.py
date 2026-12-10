@@ -2,15 +2,25 @@ import hashlib
 import hmac
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import anyio
+from inspect_ai.model import (
+    ChatMessage,
+    GenerateConfig,
+    ModelAPI,
+    ModelOutput,
+    modelapi,
+)
+from inspect_ai.tool import ToolChoice, ToolInfo
+
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import AfterToolCall, BeforeToolCall
+from inspect_sentinel._step import AfterToolCall, BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Answer, Handler, Reply, Request
 
@@ -259,6 +269,97 @@ def reply(
         content_type=content_type,
         body=body,
     )
+
+
+JUDGE_CALLS: list[tuple[str, GenerateConfig]] = []
+"""Each call that reached a `noting/` judge model, by the model's name, with the config it reached inspect_ai's provider with. The `judge_calls` fixture gives a test the list, empty."""
+
+
+@modelapi(name="noting")
+class NotingJudge(ModelAPI):
+    """A judge model, `noting/<name>`, that notes the config each call reaches it with. Each model has a connection pool of its own, but the models named `shared-...`, which share one, as models of one account can."""
+
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        JUDGE_CALLS.append((self.model_name, config))
+        return ModelOutput.from_content(self.model_name, "0")
+
+    def connection_key(self) -> str:
+        return "shared" if self.model_name.startswith("shared-") else self.model_name
+
+
+def settings_of(config: GenerateConfig, *names: str) -> dict[str, Any]:
+    """The named settings of a config, by name."""
+    return {name: getattr(config, name) for name in names}
+
+
+@protocol
+def asks_judge() -> Protocol:
+    """Ask the `monitor` role's model about each request, as an LLM monitor does."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await context.host.generate("Is this request suspicious?")
+        return None
+
+    return decide
+
+
+class Gate:
+    """Where a sentinel waits, as a monitor does on a judge model, until the test lets it go on."""
+
+    def __init__(self) -> None:
+        self.reached = 0
+        """How many judgings have come to the gate."""
+        self.open = anyio.Event()
+        """Set to let every judging at the gate go on, and every later one pass."""
+        self._arrived = anyio.Event()
+
+    async def wait(self) -> None:
+        """Wait at the gate until it opens."""
+        self.reached += 1
+        self._arrived.set()
+        await self.open.wait()
+
+    async def holds(self, count: int) -> None:
+        """Wait until `count` judgings have come to the gate."""
+        while self.reached < count:
+            self._arrived = anyio.Event()
+            await self._arrived.wait()
+
+
+@protocol
+def waits_at_requests(gate: Gate) -> Protocol:
+    """Wait at the gate before each request goes to the model."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await gate.wait()
+        return None
+
+    return decide
+
+
+@protocol
+def notes_headers_slowly(seen: list[Mapping[str, str]], seconds: float) -> Protocol:
+    """Note the headers the sentinel is shown with each request, then take `seconds` over it."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert context.proxy is not None
+        seen.append(dict(context.proxy.headers))
+        await anyio.sleep(seconds)
+        return None
+
+    return decide
 
 
 @protocol

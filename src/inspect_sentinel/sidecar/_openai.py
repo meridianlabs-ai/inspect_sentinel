@@ -5,11 +5,14 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 from inspect_ai.model import (
+    ChatCompletionChoice,
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
+    ContentData,
     ModelOutput,
+    ModelUsage,
     messages_from_openai,
     messages_from_openai_responses,
     messages_to_openai,
@@ -35,9 +38,17 @@ from ._wire import (
 
 
 async def read_reply(
-    content_type: str, body: bytes, chat: bool | None = None
+    content_type: str,
+    body: bytes,
+    chat: bool | None = None,
+    *,
+    compaction: bool | None = None,
 ) -> ModelOutput:
     if content_type.startswith("text/event-stream"):
+        if compaction:
+            raise UnreadableError(
+                "The compaction's reply is a stream, which it never is."
+            )
         events = sdk_events(body, "openai")
         if chat is None:
             chat = any(
@@ -46,8 +57,25 @@ async def read_reply(
         if chat:
             _check_choices(events, "delta")
         reply = _chat_stream(events) if chat else _responses_stream(events)
+        if getattr(reply, "object", None) == "response.compaction":
+            raise UnreadableError(
+                "The reply is a compaction, which the request didn't ask for."
+            )
     else:
         parsed = json_object(body, "reply")
+        compacted = parsed.get("object") == "response.compaction"
+        if compaction is None:
+            compaction = compacted and not chat
+        if compaction != compacted:
+            # read as what the request asked for, so that a compaction's
+            # reply is never judged as a turn, or a turn as a compaction
+            raise UnreadableError(
+                "The reply is a compaction, which the request didn't ask for."
+                if compacted
+                else "The compaction's reply is not a compaction."
+            )
+        if compaction:
+            return _compaction(parsed)
         if chat is None:
             kind = parsed.get("object")
             if kind not in ("chat.completion", "response"):
@@ -73,6 +101,7 @@ async def read_reply(
         for item in cast("list[Any]", getattr(reply, "output", None) or []):
             if getattr(item, "type", None) == "function_call":
                 _check_arguments(getattr(item, "arguments", None), "reply")
+
     try:
         # objects, not dicts, so that the converters don't validate them again
         output = await (
@@ -88,6 +117,88 @@ async def read_reply(
             "The reply holds more than one choice, and only the first would be judged."
         )
     return output
+
+
+def _compaction(reply: dict[str, Any]) -> ModelOutput:
+    # The reply of OpenAI's compaction endpoint, `/v1/responses/compact`: the
+    # conversation's new context, which the client sends on in its next
+    # request. It keeps the user's messages it was sent and gives the rest as
+    # encrypted compaction items, which only OpenAI can read. The model made
+    # only the compaction, so the output is that, held as inspect_ai's OpenAI
+    # provider holds it. A kept message, said before, is no part of it.
+    compactions: list[ContentData] = []
+    for item in cast("list[object]", reply.get("output") or []):
+        entry = cast("dict[str, Any]", item) if isinstance(item, dict) else {}
+        kind = entry.get("type")
+        if kind == "message" and entry.get("role") in ("user", "developer", "system"):
+            continue
+        if kind != "compaction":
+            raise UnreadableError(
+                f"The compaction's reply holds an item of a kind that can't be read: {kind!r}."
+            )
+        compactions.append(_compaction_data(entry))
+    if not compactions:
+        raise UnreadableError("The compaction's reply holds no compaction.")
+    return ModelOutput(
+        model=str(reply.get("model") or ""),
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(content=list(compactions)),
+                stop_reason="stop",
+            )
+        ],
+        usage=_compaction_usage(reply.get("usage")),
+    )
+
+
+def _compaction_usage(usage: object) -> ModelUsage | None:
+    # as inspect_ai reads a Responses reply's usage, from usage built as the
+    # SDK builds a reply it receives
+    from inspect_ai.model._openai_responses import model_usage_from_response_usage
+    from openai._models import construct_type
+    from openai.types.responses import ResponseUsage
+
+    if usage is None:
+        return None
+    if not isinstance(usage, dict) or not _counts(cast("dict[str, Any]", usage)):
+        raise UnreadableError("The compaction's usage can't be read.")
+    try:
+        return model_usage_from_response_usage(
+            cast(
+                ResponseUsage,
+                construct_type(
+                    type_=ResponseUsage, value=cast("dict[str, Any]", usage)
+                ),
+            )
+        )
+    except Exception as ex:
+        # a count that isn't a number fails in many ways
+        raise UnreadableError("The compaction's usage can't be read.") from ex
+
+
+def _counts(usage: dict[str, Any]) -> bool:
+    # whether each count given is a whole number, and not a flag, which
+    # converting would count as one
+    for value in usage.values():
+        if isinstance(value, dict):
+            if not _counts(cast("dict[str, Any]", value)):
+                return False
+        elif value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            return False
+    return True
+
+
+def _compaction_data(item: dict[str, Any]) -> ContentData:
+    # as inspect_ai's OpenAI provider holds a compaction item, and replays it
+    # as the same item, with inspect_ai's own function for it
+    from inspect_ai.model._openai_responses import compaction_from_item
+
+    try:
+        return compaction_from_item(cast(Any, item))
+    except ValueError as ex:
+        raise UnreadableError("The compaction can't be read.") from ex
 
 
 def edit_reply(

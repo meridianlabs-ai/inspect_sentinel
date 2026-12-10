@@ -62,6 +62,16 @@ def get_model_input_budget(model: Model, config: GenerateConfig | None = None) -
     return _get_model_input_budget(model, config)
 
 
+def connection_pool_key(model: Model) -> str:
+    """Which connection pool inspect_ai gives the model's calls: two models with the same key share one pool, and one limit on their connections at once. A provider decides it, usually from its account and the model.
+
+    Asked of inspect_ai: a public way to tell which models share a connection pool.
+    """
+    from inspect_ai.model._model import model_concurrency_key
+
+    return model_concurrency_key(model.api)
+
+
 @dataclass
 class Billed:
     """What the provider billed for a model's calls within a `billing()` block, once it is left."""

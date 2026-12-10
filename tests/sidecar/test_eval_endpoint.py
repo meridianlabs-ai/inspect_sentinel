@@ -910,9 +910,11 @@ def bills_then_hangs() -> Protocol:
 # inspect_ai calls a model on trio only once it is set up to, as an eval does;
 # the sidecar serves on asyncio
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
-async def test_judging_cut_off_by_the_judging_timeout_is_still_counted() -> None:
-    # the sentinel is cancelled at the judging timeout, so its time and its billed
-    # judge call are kept only by what runs as it is cancelled
+async def test_judging_cut_off_when_its_calls_budget_runs_out_is_still_counted() -> (
+    None
+):
+    # the sentinel is cancelled when the judging timeout runs out, so its time and
+    # its billed judge call are kept only by what runs as it is cancelled
     handler = await holding(
         Handler(
             bills_then_hangs(),
@@ -1207,6 +1209,36 @@ async def test_a_sample_a_sentinel_ended_says_so() -> None:
         )
 
     assert answered["result"]["outcome"] == "terminate"
+
+
+@pytest.mark.parametrize(
+    ("retry_body", "named"),
+    [(None, "attempt_2"), (b"not json", "attempt_1")],
+    ids=["a retry the sidecar took", "a retry it couldn't read"],
+)
+@pytest.mark.anyio
+async def test_a_sample_s_result_names_the_attempt_it_is_of(
+    retry_body: bytes | None, named: str
+) -> None:
+    # Inspect retries the sample. A retry whose only request the sidecar
+    # can't read leaves it holding the first attempt's state, so the answer
+    # says whose state it is, and the eval doesn't copy it.
+    handler = await holding(Handler(weather_rule()))
+    await handler.request(_asked("a"))
+    retry = _asked("b", "irid-2", attempt="attempt_2", attempt_number=2)
+    if retry_body is None:
+        await handler.request(retry)
+    else:
+        with pytest.raises(UnreadableError):
+            await handler.request(replace(retry, body=retry_body))
+
+    eval = await _eval(handler, "sample_result")
+    async with _client(handler) as client:
+        answered = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | eval
+        )
+
+    assert answered["result"]["attempt"] == named
 
 
 @pytest.mark.anyio

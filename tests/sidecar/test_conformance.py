@@ -475,7 +475,8 @@ def _sidecar(
     left = list(replies)
 
     def answer(received: Received) -> Scripted:
-        if received.path == "/v1/messages/count_tokens":
+        # Envoy passes a token count on to the provider, OpenAI's as Anthropic's
+        if received.path in ("/v1/messages/count_tokens", "/v1/responses/input_tokens"):
             counted = {"input_tokens": len(received.body) // 8}
             return Scripted(body=[json.dumps(counted).encode()])
         return Scripted(

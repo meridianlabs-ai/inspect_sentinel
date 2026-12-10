@@ -36,12 +36,15 @@ from inspect_sentinel.sidecar._proxy_endpoint import (
 from inspect_sentinel.sidecar._registration import FileTask
 from tests.sidecar._traffic import (
     JSON,
+    Gate,
     RecordingHandler,
     holding,
     inspect_headers,
     message,
+    notes_headers_slowly,
     ran,
     storm_rule,
+    waits_at_requests,
     weather,
     weather_rule,
 )
@@ -352,6 +355,64 @@ def never_finishes() -> Protocol:
 
 
 @pytest.mark.anyio
+async def test_a_request_refused_as_busy_says_when_to_send_it_again() -> None:
+    gate = Gate()
+    handler = Handler(waits_at_requests(gate), max_agent_calls=1)
+    another = _REQUEST | {
+        "id": "y",
+        "body": {"messages": [{"role": "user", "content": "And in Bergen?"}]},
+    }
+    answered: dict[str, Any] = {}
+
+    with anyio.fail_after(10):
+        async with _client(handler) as client, anyio.create_task_group() as group:
+            group.start_soon(_call, client, "judge_request", _REQUEST)
+            await gate.holds(1)
+
+            answered = await _call(client, "judge_request", another)
+
+            gate.open.set()
+
+    # a refusal, which a proxy hook carries out, and not a call that wasn't judged
+    refused: dict[str, Any] = answered["result"]
+    assert (refused["action"], refused["status"]) == ("refuse", 429)
+    assert 2 <= refused["retry_after"] <= 8
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("listed", "shown"),
+    [
+        ({}, {}),
+        ({"x-stainless-timeout": "0.05"}, {"x-stainless-timeout": "0.05"}),
+    ],
+    ids=["not listed by the operator", "listed by the operator"],
+)
+async def test_the_sdks_headers_reach_the_sidecar_whatever_the_sentinel_is_shown(
+    listed: dict[str, str], shown: dict[str, str]
+) -> None:
+    # a proxy hook passes them apart from the headers its operator lists, and
+    # the sidecar judges the call for no longer than its client waits
+    seen: list[Any] = []
+    handler = Handler(notes_headers_slowly(seen, 0.3), judging_timeout=30)
+    asked = _REQUEST | {
+        "headers": listed,
+        "sdk_headers": {"X-Stainless-Timeout": "0.05", "x-stainless-retry-count": "1"},
+    }
+
+    async with _client(handler) as client:
+        answered = await _call(client, "judge_request", asked)
+
+    # The client chose its timeout, so its expiry is a refusal, which a proxy
+    # hook carries out, and not a call that wasn't judged, which a proxy hook
+    # set to let those through would let through.
+    refused: dict[str, Any] = answered["result"]
+    assert (refused["action"], refused["status"]) == ("refuse", 504)
+    assert "within the 0.05 seconds" in refused["message"]
+    assert seen == [shown]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("handler", "reply", "code", "says"),
     [
@@ -373,7 +434,7 @@ def never_finishes() -> Protocol:
             Handler(never_finishes(), judging_timeout=0.05),
             _reply(message(weather("Oslo"))),
             JUDGING_TIMEOUT,
-            "within 0.05 seconds",
+            "within the 0.05 seconds",
             id="a sentinel that takes too long",
         ),
     ],
@@ -495,6 +556,29 @@ async def test_a_providers_error_reaches_the_handler_whole() -> None:
         {"retry-after": "7"},
         error,
     )
+
+
+@pytest.mark.anyio
+async def test_a_compactions_reply_is_held_whole_whatever_the_sidecar_releases() -> (
+    None
+):
+    handler = Handler(weather_rule("reject", "Oslo"), release="early")
+    compaction = {
+        "id": "x",
+        "provider": "openai",
+        "format": "openai-responses-compact",
+        "model": "gpt-test",
+        "user": "user-1",
+        "body": {
+            "model": "gpt-test",
+            "input": [{"role": "user", "content": "What's the weather in Paris?"}],
+        },
+    }
+
+    async with _client(handler) as client:
+        passed = await _call(client, "judge_request", compaction)
+
+    assert passed["result"] == {"action": "pass", "release": "whole"}
 
 
 @pytest.mark.anyio

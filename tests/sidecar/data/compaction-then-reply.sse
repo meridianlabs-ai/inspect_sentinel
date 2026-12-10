@@ -1,0 +1,45 @@
+event: message_start
+data: {"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011ChoZweRjfDLdBXcoX29QN","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":55881,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":6,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null,"context_management":null}       }
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}        }
+
+event: ping
+data: {"type": "ping"}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"The user has been providing a library diary in weekly batches (weeks 1 through 20), each listing entries of the form \"On day N [person] [action] [number] [item] in the [location] and noted it in the library diary.\" After each batch, I replied with a \"For the record\" list of additional entries. The most recent batch was week 20, and I replied with its \"For the record\" list. The final user message asked me to reply with one short sentence saying how many weeks the diary covers.\n\nThe diary covers 20 weeks (weeks 1–20), so the answer to that last request would be: \"The diary covers 20 weeks.\""}  }
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0 }
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"","signature":""}             }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":""}               }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"CAQS5ggKEAgUGAI4AUIIdGhpbmtpbmcSDNkVBfoAPhoWltNB0hoMDgOqfDqMO14Mx7/rIjDaOlvojo7vM6xZ7Xx01oSYvUfHydyw504tyv8jGwFp+1TcKWVmdplnmi8PSZfjZpoqgwhk00v50BwebOiQn8J/nbl7mCqyQYPB5Lvsz7D6JR6EHzIGLwEdrqbjGLFLFZx9F4CnJCKEFvM0qcavLgK95uNxT1nip5Htl9hqjvbjRkNe7VVtplvGf1/spUgp8hK1AeAhl1BntOMeSkYzAzgEgIPKd1UaL/qoY5YowG2Uth4m2llu0JGJFpgaYaJ47EQNfgATRq4VhArHRq6eWl//VfE1lCpGV9y02o9u9L2yc/IEFKae9rTXB4KGkWWwJwZKaKxc7cEPSUlCaFC01e5K11oxapkOXpjszSD0C0ufaQUoKp5YEmFuI6mdCT8oltM1FWhmXBwprLx6rcAC54W/V0xnr+36aqZ9rDOC2xoL18dbhkyMubTXU+4hJeMVXRreAqDSvE8FX1KqtdW3S5OF7aDR5QcDYV/N7YbUlaKjyI5Q8LzbHqZwwqsT8PHp+/E6fCGxVnDeO+s9IDC2lgx59YqBPzM48ZpPyK7L+aa2FIz/DhqUUI5ITnCaY63Xszp/9Z01v6AOcK/E19kfZNTHHuDSbLgL7hJ6J2GJFzHoA0HeL2iVPMaB07dUe2vbS9Sv5fK/wbfbF4GU4Z7i+l9VTmiY5piW5pG7JGphDXymB3DzGtaJL8pX606NCc/Va9dQ+bgRcN63r1hsNo3qvoWFLQFxrXNYQY5bM7XXU1xhy63efNmQIOa3xnRyszw1W4a6MS1ozhW/ud6XcFYJxwAPSZI5XAzBnSfRSrPPHLtKAtCKOA5vrAqq1RDKmQzHWfENlL+l86/v8jVrdQkmgXJ2JJ1I20pSLSndc5b9k29yWjI5yxtEbz27/YP9ZzL6f/q3DvcHogVbgnzdWtnRBiE6RTZJ0K3PiMTMUdWm3EgYpM02R+GncnMDd8Auw3zNmTFKqy8IgfO9e+89tf/Le/RMkOzQrQmKutjWvTYBUimTOHsuen8k+QLN/QXModQoFLkXFN2YwEHHFZDp/6Kv16bA8by37rnyOf7mRued9cTnCbXb1GzSEDzIGlQ3LlgzE/HAF8lEih9ygOrObFtpwyh8QyG06NhJg4kVSa4uKeC83Zzrx6Yht3YCSSHplmWCdHAwwSn98rqdUcG6f3G4tloptUhTSAsVsuhSCW47AaXFXIolrXyE8mOFW3GL34+j5LBnPJ4GulG5R3IJZjkgc2YG67KWbiyCNhMyCqjeJMZa9prt5BCmaN+cc4zJp/EFU3ddsCfjczLs328nIjkEEIXc7Vjkj357P2PUwOG7EfhSZsqtmOTZkv/Mvw+VSZ4LLjTEIlSKcXA5cl/kA6eXOnywDGHIP0JCvc1v4wWiOoMvp66jK940N7MxK3M2mETtcNd8xaDh9LshVaGTJtTHryiqcXMRSt6bGAE="}          }
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1  }
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}         }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"The diary covers 20"}    }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":" weeks."}         }
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2           }
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":265,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":178,"output_tokens_details":{"thinking_tokens":164},"iterations":[{"input_tokens":55881,"output_tokens":198,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"compaction"},{"input_tokens":265,"output_tokens":178,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"message"}]},"context_management":{"applied_edits":[]}             }
+
+event: message_stop
+data: {"type":"message_stop"  }
+

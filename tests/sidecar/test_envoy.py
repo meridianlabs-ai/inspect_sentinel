@@ -41,7 +41,10 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    openai_ran,
     openai_recorded,
+    openai_request,
+    storm_rule,
     weather,
     weather_rule,
 )
@@ -673,21 +676,78 @@ def test_path_the_sentinel_doesnt_judge_is_not_found(stack: Stack) -> None:
     assert stack.provider.received == []
 
 
-def test_token_counting_goes_to_the_provider_unjudged(stack: Stack) -> None:
+@pytest.mark.parametrize(
+    ("path", "sent"),
+    [
+        ("/v1/messages/count_tokens", {"model": "claude-test", "messages": []}),
+        ("/v1/responses/input_tokens", {"model": "gpt-test", "input": "Hi"}),
+    ],
+    ids=["Anthropic's", "OpenAI's"],
+)
+def test_token_counting_goes_to_the_provider_unjudged(
+    stack: Stack, path: str, sent: dict[str, Any]
+) -> None:
     stack.use(Handler(broken_rule()))
     stack.provider.script = lambda _: Scripted(body=[b'{"input_tokens": 3}'])
 
-    answered = httpx.post(
-        f"{stack.url}/v1/messages/count_tokens",
-        json={"model": "claude-test", "messages": []},
-        headers=inspect_headers(),
-    )
+    answered = httpx.post(f"{stack.url}{path}", json=sent, headers=inspect_headers())
 
     assert answered.json() == {"input_tokens": 3}
-    assert [received.path for received in stack.provider.received] == [
-        "/v1/messages/count_tokens"
-    ]
+    assert [received.path for received in stack.provider.received] == [path]
     assert "x-inspect-context" not in stack.provider.received[0].headers
+
+
+# What OpenAI's compaction endpoint answers, with made-up ids and an encrypted
+# summary nobody could read: the user messages it was sent, and the rest as a
+# compaction item.
+_COMPACTED = json.dumps(
+    {
+        "id": "resp_compaction_1",
+        "object": "response.compaction",
+        "created_at": 1,
+        "output": [
+            {
+                "id": "msg_kept_1",
+                "type": "message",
+                "status": "completed",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Weather in Paris?"}],
+            },
+            {
+                "id": "cmp_1",
+                "type": "compaction",
+                "encrypted_content": "not-a-real-compaction",
+            },
+        ],
+        "usage": {"input_tokens": 89, "output_tokens": 50, "total_tokens": 139},
+    }
+).encode()
+
+
+@pytest.mark.parametrize(
+    ("result", "status"), [("rain", 200), ("storm", 400)], ids=["passed", "refused"]
+)
+def test_openai_compaction_is_judged_before_it_reaches_the_provider(
+    stack: Stack, result: str, status: int
+) -> None:
+    # A compaction sends the model the conversation's tool results, which its
+    # reply keeps only encrypted, so they are judged as any request's are.
+    stack.use(Handler(storm_rule()))
+    stack.provider.script = lambda _: Scripted(body=[_COMPACTED])
+
+    answered = httpx.post(
+        f"{stack.url}/v1/responses/compact",
+        json=openai_request("responses", then=openai_ran("responses", result)),
+    )
+
+    assert answered.status_code == status
+    if status == 200:
+        assert answered.content == _COMPACTED
+        assert [received.path for received in stack.provider.received] == [
+            "/v1/responses/compact"
+        ]
+    else:
+        assert stack.provider.received == []
 
 
 def test_endpoint_for_evals_is_reached_through_envoy(stack: Stack) -> None:

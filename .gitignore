@@ -218,3 +218,6 @@ logs-*/
 
 # replay-trust benchmark output (python -m benchmarks.replay_trust)
 benchmarks/replay_trust/results/
+
+# sidecar load test output (python -m benchmarks.sidecar_load)
+benchmarks/sidecar_load/results/

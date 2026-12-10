@@ -46,11 +46,14 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
 )
 from tests.sidecar._traffic import (
     FailsAt,
+    Gate,
     RecordingHandler,
     every_call_rule,
     holding,
     inspect_headers,
     message,
+    notes_headers_slowly,
+    waits_at_requests,
     weather,
     weather_rule,
 )
@@ -93,12 +96,17 @@ async def _process(
     handler: Any = None,
     metadata: Sequence[tuple[str, str]] = _ANTHROPIC,
     max_body_bytes: int = 1024 * 1024,
+    headers: Sequence[str] = (),
 ) -> list[pb.ProcessingResponse]:
     async def sent() -> AsyncIterator[pb.ProcessingRequest]:
         for each in messages:
             yield each
 
-    shim = EnvoyShim(handler or Handler(weather_rule()), max_body_bytes=max_body_bytes)
+    shim = EnvoyShim(
+        handler or Handler(weather_rule()),
+        max_body_bytes=max_body_bytes,
+        headers=headers,
+    )
     # an exchange that is never answered would leave the test waiting
     with anyio.fail_after(10):
         return [
@@ -374,6 +382,78 @@ async def test_refusal_outside_the_error_statuses_is_sent_as_a_500() -> None:
     assert refused.status.code == 500
     # the body is written for the status sent
     assert json.loads(refused.body)["error"]["type"] == "api_error"
+
+
+def _asking(text: str, **headers: str) -> list[pb.ProcessingRequest]:
+    body = {
+        "model": "claude-test",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": text}],
+    }
+    return [
+        pb.ProcessingRequest(
+            request_headers=_headers({"content-type": "application/json", **headers})
+        ),
+        pb.ProcessingRequest(
+            request_body=pb.HttpBody(body=json.dumps(body).encode(), end_of_stream=True)
+        ),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("listed", "shown"),
+    [((), {}), (("X-Stainless-Timeout",), {"x-stainless-timeout": "0.05"})],
+    ids=["not listed by the operator", "listed by the operator"],
+)
+async def test_the_handler_is_handed_the_sdks_headers_whatever_the_sentinel_is_shown(
+    listed: tuple[str, ...], shown: dict[str, str]
+) -> None:
+    # the client waits 0.05 seconds, so the sentinel has no longer
+    seen: list[Any] = []
+    handler = Handler(notes_headers_slowly(seen, 0.3), judging_timeout=30)
+
+    answers = await _process(
+        _asking(
+            "Weather?",
+            **{"x-stainless-timeout": "0.05", "x-stainless-retry-count": "0"},
+        ),
+        handler,
+        headers=listed,
+    )
+
+    assert answers[-1].immediate_response.status.code == 504
+    assert seen == [shown]
+
+
+@pytest.mark.anyio
+async def test_a_request_refused_as_busy_tells_the_client_when_to_try_again() -> None:
+    gate = Gate()
+    handler = Handler(waits_at_requests(gate), max_agent_calls=1)
+    answers: list[pb.ProcessingResponse] = []
+
+    async def first() -> None:
+        await _process(_asking("Weather?"), handler)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(first)
+            await gate.holds(1)
+
+            answers = await _process(_asking("And in Bergen?"), handler)
+
+            gate.open.set()
+
+    refused = answers[-1].immediate_response
+    assert refused.status.code == 429
+    sent = {
+        each.header.key: each.header.raw_value.decode()
+        for each in refused.headers.set_headers
+    }
+    # a provider's SDK waits this long before it sends the request again
+    assert 2 <= int(sent["retry-after"]) <= 8
+    # in the provider's own format, which its SDK raises as a rate limit
+    assert json.loads(refused.body)["error"]["type"] == "rate_limit_error"
 
 
 class _ReplacesEveryRequest:

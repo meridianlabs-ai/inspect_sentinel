@@ -20,8 +20,10 @@ from pydantic import JsonValue
 
 from ._json import ARGUMENTS_DEPTH, MAX_DEPTH, TooDeepError, deeper_than, read_json
 
-Format: TypeAlias = Literal["anthropic-messages", "openai-chat", "openai-responses"]
-"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API."""
+Format: TypeAlias = Literal[
+    "anthropic-messages", "openai-chat", "openai-responses", "openai-responses-compact"
+]
+"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn."""
 
 # the line endings an event stream may use. str.splitlines breaks at more,
 # some of which JSON allows unescaped inside a string
@@ -174,7 +176,10 @@ async def _read_reply(
         from . import _openai
 
         return await _openai.read_reply(
-            content_type, body, None if format is None else format == "openai-chat"
+            content_type,
+            body,
+            None if format is None else format == "openai-chat",
+            compaction=None if format is None else format == "openai-responses-compact",
         )
     raise UnreadableError(f"There is no reader for provider {provider!r}.")
 
@@ -1303,7 +1308,7 @@ def _api_of(format: Format) -> _Api:
                 _openai.chat_results_in,
                 _openai.chat_pick,
             )
-        case "openai-responses":
+        case "openai-responses" | "openai-responses-compact":
             from . import _openai
 
             return _Api(

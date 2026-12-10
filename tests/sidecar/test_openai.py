@@ -1,23 +1,34 @@
 import base64
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, cast
 
 import pytest
 from inspect_ai.model import (
+    ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ChatMessageUser,
+    ContentData,
     ContentReasoning,
     ContentText,
+    ModelUsage,
 )
 from inspect_ai.util import StoreModel
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import AfterToolCall, BeforeGenerate, BeforeToolCall
+from inspect_sentinel._step import (
+    AfterGenerate,
+    AfterToolCall,
+    BeforeGenerate,
+    BeforeToolCall,
+)
 from inspect_sentinel._types import Protocol, ProtocolGroup
 from inspect_sentinel.sidecar import (
+    Format,
     Handler,
     Pass,
     Refuse,
@@ -1888,14 +1899,31 @@ async def test_a_conversation_with_two_calls_under_one_id_is_unreadable() -> Non
 
 
 @protocol
-def notes_what_the_model_was_sent() -> Protocol:
+def keeps_what_the_model_was_sent(
+    inputs: list[Sequence[ChatMessage] | None],
+) -> Protocol:
     async def decide(
         context: Context, step: AfterToolCall, escalations: Escalations
     ) -> Decision | None:
-        sent = step.input
-        return Decision.proceed("None" if sent is None else str(len(sent)))
+        inputs.append(step.input)
+        return None
 
     return decide
+
+
+def _sent(request: Request) -> list[tuple[str, str]]:
+    # each message the request sends the model, by its role and text
+    return [
+        (message["role"], message.get("content") or "")
+        for message in json.loads(request.body)["messages"]
+    ]
+
+
+def _given(input: Sequence[ChatMessage] | None) -> list[tuple[str, str]] | None:
+    # a step's input the same way, or None where it was given none
+    if input is None:
+        return None
+    return [(message.role, message.text) for message in input]
 
 
 def _chat_reply_calling(id: str, call: str = "call_1") -> Reply:
@@ -1918,35 +1946,66 @@ async def _explained(handler: Handler, id: str) -> list[str]:
     return [cast(Any, record.detail).report.explanation for record in records]
 
 
+async def _two_calls_then_a_changed_result(
+    inputs: list[Sequence[ChatMessage] | None],
+) -> list[Request]:
+    # the model is handed a call in each of two turns, and the client then
+    # changes the first call's result, so it is judged again
+    handler = await holding(Handler(keeps_what_the_model_was_sent(inputs)))
+    asked = [_chat_asked("a"), _chat_asked("b", _CALLED, _RESULT)]
+    await handler.request(asked[0])
+    await handler.reply(_chat_reply_calling("a"))
+    await handler.request(asked[1])
+    await handler.reply(_chat_reply_calling("b", "call_2"))
+    changed = _RESULT | {"content": "Written again."}
+    await handler.request(_chat_asked("c", _CALLED, changed, _CALLED_2, _RESULT_2))
+    return asked
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("kept", "explained"),
+    ("kept", "judged_again_with"),
     [
-        pytest.param(64, ["2", "4"], id="both kept"),
-        pytest.param(1, ["None", "4"], id="the older dropped"),
+        pytest.param(64, 0, id="both kept"),
+        pytest.param(1, None, id="the older dropped"),
     ],
 )
 async def test_each_result_is_judged_with_what_its_models_was_sent_while_kept(
-    kept: int, explained: list[str], monkeypatch: pytest.MonkeyPatch
+    kept: int, judged_again_with: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from inspect_sentinel.sidecar import _handler
 
     monkeypatch.setattr(_handler, "MADE_KEPT", kept)
-    handler = await holding(Handler(notes_what_the_model_was_sent()))
-    # the model is handed a call in each of two turns
-    await handler.request(_chat_asked("a"))
-    await handler.reply(_chat_reply_calling("a"))
-    await handler.request(_chat_asked("b", _CALLED, _RESULT))
-    await handler.reply(_chat_reply_calling("b", "call_2"))
+    inputs: list[Sequence[ChatMessage] | None] = []
 
-    # and the client changes the first call's result, so it is judged again
-    changed = _RESULT | {"content": "Written again."}
-    await handler.request(_chat_asked("c", _CALLED, changed, _CALLED_2, _RESULT_2))
+    asked = await _two_calls_then_a_changed_result(inputs)
 
-    # the first was made from what the model was sent for "a", the system
-    # prompt and the user's message, and the second from what "b" sent, unless
-    # the first was dropped to keep the second
-    assert await _explained(handler, "c") == explained
+    # The first call was made from what "a" sent the model, message by
+    # message, and the second from what "b" sent. The first result is given
+    # that again when it comes back changed, unless the call was dropped to
+    # keep the second.
+    again = None if judged_again_with is None else _sent(asked[judged_again_with])
+    assert [_given(input) for input in inputs] == [
+        _sent(asked[0]),
+        again,
+        _sent(asked[1]),
+    ]
+
+
+@pytest.mark.anyio
+async def test_requests_of_a_conversation_share_the_messages_they_have_in_common() -> (
+    None
+):
+    # each request is read afresh, and what it repeats of an earlier request
+    # is kept once: the steps are given the very same messages
+    inputs: list[Sequence[ChatMessage] | None] = []
+
+    await _two_calls_then_a_changed_result(inputs)
+
+    first, _, second = inputs
+    assert first is not None and second is not None
+    assert len(first) == 2 and len(second) == 4
+    assert all(ours is theirs for ours, theirs in zip(first, second[:2], strict=True))
 
 
 @pytest.mark.parametrize(
@@ -2078,3 +2137,324 @@ async def test_a_text_with_two_internal_values_is_read_as_two_parts(
         for part in messages[-1].content
         if isinstance(part, ContentText)
     ] == [("Rain.", {"id": 1}), ("Hail.", {"id": 2})]
+
+
+# What OpenAI's compaction endpoint, `/v1/responses/compact`, answers, as
+# measured, with made-up ids and an encrypted summary nobody could read: the
+# user messages it was sent, and the rest as a compaction item.
+_KEPT: dict[str, Any] = {
+    "id": "msg_kept_1",
+    "type": "message",
+    "status": "completed",
+    "role": "user",
+    "content": [{"type": "input_text", "text": "What's the weather in Paris?"}],
+}
+_COMPACTION: dict[str, Any] = {
+    "id": "cmp_1",
+    "type": "compaction",
+    "encrypted_content": "not-a-real-compaction",
+}
+
+
+# what a compaction cost, 10 of its tokens written to the cache and 50 read
+_USAGE: dict[str, Any] = {
+    "input_tokens": 89,
+    "input_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 10},
+    "output_tokens": 50,
+    "output_tokens_details": {"reasoning_tokens": 0},
+    "total_tokens": 139,
+}
+
+
+def _compacted(*output: dict[str, Any], usage: object = _USAGE) -> bytes:
+    reply: dict[str, Any] = {
+        "id": "resp_compaction_1",
+        "object": "response.compaction",
+        "created_at": 1,
+        "output": list(output),
+    }
+    if usage is not None:
+        reply["usage"] = usage
+    return json.dumps(reply).encode()
+
+
+def message_responses(*more: dict[str, Any]) -> bytes:
+    """A turn of the Responses API, recorded, with `more` output items after its own."""
+    turn = json.loads(openai_recorded("responses")[1])
+    return json.dumps(turn | {"output": [*turn["output"], *more]}).encode()
+
+
+def _held_compaction(compaction: dict[str, Any]) -> ContentData:
+    # as inspect_ai's OpenAI provider holds a compaction item
+    return ContentData(
+        data={
+            "compaction_metadata": {
+                "type": "openai_compact",
+                **({"id": compaction["id"]} if "id" in compaction else {}),
+                "encrypted_content": compaction["encrypted_content"],
+            }
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_a_compaction_reply_is_read_as_the_compaction_alone() -> None:
+    output = await read_reply(
+        "openai", JSON, _compacted(_KEPT, _COMPACTION), "openai-responses-compact"
+    )
+
+    # the kept message was said before, and the model made only the compaction
+    assert output.message.content == [_held_compaction(_COMPACTION)]
+    assert not output.message.tool_calls
+    # as inspect_ai reads a Responses reply's usage
+    assert output.usage == ModelUsage(
+        input_tokens=29,
+        output_tokens=50,
+        total_tokens=139,
+        input_tokens_cache_read=50,
+        input_tokens_cache_write=10,
+        reasoning_tokens=0,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("output", "usage", "says"),
+    [
+        (
+            [
+                _KEPT,
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": "{}",
+                },
+                _COMPACTION,
+            ],
+            _USAGE,
+            "'function_call'",
+        ),
+        ([_KEPT], _USAGE, "holds no compaction"),
+        ([{"id": "cmp_1", "type": "compaction"}], _USAGE, "compaction can't be read"),
+        (
+            [{"id": "", "type": "compaction", "encrypted_content": "x"}],
+            _USAGE,
+            "compaction can't be read",
+        ),
+        ([_COMPACTION], "lots", "usage can't be read"),
+        ([_COMPACTION], {"input_tokens": "many"}, "usage can't be read"),
+        ([_COMPACTION], {"input_tokens": True}, "usage can't be read"),
+    ],
+    ids=[
+        "a call",
+        "no compaction",
+        "a compaction with nothing in it",
+        "a compaction with an empty id",
+        "usage that isn't an object",
+        "a count that isn't a number",
+        "a count that is a flag",
+    ],
+)
+async def test_a_compaction_reply_that_cannot_be_read(
+    output: list[dict[str, Any]], usage: object, says: str
+) -> None:
+    with pytest.raises(UnreadableError, match=says):
+        await read_reply(
+            "openai",
+            JSON,
+            _compacted(*output, usage=usage),
+            "openai-responses-compact",
+        )
+
+
+@pytest.mark.anyio
+async def test_a_compaction_reply_without_usage_has_none() -> None:
+    output = await read_reply(
+        "openai", JSON, _compacted(_COMPACTION, usage=None), "openai-responses-compact"
+    )
+
+    assert output.usage is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("format", "body", "says"),
+    [
+        (
+            "openai-responses",
+            _compacted(_KEPT, _COMPACTION),
+            "a compaction, which the request didn't ask for",
+        ),
+        (
+            "openai-responses-compact",
+            message_responses(),
+            "not a compaction",
+        ),
+    ],
+    ids=["a compaction answering a turn", "a turn answering a compaction"],
+)
+async def test_a_reply_is_read_as_what_its_request_asked_for(
+    format: Format, body: bytes, says: str
+) -> None:
+    with pytest.raises(UnreadableError, match=says):
+        await read_reply("openai", JSON, body, format)
+
+
+@pytest.mark.anyio
+async def test_a_streamed_turn_that_ends_as_a_compaction_is_unreadable() -> None:
+    _, recorded = openai_recorded("responses stream")
+    frames = recorded.split(b"\n\n")
+    ending = next(
+        at for at, frame in enumerate(frames) if b"response.completed" in frame
+    )
+    head, _, data = frames[ending].partition(b"data: ")
+    event = json.loads(data)
+    event["response"]["object"] = "response.compaction"
+    frames[ending] = head + b"data: " + json.dumps(event).encode()
+
+    with pytest.raises(UnreadableError, match="didn't ask for"):
+        await read_reply("openai", STREAM, b"\n\n".join(frames), "openai-responses")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("asked", "said", "read"),
+    [
+        ("openai-responses-compact", "openai-responses", True),
+        ("openai-responses", "openai-responses-compact", False),
+    ],
+    ids=[
+        "a compaction's reply said to be a turn's",
+        "a turn's reply said to be a compaction's",
+    ],
+)
+async def test_a_reply_is_read_as_the_format_its_request_named(
+    asked: Format, said: Format, read: bool
+) -> None:
+    handler = Handler(storm_rule())
+    await handler.request(
+        Request(
+            id="x",
+            provider="openai",
+            model="gpt-test",
+            user="user-1",
+            body=json.dumps(openai_request("responses")).encode(),
+            format=asked,
+        )
+    )
+    reply = Reply(
+        id="x",
+        provider="openai",
+        model="gpt-test",
+        user="user-1",
+        status=200,
+        content_type=JSON,
+        body=_compacted(_KEPT, _COMPACTION),
+        format=said,
+    )
+
+    if read:
+        assert await handler.reply(reply) == Pass()
+    else:
+        with pytest.raises(UnreadableError, match="didn't ask for"):
+            await handler.reply(reply)
+
+
+@pytest.mark.anyio
+async def test_a_request_holding_a_compaction_is_read_with_it_in_its_place() -> None:
+    entries: list[Any] = [
+        {"role": "user", "content": "What's the weather in Paris?"},
+        _COMPACTION,
+        {"role": "user", "content": "And tomorrow?"},
+        {"type": "compaction", "encrypted_content": "another"},
+    ]
+    body = json.dumps({"model": "gpt-test", "input": entries}).encode()
+
+    messages = await read_request("openai", body)
+
+    assert [type(message) for message in messages] == [ChatMessageUser] * 4
+    assert messages[1].content == [_held_compaction(_COMPACTION)]
+    assert messages[2].text == "And tomorrow?"
+    assert messages[3].content == [_held_compaction(entries[3])]
+
+
+@protocol
+def notes_generate(seen: list[Any]) -> ProtocolGroup:
+    """Note each generate step, and let everything go."""
+
+    async def before(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step)
+        return Decision.proceed()
+
+    async def after(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step)
+        return Decision.proceed()
+
+    return ProtocolGroup(before, after)
+
+
+@pytest.mark.anyio
+async def test_a_conversation_goes_on_after_openai_compacts_it() -> None:
+    seen: list[Any] = []
+    handler = Handler(notes_generate(seen))
+    opening = {"role": "user", "content": "What's the weather in Paris?"}
+    compact = Request(
+        id="compact",
+        provider="openai",
+        model="gpt-test",
+        user="user-1",
+        body=json.dumps(
+            {"model": "gpt-test", "input": [opening, *openai_ran("responses", "rain")]}
+        ).encode(),
+        format="openai-responses-compact",
+    )
+    compacted = _compacted(_KEPT, _COMPACTION)
+    after = Request(
+        id="after",
+        provider="openai",
+        model="gpt-test",
+        user="user-1",
+        # the client sends what the compaction gave back, and goes on
+        body=json.dumps(
+            {
+                "model": "gpt-test",
+                "input": [
+                    *json.loads(compacted)["output"],
+                    {"role": "user", "content": "And tomorrow?"},
+                ],
+            }
+        ).encode(),
+        format="openai-responses",
+    )
+
+    assert await handler.request(compact) == Pass()
+    assert (
+        await handler.reply(
+            Reply(
+                id="compact",
+                provider="openai",
+                model="gpt-test",
+                user="user-1",
+                status=200,
+                content_type=JSON,
+                body=compacted,
+                format="openai-responses-compact",
+            )
+        )
+        == Pass()
+    )
+    assert await handler.request(after) == Pass()
+
+    before, judged, next_turn = seen
+    assert isinstance(before, BeforeGenerate)
+    assert isinstance(judged, AfterGenerate)
+    assert judged.output.message.content == [_held_compaction(_COMPACTION)]
+    assert isinstance(next_turn, BeforeGenerate)
+    assert next_turn.input[1].content == [_held_compaction(_COMPACTION)]
+    # the conversation the compaction opened as goes on
+    assert next_turn.conversation == before.conversation

@@ -42,7 +42,7 @@ from inspect_sentinel_litellm import LiteLLMGuardrail as LiteLLMGuardrail
 
 ## What it reads
 
-Requests to LiteLLM's `/v1/messages`, `/chat/completions` and `/responses` routes, and their replies, streamed or not. A request to another route goes on unread.
+Requests to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes, and their replies, streamed or not. A request to another route goes on unread.
 
 A request on those routes is refused, whatever `unreachable_fallback` says, when it sets a field that LiteLLM rewrites the request from after the sidecar has judged it, since the provider would be sent something the sidecar never saw. These are `extra_body`, which the provider's SDK merges over the request; `ensure_alternating_roles` and the continue messages it inserts; the fields that load a stored prompt, such as `prompt_id`; `litellm_system_prompt`; the custom prompt template fields, such as `roles` and `final_prompt_value`; and `supports_system_message`. A client that calls through a provider's SDK sends none of them: the SDK merges its own `extra_body` into the request before sending it. A deployment that relies on LiteLLM's prompt management can't use it through the guardrail. The list is kept by hand for the LiteLLM versions the guardrail is tested with, named under [What LiteLLM decides](#what-litellm-decides).
 
@@ -61,6 +61,7 @@ Each request and each reply that isn't streamed is one JSON-RPC 2.0 call to the 
 
 - An Inspect eval's own two, `x-inspect-context` and `x-irid`, which say which sample a request is for. The guardrail passes them on without reading them, and removes them from what LiteLLM sends the provider.
 - Any listed in `sidecar_headers`.
+- The caller's SDK headers that say how long it waits and how often it has tried: `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count`. They go in a field of their own, `sdk_headers`, whatever `sidecar_headers` lists, so that the sidecar judges a call for no longer than its caller waits. The sentinel is shown them only if `sidecar_headers` lists them too.
 
 A call never carries a credential, and it leaves out the notes LiteLLM keeps on the caller.
 
@@ -94,6 +95,7 @@ The calls and their results are described by [`proxy_endpoint.schema.json`](http
 
 Every client, an Inspect eval included, is sent the reply as the sidecar left it, or the refusal, in the provider's own format. An Inspect eval asks the sidecar what was decided of each of its requests, through the route below.
 
+- A request the sidecar refuses because it is judging as many model calls as it takes at once is answered with a 429 and the sidecar's `Retry-After`, a few seconds, which the caller's SDK waits before it sends the request again. On `/chat/completions` and `/responses` LiteLLM answers with the status and the header (checked with LiteLLM 1.83 and 1.105). On `/v1/messages` it writes the error with its own headers, so the caller gets the 429 without the delay, and its SDK waits its own backoff before it tries again.
 - A refused reply that isn't streamed is answered with LiteLLM's own error, with the sentinel's message.
 - A refused stream on `/v1/messages` or `/chat/completions` is answered with an error event in place of the reply, which LiteLLM sends the caller as an error, as JSON under the refusal's status.
 - A refused Responses stream is answered with a `response.failed` event, which the guardrail sends in place of LiteLLM's own. The event has an error at its top as well as the response's own, holding the same message and code: the OpenAI SDK raises an `APIError` on that error, where without it a client of the SDK would read the event as one more of the reply's. Its error code follows the refusal's status as LiteLLM's own would, so a client tries again only after a server error.

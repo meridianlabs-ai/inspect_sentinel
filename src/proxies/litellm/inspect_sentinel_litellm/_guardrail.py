@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("inspect_sentinel_litellm")
 
 _RESPONSES = "openai-responses"
+# OpenAI's native compaction: a Responses request with a reply of its own
+_COMPACT = "openai-responses-compact"
 _CHAT = "openai-chat"
 # LiteLLM's name for the route a request came in on, and what a body on that
 # route is written in whichever provider serves the model: whose API, and which
@@ -69,11 +71,21 @@ _APIS: dict[str, tuple[str, str]] = {
     "completion": ("openai", "openai-chat"),
     "aresponses": ("openai", _RESPONSES),
     "responses": ("openai", _RESPONSES),
+    "acompact_responses": ("openai", _COMPACT),
+    "compact_responses": ("openai", _COMPACT),
 }
 # the headers an Inspect eval puts on a model request: which sample it is for,
 # and an id for the request. The sidecar is always shown them, unread, and the
 # provider never is.
 _INSPECT_HEADERS = frozenset({"x-inspect-context", "x-irid"})
+# the headers a provider's SDK says how long it waits in, and how often it has
+# tried. The sidecar is always handed them, apart from the headers it shows
+# its sentinel, so that it judges a call for no longer than its caller waits.
+_SDK_HEADERS = (
+    "x-stainless-timeout",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+)
 # never shown to the sidecar, whatever is listed. LiteLLM leaves the caller's
 # own key out of the headers it keeps, but not a provider's key that a caller
 # sent along.
@@ -283,7 +295,7 @@ class SidecarError(Exception):
 class LiteLLMGuardrail(CustomGuardrail):
     """Puts each of LiteLLM's model requests and replies to a sentinel sidecar.
 
-    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions` and `/responses` routes. A request to another route goes on unread.
+    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes. A request to another route goes on unread.
 
     Args:
         api_base: The sidecar's address for proxies. The path of the methods this calls is added to it.
@@ -399,6 +411,9 @@ class LiteLLMGuardrail(CustomGuardrail):
                         name: value
                         for name, value in headers.items()
                         if self._shows(name)
+                    },
+                    "sdk_headers": {
+                        name: headers[name] for name in _SDK_HEADERS if name in headers
                     },
                     "body": shown,
                 }
@@ -1682,7 +1697,7 @@ def _readable_request(
     A client that sends LiteLLM's `reasoning` item back as it got it sends one the sidecar can't read (`_readable`). The second value gives the item as the client sent it for each one that was put right, by how the item is written once put right.
     """
     entries: Any = sent.get("input")
-    if format != _RESPONSES or not isinstance(entries, list):
+    if format not in (_RESPONSES, _COMPACT) or not isinstance(entries, list):
         return sent, {}
     given = cast("list[Any]", entries)
     readable = [_readable(entry) for entry in given]
@@ -1851,6 +1866,13 @@ def _refusal(answer: dict[str, Any]) -> HTTPException:
         # whatever `unreachable_fallback` says of a failure
         logger.warning("The sentinel sidecar's refusal could not be read.")
         return HTTPException(503, "The sentinel sidecar's refusal could not be read.")
+    retry_after = answer.get("retry_after")
+    if isinstance(retry_after, int) and not isinstance(retry_after, bool):
+        # the sidecar is judging as many calls as it takes at once, and says
+        # when the caller's SDK should send the request again
+        return HTTPException(
+            status, message, headers={"retry-after": str(max(0, retry_after))}
+        )
     return HTTPException(status, message)
 
 

@@ -2171,13 +2171,15 @@
                 "unreadable",
                 "unregistered",
                 "judging_timeout",
+                "client_timeout",
                 "error",
                 "provider_error",
                 "cut_off",
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired"
+                "expired",
+                "busy"
               ],
               "type": "string"
             },
@@ -2186,7 +2188,7 @@
             }
           ],
           "default": null,
-          "description": "With `not_judged`: why the sentinel did not judge the request. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
+          "description": "With `not_judged`: why the sentinel did not judge the request. `busy` is a request the sidecar refused with a 429 because it was judging as many model calls as it takes at once: nothing is wrong with the request, and the eval sends it again after a pause. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
           "title": "Reason"
         },
         "outcome": {
@@ -2608,6 +2610,11 @@
           "title": "Sample Uuid",
           "type": "string"
         },
+        "attempt": {
+          "description": "The attempt at the sample that the outcome, the store and the counts are of, as the `attempt` in its requests' `x-inspect-context`: the latest attempt the sidecar took a request of, or refused one of as busy. The sidecar keeps one attempt's state for each sample, so where it took no request of the attempt an eval is scoring, this names an earlier one, and the eval doesn't copy its store.",
+          "title": "Attempt",
+          "type": "string"
+        },
         "outcome": {
           "description": "`terminate` if a sentinel ended the sample's latest attempt.",
           "enum": [
@@ -2670,6 +2677,7 @@
       },
       "required": [
         "sample_uuid",
+        "attempt",
         "outcome",
         "store"
       ],

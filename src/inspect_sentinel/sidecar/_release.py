@@ -234,7 +234,7 @@ class ClientCheck:
             from openai.lib.streaming.chat import ChatCompletionStreamState
 
             self._state = ChatCompletionStreamState()
-        elif format == "openai-responses":
+        elif format in ("openai-responses", "openai-responses-compact"):
             from openai import omit
             from openai.lib.streaming.responses._responses import (
                 ResponseStreamState,
@@ -275,7 +275,7 @@ class ClientCheck:
                 self._state.handle_chunk(
                     construct_type(type_=ChatCompletionChunk, value=data)
                 )
-        elif self._format == "openai-responses":
+        elif self._format in ("openai-responses", "openai-responses-compact"):
             from openai._models import construct_type
             from openai.types.responses import ResponseStreamEvent
 

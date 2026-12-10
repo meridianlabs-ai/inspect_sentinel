@@ -33,6 +33,7 @@ from inspect_sentinel._step import AfterGenerate, BeforeGenerate
 from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.config import sentinel_config
 from inspect_sentinel.sidecar import (
+    Answer,
     Handler,
     Pass,
     Refuse,
@@ -48,7 +49,9 @@ from inspect_sentinel.sidecar._eval_endpoint import (
 )
 from inspect_sentinel.sidecar._exchange import MAX_BODY_BYTES
 from inspect_sentinel.sidecar._host import SidecarHost
+from inspect_sentinel.sidecar._inspect_ai import noting
 from inspect_sentinel.sidecar._json_rpc import UNLOGGED
+from inspect_sentinel.sidecar._load import JUDGING_TIMEOUT, MAX_AGENT_CALLS
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
 from inspect_sentinel.sidecar._record_log import (
     RecordLogError,
@@ -71,6 +74,7 @@ from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._wire import UnreadableError
 from tests.sidecar._traffic import (
     STREAM,
+    Gate,
     anthropic_recorded,
     eval_call,
     holding,
@@ -78,6 +82,7 @@ from tests.sidecar._traffic import (
     message,
     reply,
     request,
+    waits_at_requests,
     weather,
     weather_rule,
 )
@@ -294,7 +299,7 @@ def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
     handler = _logged(
         *sentinel,
         out=out,
-        host=SidecarHost({"monitor": "anthropic/claude-haiku-4-5"}),
+        host=SidecarHost({"monitor": "mockllm/monitor"}),
         reject_status=503,
         run_header="X-Session-Id",
         tasks={
@@ -323,7 +328,8 @@ def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
     assert start["settings"] == {
         "release": "whole",
         "reject_status": 503,
-        "judging_timeout": None,
+        "judging_timeout": JUDGING_TIMEOUT,
+        "max_agent_calls": MAX_AGENT_CALLS,
         "eval_results": True,
         "strictness": "open",
         "review_timeout": None,
@@ -337,7 +343,7 @@ def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
         "task_expiry": MAX_TASK_EXPIRY,
         "max_task_registrations": MAX_TASK_REGISTRATIONS,
         "max_registration_bytes": MAX_BODY_BYTES,
-        "model_roles": {"monitor": "anthropic/claude-haiku-4-5"},
+        "model_roles": {"monitor": "mockllm/monitor"},
     }
 
 
@@ -499,6 +505,11 @@ async def test_a_reply_whose_judging_timed_out_still_says_what_it_was_billed(
 ) -> None:
     out = io.StringIO()
     handler = await holding(_logged(waits_on_replies(), out=out, judging_timeout=0.2))
+    # The request and its reply share the judging time. inspect_ai's converters
+    # are imported as the first request a process reads is judged, which can
+    # take all of it before the reply is read.
+    with noting():
+        pass
 
     await handler.request(asked)
     with pytest.raises(JudgingTimeoutError):
@@ -1100,6 +1111,44 @@ async def test_a_request_found_to_name_another_evals_run_is_in_the_log_as_no_eva
     ]
     # attributed to no eval, as it proved no run of its own
     assert not any("eval_id" in e or "run" in e and e["run"] for e in entries)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "refused",
+    [
+        _from_eval("b"),
+        request("b", user_text="What is the weather in Lima?"),
+    ],
+    ids=["eval", "no eval"],
+)
+async def test_a_request_refused_as_busy_has_its_end_in_the_log(
+    refused: Request,
+) -> None:
+    out = io.StringIO()
+    gate = Gate()
+    handler = await holding(
+        _logged(waits_at_requests(gate), out=out, max_agent_calls=1)
+    )
+
+    answer: Answer | None = None
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            # another call, still being judged, takes the one place
+            group.start_soon(handler.request, request("a"))
+            await gate.holds(1)
+
+            answer = await handler.request(refused)
+
+            gate.open.set()
+
+    assert isinstance(answer, Refuse) and answer.status == 429
+    ends = [e for e in _entries(handler, out) if e["type"] == "end"]
+    assert [
+        (e["exchange"], e["state"], e.get("reason"))
+        for e in ends
+        if e["exchange"] == "b"
+    ] == [("b", "not_judged", "busy")]
 
 
 _STREAMED = anthropic_recorded("parallel-tool-calls")
