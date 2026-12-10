@@ -1,5 +1,6 @@
 import argparse
 import base64
+import io
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._inspect_client import judgment
 from inspect_sentinel.sidecar._json_rpc import UNLOGGED
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
+from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._registration import (
     RegistrationError,
     TaskRegistration,
@@ -39,6 +41,7 @@ from inspect_sentinel.sidecar._serve import (
     _HealthCheckFilter,
     _quiet_health_checks,
     add_arguments,
+    apps,
     handler_from_arguments,
     parse_arguments,
 )
@@ -117,6 +120,42 @@ def _arguments(*given: str) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     add_arguments(parser)
     return parser.parse_args(list(given))
+
+
+class _Refuses:
+    def write(self, entry: str) -> None:
+        raise RecordLogError("The destination refused the entry.")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failed", [False, True], ids=["whole", "failed"])
+async def test_every_port_with_a_health_check_says_whether_the_record_log_failed(
+    failed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(TOKEN_VARIABLE, "s3cret")
+    # under fail_closed, a log that can't take its start has failed
+    handler = Handler(
+        no_tokyo(),
+        record_log=_Refuses() if failed else StdoutRecordLog(io.StringIO()),
+        record_log_fallback="fail_closed",
+    )
+    assert handler.flush_record_log(5)
+    arguments = _arguments(
+        "--sentinel",
+        "no_tokyo",
+        *("--port", "8900", "--eval-port", "8901", "--health-port", "8902"),
+    )
+
+    answered: dict[int, int] = {}
+    for listener in apps(handler, arguments):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=listener.app), base_url="http://sidecar"
+        ) as client:
+            answered[listener.port] = (await client.get("/health")).status_code
+
+    # the port for proxies, the endpoint for evals' own and the health port
+    status = 503 if failed else 200
+    assert answered == {8900: status, 8901: status, 8902: status}
 
 
 def test_defaults_are_one_port_and_no_limits() -> None:

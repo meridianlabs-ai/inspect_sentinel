@@ -677,7 +677,7 @@ def _config(
     listener: Listener,
     host: str,
     tls: ServerTls | None,
-    log_config: dict[str, Any] = LOGGING_CONFIG,
+    log_config: dict[str, Any],
 ) -> uvicorn.Config:
     if tls is None or not listener.tls:
         return uvicorn.Config(
