@@ -413,6 +413,102 @@ async def test_a_record_log_with_entries_missing_isnt_counted_as_complete(
     assert (total["samples"], total["incomplete_samples"]) == (0, 1)
 
 
+async def _two_sessions(out: io.StringIO) -> Handler:
+    # a call of each of two sessions of an agent with no eval, one after the
+    # other, so that each one's entries follow the other's
+    handler = Handler(
+        weather_rule("reject", "Tokyo"),
+        record_log=StdoutRecordLog(out),
+        run_header="x-session-id",
+    )
+    for id, session in (("x", "s-1"), ("y", "s-2")):
+        asked = request(id)
+        await handler.request(
+            replace(asked, headers={**asked.headers, "x-session-id": session})
+        )
+        await handler.reply(reply(message(weather("Tokyo")), id=id))
+    return handler
+
+
+def _by_session(frames: RecordLogFrames) -> dict[str, tuple[int, bool, int]]:
+    # each session's missing entries, whether its stats are complete, and the
+    # number of its log's first entry read
+    return {
+        sample["sample_id"].removeprefix("header:"): (
+            sample["missing_entries"],
+            all(s["complete"] for s in json.loads(sample["sentinel_stats"]).values()),
+            sample["log_read_from"],
+        )
+        for sample in _rows(frames.samples)
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("session", "at", "missing"),
+    [
+        ("s-1", 1, {"s-1": 1, "s-2": 0}),
+        ("s-2", 1, {"s-1": 0, "s-2": 1}),
+        # after the log's `start`, which is about no sample
+        ("s-1", 0, {"s-1": 1, "s-2": 0}),
+        # just after the first session's last entry, so either's
+        ("s-2", 0, {"s-1": 1, "s-2": 1}),
+    ],
+    ids=["inside the first", "inside the second", "the first's first", "between"],
+)
+async def test_an_entry_missing_marks_only_the_samples_it_could_be_of(
+    tmp_path: Path, session: str, at: int, missing: dict[str, int]
+) -> None:
+    out = io.StringIO()
+    handler = await _two_sessions(out)
+    lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
+    lost = [
+        line for line in lines if json.loads(line).get("run") == f"header:{session}"
+    ][at]
+    partial = tmp_path / "partial.log"
+    partial.write_text("\n".join(line for line in lines if line != lost) + "\n")
+
+    whole = read_record_log(tmp_path / "whole.log")
+    read = read_record_log(partial)
+
+    assert _by_session(whole) == {"s-1": (0, True, 1), "s-2": (0, True, 1)}
+    assert _by_session(read) == {
+        name: (count, count == 0, 1) for name, count in missing.items()
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cut", "read_from"),
+    [
+        # the log's `start` alone isn't read
+        (1, {"s-1": 2, "s-2": 2}),
+        # nor the first session's first entry
+        (2, {"s-1": 3, "s-2": 3}),
+        # nor any of the first session's
+        (4, {"s-2": 5}),
+    ],
+    ids=["after the start", "inside a session", "after a session"],
+)
+async def test_a_record_log_read_from_partway_through_is_counted_from_there(
+    tmp_path: Path, cut: int, read_from: dict[str, int]
+) -> None:
+    # as a log system keeps a long-running sidecar's recent output alone
+    out = io.StringIO()
+    handler = await _two_sessions(out)
+    lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
+    recent = tmp_path / "recent.log"
+    recent.write_text("\n".join(lines[cut:]) + "\n")
+
+    read = read_record_log(recent)
+
+    assert _by_session(read) == {
+        name: (0, True, first) for name, first in read_from.items()
+    }
+    [total] = _rows(summarize_sentinel(sentinel_steps(*read), read.samples).stats)
+    assert total["incomplete_samples"] == 0
+
+
 @pytest.mark.anyio
 async def test_a_call_its_provider_failed_keeps_the_steps_it_judged(
     tmp_path: Path,
