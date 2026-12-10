@@ -3565,7 +3565,10 @@ class Handler:
         # `reply`, where one was read, was billed.
         if self._entries is None:
             return
-        if unjudged is not None:
+        # A request refused as busy reached no stage, as an eval's attempt
+        # has it: the sentinel was shown nothing of it, and the try its client
+        # sends again has the call's steps.
+        if unjudged is not None and unjudged != "busy":
             tried.standing.unjudged = unjudged
             self._log_unjudged_steps(where, tried)
         self._entries.write(

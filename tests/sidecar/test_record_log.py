@@ -440,22 +440,23 @@ async def test_a_stage_entry_names_the_models_its_step_called(
 @pytest.mark.parametrize(
     ("asked", "judged"),
     [
-        (_from_eval("x"), True),
-        (request("x"), True),
+        (partial(_from_eval, "x"), True),
+        (partial(request, "x"), True),
         # read before anything is judged, which this request can't be
-        (replace(request("x"), body=b"not JSON"), False),
+        (lambda: replace(request("x"), body=b"not JSON"), False),
     ],
     ids=["eval", "no eval", "not read"],
 )
 async def test_a_calls_end_says_what_its_judging_took_and_its_reply_was_billed(
-    asked: Request, judged: bool
+    asked: Callable[[], Request], judged: bool
 ) -> None:
     host = SidecarHost({"monitor": "mockllm/monitor"})
     out = io.StringIO()
     handler = await holding(_logged(asks_models(True, "decides"), out=out, host=host))
+    sent = asked()
 
     with nullcontext() if judged else pytest.raises(UnreadableError):
-        await handler.request(asked)
+        await handler.request(sent)
     if judged:
         await handler.reply(reply(message(weather("Paris"))))
 
@@ -475,7 +476,7 @@ async def test_a_calls_end_says_what_its_judging_took_and_its_reply_was_billed(
         end["reply_usage"]["input_tokens"],
         end["reply_usage"]["output_tokens"],
     ) == (1, 1)
-    if asked.headers:
+    if sent.headers:
         # an eval's call: what `request_result` answers of its one try
         result = await _request_result(handler)
         assert (end["judging_time"], end["judging_usage"]) == (
@@ -498,10 +499,10 @@ def waits_on_replies() -> Protocol:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "asked", [_from_eval("x"), request("x")], ids=["eval", "no eval"]
+    "asked", [partial(_from_eval, "x"), partial(request, "x")], ids=["eval", "no eval"]
 )
 async def test_a_reply_whose_judging_timed_out_still_says_what_it_was_billed(
-    asked: Request,
+    asked: Callable[[], Request],
 ) -> None:
     out = io.StringIO()
     handler = await holding(_logged(waits_on_replies(), out=out, judging_timeout=0.2))
@@ -511,7 +512,7 @@ async def test_a_reply_whose_judging_timed_out_still_says_what_it_was_billed(
     with noting():
         pass
 
-    await handler.request(asked)
+    await handler.request(asked())
     with pytest.raises(JudgingTimeoutError):
         await handler.reply(reply(message(weather("Paris"))))
 
@@ -1117,13 +1118,13 @@ async def test_a_request_found_to_name_another_evals_run_is_in_the_log_as_no_eva
 @pytest.mark.parametrize(
     "refused",
     [
-        _from_eval("b"),
-        request("b", user_text="What is the weather in Lima?"),
+        partial(_from_eval, "b"),
+        partial(request, "b", user_text="What is the weather in Lima?"),
     ],
     ids=["eval", "no eval"],
 )
 async def test_a_request_refused_as_busy_has_its_end_in_the_log(
-    refused: Request,
+    refused: Callable[[], Request],
 ) -> None:
     out = io.StringIO()
     gate = Gate()
@@ -1138,17 +1139,67 @@ async def test_a_request_refused_as_busy_has_its_end_in_the_log(
             group.start_soon(handler.request, request("a"))
             await gate.holds(1)
 
-            answer = await handler.request(refused)
+            answer = await handler.request(refused())
 
             gate.open.set()
 
     assert isinstance(answer, Refuse) and answer.status == 429
-    ends = [e for e in _entries(handler, out) if e["type"] == "end"]
+    # its end alone: it reached no stage, as the sentinel was shown nothing of
+    # it, and the try its client sends again has the call's steps
     assert [
-        (e["exchange"], e["state"], e.get("reason"))
-        for e in ends
+        (e["type"], e.get("state"), e.get("reason"))
+        for e in _entries(handler, out)
         if e["exchange"] == "b"
-    ] == [("b", "not_judged", "busy")]
+    ] == [("end", "not_judged", "busy")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "asked", [partial(_from_eval, "x"), partial(request, "x")], ids=["eval", "no eval"]
+)
+@pytest.mark.parametrize(
+    "ran_out",
+    ["request", "reply", "provider"],
+    ids=[
+        "while its request was judged",
+        "while its reply was judged",
+        "before its reply came",
+    ],
+)
+async def test_a_call_its_clients_timeout_ran_out_on_has_its_end_in_the_log(
+    asked: Callable[[], Request], ran_out: str
+) -> None:
+    out = io.StringIO()
+    sentinel = {
+        "request": waits_at_requests(Gate()),
+        "reply": waits_on_replies(),
+        "provider": weather_rule(),
+    }[ran_out]
+    handler = await holding(_logged(sentinel, out=out))
+    # The client's time counts from when its request arrives. inspect_ai's
+    # converters are imported as the first request a process reads is judged,
+    # which could use all of it before the reply comes.
+    with noting():
+        pass
+    # the client waits half a second for the whole try
+    sent = replace(asked(), sdk_headers={"x-stainless-timeout": "0.5"})
+
+    with anyio.fail_after(10):
+        answer = await handler.request(sent)
+        if ran_out != "request":
+            # the request went on in time, so the reply is what ran out
+            assert answer == Pass()
+            if ran_out == "provider":
+                await anyio.sleep(0.8)
+            answer = await handler.reply(reply(message(weather("Oslo"))))
+
+    # the client's own deadline: refused, never let through unjudged
+    assert isinstance(answer, Refuse) and answer.status == 504
+    assert [
+        (e["state"], e.get("reason"))
+        for e in _entries(handler, out)
+        if e["type"] == "end"
+    ] == [("not_judged", "client_timeout")]
 
 
 _STREAMED = anthropic_recorded("parallel-tool-calls")
