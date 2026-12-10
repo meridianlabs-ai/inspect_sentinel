@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, TextIO, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TextIO, TypeAlias
 
 import anyio
 from inspect_ai import __version__ as inspect_ai_version
@@ -28,6 +28,9 @@ from .._times import FunctionTimes
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import judging_usage, report_json
 from ._review import Review
+
+if TYPE_CHECKING:
+    from ._state import SampleNumbers
 
 RECORD_LOG_VERSION = 1
 """The version of the record log's entries, which every entry carries as `version`."""
@@ -130,7 +133,7 @@ class Where:
 class EntryWriter:
     """Numbers each entry of the sidecar's record log, and has one thread of its own write them to the destination, in order.
 
-    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry is made and numbered on the caller's thread, and put on a bounded queue, so that a destination that blocks, as standard output does once its reader stops reading, never holds up the sidecar's event loop. An entry that can't be written as JSON, that finds the queue full, or that the destination fails to take keeps its number and is lost. The first entry lost, or not written within `WRITTEN_WAIT` of a caller's wait, marks the whole log `failed` until the process stops. What the sidecar's own log is told of it is sent by another thread of the writer's, never by the caller's or while the writer's lock is held, so a stalled log of its own never stalls the sidecar either. What the sidecar does about a log that failed is the `fallback`'s to say, and `written` is how a caller under `fail_closed` learns of it.
+    Every entry names the log, a fresh id made when the sidecar starts, and has a number from 1, so that a reader can see that one is missing. An entry about a sample, or a run no eval names, has a number from 1 among that sample's entries too, and the log's number for the entry that count began at, so that a reader can tell whose entry it was, as samples that run at once have their entries interleaved. An entry is made and numbered on the caller's thread, and put on a bounded queue, so that a destination that blocks, as standard output does once its reader stops reading, never holds up the sidecar's event loop. An entry that can't be written as JSON, that finds the queue full, or that the destination fails to take keeps its number and is lost. The first entry lost, or not written within `WRITTEN_WAIT` of a caller's wait, marks the whole log `failed` until the process stops. What the sidecar's own log is told of it is sent by another thread of the writer's, never by the caller's or while the writer's lock is held, so a stalled log of its own never stalls the sidecar either. What the sidecar does about a log that failed is the `fallback`'s to say, and `written` is how a caller under `fail_closed` learns of it.
     """
 
     def __init__(
@@ -139,6 +142,7 @@ class EntryWriter:
         sentinel: str,
         fallback: RecordLogFallback,
         *,
+        sample_numbers: SampleNumbers,
         waiting: int | None = None,
     ) -> None:
         """Create the writer, with a new id for its log.
@@ -147,6 +151,7 @@ class EntryWriter:
             log: The destination.
             sentinel: The name of the sentinel the sidecar runs, which every entry carries.
             fallback: What becomes of a call whose entry can't be written.
+            sample_numbers: Each sample's count of its entries.
             waiting: How many entries may wait to be written at once. `ENTRIES_WAITING` if None.
         """
         self.id = uuid.uuid4().hex
@@ -155,6 +160,7 @@ class EntryWriter:
         self._log = log
         self._sentinel = sentinel
         self._sequence = 0
+        self._sample_numbers = sample_numbers
         self._queue: queue.Queue[tuple[int, str] | None] = queue.Queue(
             waiting if waiting is not None else ENTRIES_WAITING
         )
@@ -206,12 +212,18 @@ class EntryWriter:
         """
         self._sequence += 1
         sequence = self._sequence
+        numbered = self._sample_number(where, sequence)
         try:
             line = json.dumps(
                 {
                     "record_log": self.id,
                     "version": RECORD_LOG_VERSION,
                     "sequence": sequence,
+                    **(
+                        {"sample_sequence": numbered[0], "sample_began": numbered[1]}
+                        if numbered is not None
+                        else {}
+                    ),
                     "time": time.time(),
                     "type": entry_type,
                     "sentinel": self._sentinel,
@@ -245,6 +257,23 @@ class EntryWriter:
                 target=self._writing, name=f"record log {self.id}", daemon=True
             )
             self._thread.start()
+
+    def _sample_number(
+        self, where: Where | None, sequence: int
+    ) -> tuple[int, int] | None:
+        # The entry's number among its sample's entries, by the sample the
+        # entry names, as a reader takes it: an eval's sample, or else the
+        # run; and the log's number for the entry the count began at. None
+        # for an entry about no sample, as the log's `start` is.
+        if where is None:
+            return None
+        if where.sample is not None:
+            return self._sample_numbers.next(
+                where.sample.eval_id, where.sample.sample_uuid, sequence
+            )
+        if where.run is not None:
+            return self._sample_numbers.next(None, where.run, sequence)
+        return None
 
     async def written(self) -> bool:
         """Wait for every entry made so far to be written or lost, for at most `WRITTEN_WAIT` seconds.

@@ -1199,6 +1199,32 @@ class RefusedSampleAttempts:
         return self._attempts.pop(_eval_key(sample.sample_uuid, sample.eval_id))
 
 
+class SampleNumbers:
+    """How many entries of the record log each sample has had, and each run no eval names, so that a reader can tell whose entry is missing. A count is dropped once no entry has been about its sample for as long as a run is kept, so that a long-running sidecar doesn't keep one for every sample it ever saw; a sample written about after that is counted afresh, from 1, and each count says the log's number for the entry it began at."""
+
+    def __init__(self, expiry: float) -> None:
+        self._counts = _Expiring[tuple[int, int]](expiry)
+
+    def next(self, eval_id: str | None, sample: str, sequence: int) -> tuple[int, int]:
+        """Count one more entry about a sample.
+
+        Args:
+            eval_id: The eval that names the sample, or None for a run no eval names.
+            sample: The sample's `sample_uuid`, or the run's key where no eval names it.
+            sequence: The entry's number in the log.
+
+        Returns:
+            The entry's number among the sample's entries in its count, from 1, and the log's number for the entry the count began at.
+        """
+        key = json.dumps([eval_id, sample])
+        counted = self._counts.get(key)
+        number, began = (
+            (1, sequence) if counted is None else (counted[0] + 1, counted[1])
+        )
+        self._counts.put(key, (number, began))
+        return number, began
+
+
 class _Expiring(Generic[V]):
     # oldest use first, so what has expired is always at the front
     def __init__(

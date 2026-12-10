@@ -293,6 +293,55 @@ async def test_entries_are_numbered_from_one_in_one_log() -> None:
     assert {e["version"] for e in entries} == {1}
 
 
+@pytest.mark.anyio
+async def test_entries_about_a_sample_are_numbered_within_it_too() -> None:
+    # Two sessions of an agent and an eval's sample, whose calls are judged
+    # at once, so their entries interleave in the log: each is numbered from
+    # 1 among its own as well, so a reader can tell whose entry is missing,
+    # with the log's number for the entry its count began at.
+    out = io.StringIO()
+    handler = await holding(
+        _logged(scores_requests(), weather_rule(), out=out, run_header="x-session-id")
+    )
+    for id, session in (("x", "s-1"), ("y", "s-2")):
+        asked = request(id)
+        await handler.request(
+            replace(asked, headers={**asked.headers, "x-session-id": session})
+        )
+    await handler.request(_from_eval("z", "irid-z"))
+    for id in ("x", "y", "z"):
+        await handler.reply(reply(message(weather("Oslo")), id=id))
+
+    assert handler.flush_record_log(5)
+    start, *entries = [json.loads(line) for line in out.getvalue().splitlines()]
+    samples = [
+        (e.get("eval_id"), e["sample_uuid"] if e.get("eval_id") else e["run"])
+        for e in entries
+    ]
+    numbers: dict[tuple[Any, Any], list[int]] = {}
+    began: dict[tuple[Any, Any], set[int]] = {}
+    firsts: dict[tuple[Any, Any], int] = {}
+    for sample, entry in zip(samples, entries, strict=True):
+        numbers.setdefault(sample, []).append(entry["sample_sequence"])
+        began.setdefault(sample, set()).add(entry["sample_began"])
+        firsts.setdefault(sample, entry["sequence"])
+
+    # the log's start is about no sample
+    assert "sample_sequence" not in start
+    assert samples != sorted(samples, key=samples.index)
+    assert numbers == {
+        sample: list(range(1, len(numbered) + 1))
+        for sample, numbered in numbers.items()
+    }
+    # each count says the log's number for the entry it began at
+    assert began == {sample: {first} for sample, first in firsts.items()}
+    assert set(numbers) == {
+        (None, "header:s-1"),
+        (None, "header:s-2"),
+        ("eval_789", "sample_123"),
+    }
+
+
 def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
     out = io.StringIO()
     sentinel = [scores_turns(), weather_rule("reject", "Tokyo")]

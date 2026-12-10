@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -24,8 +25,9 @@ from inspect_sentinel.analysis import (
     sentinel_steps,
     summarize_sentinel,
 )
-from inspect_sentinel.sidecar import Handler
+from inspect_sentinel.sidecar import Handler, _state
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
+from inspect_sentinel.sidecar._state import MemoryState
 
 if TYPE_CHECKING:
     from pandas import DataFrame  # pyright: ignore[reportMissingTypeStubs]
@@ -413,100 +415,237 @@ async def test_a_record_log_with_entries_missing_isnt_counted_as_complete(
     assert (total["samples"], total["incomplete_samples"]) == (0, 1)
 
 
-async def _two_sessions(out: io.StringIO) -> Handler:
-    # a call of each of two sessions of an agent with no eval, one after the
-    # other, so that each one's entries follow the other's
+async def _two_sessions(out: io.StringIO, *, at_once: bool = False) -> Handler:
+    # A call of each of two sessions of an agent with no eval, which judges
+    # requests as well as replies. One after the other, each session's
+    # entries follow the other's; `at_once`, both requests are judged before
+    # either reply, so their entries interleave.
     handler = Handler(
-        weather_rule("reject", "Tokyo"),
+        [scores_requests(), weather_rule("reject", "Tokyo")],
         record_log=StdoutRecordLog(out),
         run_header="x-session-id",
     )
-    for id, session in (("x", "s-1"), ("y", "s-2")):
+    sessions = (("x", "s-1"), ("y", "s-2"))
+
+    async def asks(id: str, session: str) -> None:
         asked = request(id)
         await handler.request(
             replace(asked, headers={**asked.headers, "x-session-id": session})
         )
+
+    async def answered(id: str) -> None:
         await handler.reply(reply(message(weather("Tokyo")), id=id))
+
+    if at_once:
+        for id, session in sessions:
+            await asks(id, session)
+        for id, _ in sessions:
+            await answered(id)
+    else:
+        for id, session in sessions:
+            await asks(id, session)
+            await answered(id)
     return handler
 
 
-def _by_session(frames: RecordLogFrames) -> dict[str, tuple[int, bool, int]]:
-    # each session's missing entries, whether its stats are complete, and the
-    # number of its log's first entry read
+def _by_session(frames: RecordLogFrames) -> dict[str, tuple[int, int, bool, bool]]:
+    # each session's lost entries, its unfinished calls, whether its stats are
+    # complete, and whether its entries began before the log was read
     return {
         sample["sample_id"].removeprefix("header:"): (
             sample["missing_entries"],
+            sample["unfinished_calls"],
             all(s["complete"] for s in json.loads(sample["sentinel_stats"]).values()),
-            sample["log_read_from"],
+            sample["began_before_read"],
         )
         for sample in _rows(frames.samples)
     }
 
 
+def _without(lines: list[str], lost: list[str], path: Path) -> Path:
+    # the log as if some of its entries had been lost
+    path.write_text("\n".join(line for line in lines if line not in lost) + "\n")
+    return path
+
+
+_WHOLE = (0, 0, True, False)
+
+
 @pytest.mark.anyio
+@pytest.mark.parametrize("session", ["s-1", "s-2"])
 @pytest.mark.parametrize(
-    ("session", "at", "missing"),
+    ("at", "owner"),
     [
-        ("s-1", 1, {"s-1": 1, "s-2": 0}),
-        ("s-2", 1, {"s-1": 0, "s-2": 1}),
-        # after the log's `start`, which is about no sample
-        ("s-1", 0, {"s-1": 1, "s-2": 0}),
-        # just after the first session's last entry, so either's
-        ("s-2", 0, {"s-1": 1, "s-2": 1}),
+        (0, (1, 0, False, False)),
+        (2, (1, 0, False, False)),
+        # a call's `end`, which says how it ended
+        (-1, (0, 1, False, False)),
     ],
-    ids=["inside the first", "inside the second", "the first's first", "between"],
+    ids=["first", "middle", "last"],
 )
-async def test_an_entry_missing_marks_only_the_samples_it_could_be_of(
-    tmp_path: Path, session: str, at: int, missing: dict[str, int]
+async def test_an_entry_missing_marks_only_its_own_sample(
+    tmp_path: Path, session: str, at: int, owner: tuple[int, int, bool, bool]
 ) -> None:
+    # two sessions whose entries interleave, as an eval's samples do when it
+    # runs several at once
     out = io.StringIO()
-    handler = await _two_sessions(out)
+    handler = await _two_sessions(out, at_once=True)
     lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
-    lost = [
-        line for line in lines if json.loads(line).get("run") == f"header:{session}"
-    ][at]
-    partial = tmp_path / "partial.log"
-    partial.write_text("\n".join(line for line in lines if line != lost) + "\n")
+    runs = [json.loads(line).get("run") for line in lines]
+    assert runs.index("header:s-2") < len(runs) - 1 - runs[::-1].index("header:s-1")
+    own = [
+        line
+        for line, run in zip(lines, runs, strict=True)
+        if run == f"header:{session}"
+    ]
 
     whole = read_record_log(tmp_path / "whole.log")
-    read = read_record_log(partial)
+    read = read_record_log(_without(lines, [own[at]], tmp_path / "partial.log"))
 
-    assert _by_session(whole) == {"s-1": (0, True, 1), "s-2": (0, True, 1)}
+    assert _by_session(whole) == {"s-1": _WHOLE, "s-2": _WHOLE}
     assert _by_session(read) == {
-        name: (count, count == 0, 1) for name, count in missing.items()
+        name: owner if name == session else _WHOLE for name in ("s-1", "s-2")
     }
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("cut", "read_from"),
+    ("lost", "sessions", "unplaced"),
+    [
+        # the first session's last call, lost whole: no sample's numbers
+        # place it, so it marks none, and the log says so
+        ("y", {"s-1": _WHOLE, "s-2": _WHOLE}, 3),
+        # an entry of the second session's, which its numbers place
+        ("z", {"s-1": _WHOLE, "s-2": (1, 0, False, False)}, 0),
+    ],
+    ids=["a sample's last call", "inside a sample"],
+)
+async def test_entries_lost_that_no_sample_places_are_counted_for_the_log(
+    tmp_path: Path,
+    caplog: Any,
+    lost: str,
+    sessions: dict[str, tuple[int, int, bool, bool]],
+    unplaced: int,
+) -> None:
+    out = io.StringIO()
+    handler = Handler(
+        weather_rule("reject", "Tokyo"),
+        record_log=StdoutRecordLog(out),
+        run_header="x-session-id",
+    )
+    for id, session in (("x", "s-1"), ("y", "s-1"), ("z", "s-2")):
+        asked = request(id)
+        await handler.request(
+            replace(asked, headers={**asked.headers, "x-session-id": session})
+        )
+        await handler.reply(reply(message(weather("Tokyo")), id=id))
+    lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
+    of = [line for line in lines if json.loads(line).get("exchange") == lost]
+    gone = of if lost == "y" else of[:1]
+
+    with caplog.at_level(logging.WARNING):
+        read = read_record_log(_without(lines, gone, tmp_path / "read.log"))
+
+    assert _by_session(read) == sessions
+    assert {s["log_unplaced_entries"] for s in _rows(read.samples)} == {unplaced}
+    warned = [r.getMessage() for r in caplog.records]
+    assert [f"{unplaced} entries of the record log" in w for w in warned] == (
+        [True] if unplaced else []
+    )
+
+
+class _Clock:
+    # the sidecar state's clock, which says when a run expires
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return time.time()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("lost", "missing"),
+    [([], 0), ([0], 1), ([0, 1, 2], 3)],
+    ids=["whole", "its first entry since lost", "its first call since lost"],
+)
+async def test_a_sample_counted_again_once_its_count_expired_is_read_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lost: list[int], missing: int
+) -> None:
+    # A session no entry was about for longer than a run is kept, which a
+    # request then names again: the sidecar has dropped its count, and counts
+    # it afresh, from 1, under the log's number for the entry it began at.
+    # A count's first entries lost show, though the numbers after them are
+    # greater than the old count's last.
+    clock = _Clock()
+    monkeypatch.setattr(_state, "time", clock)
+    out = io.StringIO()
+    handler = Handler(
+        weather_rule("reject", "Tokyo"),
+        record_log=StdoutRecordLog(out),
+        run_header="x-session-id",
+        state=MemoryState(expiry=100),
+    )
+    for id, at in (("x", 0.0), ("y", 200.0), ("z", 200.0)):
+        clock.now = at
+        asked = request(id)
+        await handler.request(
+            replace(asked, headers={**asked.headers, "x-session-id": "s-1"})
+        )
+        await handler.reply(reply(message(weather("Tokyo")), id=id))
+    lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
+    entries = [json.loads(line) for line in lines[1:]]
+    assert [(e["sample_sequence"], e["sample_began"]) for e in entries] == [
+        *((n, 2) for n in (1, 2, 3)),
+        *((n, 5) for n in (1, 2, 3, 4, 5, 6)),
+    ]
+    again = lines[4:]
+
+    read = read_record_log(
+        _without(lines, [again[at] for at in lost], tmp_path / "read.log")
+    )
+
+    assert _by_session(read) == {"s-1": (missing, 0, missing == 0, False)}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cut", "lost", "read_from", "sessions"),
     [
         # the log's `start` alone isn't read
-        (1, {"s-1": 2, "s-2": 2}),
-        # nor the first session's first entry
-        (2, {"s-1": 3, "s-2": 3}),
+        (1, None, 2, {"s-1": _WHOLE, "s-2": _WHOLE}),
+        # nor the first session's first entry, which wasn't lost
+        (2, None, 3, {"s-1": (0, 0, True, True), "s-2": _WHOLE}),
+        # and the second session's first entry, after the log was read from,
+        # was lost
+        (2, 7, 3, {"s-1": (0, 0, True, True), "s-2": (1, 0, False, False)}),
         # nor any of the first session's
-        (4, {"s-2": 5}),
+        (7, None, 8, {"s-2": _WHOLE}),
     ],
-    ids=["after the start", "inside a session", "after a session"],
+    ids=["after the start", "inside a session", "and one lost", "after a session"],
 )
-async def test_a_record_log_read_from_partway_through_is_counted_from_there(
-    tmp_path: Path, cut: int, read_from: dict[str, int]
+async def test_a_record_log_read_from_partway_through_says_what_began_before(
+    tmp_path: Path,
+    cut: int,
+    lost: int | None,
+    read_from: int,
+    sessions: dict[str, tuple[int, int, bool, bool]],
 ) -> None:
     # as a log system keeps a long-running sidecar's recent output alone
     out = io.StringIO()
     handler = await _two_sessions(out)
     lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
-    recent = tmp_path / "recent.log"
-    recent.write_text("\n".join(lines[cut:]) + "\n")
+    gone = [] if lost is None else [lines[lost]]
 
-    read = read_record_log(recent)
+    read = read_record_log(_without(lines[cut:], gone, tmp_path / "recent.log"))
 
-    assert _by_session(read) == {
-        name: (0, True, first) for name, first in read_from.items()
-    }
+    assert _by_session(read) == sessions
+    assert {s["log_read_from"] for s in _rows(read.samples)} == {read_from}
     [total] = _rows(summarize_sentinel(sentinel_steps(*read), read.samples).stats)
-    assert total["incomplete_samples"] == 0
+    assert total["incomplete_samples"] == sum(not s[2] for s in sessions.values())
 
 
 @pytest.mark.anyio
@@ -602,6 +741,21 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
         },
         # a start that names no sentinel
         {**first, "sentinel": None},
+        # an entry about a sample with no number among the sample's own
+        {**stage, "sample_sequence": 0, "sequence": stage["sequence"]},
+        # one whose number comes sooner after its count began than it can
+        {
+            **stage,
+            "sample_sequence": stage["sample_sequence"] + stage["sequence"],
+            "sequence": stage["sequence"],
+        },
+        # one about no sample, with a number in one and not where it began
+        {
+            k: v
+            for k, v in end.items()
+            if not k.startswith(("eval", "request", "try", "sample_"))
+        }
+        | {"run": None, "sample_sequence": 1, "sequence": end["sequence"]},
     ]
     mixed = tmp_path / "mixed.log"
     mixed.write_text("\n".join([*map(json.dumps, broken), *lines]) + "\n")
@@ -611,4 +765,4 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
 
     assert _steps(read) == _steps(read_record_log(whole))
     [warned] = [r.getMessage() for r in caplog.records]
-    assert "10 lines of" in warned
+    assert "13 lines of" in warned

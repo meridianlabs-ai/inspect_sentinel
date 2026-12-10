@@ -165,6 +165,7 @@ from ._state import (
     Registered,
     Rejected,
     Run,
+    SampleNumbers,
     StageOutcome,
     Standing,
     State,
@@ -680,7 +681,12 @@ class Handler:
         self._host: HostNative = host if host is not None else SidecarHost()
         self._state: State = state if state is not None else MemoryState()
         self._entries = (
-            EntryWriter(record_log, self._sentinel_name, record_log_fallback)
+            EntryWriter(
+                record_log,
+                self._sentinel_name,
+                record_log_fallback,
+                sample_numbers=SampleNumbers(self._state.expiry),
+            )
             if record_log is not None
             else None
         )

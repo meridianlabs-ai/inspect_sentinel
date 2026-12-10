@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -74,6 +73,8 @@ _SAMPLE_COLUMNS = [
     "first_entry_at",
     "last_entry_at",
     "log_read_from",
+    "began_before_read",
+    "log_unplaced_entries",
 ]
 
 
@@ -84,7 +85,7 @@ class RecordLogFrames(NamedTuple):
     """An event for each record a monitor or protocol made, and for each step that wasn't judged, with the columns `events_df()` reads with `EventInfo + EventTiming + SentinelEventColumns`. Of an eval's call, the events of the steps `request_result` reports for it."""
 
     samples: DataFrame
-    """A row for each sample, and for each run no eval names, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions. Two more say what the log can't vouch for: `missing_entries`, how many entries its log's numbers show are missing that could be the sample's, and `unfinished_calls`, how many of its calls have no entry saying how they ended. Where either isn't 0, the sample's stats are not `complete`, and its steps' coverage is unknown. `first_entry_at` and `last_entry_at` say when the first and the last entry about its calls were written, a discarded try's included, in UTC, to choose the samples of a period by: a run no eval names has no eval whose creation could say when it was. `log_read_from` is the number of its log's first entry read, which is 1 where the log was read from its start, and more where it was read from partway through, as after a log system kept only its recent part: a sample's calls before that aren't counted, nor taken as missing, so a sample that began before it is counted from its calls read, and is still `complete`."""
+    """A row for each sample, and for each run no eval names, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions. Two more say what the log can't vouch for: `missing_entries`, how many of its entries were lost, as the numbers its entries have among its own show, and `unfinished_calls`, how many of its calls have no entry saying how they ended. Where either isn't 0, the sample's stats are not `complete`, and its steps' coverage is unknown. `first_entry_at` and `last_entry_at` say when the first and the last entry about its calls were written, a discarded try's included, in UTC, to choose the samples of a period by: a run no eval names has no eval whose creation could say when it was. `log_read_from` is the number of its log's first entry read, which is 1 where the log was read from its start, and more where it was read from partway through, as after a log system kept only its recent part. `began_before_read` says the sample's entries began before that: it is counted from its entries read, and is still `complete`, as the entries before weren't lost, only not read, so a reader that needs a sample's counts whole leaves out those where it is true. `log_unplaced_entries` is how many entries its log's own numbers show were lost that no sample's numbers place, as a sample's last calls lost whole, which mark no sample: where it isn't 0, a sample may be missing its last calls though it reads as `complete`, and the reader warns of it."""
 
 
 def read_record_log(
@@ -95,7 +96,7 @@ def read_record_log(
 
     The frames give an eval's call the rows an eval's log would, and rows for the calls of an agent with no eval, and of an eval the sidecar withheld its results from, which no eval's log holds. Of a call's tries, the rows are those of the try `request_result` reports, which the log's entry for how each try ended says, with the results of tools an earlier try judged, as `request_result` keeps them. A generate is named by its call's `x-irid`, as the sidecar never learns Inspect's own id for it, so two calls of one generate that Inspect retried, each under its own `x-irid`, are two rows where an eval's log has one. An agent with no eval has a generate named by the proxy's id for its exchange. A run no eval names has `eval_id` `None`, and the sidecar's name for the run as `sample_id`. Every row's `log` is the id of the record log, one for each time the sidecar started.
 
-    A sample the log can't vouch for, because entries its log's numbers show are missing that could be its own, or a call of it has no entry saying how it ended, has stats that aren't `complete`, and steps whose coverage is unknown: they are counted apart from the steps that were or weren't judged.
+    A sample the log can't vouch for, because its entries' numbers among its own show some were lost, or a call of it has no entry saying how it ended, has stats that aren't `complete`, and steps whose coverage is unknown: they are counted apart from the steps that were or weren't judged.
 
     Args:
         logs: The record log's files, or folders of them. A line that isn't an entry, as one of another program's on the same stream, is passed over, as is an entry read twice. A line that names a record log and isn't an entry this reader can read, as one of another version, is passed over with a warning.
@@ -105,7 +106,9 @@ def read_record_log(
         The events and the samples, as `sentinel_steps(events, samples)` takes them.
     """
     entries = _entries(logs)
-    read = _numbers(entries)
+    read = _read(entries)
+    read_from = {log: numbers[0] for log, numbers in read.items()}
+    missing, before_read = _missing(entries, read_from)
     calls: dict[tuple[Any, ...], _Call] = {}
     for entry in entries:
         if entry["type"] != "start":
@@ -117,12 +120,12 @@ def read_record_log(
         if steps is None:
             continue
         first = call.entries[0]
-        sample = samples.setdefault(_sample(first), _Sample())
+        at = _sample(first)
+        sample = samples.setdefault(at, _Sample(missing.get(at, 0)))
         sample.add(call, steps, str(first.get("sentinel")))
         for step in steps:
             events.extend(_events(step, proxy_url))
-    for (log, _, _), sample in samples.items():
-        sample.missing = _missing(read[log], sample.numbers)
+    unplaced = _unplaced(read, samples)
     frame = pandas().DataFrame
     return RecordLogFrames(
         events=cast("DataFrame", frame(events, columns=_EVENT_COLUMNS, dtype=object)),
@@ -137,7 +140,9 @@ def read_record_log(
                         "unfinished_calls": sample.unfinished,
                         "first_entry_at": _time(sample.first),
                         "last_entry_at": _time(sample.last),
-                        "log_read_from": read[at[0]][0],
+                        "log_read_from": read_from[at[0]],
+                        "began_before_read": at in before_read,
+                        "log_unplaced_entries": unplaced[at[0]],
                     }
                     for at, sample in samples.items()
                 ],
@@ -296,6 +301,18 @@ def _problem(entry: dict[str, Any]) -> str | None:
     )
     if wrong is not None:
         return f"a {kind} entry's {wrong} isn't text"
+    number, began = entry.get("sample_sequence"), entry.get("sample_began")
+    about_sample = entry.get("eval_id") is not None or entry.get("run") is not None
+    if about_sample != (number is not None or began is not None):
+        return f"a {kind} entry has a number in a sample only where it names none"
+    if about_sample and not (
+        _is_whole(number)
+        and _is_whole(began)
+        # a count's nth entry comes no sooner than n - 1 after its first
+        and 1 <= cast("int", began) <= cast("int", sequence) - cast("int", number) + 1
+        and cast("int", number) >= 1
+    ):
+        return f"a {kind} entry about a sample has no number in it"
     if _optional(_is_whole, entry, "try_id") is not None:
         return f"a {kind} entry's try isn't a number"
     if entry.get("eval_id") is not None:
@@ -349,27 +366,70 @@ def _problem(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def _numbers(entries: list[dict[str, Any]]) -> dict[str, list[int]]:
-    # each log's numbers read, in order, as its entries are
-    numbers: dict[str, list[int]] = {}
+def _read(entries: list[dict[str, Any]]) -> dict[str, tuple[int, int, int]]:
+    # each log's first and last number read, as its entries are in order,
+    # and how many entries were read
+    read: dict[str, tuple[int, int, int]] = {}
     for entry in entries:
-        numbers.setdefault(entry["record_log"], []).append(entry["sequence"])
-    return numbers
+        log, number = entry["record_log"], entry["sequence"]
+        first, _, count = read.get(log, (number, number, 0))
+        read[log] = (first, number, count + 1)
+    return read
 
 
-def _missing(read: list[int], numbers: list[int]) -> int:
-    # How many entries are missing that a sample, whose entries have
-    # `numbers`, could have written: those among its own, and those between
-    # its own and the entries of its log read just before and just after
-    # them, which may be its first or its last. None before the log's first
-    # entry read is counted, as a log read from partway through holds none of
-    # its earlier entries.
-    first, last = min(numbers), max(numbers)
-    before = bisect_left(read, first)
-    low = read[before - 1] if before > 0 else first
-    after = bisect_right(read, last)
-    high = read[after] if after < len(read) else last
-    return high - low + 1 - (bisect_right(read, high) - bisect_left(read, low))
+def _unplaced(
+    read: dict[str, tuple[int, int, int]], samples: dict[tuple[Any, ...], _Sample]
+) -> dict[str, int]:
+    # How many entries each log's own numbers show were lost, between its
+    # first and last entry read, that no sample's numbers place: a sample's
+    # last entries, all of a sample's, or one about no sample. No sample is
+    # marked for them, as nothing says whose they were.
+    placed = {log: 0 for log in read}
+    for (log, _, _), sample in samples.items():
+        placed[log] += sample.missing
+    unplaced: dict[str, int] = {}
+    for log, (first, last, count) in read.items():
+        unplaced[log] = last - first + 1 - count - placed[log]
+        if unplaced[log]:
+            logger.warning(
+                "%d entries of the record log %s were lost that no sample's own numbers place, so a sample's last calls, or a whole sample, may be missing though it reads as complete.",
+                unplaced[log],
+                log,
+            )
+    return unplaced
+
+
+def _missing(
+    entries: list[dict[str, Any]], read_from: dict[str, int]
+) -> tuple[dict[tuple[Any, Any, Any], int], set[tuple[Any, Any, Any]]]:
+    # How many of each sample's entries were lost, by the numbers its
+    # entries have among its own, in each count the sidecar kept of them: the
+    # numbers a count skips, and those before its first entry read. A count
+    # that began before its log's first entry read, as a log read from
+    # partway through has, holds entries that weren't read rather than
+    # lost: those before the first read aren't counted, and the sample is
+    # said to have begun before the log was read.
+    missing: dict[tuple[Any, Any, Any], int] = {}
+    before_read: set[tuple[Any, Any, Any]] = set()
+    last: dict[tuple[Any, Any, Any, int], int] = {}
+    for entry in entries:
+        number = entry.get("sample_sequence")
+        if number is None:
+            continue
+        at = _sample(entry)
+        began = entry["sample_began"]
+        count = (*at, began)
+        if count in last:
+            # never less than none, as a count's numbers only grow
+            skipped = max(0, number - last[count] - 1)
+        elif began < read_from[entry["record_log"]]:
+            before_read.add(at)
+            skipped = 0
+        else:
+            skipped = number - 1
+        missing[at] = missing.get(at, 0) + skipped
+        last[count] = number
+    return missing, before_read
 
 
 def _sample(entry: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -549,10 +609,8 @@ class _Call:
 
 @dataclass
 class _Sample:
-    missing: int = 0
-    """How many entries its log is missing that could be the sample's."""
-    numbers: list[int] = field(default_factory=list[int])
-    """The numbers of the entries about its calls."""
+    missing: int
+    """How many of the sample's entries were lost."""
     unfinished: int = 0
     first: float | None = None
     """When the first entry about its calls was written, in seconds since the epoch."""
@@ -577,7 +635,6 @@ class _Sample:
         self.sentinels.add(sentinel)
         self.unfinished += not call.finished
         times = [entry["time"] for entry in call.entries]
-        self.numbers.extend(entry["sequence"] for entry in call.entries)
         self.first = min(times) if self.first is None else min(self.first, *times)
         self.last = max(times) if self.last is None else max(self.last, *times)
         if call.entries[0].get("eval_id") is not None:
