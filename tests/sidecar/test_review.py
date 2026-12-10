@@ -13,7 +13,7 @@ import httpx
 import jsonschema
 import pytest
 from inspect_ai.model import ChatMessage
-from inspect_ai.tool import ToolCallContent
+from inspect_ai.tool import ToolCall, ToolCallContent, ToolDef, bash
 from inspect_ai.tool._tool_call import substitute_tool_call_content
 from starlette.applications import Starlette
 
@@ -968,10 +968,15 @@ async def test_a_turns_calls_are_shown_as_their_own_questions_show_the_call() ->
 
     (call,) = turn["turn"]["tool_calls"]
     # bash has a viewer, which shows the command as code and not as a call.
-    # The view may hold a placeholder that Inspect fills from the arguments.
-    shown = substitute_tool_call_content(
-        ToolCallContent(**call["view"]), call["arguments"]
-    ).content
+    # The view is the viewer's own: any placeholder in it is left for Inspect.
+    viewer = ToolDef(bash()).viewer
+    assert viewer is not None
+    view = ToolCallContent(**call["view"])
+    made = ToolCall(
+        id=call["id"], function=call["function"], arguments=call["arguments"]
+    )
+    assert view == viewer(made).call
+    shown = substitute_tool_call_content(view, call["arguments"]).content
     assert shown == "```bash\nls\ncat notes.txt\n```\n"
     assert call["view"] == question["view"]["call"]
 
