@@ -206,3 +206,20 @@ The record log holds more than an eval's log does:
 The samples frame says what the log can't vouch for. `missing_entries` is how many entries the numbers of the sample's log show are missing, and `unfinished_calls` how many of the sample's calls have no `end` entry for the try reported. Where either isn't 0, the sample's stats are not `complete`, so its counts are left out of the totals with the reason, and its steps' coverage is `"unknown"`, counted apart from the steps that were or weren't judged. A monitor's time still counts where its record was read. A log that ends after a call's last entry, with whole calls lost after it, can't be told from one that is whole.
 
 The totals count an eval's calls by `x-irid`, as Inspect counts the calls it sent. A run no eval names has no `x-irid`, so its calls aren't counted there: its `model_calls_all_samples` and `missing_calls` are 0.
+
+### A Period
+
+To sum up a period, choose its samples first, as [measures](measures.qmd#a-period) does for an eval's log, and keep only their events. A run no eval names has no eval whose creation says when it was, so the samples frame says when the first and the last entry about each sample's calls were written: `first_entry_at` and `last_entry_at`, in UTC. Choose by `first_entry_at`, as an eval is chosen by when it was created, and keep the events by `log`, `eval_id` and `sample_id` together:
+
+```python
+from datetime import datetime, timezone
+
+events, samples = read_record_log("./sidecar-logs")
+since = datetime(2026, 11, 1, tzinfo=timezone.utc)
+samples = samples[samples["first_entry_at"] >= since]
+keys = ["log", "eval_id", "sample_id"]
+events = events.merge(samples[keys], on=keys)
+summary = summarize_sentinel(sentinel_steps(events, samples), samples)
+```
+
+A run no eval names is named by the sidecar, which can give the same name to a run in another log, as when an agent's session goes on after the sidecar restarts, so `sample_id` alone would keep another log's events. A run is counted whole in the period it began in, however long it went on, as an agent's session can, and a run that went on after a restart is a sample of each log. An eval's samples are chosen this way one by one, so an eval that runs across the start of the period is split between the two periods, where [measures](measures.qmd#a-period) puts it whole in the period it was created in. To sum up a period of an eval as its own log does, choose its samples by when their eval was created instead, from `evals_df()`. Don't filter the events by their own times as well, for the reasons [measures](measures.qmd#a-period) gives.

@@ -125,6 +125,8 @@ summary = summarize_sentinel(steps, samples)
 
 Don't filter the steps by their own times as well (`timestamp`, or `recorded` where the log doesn't have when a step began). A sample whose steps are left out is still in `stats`, so `events` and `stats` would cover different steps, and a sidecar's call none of whose steps is kept would be counted in `missing_calls`.
 
+A sidecar's [record log](record-log.qmd#a-period) has samples no eval names, such as an agent's runs, so it says when each sample's entries were written, to choose a period by.
+
 ## Reading the Measures
 
 ### Coverage

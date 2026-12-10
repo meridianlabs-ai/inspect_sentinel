@@ -70,6 +70,8 @@ _SAMPLE_COLUMNS = [
     "sentinel_stats",
     "missing_entries",
     "unfinished_calls",
+    "first_entry_at",
+    "last_entry_at",
 ]
 
 
@@ -80,7 +82,7 @@ class RecordLogFrames(NamedTuple):
     """An event for each record a monitor or protocol made, and for each step that wasn't judged, with the columns `events_df()` reads with `EventInfo + EventTiming + SentinelEventColumns`. Of an eval's call, the events of the steps `request_result` reports for it."""
 
     samples: DataFrame
-    """A row for each sample, and for each run no eval names, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions. Two more say what the log can't vouch for: `missing_entries`, how many entries its log's numbers show are missing, and `unfinished_calls`, how many of its calls have no entry saying how they ended. Where either isn't 0, the sample's stats are not `complete`, and its steps' coverage is unknown."""
+    """A row for each sample, and for each run no eval names, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions. Two more say what the log can't vouch for: `missing_entries`, how many entries its log's numbers show are missing, and `unfinished_calls`, how many of its calls have no entry saying how they ended. Where either isn't 0, the sample's stats are not `complete`, and its steps' coverage is unknown. `first_entry_at` and `last_entry_at` say when the first and the last entry about its calls were written, a discarded try's included, in UTC, to choose the samples of a period by: a run no eval names has no eval whose creation could say when it was."""
 
 
 def read_record_log(
@@ -131,6 +133,8 @@ def read_record_log(
                         "sentinel_stats": json.dumps(sample.stats(proxy_url)),
                         "missing_entries": sample.missing,
                         "unfinished_calls": sample.unfinished,
+                        "first_entry_at": _time(sample.first),
+                        "last_entry_at": _time(sample.last),
                     }
                     for at, sample in samples.items()
                 ],
@@ -530,6 +534,10 @@ class _Sample:
     missing: int
     """How many entries the sample's log is missing."""
     unfinished: int = 0
+    first: float | None = None
+    """When the first entry about its calls was written, in seconds since the epoch."""
+    last: float | None = None
+    """When the last entry about its calls was written, in seconds since the epoch."""
     calls: int = 0
     """The eval's calls, by `x-irid`."""
     sentinels: set[str] = field(default_factory=set[str])
@@ -548,6 +556,9 @@ class _Sample:
         # a call's part in its sample's counts, as the sidecar counts a sample's
         self.sentinels.add(sentinel)
         self.unfinished += not call.finished
+        times = [entry["time"] for entry in call.entries]
+        self.first = min(times) if self.first is None else min(self.first, *times)
+        self.last = max(times) if self.last is None else max(self.last, *times)
         if call.entries[0].get("eval_id") is not None:
             self.calls += 1
         for step in steps:

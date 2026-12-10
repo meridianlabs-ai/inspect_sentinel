@@ -3,9 +3,11 @@
 import io
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -24,6 +26,10 @@ from inspect_sentinel.analysis import (
 )
 from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
+
+if TYPE_CHECKING:
+    from pandas import DataFrame  # pyright: ignore[reportMissingTypeStubs]
+
 from tests.sidecar._traffic import (
     holding,
     inspect_headers,
@@ -98,6 +104,110 @@ async def test_an_agent_with_no_eval_gets_the_same_measures(tmp_path: Path) -> N
         total["model_calls_all_samples"],
         total["missing_calls"],
     ) == (2, 0, 0)
+
+
+def _retimed(path: Path, start: datetime) -> Path:
+    # the log as if each entry were written a minute after the one before it,
+    # its first, the `start` entry, at `start`
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    for entry in entries:
+        entry["time"] = start.timestamp() + 60 * (entry["sequence"] - 1)
+    path.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    return path
+
+
+_OCTOBER = datetime(2026, 10, 5, 9, 0, tzinfo=timezone.utc)
+_NOVEMBER = datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc)
+
+
+async def _two_calls_of_an_eval(out: io.StringIO) -> Handler:
+    # two calls of one sample of an eval
+    handler = await holding(
+        Handler(weather_rule("reject", "Tokyo"), record_log=StdoutRecordLog(out))
+    )
+    for id, irid in (("x", "irid-1"), ("y", "irid-2")):
+        await handler.request(replace(request(id), headers=inspect_headers(irid=irid)))
+        await handler.reply(reply(message(weather("Tokyo")), id=id))
+    return handler
+
+
+async def _two_calls_of_a_session(out: io.StringIO) -> Handler:
+    # two calls of an agent's session, which a header names, with no eval
+    handler = Handler(
+        weather_rule("reject", "Tokyo"),
+        record_log=StdoutRecordLog(out),
+        run_header="x-session-id",
+    )
+    for id, text in (("x", "What is the weather?"), ("y", "And now?")):
+        asked = request(id, user_text=text)
+        await handler.request(
+            replace(asked, headers={**asked.headers, "x-session-id": "s-1"})
+        )
+        await handler.reply(reply(message(weather("Tokyo")), id=id))
+    return handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "calls", [_two_calls_of_an_eval, _two_calls_of_a_session], ids=["eval", "no eval"]
+)
+async def test_a_samples_row_says_when_its_first_and_last_entries_were_written(
+    calls: Callable[[io.StringIO], Awaitable[Handler]], tmp_path: Path
+) -> None:
+    out = io.StringIO()
+    handler = await calls(out)
+    logged = _retimed(_written(handler, out, tmp_path / "a.log"), _NOVEMBER)
+    last = len(logged.read_text().splitlines())
+
+    [sample] = _rows(read_record_log(logged).samples)
+
+    # every entry but the log's `start` is about the sample's two calls
+    assert (sample["first_entry_at"], sample["last_entry_at"]) == (
+        _NOVEMBER + timedelta(minutes=1),
+        _NOVEMBER + timedelta(minutes=last - 1),
+    )
+
+
+@pytest.mark.anyio
+async def test_a_period_is_summed_up_by_the_samples_that_began_in_it(
+    tmp_path: Path,
+) -> None:
+    # The same agent's runs, through a sidecar that wrote one log in October,
+    # and, once it restarted, another in November. Each run is named by how
+    # its conversation opens, so the two logs name their runs alike.
+    october, november = io.StringIO(), io.StringIO()
+    earlier = await _agent_with_no_eval(october)
+    later = await _agent_with_no_eval(november)
+    logs = [
+        _retimed(_written(earlier, october, tmp_path / "october.log"), _OCTOBER),
+        _retimed(_written(later, november, tmp_path / "november.log"), _NOVEMBER),
+    ]
+
+    # as the record log's docs sum up a period
+    frames = read_record_log(logs)
+    named = _rows(frames.samples)
+    assert {s["sample_id"] for s in named if s["log"] == earlier.record_log_id} == {
+        s["sample_id"] for s in named if s["log"] == later.record_log_id
+    }
+    # pandas is untyped
+    table: Any = frames.samples
+    chosen: Any = table[table["first_entry_at"] >= _NOVEMBER]
+    keys = ["log", "eval_id", "sample_id"]
+    events: DataFrame = frames.events.merge(chosen[keys], on=keys)
+    samples: DataFrame = chosen
+    steps = sentinel_steps(events, samples)
+    summary = summarize_sentinel(steps, samples)
+
+    # the November log's runs, and their steps alone, though October's runs
+    # have the same names
+    assert {s["log"] for s in _rows(samples)} == {later.record_log_id}
+    assert [(s["log"], s["stage"], s["action"]) for s in _rows(steps)] == [
+        (later.record_log_id, "tool_call", "reject")
+    ]
+    [summed] = _rows(summary.events)
+    assert summed["steps"] == 1
+    [total] = _rows(summary.stats)
+    assert total["samples"] == 2
 
 
 @pytest.mark.anyio
