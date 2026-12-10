@@ -372,6 +372,9 @@ class SampleResultResult(BaseModel):
     """What the sample came to, the sentinel's store, and what the sentinel did over the sample."""
 
     sample_uuid: str
+    attempt: str = Field(
+        description="The attempt at the sample that the outcome, the store and the counts are of, as the `attempt` in its requests' `x-inspect-context`: the latest attempt the sidecar took a request of, or refused one of as busy. The sidecar keeps one attempt's state for each sample, so where it took no request of the attempt an eval is scoring, this names an earlier one, and the eval doesn't copy its store."
+    )
     outcome: Literal["proceed", "terminate"] = Field(
         description="`terminate` if a sentinel ended the sample's latest attempt."
     )
@@ -933,6 +936,7 @@ async def _answered(
         totals = run.totals
         return SampleResultResult(
             sample_uuid=given.sample_uuid,
+            attempt=run.attempt,
             outcome=run.outcome,
             store=run.store,
             steps={

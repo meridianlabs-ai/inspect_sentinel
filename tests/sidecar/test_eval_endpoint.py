@@ -1211,6 +1211,36 @@ async def test_a_sample_a_sentinel_ended_says_so() -> None:
     assert answered["result"]["outcome"] == "terminate"
 
 
+@pytest.mark.parametrize(
+    ("retry_body", "named"),
+    [(None, "attempt_2"), (b"not json", "attempt_1")],
+    ids=["a retry the sidecar took", "a retry it couldn't read"],
+)
+@pytest.mark.anyio
+async def test_a_sample_s_result_names_the_attempt_it_is_of(
+    retry_body: bytes | None, named: str
+) -> None:
+    # Inspect retries the sample. A retry whose only request the sidecar
+    # can't read leaves it holding the first attempt's state, so the answer
+    # says whose state it is, and the eval doesn't copy it.
+    handler = await holding(Handler(weather_rule()))
+    await handler.request(_asked("a"))
+    retry = _asked("b", "irid-2", attempt="attempt_2", attempt_number=2)
+    if retry_body is None:
+        await handler.request(retry)
+    else:
+        with pytest.raises(UnreadableError):
+            await handler.request(replace(retry, body=retry_body))
+
+    eval = await _eval(handler, "sample_result")
+    async with _client(handler) as client:
+        answered = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | eval
+        )
+
+    assert answered["result"]["attempt"] == named
+
+
 @pytest.mark.anyio
 async def test_a_sample_s_totals_count_each_step_once() -> None:
     handler = await holding(Handler([watches_the_model(), weather_rule()]))
