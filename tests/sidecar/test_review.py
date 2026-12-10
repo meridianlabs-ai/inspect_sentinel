@@ -967,8 +967,12 @@ async def test_a_turns_calls_are_shown_as_their_own_questions_show_the_call() ->
         (question,) = await _list_pending(client)
 
     (call,) = turn["turn"]["tool_calls"]
-    # bash has a viewer, which shows the command as code and not as a call
-    assert call["view"]["content"] == "```bash\nls\ncat notes.txt\n```\n"
+    # bash has a viewer, which shows the command as code and not as a call.
+    # The view may hold a placeholder that Inspect fills from the arguments.
+    shown = substitute_tool_call_content(
+        ToolCallContent(**call["view"]), call["arguments"]
+    ).content
+    assert shown == "```bash\nls\ncat notes.txt\n```\n"
     assert call["view"] == question["view"]["call"]
 
 
