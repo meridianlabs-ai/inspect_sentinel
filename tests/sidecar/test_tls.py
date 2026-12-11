@@ -33,6 +33,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed448
 from cryptography.x509.oid import NameOID
+from uvicorn.config import LOGGING_CONFIG
 
 from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._eval_endpoint import INFO_PATH, PATH, TOKEN_VARIABLE
@@ -148,7 +149,8 @@ def _sidecar(
     handler = Handler(weather_rule())
     listeners = apps(handler, arguments, tls)
     servers = [
-        uvicorn.Server(_config(listener, "127.0.0.1", tls)) for listener in listeners
+        uvicorn.Server(_config(listener, "127.0.0.1", tls, LOGGING_CONFIG))
+        for listener in listeners
     ]
     shim_port: list[int] = []
     # added once uvicorn has configured its logging, which drops a handler

@@ -35,6 +35,8 @@ class Request:
     format: Format | None = None
     """Which API the body is written in, if the proxy said. Without it, the API is worked out from `provider` and the body."""
 
+    proxy_call_id: str | None = None
+    """The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id or Envoy's `x-request-id`, for the record log. The caller may be able to set it, so nothing is told apart by it."""
     sdk_headers: Mapping[str, str] = field(default_factory=dict[str, str])
     """The headers of the caller's SDK that say how long it waits and how often it has tried, by lowercase name, where the caller sent them: `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count`. A proxy passes them on whatever its operator lists in `headers`. The sidecar reads the caller's timeout from them, and the sentinel is not shown them. The caller set them, so they are claims."""
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import io
 import json
 import logging
 import os
@@ -9,7 +11,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TextIO, cast
 
 import anyio
 import uvicorn
@@ -17,6 +19,7 @@ import yaml
 from inspect_ai.model import ModelConfig
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.applications import Starlette
+from uvicorn.config import LOGGING_CONFIG
 
 from .._config import parse_config_file
 from .._decorators import eval_only_names
@@ -28,6 +31,7 @@ from ._host import SidecarHost, judge_model_settings
 from ._http import HEALTH_PATH, health_route
 from ._load import JUDGING_TIMEOUT, MAX_AGENT_CALLS, RETRY_AFTER
 from ._proxy_endpoint import proxy_app
+from ._record_log import StdoutRecordLog
 from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_folder
 from ._reply_stream import KEEPALIVE_SECONDS
 from ._sign import TIMESTAMP_WINDOW
@@ -225,6 +229,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="SECONDS",
         help="How long a question waits for a person's answer before it expires, when the sentinel asks one during an Inspect eval, which shows the question in its approval UI. A question that expires is answered with caution: rejected if that was offered, otherwise the run is ended. The eval then stops waiting for the person, and its approval panel withdraws the prompt. A console prompt stays open until someone answers, and an ACP client may still show its card: an answer to either is not used. By default a question has no expiry, as a person may take days. The model request is answered at once and doesn't wait meanwhile: the eval keeps a separate request open at the sidecar to learn when the question closes. The wait is not counted against --judging-timeout.",
     )
+    parser.add_argument(
+        "--record-log",
+        choices=["stdout"],
+        default=None,
+        help="Write the record log: an entry for each record a monitor or protocol makes, each stage's outcome for a call, and each question for a person, as each happens, for every call, an agent's with no eval included. stdout writes each entry as a line of JSON on standard output, and the sidecar's own logging, its access log included, goes to standard error. The operator's log system keeps the lines, and keeps them from being rewritten. Off by default.",
+    )
+    parser.add_argument(
+        "--record-log-fallback",
+        choices=["fail_open", "fail_closed"],
+        default="fail_open",
+        help="What the sidecar does once an entry can't be written to the record log, as when standard output is closed. fail_open, the default, carries on and warns on standard error: an agent doesn't stop because its log broke, and the entries' numbers show the gap. fail_closed puts the sidecar out of service until it restarts: each answer waits for the entries made before it, and once one is lost the sidecar hands on only refusals, answers its proxy that the call wasn't judged (unlogged), answers an eval nothing, and fails its health check. It needs --release whole.",
+    )
 
 
 class EnvoySettings(BaseModel):
@@ -300,6 +316,8 @@ class ServerSettings(BaseModel):
     run_header: str | None = None
     release: Literal["whole", "early"] | None = None
     keepalive: float | None = None
+    record_log: Literal["stdout"] | None = None
+    record_log_fallback: Literal["fail_open", "fail_closed"] | None = None
 
 
 # each setting of the stanza, with the option that overrides it, and what it
@@ -358,6 +376,8 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
             "run_header",
             "release",
             "keepalive",
+            "record_log",
+            "record_log_fallback",
         )
     },
 }
@@ -397,6 +417,15 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             option, dest, convert = _OPTIONS[name]
             if not overridden(option):
                 setattr(arguments, dest, convert(value, base))
+    if (
+        arguments.record_log is not None
+        and arguments.record_log_fallback == "fail_closed"
+        and arguments.release == "early"
+    ):
+        # as the handler would refuse, said before anything is loaded
+        parser.error(
+            "--record-log-fallback fail_closed needs --release whole: text released early has gone out before its entries are written."
+        )
     return arguments
 
 
@@ -465,11 +494,14 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
 _KEYS = frozenset({"sentinel", "server", "tasks_folder"})
 
 
-def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
+def handler_from_arguments(
+    arguments: argparse.Namespace, *, record_log_stream: TextIO | None = None
+) -> Handler:
     """Build the handler the arguments describe.
 
     Args:
         arguments: Parsed arguments that `add_arguments` defined.
+        record_log_stream: Where a record log on standard output is written, as `reserve_standard_output` gives it. The process's standard output, as it is at each write, if None.
 
     Raises:
         ValueError: If a `--model-role` is not `ROLE=MODEL` or `ROLE={model: MODEL, ...}`, a setting for a judge model is not one the sidecar takes, two roles give one connection pool different settings, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
@@ -523,6 +555,10 @@ def handler_from_arguments(arguments: argparse.Namespace) -> Handler:
         timestamp_window=arguments.timestamp_window,
         review_timeout=arguments.review_timeout,
         run_header=arguments.run_header,
+        record_log=StdoutRecordLog(record_log_stream)
+        if arguments.record_log == "stdout"
+        else None,
+        record_log_fallback=arguments.record_log_fallback,
     )
 
 
@@ -586,11 +622,15 @@ def apps(
     proxy = proxy_app(
         handler, max_body_bytes=arguments.max_body_bytes, health_notice=notice
     )
+
+    def out_of_service() -> bool:
+        return handler.record_log_failed
+
     results = not arguments.no_eval_results
     health = (
         [
             Listener(
-                Starlette(routes=[health_route(notice)]),
+                Starlette(routes=[health_route(notice, out_of_service)]),
                 arguments.health_port,
                 tls=False,
             )
@@ -628,7 +668,10 @@ def apps(
     return [
         Listener(proxy, arguments.port, client_certificate=True),
         # an eval presents its token, and no client certificate
-        Listener(Starlette(routes=[*evals, health_route(notice)]), arguments.eval_port),
+        Listener(
+            Starlette(routes=[*evals, health_route(notice, out_of_service)]),
+            arguments.eval_port,
+        ),
         *health,
     ]
 
@@ -644,33 +687,100 @@ def serve(handler: Handler, arguments: argparse.Namespace) -> None:
         ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
     """
     _quiet_health_checks()
-    tls = read_tls(
-        arguments.tls_cert,
-        arguments.tls_key,
-        arguments.tls_client_ca,
-        arguments.tls_post_quantum,
+    log_config = (
+        _logging_on_stderr() if arguments.record_log == "stdout" else LOGGING_CONFIG
     )
-    servers = [
-        uvicorn.Server(_config(listener, arguments.host, tls))
-        for listener in apps(handler, arguments, tls)
-    ]
-    shim = _envoy_shim(handler, arguments, tls)
     try:
+        # built here, so that a sidecar that can't serve still writes the
+        # entries it made, its record log's start among them
+        tls = read_tls(
+            arguments.tls_cert,
+            arguments.tls_key,
+            arguments.tls_client_ca,
+            arguments.tls_post_quantum,
+        )
+        servers = [
+            uvicorn.Server(_config(listener, arguments.host, tls, log_config))
+            for listener in apps(handler, arguments, tls)
+        ]
+        shim = _envoy_shim(handler, arguments, tls)
         anyio.run(_serve_all, servers, shim, handler, tls)
     except KeyboardInterrupt:
         # a server that stops for Ctrl-C raises it again once it has stopped,
         # and stopping is what was asked, as `uvicorn.run` takes it
         pass
+    finally:
+        # the record log's last entries, for as long as a destination that
+        # stopped taking them is worth waiting for, and what was lost said
+        handler.close_record_log(_FLUSH_WAIT)
 
 
-def _config(listener: Listener, host: str, tls: ServerTls | None) -> uvicorn.Config:
+_FLUSH_WAIT = 10.0
+"""How long a sidecar that stops waits for its record log's last entries to be written, in seconds."""
+
+
+def reserve_standard_output() -> TextIO:
+    """Keep the process's standard output for the record log alone, from now on.
+
+    The returned stream writes to what standard output was. Standard output itself is then standard error, so that anything else written there, as by `print()` in a sentinel's own code or by a library, at load or while judging, never comes between the record log's entries. Where standard error wasn't open, it is a discard, and so is standard output where standard error can't take its place. Call it before the sentinel is loaded.
+
+    Where standard output wasn't open, as when the sidecar was started with it closed, the returned stream fails every write, so the record log finds it can't write each entry and each call is as `record_log_fallback` says, and standard output is standard error, so that the sidecar still starts.
+    """
+    if sys.stderr is None:
+        # Standard error wasn't open: it is a discard, from its own descriptor
+        # on, which nothing reserved below can then be given.
+        nothing = os.open(os.devnull, os.O_WRONLY)
+        if nothing != _STDERR:
+            os.dup2(nothing, _STDERR)
+            os.close(nothing)
+        sys.stderr = os.fdopen(_STDERR, "w", encoding="utf-8")
+    stdout = sys.stdout
+    if stdout is None:
+        sys.stdout = sys.stderr
+        return cast(TextIO, _Unavailable())
+    try:
+        stdout.flush()
+        out = stdout.fileno()
+        kept = os.fdopen(os.dup(out), "w", encoding="utf-8")
+    except (OSError, ValueError):
+        sys.stdout = sys.stderr
+        return cast(TextIO, _Unavailable())
+    try:
+        os.dup2(sys.stderr.fileno(), out)
+    except (OSError, ValueError):
+        # nothing else may reach the record log's stream, so what else is
+        # written to standard output is discarded
+        nothing = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nothing, out)
+        os.close(nothing)
+    return kept
+
+
+_STDERR = 2
+
+
+class _Unavailable(io.TextIOBase):
+    # standard output that wasn't open when the sidecar started
+    def write(self, s: str) -> int:
+        raise OSError("Standard output wasn't open when the sidecar started.")
+
+
+def _config(
+    listener: Listener,
+    host: str,
+    tls: ServerTls | None,
+    log_config: dict[str, Any],
+) -> uvicorn.Config:
     if tls is None or not listener.tls:
-        return uvicorn.Config(listener.app, host=host, port=listener.port)
+        return uvicorn.Config(
+            listener.app, host=host, port=listener.port, log_config=log_config
+        )
     cas = tls.client_ca_certs if listener.client_certificate else None
     config = uvicorn.Config(
         listener.app,
         host=host,
         port=listener.port,
+        log_config=log_config,
         ssl_certfile=tls.cert,
         ssl_keyfile=tls.key,
         ssl_cert_reqs=ssl.CERT_REQUIRED if cas is not None else ssl.CERT_NONE,
@@ -776,6 +886,16 @@ async def _serve_all(
             # the HTTP servers have stopped, on a signal, and the shim with them
             with anyio.CancelScope(shield=True):
                 await envoy.stop(_SHIM_GRACE)
+
+
+def _logging_on_stderr() -> dict[str, Any]:
+    # uvicorn writes its access log to standard output, where the record log's
+    # entries go, which are then alone there
+    config = copy.deepcopy(LOGGING_CONFIG)
+    for handler in config["handlers"].values():
+        if handler.get("stream") == "ext://sys.stdout":
+            handler["stream"] = "ext://sys.stderr"
+    return config
 
 
 # how often the sidecar checks whether its certificates are about to expire,

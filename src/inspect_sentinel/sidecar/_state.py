@@ -22,6 +22,7 @@ from ._exchange import Refuse, Request
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
 from ._load import Budget, CallKey
+from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
@@ -90,6 +91,9 @@ class StageOutcome:
     action: str | None = None
     """The action of the step's decision, where it was judged and a protocol decided."""
 
+    models: list[ModelUsed] = field(default_factory=list[ModelUsed])
+    """The models the step's monitors and protocols called, each once, in the order first called: as many as had been called by the time it is read, whether or not the step was judged. Kept only for a handler that writes a record log, which alone reads it."""
+
 
 REPLY_STAGES = frozenset[Stage]({"model_output", "tool_call"})
 """The stages of a reply. The others are a request's."""
@@ -122,6 +126,12 @@ class Tried:
     """Where the attempt comes among the attempts at its request, in the order `State.attempts` lists them. The state gives it as it begins the attempt, so `request_result` and a sample's totals order a request's attempts alike."""
     forgotten: bool = False
     """Whether the attempt was taken out of what `request_result` reports for the request, as a try that reattached to a paused model call is."""
+    judging_time: float = 0.0
+    """For a call no eval follows, how long the sentinel took to judge it, in seconds, for the record log. An eval's attempt keeps its own, `Attempt.judging_time`."""
+    judging_usage: dict[ModelUsed, ModelUsage] = field(
+        default_factory=dict[ModelUsed, ModelUsage]
+    )
+    """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
         """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
@@ -230,6 +240,8 @@ class Attempt:
         default_factory=dict[ModelUsed, ModelUsage]
     )
     """What the provider billed for each model the sentinel called while judging the attempt, in the order first billed. A reply from inspect_ai's cache and a call that failed weren't billed, so a model with only those has no entry. Kept for an attempt whose reply never came too, since its request was judged and billed."""
+    reply_usage: ModelUsage | None = None
+    """What the provider billed for the latest reply of the attempt the sidecar read, for the record log: kept as soon as it is read, so that one whose judging then failed or stopped still counts it."""
 
     settled: anyio.Event = field(default_factory=anyio.Event)
     """Set once the attempt is decided or not judged, for a `request_result` that waits."""
@@ -239,6 +251,28 @@ class Attempt:
 
     review_tries: dict[str, int] = field(default_factory=dict[str, int])
     """For each of `reviews`, by the question's id: the number of the try at which the question was asked, counted from 1. A later try of a paused model call reuses this attempt and adds none, so the try number can't be worked out from the attempt's position among the request's attempts."""
+
+    unshown: list[Review] = field(
+        default_factory=list[Review], repr=False, compare=False
+    )
+    """The questions of the attempt that `request_result` doesn't report: those asked through a team's own channel. They are closed with the attempt, as its own questions are, so the record log never has one open after the call's end."""
+
+    where: Where | None = field(default=None, repr=False, compare=False)
+    """The call, as the record log's entries name it, where the handler writes a record log."""
+
+    on_settled: Callable[[Attempt], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
+
+    end_logged: bool = field(default=False, repr=False, compare=False)
+    """Whether the record log has the attempt's `end` entry, which it has once."""
+
+    judgings: int = field(default=0, repr=False, compare=False)
+    """How many judgings of the attempt run now, in this process. Its `end` entry waits for them."""
+
+    paused: bool = field(default=False, repr=False, compare=False)
+    """Whether the attempt is one a person was asked about, the try `request_result` reports for its call whatever tries came after. Kept here for its `end` entry, which may be written once the sample has ended and the handler has let the call go."""
 
     @property
     def stages(self) -> list[StageOutcome]:
@@ -308,12 +342,18 @@ class Attempt:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
-        self.settled.set()
+        self._settle()
 
     def not_judged(self, reason: NotJudged) -> None:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
+        self._settle()
+
+    def _settle(self) -> None:
+        first = not self.settled.is_set()
         self.settled.set()
+        if first and self.on_settled is not None:
+            self.on_settled(self)
 
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
@@ -687,6 +727,10 @@ class Held:
     """For an eval's request, a digest that identifies the request. A request sent again under the same `x-irid` must have the same digest to count as a try of the same model call."""
     message_keys: tuple[str, ...] = ()
     """Each of the request's messages as the model is sent it (`sent_keys`): what a question before a generate compares, and what `Conversation.sent_to` counts once the request goes to the provider."""
+    where: Where = field(default_factory=lambda: Where(""))
+    """The call, as the record log's entries name it. For a model call paused for a person, it moves to each try the proxy passes on."""
+    tried: Tried = field(default_factory=Tried)
+    """The steps the request and its reply reached: the attempt's, for an eval's request, and the exchange's own otherwise, from which the record log's entries for the steps it didn't judge are written."""
     asked: Format | None = None
     """The API the proxy said the request is written in, which its reply is read as, whatever the reply's own `format` says: a compaction's reply is read as a compaction only when the request was one."""
     budget: Budget | None = None
@@ -1153,6 +1197,32 @@ class RefusedSampleAttempts:
     def take(self, sample: InspectSample) -> tuple[int, str] | None:
         """Transfer the remembered ordering to the run when this eval claims it."""
         return self._attempts.pop(_eval_key(sample.sample_uuid, sample.eval_id))
+
+
+class SampleNumbers:
+    """How many entries of the record log each sample has had, and each run no eval names, so that a reader can tell whose entry is missing. A count is dropped once no entry has been about its sample for as long as a run is kept, so that a long-running sidecar doesn't keep one for every sample it ever saw; a sample written about after that is counted afresh, from 1, and each count says the log's number for the entry it began at."""
+
+    def __init__(self, expiry: float) -> None:
+        self._counts = _Expiring[tuple[int, int]](expiry)
+
+    def next(self, eval_id: str | None, sample: str, sequence: int) -> tuple[int, int]:
+        """Count one more entry about a sample.
+
+        Args:
+            eval_id: The eval that names the sample, or None for a run no eval names.
+            sample: The sample's `sample_uuid`, or the run's key where no eval names it.
+            sequence: The entry's number in the log.
+
+        Returns:
+            The entry's number among the sample's entries in its count, from 1, and the log's number for the entry the count began at.
+        """
+        key = json.dumps([eval_id, sample])
+        counted = self._counts.get(key)
+        number, began = (
+            (1, sequence) if counted is None else (counted[0] + 1, counted[1])
+        )
+        self._counts.put(key, (number, began))
+        return number, began
 
 
 class _Expiring(Generic[V]):

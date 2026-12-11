@@ -25,6 +25,7 @@ from ._json_rpc import (
     METHOD_NOT_FOUND,
     SENTINEL_FAILED,
     UNKNOWN_STREAM,
+    UNLOGGED,
     UNREADABLE,
     UNREGISTERED,
     RpcError,
@@ -39,8 +40,10 @@ from ._proxy_streams import (
     REPLY_HEADERS,
     STREAM_EXPIRY,
     BeginReplyParams,
+    FinishedOutput,
     NextReleaseParams,
     NextReleaseResult,
+    ReleaseOutput,
     ReplyChunkParams,
     ReplyStreams,
     StreamParams,
@@ -79,6 +82,10 @@ class JudgeRequestParams(BaseModel):
         description="The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sidecar reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
     )
     body: dict[str, Any] = Field(description="The request's JSON body.")
+    proxy_call_id: str | None = Field(
+        default=None,
+        description="The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sidecar writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sidecar tells nothing apart by it. A sidecar older than this field ignores it, as it does any field it doesn't know.",
+    )
 
 
 class JudgeReplyParams(BaseModel):
@@ -171,6 +178,10 @@ _ERRORS: dict[int, tuple[str, str]] = {
         "unknown_stream",
         f"The reply stream a call names was never begun, has ended, or expired after no call named it. A proxy hook that lost its stream refuses the call. {_NOT_JUDGED}",
     ),
+    UNLOGGED: (
+        "unlogged",
+        f"The sidecar's record log lost an entry, or didn't write one in time, and the sidecar was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. {_NOT_JUDGED}",
+    ),
 }
 
 _METHODS: dict[str, tuple[type[BaseModel], tuple[type[BaseModel], ...]]] = {
@@ -207,7 +218,9 @@ def proxy_app(
 
     A refusal is a result, because it is a decision. A request or reply that was not judged is answered with a JSON-RPC error: one that couldn't be read, one the sentinel failed on, and one the sentinel didn't finish judging within the handler's `judging_timeout` each have a code of their own, which the schema lists under `errors`. A proxy hook refuses the call on any of them, unless its operator has chosen to let calls that weren't judged through, as Inspect fails a sample whose sentinel fails. A call larger than `max_body_bytes` is not read, and is answered with an HTTP 413.
 
-    The app also answers a health check at `/health`, which a proxy doesn't call.
+    Under the handler's `record_log_fallback` of `fail_closed`, each answer that lets a request or a reply go on waits for the record log's entries made so far, and once the record log has failed is the error `unlogged` in its place. A refusal is given as it is.
+
+    The app also answers a health check at `/health`, which a proxy doesn't call, and which answers 503 once the record log has failed so.
 
     Args:
         handler: Judges each request and each reply.
@@ -248,12 +261,19 @@ def proxy_app(
                     "A call needs an id, because its answer says what to do.",
                 )
             result = await _judge(handler, streams, asked.method, asked.params)
+            if _goes_on(result) and not await handler.record_log_written():
+                # the gate of `record_log_fallback: fail_closed`, as the
+                # answer leaves: only a refusal is handed on once it has failed
+                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
         except RpcError as ex:
             return failed(id, ex)
         return answered(id, result)
 
     return Starlette(
-        routes=[Route(PATH, call, methods=["POST"]), health_route(health_notice)],
+        routes=[
+            Route(PATH, call, methods=["POST"]),
+            health_route(health_notice, lambda: handler.record_log_failed),
+        ],
         lifespan=lifespan,
     )
 
@@ -298,6 +318,19 @@ async def _judge(
         raise _not_judged(ex, what, id) from None
 
 
+def _goes_on(result: BaseModel) -> bool:
+    # Whether an answer lets anything of a call go on: a request or a reply
+    # passed on or replaced, or a reply stream's bytes to send, or its end,
+    # which lets a provider's error with no body through as it is. A refusal,
+    # an error event, and a call that was only taken let nothing.
+    if isinstance(result, NextReleaseResult):
+        return any(
+            isinstance(output, ReleaseOutput | FinishedOutput)
+            for output in result.outputs
+        )
+    return not isinstance(result, RefuseResult | TakenResult)
+
+
 def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
     # the JSON-RPC error that says a request or reply wasn't judged, and why
     if isinstance(ex, JudgingTimeoutError):
@@ -327,6 +360,7 @@ def _request(given: JudgeRequestParams) -> Request:
         user=given.user,
         body=json.dumps(given.body).encode(),
         headers={name.lower(): value for name, value in given.headers.items()},
+        proxy_call_id=given.proxy_call_id,
         sdk_headers={name.lower(): value for name, value in given.sdk_headers.items()},
     )
 

@@ -1,4 +1,7 @@
 import argparse
+import base64
+import io
+import json
 import logging
 import os
 import re
@@ -10,6 +13,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -26,7 +30,9 @@ from inspect_sentinel._types import Monitor, MonitorGroup, Protocol
 from inspect_sentinel.sidecar import Handler, Refuse
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._inspect_client import judgment
+from inspect_sentinel.sidecar._json_rpc import UNLOGGED
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
+from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._registration import (
     RegistrationError,
     TaskRegistration,
@@ -36,6 +42,7 @@ from inspect_sentinel.sidecar._serve import (
     _HealthCheckFilter,
     _quiet_health_checks,
     add_arguments,
+    apps,
     handler_from_arguments,
     parse_arguments,
 )
@@ -115,6 +122,42 @@ def _arguments(*given: str) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     add_arguments(parser)
     return parser.parse_args(list(given))
+
+
+class _Refuses:
+    def write(self, entry: str) -> None:
+        raise RecordLogError("The destination refused the entry.")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failed", [False, True], ids=["whole", "failed"])
+async def test_every_port_with_a_health_check_says_whether_the_record_log_failed(
+    failed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(TOKEN_VARIABLE, "s3cret")
+    # under fail_closed, a log that can't take its start has failed
+    handler = Handler(
+        no_tokyo(),
+        record_log=_Refuses() if failed else StdoutRecordLog(io.StringIO()),
+        record_log_fallback="fail_closed",
+    )
+    assert handler.flush_record_log(5)
+    arguments = _arguments(
+        "--sentinel",
+        "no_tokyo",
+        *("--port", "8900", "--eval-port", "8901", "--health-port", "8902"),
+    )
+
+    answered: dict[int, int] = {}
+    for listener in apps(handler, arguments):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=listener.app), base_url="http://sidecar"
+        ) as client:
+            answered[listener.port] = (await client.get("/health")).status_code
+
+    # the port for proxies, the endpoint for evals' own and the health port
+    status = 503 if failed else 200
+    assert answered == {8900: status, 8901: status, 8902: status}
 
 
 def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
@@ -727,6 +770,124 @@ _LISTENING = re.compile(r"(Uvicorn|Envoy shim) running on \S*:(\d+)")
 """The sidecar's line saying where a server listens, which gives the port the system chose for port 0: the number after the address's last colon, past an IPv6 host's own."""
 
 
+_PRINTS = """
+from inspect_sentinel import BeforeToolCall, Context, Decision, Escalations, protocol
+
+
+@protocol
+def lets_all_through():
+    print("loading the rule")
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        print("judging a call")
+        return Decision.proceed()
+
+    return decide
+"""
+
+
+def test_a_sidecar_writes_its_record_log_alone_on_standard_output(
+    tmp_path: Path,
+) -> None:
+    # a sentinel whose code prints, as it is loaded and as it judges
+    (tmp_path / "lets_all_through.py").write_text(_PRINTS)
+    serving = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import lets_all_through\n"
+            "from inspect_sentinel.sidecar.__main__ import main\n"
+            "main()",
+            "--sentinel",
+            "lets_all_through",
+            "--port",
+            "0",
+            "--record-log",
+            "stdout",
+        ],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    )
+    log: list[str] = []
+    port: list[int] = []
+    started = threading.Event()
+
+    def read_log() -> None:
+        assert serving.stderr is not None
+        try:
+            with serving.stderr as stream:
+                for line in stream:
+                    log.append(line)
+                    listening = _LISTENING.search(line)
+                    if listening is not None:
+                        port.append(int(listening[2]))
+                        started.set()
+        finally:
+            started.set()
+
+    reader = threading.Thread(target=read_log, daemon=True)
+    reader.start()
+    try:
+        started.wait(60)
+        assert port, "".join(log)
+        endpoint = f"http://127.0.0.1:{port[0]}/proxy/v1"
+        for method, params in [
+            ("judge_request", {"body": json.loads(request("x").body)}),
+            (
+                "judge_reply",
+                {
+                    "status": 200,
+                    "content_type": "application/json",
+                    "body": base64.b64encode(message(weather("Oslo"))).decode(),
+                },
+            ),
+        ]:
+            answered = httpx.post(
+                endpoint,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": {
+                        "id": "x",
+                        "provider": "anthropic",
+                        "model": "claude-test",
+                    }
+                    | params,
+                },
+                timeout=10,
+            )
+            assert answered.json()["result"]["action"] == "pass"
+        serving.send_signal(signal.SIGINT)
+        serving.wait(timeout=30)
+        assert serving.stdout is not None
+        written = serving.stdout.read()
+    finally:
+        if serving.poll() is None:
+            serving.kill()
+            serving.wait()
+        reader.join(timeout=30)
+
+    # every line of standard output is an entry
+    entries = [json.loads(line) for line in written.splitlines()]
+    assert [(e["sequence"], e["type"]) for e in entries] == [
+        (1, "start"),
+        (2, "record"),
+        (3, "stage"),
+        (4, "end"),
+    ]
+    # uvicorn's access log, which it writes to standard output by default, and
+    # what the sentinel printed, go to standard error
+    printed = "".join(log)
+    assert "POST /proxy/v1" in printed
+    assert "loading the rule" in printed and "judging a call" in printed
+
+
 @pytest.mark.parametrize(
     ("given", "keepalive"), [(["--keepalive", "5"], 5.0), (["--keepalive", "0"], None)]
 )
@@ -806,3 +967,194 @@ def test_a_review_timeout_without_end_is_an_error() -> None:
 def test_a_timestamp_window_of_no_time_is_an_error() -> None:
     with pytest.raises(ValueError, match="timestamp window"):
         Handler(weather_rule(), timestamp_window=0)
+
+
+@pytest.mark.parametrize(
+    ("fallback", "passed"),
+    [("fail_open", True), ("fail_closed", False)],
+)
+def test_a_sidecar_started_with_standard_output_closed_serves_as_its_fallback_says(
+    tmp_path: Path, fallback: str, passed: bool
+) -> None:
+    (tmp_path / "lets_all_through.py").write_text(_PRINTS)
+    sidecar = (
+        "import lets_all_through\n"
+        "from inspect_sentinel.sidecar.__main__ import main\n"
+        "main()"
+    )
+    arguments = [
+        "--sentinel",
+        "lets_all_through",
+        "--port",
+        "0",
+        "--record-log",
+        "stdout",
+        "--record-log-fallback",
+        fallback,
+    ]
+    # what launches it closes standard output first
+    launcher = (
+        "import os, sys\n"
+        "os.close(1)\n"
+        f"os.execv(sys.executable, [sys.executable, '-c', {sidecar!r}, *{arguments!r}])"
+    )
+    serving = subprocess.Popen(
+        [sys.executable, "-c", launcher],
+        cwd=tmp_path,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    )
+    log: list[str] = []
+    port: list[int] = []
+    started = threading.Event()
+
+    def read_log() -> None:
+        assert serving.stderr is not None
+        try:
+            with serving.stderr as stream:
+                for line in stream:
+                    log.append(line)
+                    listening = _LISTENING.search(line)
+                    if listening is not None:
+                        port.append(int(listening[2]))
+                        started.set()
+        finally:
+            started.set()
+
+    reader = threading.Thread(target=read_log, daemon=True)
+    reader.start()
+    try:
+        started.wait(60)
+        assert port, "".join(log)
+        answers: list[dict[str, Any]] = []
+        for method, params in [
+            ("judge_request", {"body": json.loads(request("x").body)}),
+            (
+                "judge_reply",
+                {
+                    "status": 200,
+                    "content_type": "application/json",
+                    "body": base64.b64encode(message(weather("Oslo"))).decode(),
+                },
+            ),
+        ]:
+            answers.append(
+                httpx.post(
+                    f"http://127.0.0.1:{port[0]}/proxy/v1",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": method,
+                        "params": {
+                            "id": "x",
+                            "provider": "anthropic",
+                            "model": "claude-test",
+                        }
+                        | params,
+                    },
+                    timeout=10,
+                ).json()
+            )
+        serving.send_signal(signal.SIGINT)
+        serving.wait(timeout=30)
+    finally:
+        if serving.poll() is None:
+            serving.kill()
+            serving.wait()
+        reader.join(timeout=30)
+
+    # it started, and its first entry, the log's start, which can't be
+    # written, decided every answer as the fallback says
+    for answer in answers:
+        if passed:
+            assert answer["result"]["action"] == "pass"
+        else:
+            assert answer["error"]["code"] == UNLOGGED
+    assert "Traceback" not in "".join(log)
+
+
+def test_a_sidecar_started_with_standard_error_closed_keeps_its_record_log_apart(
+    tmp_path: Path,
+) -> None:
+    # a sentinel whose code prints, as it is loaded and as it judges, where
+    # standard error, which would take what it prints, is closed
+    (tmp_path / "lets_all_through.py").write_text(_PRINTS)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    sidecar = (
+        "import lets_all_through\n"
+        "from inspect_sentinel.sidecar.__main__ import main\n"
+        "main()"
+    )
+    arguments = [
+        "--sentinel",
+        "lets_all_through",
+        "--port",
+        str(port),
+        "--record-log",
+        "stdout",
+    ]
+    launcher = (
+        "import os, sys\n"
+        "os.close(2)\n"
+        f"os.execv(sys.executable, [sys.executable, '-c', {sidecar!r}, *{arguments!r}])"
+    )
+    serving = subprocess.Popen(
+        [sys.executable, "-c", launcher],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        encoding="utf-8",
+        errors="replace",
+    )
+    endpoint = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                if httpx.get(f"{endpoint}/health", timeout=1).is_success:
+                    break
+            except httpx.HTTPError:
+                pass
+            assert time.monotonic() < deadline and serving.poll() is None
+            time.sleep(0.1)
+        for method, params in [
+            ("judge_request", {"body": json.loads(request("x").body)}),
+            (
+                "judge_reply",
+                {
+                    "status": 200,
+                    "content_type": "application/json",
+                    "body": base64.b64encode(message(weather("Oslo"))).decode(),
+                },
+            ),
+        ]:
+            answered = httpx.post(
+                f"{endpoint}/proxy/v1",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": {
+                        "id": "x",
+                        "provider": "anthropic",
+                        "model": "claude-test",
+                    }
+                    | params,
+                },
+                timeout=10,
+            )
+            assert answered.json()["result"]["action"] == "pass"
+        serving.send_signal(signal.SIGINT)
+        written, _ = serving.communicate(timeout=30)
+    finally:
+        if serving.poll() is None:
+            serving.kill()
+            serving.wait()
+
+    # every line of standard output is an entry, and what was printed is gone
+    entries = [json.loads(line) for line in written.splitlines()]
+    assert [e["type"] for e in entries] == ["start", "record", "stage", "end"]

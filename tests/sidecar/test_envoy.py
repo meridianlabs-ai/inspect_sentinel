@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import io
 import json
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, read_reply
 from inspect_sentinel.sidecar._handler import RequestResult
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import KEEPALIVE
 from inspect_sentinel.sidecar.envoy import envoy_yaml
 from tests.sidecar._envoy import IMAGE, Scripted, Stack, docker_missing, envoy_stack
@@ -792,6 +795,60 @@ def test_sentinel_is_shown_inspects_headers_and_never_a_credential(
     assert set(seen[0]) == {"x-inspect-context", "x-irid"}
     # the provider still gets the credentials
     assert stack.provider.received[0].headers["x-api-key"] == "secret"
+
+
+def test_a_caller_cant_set_the_id_the_record_log_is_matched_on(stack: Stack) -> None:
+    out = io.StringIO()
+    handler = Handler(weather_rule(), record_log=StdoutRecordLog(out))
+    stack.use(handler)
+    _answer_with(stack, "anthropic", False)
+
+    # two calls that send the same id, one that sends none, and one with no
+    # body, which the sidecar refuses as its first answer
+    for sent, body in [
+        ({"x-request-id": "forged-1"}, _body("anthropic", False)),
+        ({"x-request-id": "forged-1"}, _body("anthropic", False)),
+        ({}, _body("anthropic", False)),
+        ({"x-request-id": "forged-2"}, None),
+    ]:
+        httpx.post(
+            f"{stack.url}/v1/messages", json=body, headers=sent, timeout=_TIMEOUT
+        )
+
+    assert handler.flush_record_log(5)
+    entries = [json.loads(line) for line in out.getvalue().splitlines()]
+    ends = [entry for entry in entries if entry["type"] == "end"]
+    exchanges = [end["exchange"] for end in ends]
+
+    def logged() -> list[dict[str, Any]]:
+        # Envoy's line for each of these calls, found by the exchange its
+        # entries name; an earlier test's lines may still be arriving
+        return [line for line in stack.access_log() if line["exchange"] in exchanges]
+
+    # Envoy writes its access log within a tenth of a second
+    deadline = time.monotonic() + 10
+    while len(logged()) < len(exchanges) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    lines = {line["exchange"]: line for line in logged()}
+
+    # each call has its own exchange, in its entries and in Envoy's line for it,
+    # which no caller sets, whatever x-request-id the caller sent
+    assert len(set(exchanges)) == len(lines) == 4
+    # x-request-id is the caller's where the caller sent one, so two calls
+    # share it
+    called = [end["proxy_call_id"] for end in ends]
+    assert called[:2] == ["forged-1", "forged-1"] and called[3] == "forged-2"
+    assert called == [lines[exchange]["request_id"] for exchange in exchanges]
+    # the rest of what Envoy knows of each call, which the record log leaves to it
+    assert {
+        (line["method"], line["path"], line["user_agent"].split("/")[0])
+        for line in lines.values()
+    } == {("POST", "/v1/messages", "python-httpx")}
+    assert all(
+        isinstance(line[field], int)
+        for line in lines.values()
+        for field in ("bytes_received", "bytes_sent", "duration")
+    )
 
 
 def test_reply_larger_than_the_shim_holds_is_refused() -> None:

@@ -23,6 +23,7 @@ from inspect_sentinel.sidecar._json_rpc import (
     PARSE_ERROR,
     SENTINEL_FAILED,
     UNKNOWN_STREAM,
+    UNLOGGED,
     UNREADABLE,
     UNREGISTERED,
 )
@@ -506,6 +507,7 @@ def test_schema_file_says_a_call_not_judged_is_refused() -> None:
         str(JUDGING_TIMEOUT),
         str(UNREGISTERED),
         str(UNKNOWN_STREAM),
+        str(UNLOGGED),
     }
     assert all("refuses the call" in error["description"] for error in errors.values())
 

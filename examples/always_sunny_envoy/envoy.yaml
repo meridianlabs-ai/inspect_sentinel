@@ -193,6 +193,10 @@ static_resources:
                   cluster_name: sentinel_shim
               failure_mode_allow: false
               message_timeout: 3600s
+              metadata_options:
+                receiving_namespaces:
+                  untyped:
+                  - inspect_sentinel
               processing_mode:
                 request_header_mode: SEND
                 request_body_mode: BUFFERED

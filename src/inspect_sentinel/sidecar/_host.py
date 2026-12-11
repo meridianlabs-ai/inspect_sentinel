@@ -286,6 +286,11 @@ class SidecarHost:
             self._roles[name] = _Role(model, _call_settings(own))
 
     @property
+    def roles(self) -> dict[str, str]:
+        """The model each role generates with."""
+        return {name: str(role.model) for name, role in self._roles.items()}
+
+    @property
     def eval(self) -> EvalContext | None:
         """None: the sidecar's host serves every run, and `RunHost` tells a run's sentinel which sample it is."""
         return None

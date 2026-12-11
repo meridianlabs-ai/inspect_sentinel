@@ -4,8 +4,10 @@ description: What a sentinel did, added up over many logs.
 reference: inspect_sentinel.analysis
 ---
 
-Functions that measure what a sentinel did from the data frames `inspect_ai.analysis` reads of eval logs. See [Measures](../measures.qmd) for a worked example and what each measure counts.
+Functions that measure what a sentinel did from the data frames `inspect_ai.analysis` reads of eval logs, or `read_record_log()` reads of a sentinel sidecar's record log. See [Measures](../measures.qmd) for a worked example and what each measure counts, and [Record Log](../record-log.qmd) for the record log.
 
 ### sentinel_steps
 ### summarize_sentinel
 ### SentinelSummary
+### read_record_log
+### RecordLogFrames
