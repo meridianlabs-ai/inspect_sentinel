@@ -65,15 +65,13 @@ from inspect_sentinel.sidecar._registration import (
 )
 from inspect_sentinel.sidecar._reply_stream import KEEPALIVE_SECONDS
 from inspect_sentinel.sidecar._serve import (
-    handler_from_arguments,
-    parse_arguments,
     serve,
     serve_command,
 )
 from inspect_sentinel.sidecar._sign import TIMESTAMP_WINDOW
 from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._wire import UnreadableError
-from tests.sidecar._cli import exit_status
+from tests.sidecar._cli import exit_status, serve_handler, serve_options
 from tests.sidecar._traffic import (
     STREAM,
     Gate,
@@ -735,13 +733,13 @@ def test_the_record_log_is_off_unless_the_configuration_names_it(
     plain = tmp_path / "plain.yaml"
     plain.write_text("sentinel:\n  name: weather_rule\nserver:\n  port: 9000\n")
 
-    on = parse_arguments(["--sentinel", str(config)])
-    off = parse_arguments(["--sentinel", str(plain)])
+    on = serve_options("--sentinel", str(config))
+    off = serve_options("--sentinel", str(plain))
 
-    assert (on.record_log, on.record_log_fallback) == ("stdout", "fail_closed")
-    assert (off.record_log, off.record_log_fallback) == (None, "fail_open")
-    assert handler_from_arguments(on).record_log_id is not None
-    assert handler_from_arguments(off).record_log_id is None
+    assert (on["record_log"], on["record_log_fallback"]) == ("stdout", "fail_closed")
+    assert (off["record_log"], off["record_log_fallback"]) == (None, "fail_open")
+    assert serve_handler("--sentinel", str(config)).record_log_id is not None
+    assert serve_handler("--sentinel", str(plain)).record_log_id is None
 
 
 # standard output that takes a while to take each line, so that only a
@@ -761,12 +759,11 @@ def test_a_sidecar_that_cant_serve_still_writes_its_start(
     )
     # an endpoint for evals on a port of its own, with no token for it
     monkeypatch.delenv(TOKEN_VARIABLE, raising=False)
-    arguments = parse_arguments(["--sentinel", str(config), "--eval-port", "9001"])
     out = _Slow()
-    handler = handler_from_arguments(arguments, record_log_stream=out)
+    handler = serve_handler("--sentinel", str(config), record_log_stream=out)
 
     with pytest.raises(ValueError, match="token"):
-        serve(handler, arguments)
+        serve(handler, eval_port=9001, record_log="stdout")
 
     # written whole before serve returned, with no flush of the test's own
     [start] = [json.loads(line) for line in out.getvalue().splitlines()]
@@ -1557,7 +1554,7 @@ def test_a_record_log_that_fails_closed_needs_replies_held_whole(
     assert exit_status(serve_command, given) == 2
     assert "needs --release whole" in capsys.readouterr().err
     # held whole, and released early where the sidecar carries on, are taken
-    assert parse_arguments(["--sentinel", str(config)]).release == "whole"
+    assert serve_options("--sentinel", str(config))["release"] == "whole"
     _logged(weather_rule(), out=io.StringIO(), release="early")
 
 

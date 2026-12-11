@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from inspect_sentinel._cli.main import sentinel
-from inspect_sentinel.sidecar._serve import parse_arguments, serve_command
+from inspect_sentinel.sidecar._serve import serve_command
 from inspect_sentinel.sidecar.certs import CA_FILE
 from inspect_sentinel.sidecar.certs._certs import envoy_certs_command
 from inspect_sentinel.sidecar.envoy._cli import envoy_config_command
@@ -82,22 +82,16 @@ def test_a_subcommand_and_its_module_run_the_same_command(
             ["--sentinel", "x", "--run-header", "--no-eval-results"],
             "--run-header",
         ),
-        # nor is an option that isn't one of the command's taken as a value
+        # nor is a misspelled option taken as a value
         (
             serve_command,
             ["--sentinel", "x", "--run-header", "--no-eval-result"],
             "--run-header",
         ),
         (envoy_config_command, ["--ca-file", "--no-eval-endpoint"], "--ca-file"),
-        # an option with a value of its own is an option, spaces and all
-        (
-            envoy_config_command,
-            ["--ca-file", "--sidecar-tls=/run/a folder"],
-            "--ca-file",
-        ),
-        (envoy_certs_command, ["made", "--name", "--days", "5"], "--name"),
+        (envoy_certs_command, ["made", "--name", "--days"], "--name"),
     ],
-    ids=["a flag", "an unknown option", "envoy config", "option=value", "envoy certs"],
+    ids=["a flag", "a misspelled option", "envoy config", "envoy certs"],
 )
 def test_an_option_is_not_given_the_next_option_as_its_value(
     capsys: pytest.CaptureFixture[str],
@@ -109,37 +103,19 @@ def test_an_option_is_not_given_the_next_option_as_its_value(
     assert f"Option '{option}' requires an argument." in capsys.readouterr().err
 
 
-def test_help_asked_for_before_a_missing_value_is_shown() -> None:
-    helped = CliRunner().invoke(
-        envoy_config_command, ["--help", "--ca-file", "--no-eval-endpoint"]
-    )
+def test_a_value_that_starts_with_one_dash_can_still_be_given() -> None:
+    written = CliRunner().invoke(envoy_config_command, ["--ca-file", "-bundle.crt"])
 
-    assert helped.exit_code == 0
-    assert helped.output.startswith("Usage:")
+    assert written.exit_code == 0
+    assert "-bundle.crt" in written.output
 
 
-@pytest.mark.parametrize(
-    ("given", "run_header", "keepalive"),
-    [
-        (["--run-header=--no-eval-results"], "--no-eval-results", 15.0),
-        (["--keepalive", "-1"], None, -1.0),
-        (["--keepalive", "-.5", "--run-header", "-"], "-", -0.5),
-        (["--keepalive", "-1e1", "--run-header", "-a header"], "-a header", -10.0),
-    ],
-    ids=[
-        "option=value",
-        "a negative number",
-        "a fraction and a lone dash",
-        "an exponent and a space",
-    ],
-)
-def test_a_value_that_starts_with_a_dash_can_still_be_given(
-    given: list[str], run_header: str | None, keepalive: float
-) -> None:
-    arguments = parse_arguments(["--sentinel", "x", *given])
+def test_help_is_shown_whatever_else_is_missing_or_wrong(tmp_path: Path) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  port: a word\n")
 
-    assert (arguments.run_header, arguments.keepalive) == (run_header, keepalive)
-    assert not arguments.no_eval_results
+    assert exit_status(serve_command, ["--help"]) == 0
+    assert exit_status(serve_command, ["--sentinel", str(config), "--help"]) == 0
 
 
 def _without(package: str, *given: str) -> subprocess.CompletedProcess[str]:

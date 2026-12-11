@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from ..._cli.util import StrictValuesCommand
+from ..._cli.util import refuse_swallowed_options
 from . import CA_FILE, ENVOY_CERT, ENVOY_KEY, SIDECAR_CERT, SIDECAR_KEY
 
 DAYS = 365
@@ -32,28 +32,29 @@ _ENVOY_NAME = "envoy"
 
 @click.command(
     "certs",
-    cls=StrictValuesCommand,
+    context_settings={"show_default": True},
     short_help="Make a CA and certificates for the sidecar and Envoy.",
-    help=f"Make a CA, the sidecar's certificate and Envoy's client certificate, for a deployment with no CA of its own. Writes {CA_FILE}, {SIDECAR_CERT}, {SIDECAR_KEY}, {ENVOY_CERT} and {ENVOY_KEY} to FOLDER, as the sidecar's `tls` settings and `python -m inspect_sentinel.sidecar.envoy --sidecar-tls` name them. FOLDER is made if it doesn't exist, and none of the files may be in it already. The CA's own key is not kept: to rotate, make a new folder and trust both CAs until every certificate is from the new one.",
+    help="Make a CA, the sidecar's certificate and Envoy's client certificate in FOLDER, for a deployment with no CA of its own.",
 )
 @click.argument("folder", metavar="FOLDER")
 @click.option(
     "--name",
     multiple=True,
     metavar="NAME",
-    help=f"A host name or IP address Envoy reaches the sidecar at, its --sidecar-host, which the sidecar's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
+    help=f"A host name or IP address the sidecar's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
 )
 @click.option(
     "--days",
     type=int,
     default=DAYS,
     metavar="DAYS",
-    help=f"How many days the CA and the certificates are valid for, from 1 to {_MAX_DAYS}. {DAYS} by default. The sidecar warns of the expiry of its own certificate and the CAs it trusts 30 days before.",
+    help=f"How many days the CA and the certificates are valid for, from 1 to {_MAX_DAYS}.",
 )
 @click.pass_context
 def envoy_certs_command(
     ctx: click.Context, folder: str, name: tuple[str, ...], days: int
 ) -> None:
+    refuse_swallowed_options(ctx)
     if not 1 <= days <= _MAX_DAYS:
         raise click.UsageError(f"--days is from 1 to {_MAX_DAYS}.", ctx)
     try:

@@ -38,15 +38,12 @@ from inspect_sentinel.sidecar._registration import (
     UnregisteredSampleError,
 )
 from inspect_sentinel.sidecar._serve import (
-    ServeArguments,
     _HealthCheckFilter,
     _quiet_health_checks,
     apps,
-    handler_from_arguments,
-    parse_arguments,
     serve_command,
 )
-from tests.sidecar._cli import exit_status
+from tests.sidecar._cli import exit_status, serve_handler, serve_options, served
 from tests.sidecar._traffic import (
     holding,
     inspect_headers,
@@ -119,10 +116,6 @@ def no_tokyo() -> Protocol:
     return decide
 
 
-def _arguments(*given: str) -> ServeArguments:
-    return parse_arguments(list(given))
-
-
 class _Refuses:
     def write(self, entry: str) -> None:
         raise RecordLogError("The destination refused the entry.")
@@ -141,14 +134,8 @@ async def test_every_port_with_a_health_check_says_whether_the_record_log_failed
         record_log_fallback="fail_closed",
     )
     assert handler.flush_record_log(5)
-    arguments = _arguments(
-        "--sentinel",
-        "no_tokyo",
-        *("--port", "8900", "--eval-port", "8901", "--health-port", "8902"),
-    )
-
     answered: dict[int, int] = {}
-    for listener in apps(handler, arguments):
+    for listener in apps(handler, port=8900, eval_port=8901, health_port=8902):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=listener.app), base_url="http://sidecar"
         ) as client:
@@ -160,40 +147,67 @@ async def test_every_port_with_a_health_check_says_whether_the_record_log_failed
 
 
 def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
-    arguments = _arguments("--sentinel", "no_tokyo")
+    arguments = serve_options("--sentinel", "no_tokyo")
 
-    assert (arguments.host, arguments.port) == ("127.0.0.1", 8900)
-    assert arguments.reject_status == 400
-    assert arguments.release == "whole"
-    assert arguments.keepalive == 15.0
-    assert arguments.judging_timeout == 600
-    assert arguments.max_agent_calls == 60
-    assert arguments.generate_config is None
-    assert arguments.max_body_bytes == 64 * 1024 * 1024
-    assert arguments.run_expiry == 24 * 60 * 60
-    assert arguments.timestamp_window == 300
-    assert arguments.review_timeout is None
-    assert arguments.no_eval_results is False
-    assert arguments.tasks_folder is None
-    assert arguments.no_runtime_task_registration is False
-    assert arguments.strictness == "open"
-    assert arguments.task_expiry == 30 * 24 * 60 * 60
-    assert arguments.max_task_registrations == 1000
-    assert (arguments.envoy_port, arguments.envoy_header) == (None, [])
+    assert (arguments["host"], arguments["port"]) == ("127.0.0.1", 8900)
+    assert arguments["reject_status"] == 400
+    assert arguments["release"] == "whole"
+    assert arguments["keepalive"] == 15.0
+    assert arguments["judging_timeout"] == 600
+    assert arguments["max_agent_calls"] == 60
+    assert arguments["generate_config"] is None
+    assert arguments["max_body_bytes"] == 64 * 1024 * 1024
+    assert arguments["run_expiry"] == 24 * 60 * 60
+    assert arguments["timestamp_window"] == 300
+    assert arguments["review_timeout"] is None
+    assert arguments["eval_results"] is True
+    assert arguments["tasks_folder"] is None
+    assert arguments["runtime_task_registration"] is True
+    assert arguments["strictness"] == "open"
+    assert arguments["task_expiry"] == 30 * 24 * 60 * 60
+    assert arguments["max_task_registrations"] == 1000
+    assert (arguments["envoy_port"], arguments["envoy_header"]) == (None, ())
+
+
+def test_the_command_serves_with_the_options_for_listening() -> None:
+    _, options = served(
+        "--sentinel",
+        "no_tokyo",
+        *("--host", "0.0.0.0", "--port", "9000"),
+        *("--eval-port", "9001", "--health-port", "9002"),
+        *("--envoy-port", "9003", "--envoy-header", "x-team"),
+        *("--tls-cert", "served.crt", "--tls-key", "served.key"),
+        *("--tls-client-ca", "ca.crt", "--tls-post-quantum", "required"),
+        *("--max-body-bytes", "1024", "--no-eval-results"),
+    )
+
+    assert options == {
+        "host": "0.0.0.0",
+        "port": 9000,
+        "eval_port": 9001,
+        "health_port": 9002,
+        "envoy_port": 9003,
+        "envoy_header": ("x-team",),
+        "tls_cert": "served.crt",
+        "tls_key": "served.key",
+        "tls_client_ca": "ca.crt",
+        "tls_post_quantum": "required",
+        "max_body_bytes": 1024,
+        "eval_results": False,
+        "record_log": None,
+    }
 
 
 @pytest.mark.anyio
 async def test_handler_is_built_from_the_arguments() -> None:
     # a registered name, as an installed package's monitors and protocols are
-    handler = handler_from_arguments(
-        _arguments(
-            "--sentinel",
-            "no_tokyo",
-            "--reject-status",
-            "503",
-            "--model-role",
-            "monitor=mockllm/model",
-        )
+    handler = serve_handler(
+        "--sentinel",
+        "no_tokyo",
+        "--reject-status",
+        "503",
+        "--model-role",
+        "monitor=mockllm/model",
     )
     await handler.request(request())
 
@@ -206,9 +220,7 @@ async def test_handler_is_built_from_the_arguments() -> None:
 
 @pytest.mark.anyio
 async def test_an_inspect_client_can_be_sent_only_what_it_acts_on() -> None:
-    handler = handler_from_arguments(
-        _arguments("--sentinel", "no_tokyo", "--no-eval-results")
-    )
+    handler = serve_handler("--sentinel", "no_tokyo", "--no-eval-results")
     await holding(handler)
     headers = inspect_headers(irid="irid-1", epoch=1)
     await handler.request(replace(request(), headers=headers))
@@ -225,7 +237,7 @@ async def test_an_inspect_client_can_be_sent_only_what_it_acts_on() -> None:
 @pytest.mark.parametrize("role", ["monitor", "=mockllm/model", "monitor="])
 def test_a_role_is_role_equals_model(role: str) -> None:
     with pytest.raises(ValueError, match="ROLE=MODEL"):
-        handler_from_arguments(_arguments("--sentinel", "x", "--model-role", role))
+        serve_handler("--sentinel", "x", "--model-role", role)
 
 
 _JUDGE_SETTINGS = """
@@ -267,7 +279,7 @@ async def test_settings_for_judge_models_are_read_from_the_file_or_the_options(
             "--generate-config",
             str(every),
         ]
-    handler = handler_from_arguments(parse_arguments(options))
+    handler = serve_handler(*options)
 
     await handler.request(request())
 
@@ -330,7 +342,7 @@ def test_settings_the_sidecar_doesnt_take_stop_it_before_it_listens(
     config.write_text(f"sentinel:\n  name: asks_judge\n{stanza}")
 
     with pytest.raises(ValueError, match=refused):
-        handler_from_arguments(parse_arguments(["--sentinel", str(config), *options]))
+        serve_handler("--sentinel", str(config), *options)
 
 
 def test_a_file_of_settings_for_every_judge_model_holds_a_mapping(
@@ -340,9 +352,7 @@ def test_a_file_of_settings_for_every_judge_model_holds_a_mapping(
     every.write_text("- max_retries\n")
 
     with pytest.raises(ValueError, match="holds a mapping of settings"):
-        handler_from_arguments(
-            _arguments("--sentinel", "no_tokyo", "--generate-config", str(every))
-        )
+        serve_handler("--sentinel", "no_tokyo", "--generate-config", str(every))
 
 
 def test_a_role_in_the_file_holds_only_its_model_and_config(tmp_path: Path) -> None:
@@ -352,7 +362,7 @@ def test_a_role_in_the_file_holds_only_its_model_and_config(tmp_path: Path) -> N
     )
 
     with pytest.raises(ValueError, match="server stanza doesn't fit"):
-        parse_arguments(["--sentinel", str(config)])
+        serve_options("--sentinel", str(config))
 
 
 @pytest.mark.anyio
@@ -363,15 +373,8 @@ async def test_tasks_registered_beforehand_are_read_from_the_tasks_folder(
         "tasks:\n  - task: philadelphia\n    samples:\n"
         "      - sample_id: 1\n        sample_input: Hi.\n"
     )
-    handler = handler_from_arguments(
-        _arguments(
-            "--sentinel",
-            "no_tokyo",
-            "--tasks-folder",
-            str(tmp_path),
-            "--task-expiry",
-            "60",
-        )
+    handler = serve_handler(
+        "--sentinel", "no_tokyo", "--tasks-folder", str(tmp_path), "--task-expiry", "60"
     )
 
     # already registered, so nothing is kept
@@ -392,9 +395,7 @@ async def test_tasks_registered_beforehand_are_read_from_the_tasks_folder(
 
 @pytest.mark.anyio
 async def test_a_sidecar_can_be_told_to_take_no_registrations() -> None:
-    handler = handler_from_arguments(
-        _arguments("--sentinel", "no_tokyo", "--no-runtime-task-registration")
-    )
+    handler = serve_handler("--sentinel", "no_tokyo", "--no-runtime-task-registration")
 
     with pytest.raises(RegistrationError, match="takes no tasks"):
         await handler.register_task(
@@ -404,9 +405,7 @@ async def test_a_sidecar_can_be_told_to_take_no_registrations() -> None:
 
 @pytest.mark.anyio
 async def test_a_sidecar_can_be_told_how_strict_to_be() -> None:
-    handler = handler_from_arguments(
-        _arguments("--sentinel", "no_tokyo", "--strictness", "registered_only")
-    )
+    handler = serve_handler("--sentinel", "no_tokyo", "--strictness", "registered_only")
 
     # a request no eval names, such as a grader's
     with pytest.raises(UnregisteredSampleError, match="no x-inspect-context"):
@@ -497,7 +496,7 @@ def test_a_sentinel_that_holds_an_eval_only_monitor_or_protocol_is_refused(
     config.write_text(f"sentinel:\n  {sentinel}\n")
 
     with pytest.raises(ValueError, match=f"holds {named}, declared `portable=False`"):
-        handler_from_arguments(parse_arguments(["--sentinel", str(config)]))
+        serve_handler("--sentinel", str(config))
 
 
 _STANZA = """
@@ -530,27 +529,27 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
     config = tmp_path / "sentinel.yaml"
     config.write_text(_STANZA)
 
-    arguments = parse_arguments(["--sentinel", str(config)])
+    arguments = serve_options("--sentinel", str(config))
 
-    assert arguments.model_role == ["monitor=mockllm/model"]
-    assert (arguments.port, arguments.reject_status) == (9000, 503)
-    assert (arguments.judging_timeout, arguments.max_agent_calls) == (30, 12)
-    assert arguments.release == "early"
-    assert arguments.keepalive == 5
-    assert (arguments.no_eval_results, arguments.no_runtime_task_registration) == (
-        True,
-        True,
+    assert arguments["model_role"] == ("monitor=mockllm/model",)
+    assert (arguments["port"], arguments["reject_status"]) == (9000, 503)
+    assert (arguments["judging_timeout"], arguments["max_agent_calls"]) == (30, 12)
+    assert arguments["release"] == "early"
+    assert arguments["keepalive"] == 5
+    assert (arguments["eval_results"], arguments["runtime_task_registration"]) == (
+        False,
+        False,
     )
-    assert arguments.strictness == "known_tasks"
-    assert arguments.task_expiry == 60
-    assert arguments.max_task_registrations == 5
-    assert arguments.timestamp_window == 60
-    assert arguments.review_timeout == 120
-    assert (arguments.envoy_port, arguments.envoy_header) == (9001, ["x-team"])
+    assert arguments["strictness"] == "known_tasks"
+    assert arguments["task_expiry"] == 60
+    assert arguments["max_task_registrations"] == 5
+    assert arguments["timestamp_window"] == 60
+    assert arguments["review_timeout"] == 120
+    assert (arguments["envoy_port"], arguments["envoy_header"]) == (9001, ("x-team",))
     # the tasks folder is found beside the configuration file
-    assert arguments.tasks_folder == str(tmp_path.resolve() / "tasks")
+    assert arguments["tasks_folder"] == str(tmp_path.resolve() / "tasks")
     # the sentinel is built from the file's sentinel, which the core reads
-    assert arguments.sentinel_config == {"name": "no_tokyo"}
+    assert arguments["sentinel"] == {"name": "no_tokyo"}
 
 
 @pytest.mark.parametrize(
@@ -564,13 +563,13 @@ def test_an_option_given_wins_over_the_stanza_even_at_its_default(
     config = tmp_path / "sentinel.yaml"
     config.write_text(_STANZA)
 
-    arguments = parse_arguments(
-        ["--sentinel", str(config), *given, "--tasks-folder", "elsewhere"]
+    arguments = serve_options(
+        "--sentinel", str(config), *given, "--tasks-folder", "elsewhere"
     )
 
-    assert arguments.reject_status == 400
-    assert arguments.tasks_folder == "elsewhere"
-    assert arguments.port == 9000
+    assert arguments["reject_status"] == 400
+    assert arguments["tasks_folder"] == "elsewhere"
+    assert arguments["port"] == 9000
 
 
 def test_a_judging_timeout_given_as_an_option_wins_over_the_stanzas(
@@ -579,9 +578,9 @@ def test_a_judging_timeout_given_as_an_option_wins_over_the_stanzas(
     config = tmp_path / "sentinel.yaml"
     config.write_text(_STANZA)
 
-    arguments = parse_arguments(["--sentinel", str(config), "--judging-timeout", "5"])
+    arguments = serve_options("--sentinel", str(config), "--judging-timeout", "5")
 
-    assert arguments.judging_timeout == 5
+    assert arguments["judging_timeout"] == 5
 
 
 def test_the_judging_timeouts_old_option_is_refused(
@@ -598,7 +597,7 @@ def test_the_judging_timeouts_old_option_is_refused(
 async def test_a_handler_is_built_from_a_file_with_a_stanza(tmp_path: Path) -> None:
     config = tmp_path / "sentinel.yaml"
     config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  reject_status: 503\n")
-    handler = handler_from_arguments(parse_arguments(["--sentinel", str(config)]))
+    handler = serve_handler("--sentinel", str(config))
     await handler.request(request())
 
     answer = await handler.reply(reply(message(weather("Tokyo"))))
@@ -612,14 +611,14 @@ def test_a_file_without_a_stanza_is_read_as_an_eval_reads_it(tmp_path: Path) -> 
     config = tmp_path / "sentinel.yaml"
     config.write_text("sentinel:\n  name: no_tokyo\n")
 
-    arguments = parse_arguments(["--sentinel", str(config)])
+    arguments = serve_options("--sentinel", str(config))
 
-    assert arguments.sentinel_config == str(config)
-    assert arguments.reject_status == 400
+    assert arguments["sentinel"] == str(config)
+    assert arguments["reject_status"] == 400
 
 
 def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
-    assert parse_arguments(["--sentinel", "no_tokyo"]).sentinel_config == "no_tokyo"
+    assert serve_options("--sentinel", "no_tokyo")["sentinel"] == "no_tokyo"
 
 
 @pytest.mark.parametrize(
@@ -662,7 +661,7 @@ def test_a_configuration_that_cant_be_read(
     config.write_text(text)
 
     with pytest.raises(ValueError, match=says):
-        parse_arguments(["--sentinel", str(config)])
+        serve_options("--sentinel", str(config))
 
 
 def test_a_configuration_in_json_indented_with_tabs_is_read(tmp_path: Path) -> None:
@@ -671,9 +670,9 @@ def test_a_configuration_in_json_indented_with_tabs_is_read(tmp_path: Path) -> N
         '{\n\t"sentinel": {"name": "no_tokyo"},\n\t"server": {"port": 9000}\n}\n'
     )
 
-    arguments = parse_arguments(["--sentinel", str(config)])
+    arguments = serve_options("--sentinel", str(config))
 
-    assert (arguments.sentinel_config, arguments.port) == ({"name": "no_tokyo"}, 9000)
+    assert (arguments["sentinel"], arguments["port"]) == ({"name": "no_tokyo"}, 9000)
 
 
 _RULE = """
@@ -894,9 +893,7 @@ def test_a_sidecar_writes_its_record_log_alone_on_standard_output(
 def test_the_handler_keeps_a_client_alive_as_the_arguments_say(
     given: list[str], keepalive: float | None
 ) -> None:
-    handler = handler_from_arguments(
-        _arguments("--sentinel", "no_tokyo", "--release", "early", *given)
-    )
+    handler = serve_handler("--sentinel", "no_tokyo", "--release", "early", *given)
 
     assert handler.keepalive == keepalive
 
@@ -909,25 +906,25 @@ def test_the_handler_names_runs_by_the_header_it_is_given(
     config.write_text(
         "sentinel:\n  name: no_tokyo\nserver:\n  run_header: X-Claude-Code-Session-Id\n"
     )
-    arguments = (
-        _arguments("--sentinel", "no_tokyo", "--run-header", "X-Claude-Code-Session-Id")
+    handler = (
+        serve_handler(
+            "--sentinel", "no_tokyo", "--run-header", "X-Claude-Code-Session-Id"
+        )
         if given == "option"
-        else parse_arguments(["--sentinel", str(config)])
+        else serve_handler("--sentinel", str(config))
     )
 
-    assert handler_from_arguments(arguments).run_header == "x-claude-code-session-id"
+    assert handler.run_header == "x-claude-code-session-id"
 
 
 def test_no_header_names_a_run_by_default() -> None:
-    handler = handler_from_arguments(_arguments("--sentinel", "no_tokyo"))
+    handler = serve_handler("--sentinel", "no_tokyo")
 
     assert handler.run_header is None
 
 
 def test_the_handler_checks_timestamps_within_the_window_the_arguments_say() -> None:
-    handler = handler_from_arguments(
-        _arguments("--sentinel", "no_tokyo", "--timestamp-window", "30")
-    )
+    handler = serve_handler("--sentinel", "no_tokyo", "--timestamp-window", "30")
 
     assert handler.timestamp_window == 30
 
@@ -939,15 +936,13 @@ async def test_a_handler_is_built_with_the_stanzas_timestamp_window(
     config = tmp_path / "sentinel.yaml"
     config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  timestamp_window: 45\n")
 
-    handler = handler_from_arguments(parse_arguments(["--sentinel", str(config)]))
+    handler = serve_handler("--sentinel", str(config))
 
     assert handler.timestamp_window == 45
 
 
 def test_the_handler_waits_for_a_person_as_long_as_the_arguments_say() -> None:
-    handler = handler_from_arguments(
-        _arguments("--sentinel", "no_tokyo", "--review-timeout", "90")
-    )
+    handler = serve_handler("--sentinel", "no_tokyo", "--review-timeout", "90")
 
     assert handler.reviews.timeout == 90
 

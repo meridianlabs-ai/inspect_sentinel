@@ -4,7 +4,7 @@ from typing import Literal
 
 import click
 
-from ..._cli.util import StrictValuesCommand
+from ..._cli.util import refuse_swallowed_options
 from .. import certs
 from .._exchange import MAX_BODY_BYTES
 from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
@@ -12,11 +12,24 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
 
 @click.command(
     "config",
-    cls=StrictValuesCommand,
+    context_settings={"show_default": True},
     short_help="Write Envoy's configuration for the sidecar.",
     help=f"Write Envoy's configuration, for Envoy {ENVOY_VERSION}, to put the sidecar in front of model providers.",
 )
 @click.option("--port", type=int, default=8080, help="The port Envoy listens on.")
+@click.option(
+    "--listener-cert",
+    metavar="PATH",
+    help="Serve TLS on Envoy's own port with this certificate. Needs --listener-key.",
+)
+@click.option(
+    "--listener-key", metavar="PATH", help="The private key of --listener-cert."
+)
+@click.option(
+    "--listener-client-ca",
+    metavar="PATH",
+    help="Require a client certificate signed by a CA in this file of every agent. Needs --listener-cert.",
+)
 @click.option(
     "--sidecar-host", default="127.0.0.1", help="Where Envoy reaches the sidecar."
 )
@@ -24,23 +37,59 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
     "--sidecar-port",
     type=int,
     default=8900,
-    help="Where Envoy sends /sentinel/: the sidecar's --port, or its --eval-port where it has one, unless --no-eval-endpoint.",
+    help="Where Envoy sends /sentinel/: the sidecar's --port, or its --eval-port.",
 )
 @click.option("--shim-port", type=int, default=8902, help="The sidecar's --envoy-port.")
+@click.option(
+    "--no-eval-endpoint",
+    is_flag=True,
+    help="Route no /sentinel/ to the sidecar, for one whose endpoint for evals has a port of its own.",
+)
+@click.option(
+    "--sidecar-tls",
+    metavar="FOLDER",
+    help="Reach the sidecar over TLS, with the files `sentinel envoy certs` makes in FOLDER.",
+)
+@click.option(
+    "--sidecar-ca",
+    metavar="PATH",
+    help="Reach the sidecar over TLS, checking its certificate against the CAs in this file.",
+)
+@click.option(
+    "--sidecar-client-cert",
+    metavar="PATH",
+    help="The client certificate Envoy presents to the sidecar, for its --tls-client-ca.",
+)
+@click.option(
+    "--sidecar-client-key",
+    metavar="PATH",
+    help="The private key of --sidecar-client-cert.",
+)
+@click.option(
+    "--sidecar-name",
+    metavar="NAME",
+    help="The host name or IP address the sidecar's certificate must carry, if not --sidecar-host.",
+)
 @click.option(
     "--anthropic",
     default="https://api.anthropic.com",
     metavar="URL",
     help="Anthropic's API. An http URL is reached without TLS.",
 )
+@click.option("--no-anthropic", is_flag=True, help="Leave Anthropic's routes out.")
 @click.option(
     "--openai",
     default="https://api.openai.com",
     metavar="URL",
     help="OpenAI's API. An http URL is reached without TLS.",
 )
-@click.option("--no-anthropic", is_flag=True, help="Leave Anthropic's routes out.")
 @click.option("--no-openai", is_flag=True, help="Leave OpenAI's routes out.")
+@click.option(
+    "--ca-file",
+    default=CA_FILE,
+    metavar="PATH",
+    help="The certificates Envoy trusts a provider's to be signed by.",
+)
 @click.option(
     "--max-body-bytes",
     type=int,
@@ -53,90 +102,40 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
     type=float,
     default=MESSAGE_TIMEOUT,
     metavar="SECONDS",
-    help="How long Envoy waits for a request to be judged, at most an hour, the default.",
-)
-@click.option(
-    "--ca-file",
-    default=CA_FILE,
-    metavar="PATH",
-    help="The certificates Envoy trusts a provider's to be signed by, in Envoy's file system.",
-)
-@click.option(
-    "--no-eval-endpoint",
-    is_flag=True,
-    help="Route no /sentinel/ to the sidecar, whose endpoint for evals has a port of its own (its --eval-port), which an eval reaches directly.",
-)
-@click.option(
-    "--sidecar-tls",
-    metavar="FOLDER",
-    help=f"Reach the sidecar over TLS, with the files `python -m inspect_sentinel.sidecar.certs` makes in FOLDER, in Envoy's file system: {certs.CA_FILE}, the CA the sidecar's certificate is checked against, and {certs.ENVOY_CERT} and {certs.ENVOY_KEY}, Envoy's client certificate and key. The options below name each file instead.",
-)
-@click.option(
-    "--sidecar-ca",
-    metavar="PATH",
-    help="Reach the sidecar over TLS, checking its certificate against the CAs in this file, in Envoy's file system.",
-)
-@click.option(
-    "--sidecar-client-cert",
-    metavar="PATH",
-    help="The client certificate Envoy presents to the sidecar, for its --tls-client-ca, in Envoy's file system.",
-)
-@click.option(
-    "--sidecar-client-key",
-    metavar="PATH",
-    help="The private key of --sidecar-client-cert, in Envoy's file system.",
-)
-@click.option(
-    "--sidecar-name",
-    metavar="NAME",
-    help="The host name or IP address the sidecar's certificate must carry, if not --sidecar-host.",
-)
-@click.option(
-    "--listener-cert",
-    metavar="PATH",
-    help="Serve TLS 1.2 or later on Envoy's own port, with this certificate, in Envoy's file system. Needs --listener-key.",
-)
-@click.option(
-    "--listener-key",
-    metavar="PATH",
-    help="The private key of --listener-cert, in Envoy's file system.",
-)
-@click.option(
-    "--listener-client-ca",
-    metavar="PATH",
-    help="Require a client certificate signed by one of the CAs in this file of every agent that calls Envoy. Needs --listener-cert.",
+    help="How long Envoy waits for a request to be judged, at most an hour.",
 )
 @click.option(
     "--post-quantum",
     type=click.Choice(["preferred", "required"]),
     default="preferred",
-    help="Whether TLS key exchange with a post-quantum component is preferred or required, to the sidecar, to a provider and on the listener, wherever TLS is used; a plain one, such as an http provider, stays plain. A provider with an https URL is reached over TLS 1.3 under either. preferred, the default, offers the hybrid X25519MLKEM768 first and also takes X25519 and P-256. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange. Where Envoy reaches the sidecar over TLS (--sidecar-tls or --sidecar-ca), give the sidecar --tls-post-quantum required and --tls-client-ca to match.",
+    help="Whether post-quantum TLS key exchange is preferred or required, wherever TLS is used.",
 )
 @click.pass_context
 def envoy_config_command(
     ctx: click.Context,
     port: int,
+    listener_cert: str | None,
+    listener_key: str | None,
+    listener_client_ca: str | None,
     sidecar_host: str,
     sidecar_port: int,
     shim_port: int,
-    anthropic: str,
-    openai: str,
-    no_anthropic: bool,
-    no_openai: bool,
-    max_body_bytes: int,
-    message_timeout: float,
-    ca_file: str,
     no_eval_endpoint: bool,
     sidecar_tls: str | None,
     sidecar_ca: str | None,
     sidecar_client_cert: str | None,
     sidecar_client_key: str | None,
     sidecar_name: str | None,
-    listener_cert: str | None,
-    listener_key: str | None,
-    listener_client_ca: str | None,
+    anthropic: str,
+    no_anthropic: bool,
+    openai: str,
+    no_openai: bool,
+    ca_file: str,
+    max_body_bytes: int,
+    message_timeout: float,
     post_quantum: Literal["preferred", "required"],
 ) -> None:
+    refuse_swallowed_options(ctx)
     for option, value in {
         "--sidecar-tls": sidecar_tls,
         "--sidecar-ca": sidecar_ca,
