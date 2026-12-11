@@ -41,7 +41,6 @@ inspect-docs:
     - text: Running
       contents:
         - href: configuration.qmd
-        - href: approval.qmd
         - href: measures.qmd
         - href: record-log.qmd
         - href: sidecar-load.qmd

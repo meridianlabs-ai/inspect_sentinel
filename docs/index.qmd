@@ -155,6 +155,5 @@ The rule catches only the obvious cases: the agent could download the file with 
 - [Human Decisions](human-decisions.qmd) explains asking a person with `human()` and handling escalations with `handle_escalation()`.
 - [State](state.qmd) shows how to keep state across a sample's steps with `context.store_as()`.
 - [Configuration](configuration.qmd) covers setting a sentinel from Python, YAML files and the command line.
-- [Approval and Review](approval.qmd) explains how sentinels run alongside Inspect's tool approval and review.
 - [Replay](replay.qmd) runs monitors and protocols over existing logs to compare them and choose thresholds.
 - [Reference](reference/index.qmd) documents the Python API.

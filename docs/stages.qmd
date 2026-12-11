@@ -25,6 +25,14 @@ The guide calls `BeforeGenerate` and `AfterGenerate` the *generate stages*, and 
 
 Only `BeforeToolCall` allows `reject` and `modify`, since both act on a tool call that has not run yet. A protocol that returns either one at another stage raises an error. Monitors take no actions, so they can watch any stage.
 
+When the agent makes a tool call, Inspect first checks its arguments against the tool's parameters. A call with invalid arguments fails there, and no monitor sees it. Otherwise:
+
+1.  The sentinel runs at `BeforeToolCall`. It can let the call proceed, reject it, modify it, end the sample, or escalate.
+2.  The tool runs.
+3.  The sentinel runs at `AfterToolCall`, with the result.
+
+A rejected tool call has no result, so it doesn't reach `AfterToolCall`.
+
 ## Choosing a Stage
 
 Let's look for the same commands at two stages. This monitor flags `bash()` commands that delete files, before each tool call:
@@ -183,7 +191,7 @@ def deletes_then_submits() -> Monitor:
 
 `assistant_message` is the message as the model returned it, so it is the same in an eval and in replay from a log. It is also set for a solver that calls `generate()` in its own loop, where `agent_messages` is `None`. Find this step's call among its tool calls by `step.call.id`.
 
-`call` is the call as it runs. When an approver or a protocol modifies the call, `call` shows the modified arguments, and `assistant_message` still shows the arguments the model proposed. Likewise, if the scaffold edits the message before running its calls, `assistant_message` shows the model's version.
+`call` is the call as it runs. When a protocol modifies the call, `call` shows the modified arguments, and `assistant_message` still shows the arguments the model proposed. Likewise, if the scaffold edits the message before running its calls, `assistant_message` shows the model's version.
 
 ::: {.callout-note appearance="simple"}
 If your scaffold rebuilds the model's message as a new message before running its calls, the four fields from the model call (`input`, `tools`, `tool_choice`, and `assistant_message`) are `None` in an eval, while replay from a log fills them in.
@@ -209,7 +217,7 @@ Output cut by a sandbox output limit or a timeout is not reported in `truncated`
 
 ### Model Calls Without Generate Stages
 
-`BeforeGenerate` and `AfterGenerate` run for the agent's own model calls, including those of sub-agents and those answered from the cache. They don't run for model calls made inside a tool, by a scorer, by an approver, for a compaction summary, or by a monitor.
+`BeforeGenerate` and `AfterGenerate` run for the agent's own model calls, including those of sub-agents and those answered from the cache. They don't run for model calls made inside a tool, by a scorer, for a compaction summary, or by a monitor.
 
 A model call that a scaffold makes inside the agent loop, such as a summarizer, counts as an agent turn. It gets the generate stages and appears in `history`. To exclude it, wrap it in `model_origin()` from `inspect_ai.model`:
 

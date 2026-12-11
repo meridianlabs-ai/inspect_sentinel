@@ -21,7 +21,7 @@ Usually you don't want a person asked about every step. A rule or a monitor sett
 | `"model_input"` | `BeforeGenerate` | A request to the agent's model, before it is sent (see [Model Requests](#model-requests)). |
 | `"model_output"` | `AfterGenerate` | A whole assistant turn, before the agent acts on it (see [Whole Turns](#whole-turns)). |
 
-`stages` is required, and you can give several. On its own, `human(stages=["tool_call"])` asks about every tool call, like Inspect's human approver.
+`stages` is required, and you can give several. On its own, `human(stages=["tool_call"])` asks about every tool call.
 
 To ask only about some tool calls, put `human()` at the end of a `sequential()` after a rule that escalates. Here is `examples/escalate_to_human.py`:
 

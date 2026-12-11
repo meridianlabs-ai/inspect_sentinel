@@ -403,7 +403,9 @@ So that its work per step doesn't grow with the conversation or the input, `repl
 
 Logs from recent versions of inspect_ai record where each model call was made (its *origin*: the agent, a tool, a scorer, and so on). From these logs, replay rebuilds each step with the same code inspect_ai uses during an eval. The step holds what the live step held: the model input and tools, `history`, earlier `human()` decisions in `human_decisions`, and at a tool stage, the tool call's view and whether its output was truncated. The results' `metadata.turns` column is `"recorded"`.
 
-When the eval ran no sentinel, a step's `human_decisions` holds the decisions people made through inspect_ai's built-in `human` approver; any other approver is taken as not a person.
+::: {.callout-note appearance="simple"}
+Older logs may come from evals that used Inspect's tool approvers. Where such an eval ran no sentinel, a step's `human_decisions` holds the decisions made through Inspect's `human` approver, and `view.context` may hold a view an approver recorded. A transcript in which an approver changed a tool call, but whose log records a different call as the one that ran (as inspect_ai before 0.3.277 could), can't be replayed, and Scout reports an error for it.
+:::
 
 Some fields differ from the live step, because a log doesn't record them:
 
@@ -411,7 +413,7 @@ Some fields differ from the live step, because a log doesn't record them:
 |------------------------|---------------------------------------------------|
 | `AfterToolCall.output` | `None`. The log holds the tool result the agent's model received, not the untruncated output. |
 | `agent_messages` | `None` at every stage. The agent's own message list, which the agent may have edited, is not recorded. |
-| `view.context` | `None`, unless an approval recorded the view. The view holds the call's rendering, but the log doesn't record the viewer's context. |
+| `view.context` | `None`. The view holds the call's rendering, but the log doesn't record the viewer's context. |
 | `view` after a `modify` | Empty, since the tool's viewer isn't in the log. |
 
 Logs written by older versions of inspect_ai, and transcripts from other sources, replay too, with some limits (see [Older Logs and Other Sources](#older-logs-and-other-sources)).
@@ -495,7 +497,6 @@ If the older log did run a sentinel, its recorded checks and human decisions are
 
 Logs written by inspect_ai before 0.3.100 don't separate the agent's work from setup and scoring in their span tree, so they replay from their messages instead (see [Transcripts From Messages](#transcripts-from-messages)). So do samples that a retried eval carried over from such a log, whatever version the log records, when their span tree shows the older layout. Samples from releases that wrote no spans at all are recognized only by the version their log records.
 
-A transcript where an approver changed a tool call, but the log records a different call as the one that ran (as inspect_ai before 0.3.277 could), can't be replayed, since the log doesn't show which arguments ran. Scout reports an error for that transcript.
 
 ### Imported Transcripts
 

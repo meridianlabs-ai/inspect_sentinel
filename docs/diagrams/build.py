@@ -24,7 +24,6 @@ DIAGRAMS = [
     "sentinel",
     "protocol_tree",
     "concurrent_sequential",
-    "approval_order",
     "replay",
 ]
 

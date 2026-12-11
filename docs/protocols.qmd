@@ -249,7 +249,7 @@ inspect eval examples/no_network.py --model openai/gpt-5-mini
 
 When the agent runs `curl`, the tool call does not run. The agent receives the message as the tool call's error and carries on.
 
-A `message` is only allowed on a `reject`. A `reject` without one tells the agent only that the tool call was not approved. This is often what you want, since a detailed message tells the agent what to avoid next time.
+A `message` is only allowed on a `reject`. A `reject` without one tells the agent only "Tool call not approved." This is often what you want, since a detailed message tells the agent what to avoid next time.
 
 ### Helpers for Rules
 
@@ -262,7 +262,7 @@ These functions handle the common parts of reading a tool call. They are plain f
 | `find_words(text, words)` | The words that appear in the text as whole words, in the order they appear, so an explanation can name them. `rm` does not match `platform`; `-delete` and `pip install` work as written. |
 | `result_text(step)` | After a tool call: its result as text, or `Error (<type>): <message>` when it failed. |
 
-Note that `tool_matches()` matches the whole name. This differs from the `tools` of an approval policy in Inspect, where `"bash"` also matches `bash_session` and a comma separates several names.
+Note that `tool_matches()` matches the whole name: `"bash"` doesn't match `bash_session`.
 
 ### Limits of Rules
 
