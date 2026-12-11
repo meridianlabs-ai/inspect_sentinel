@@ -6,11 +6,22 @@ llms-description: "A sentinel runs either in the eval (Task(sentinel=...), eval(
 
 ## Where a Sentinel Runs {#where-it-runs}
 
-You can run a sentinel in one of two places. The same monitors and protocols run in both, and the same [configuration file](configuration.qmd#configuration-files) describes them.
+You can run a sentinel in one of two places:
+
+- **In the eval**, in the same process as Inspect.
+- **On a sentinel server**, a separate process that a model proxy calls with each model request and reply.
+
+The same monitors and protocols run in both, and the same [configuration file](configuration.qmd#configuration-files) describes them.
 
 ### In the Eval {#in-the-eval}
 
-You set the task's sentinel with `Task(sentinel=...)`, or replace it for one run with `eval(sentinel=...)` or `--sentinel`. The sentinel then runs in the same process as Inspect:
+There are three ways to give an eval a sentinel, each described in [Configuration](configuration.qmd):
+
+- `Task(sentinel=...)` sets it in the task.
+- `eval(sentinel=...)` replaces the task's sentinel for one run, from Python.
+- `inspect eval --sentinel` does the same from the command line.
+
+In all three, the sentinel runs in the same process as Inspect:
 
 ``` bash
 inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
@@ -34,7 +45,7 @@ Run the sentinel in the eval while you develop it, and for evals that you contro
 
 A sentinel server can do two things that a sentinel in the eval can't:
 
-1.  **It monitors agents outside an eval.** You can oversee any agent that calls the Anthropic or OpenAI API, such as Claude Code, by pointing its model base URL at the proxy. You don't need to change the agent, and the same monitors and protocols that you developed in an eval check its model calls and tool calls. See [Monitoring Agents](server.qmd#agents).
+1.  **It oversees agents that run outside an eval.** This works for any agent that calls Anthropic's API, such as Claude Code, or OpenAI's API, such as Codex. You don't change the agent: you set its API base URL to the proxy's address. The monitors and protocols you developed in an eval then apply to its model calls and tool calls. See [Monitoring Agents](server.qmd#agents).
 
 2.  **It enforces a sentinel on eval traffic.** The person who runs the proxy chooses the sentinel, not the person who writes or runs the eval. So the sentinel checks every eval whose model calls go through the proxy, including an eval where a researcher forgot to add a sentinel. And because the sentinel doesn't run on the machine that runs Inspect, it keeps checking the eval's model calls even if that machine is compromised and the eval's own sentinel is turned off. See [Monitoring Evals](server.qmd#evals).
 
