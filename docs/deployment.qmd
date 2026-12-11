@@ -6,11 +6,11 @@ llms-description: "A sentinel runs either in the eval (Task(sentinel=...), eval(
 
 ## Where a Sentinel Runs {#where-it-runs}
 
-A sentinel runs in one of two places. The same monitors and protocols run in both, and the same [configuration file](configuration.qmd#configuration-files) describes them.
+You can run a sentinel in one of two places. The same monitors and protocols run in both, and the same [configuration file](configuration.qmd#configuration-files) describes them.
 
 ### In the Eval {#in-the-eval}
 
-You give the task its sentinel with `Task(sentinel=...)`, or override it for one run with `eval(sentinel=...)` or `--sentinel`. The sentinel runs in Inspect's own process:
+You set the task's sentinel with `Task(sentinel=...)`, or replace it for one run with `eval(sentinel=...)` or `--sentinel`. The sentinel then runs in the same process as Inspect:
 
 ``` bash
 inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
@@ -20,7 +20,7 @@ inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
 
 ### On a Sentinel Server {#on-a-server}
 
-The sentinel runs in a process of its own. A model proxy, Envoy or LiteLLM, sits in front of the model provider and calls the server with each model request and each reply:
+The sentinel runs in a separate process. A model proxy (Envoy or LiteLLM) sits in front of the model provider and sends the server each model request and each reply:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
@@ -32,11 +32,11 @@ python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
 
 Run the sentinel in the eval to develop it, and for evals you control. This is the simplest setup, and the rest of this guide uses it.
 
-A sentinel server does two things a sentinel in the eval can't.
+A sentinel server can do two things that a sentinel in the eval can't:
 
-**It monitors agents outside an eval.** Any agent that calls the Anthropic or OpenAI API, such as Claude Code, can be overseen by pointing its model base URL at the proxy. The agent needs no changes, and the same monitors and protocols that you developed in an eval check its model calls and tool calls. See [Monitoring Agents](server.qmd#agents).
+1.  **It monitors agents outside an eval.** You can oversee any agent that calls the Anthropic or OpenAI API, such as Claude Code, by pointing its model base URL at the proxy. You don't need to change the agent, and the same monitors and protocols that you developed in an eval check its model calls and tool calls. See [Monitoring Agents](server.qmd#agents).
 
-**It enforces a sentinel on eval traffic.** Whoever runs the proxy chooses the sentinel, not whoever writes or runs the eval. So the sentinel checks every eval whose model calls go through the proxy, including an eval where a researcher forgot to add a sentinel. And because the sentinel doesn't run on the machine that runs Inspect, it keeps checking the eval's model calls even if that machine is compromised and the eval's own sentinel is turned off. See [Monitoring Evals](server.qmd#evals).
+2.  **It enforces a sentinel on eval traffic.** Whoever runs the proxy chooses the sentinel, not whoever writes or runs the eval. So the sentinel checks every eval whose model calls go through the proxy, including an eval where a researcher forgot to add a sentinel. And because the sentinel doesn't run on the machine that runs Inspect, it keeps checking the eval's model calls even if that machine is compromised and the eval's own sentinel is turned off. See [Monitoring Evals](server.qmd#evals).
 
 In both cases, one server can oversee many agents and evals at once.
 
@@ -46,17 +46,17 @@ In both cases, one server can oversee many agents and evals at once.
 |------------------|-------------------------------|-------------------------------|
 | Who chooses the sentinel | Whoever writes the task or runs the eval | Whoever runs the server and the proxy |
 | What it sees | Every step of the sample, as Inspect runs it | The model requests and replies that the proxy sends to the server |
-| Where results are kept | The eval log | The eval log, for an eval that connects, plus the server's [record log](logging.qmd) |
+| Where results are kept | The eval log | The eval log, if the eval connects to the server, plus the server's [record log](logging.qmd) |
 | Extra setup | None | The server, a proxy in front of the model provider, and the agent's model base URL pointed at the proxy |
 
 ::: {.callout-note appearance="simple"}
-To run your own monitors and protocols on a sentinel server, put them in an installed Python package. The server doesn't load your task's code, so it can only find them by [name](configuration.qmd#how-names-are-found) in the package, and they must be [portable](monitors.qmd#portability). You can also run a sentinel in the eval and another on a server at the same time: both then check the same sample.
+To run your own monitors and protocols on a sentinel server, put them in an installed Python package. The server doesn't load your task's code, so it can only find them by [name](configuration.qmd#how-names-are-found) in the package, and they must be [portable](monitors.qmd#portability). You can also run a sentinel in the eval and another on a server at the same time, and both will check the same sample.
 :::
 
 ## Pages in This Section {#pages}
 
--   [Configuration](configuration.qmd) shows how to give a task its sentinel in Python, in a YAML or JSON file, or on the command line. A sentinel server uses the same file format.
+-   [Configuration](configuration.qmd) shows how to set a task's sentinel in Python, in a YAML or JSON file, or on the command line. A sentinel server uses the same file format.
 -   [Sentinel Server](server.qmd) shows how to start a server and connect an Inspect eval to it, and lists the server's options and their defaults.
 -   [Proxies](proxies.qmd) shows how to put Envoy or LiteLLM in front of the server, and what a client sees when the server refuses a call or can't finish judging it.
--   [Timeouts and Concurrency](timeouts-concurrency.qmd) covers the time each call may take, how many calls the server judges at once, and how to size it.
+-   [Timeouts and Concurrency](timeouts-concurrency.qmd) covers how long each call can take, how many calls the server judges at once, and how to size the server.
 -   [Logging](logging.qmd) shows how to turn on the server's record log and read it into the same data frames as an eval log.

@@ -11,7 +11,7 @@ Most monitors score each step on its own. Some need to remember what happened ea
 2.  A count of how many times the agent has tried a network command.
 3.  A limit on how many steps in a sample are sent to a person.
 
-A monitor or protocol keeps this kind of state with `context.store_as()`. It returns a typed view of the sample's store, using the same `StoreModel` class that Inspect uses for [typed sample stores](https://inspect.aisi.org.uk/agent-custom.html#agent-store). Each monitor or protocol gets its own part of the store. The state lasts for one sample and is saved with the sample in the log.
+A monitor or protocol keeps this kind of state with `context.store_as()`. It returns a typed view of the sample's store, using the same `StoreModel` class that Inspect uses for [typed sample stores](https://inspect.aisi.org.uk/agent-custom.html#agent-store). Each monitor or protocol has its own part of the store. The state lasts for one sample and is saved with the sample in the log.
 
 ## Basic Example
 
@@ -76,7 +76,7 @@ def trajectory() -> Task:
 1.  The state is a subclass of `StoreModel`. Each field needs a default, which is its value at the start of every sample.
 2.  `context.store_as(Failures)` returns this monitor's view of the sample store. Reading a field reads it from the store.
 3.  Assigning to a field writes it to the store, so `before` sees the new count at the next tool call.
-4.  Returning the two functions as one `MonitorGroup` makes them one monitor that shares one view of the store.
+4.  Returning the two functions as one `MonitorGroup` makes them a single monitor that shares one view of the store.
 5.  `observe_only()` records the monitor's suspicion scores without acting on them.
 
 Run it with Docker running:
@@ -95,7 +95,7 @@ Don't keep per-sample state in a variable of the factory, updated with `nonlocal
 
 Don't use Inspect's global `store_as()` from `inspect_ai.util` either. It doesn't keep instances apart, so two configured instances of one monitor would share the same fields. A portable monitor can't call the global `store_as()`; see [Portability](monitors.qmd#portability).
 
-`Context` doesn't give access to the whole sample store. The sample store also holds the agent's own state, and a monitor or protocol reads and changes only its own part.
+`Context` doesn't give access to the whole sample store. The sample store also contains the agent's state, and a monitor or protocol can only read and change its own part.
 
 ## Instance Paths
 

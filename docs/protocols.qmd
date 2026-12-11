@@ -12,11 +12,11 @@ A *protocol* decides what happens at a step. It looks at the step, optionally ru
 3.  Combining several monitors and protocols into one sentinel.
 4.  Handing steps a rule is unsure about to a person.
 
-A task has one sentinel, and the top of the sentinel is always a protocol. Most sentinels are built from the built-in protocols described below, with monitors and your own rules beneath them.
+A task's sentinel always has a protocol at the top. Most sentinels are built from the built-in protocols described below, with monitors and your own rules beneath them.
 
 ### Actions
 
-A decision's *action* says what happens next:
+A decision's *action* determines what happens next:
 
 | Action | Effect | Stages |
 |-------------------|------------------------------|-------------------|
@@ -123,7 +123,7 @@ Decisions are ranked `terminate`, `reject`, `modify`, `escalate`, `proceed`, str
 
 A `modify` beside a `proceed` or an `escalate` takes effect, and the protocols that proceeded do not check the rewritten tool call. Two `modify` decisions conflict, so the group rejects the tool call.
 
-Monitors can sit in a `concurrent()` beside protocols. Their observations are recorded, but nothing acts on them. A monitor that fails is logged as a warning, and the other children carry on. A list or mapping that holds only monitors is an error, since nothing would decide.
+Monitors can sit in a `concurrent()` beside protocols. Their observations are recorded, but nothing acts on them. A monitor that fails is logged as a warning, and the other children carry on. A list or mapping that contains only monitors is an error, since nothing would decide.
 
 ![](diagrams/concurrent-sequential.excalidraw)
 

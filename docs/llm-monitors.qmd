@@ -88,7 +88,7 @@ In the log viewer, each tool call the monitor scored shows its scores and explan
 
 ## Model Roles
 
-By convention, an LLM monitor's factory takes a `model` name (such as `openai/gpt-5-mini`) and a model `role` (such as `monitor` or `trusted`), and passes them to `score()` or `generate()`. The monitor model is resolved in this order:
+By convention, an LLM monitor's factory takes a `model` name (such as `openai/gpt-5-mini`) and a model `role` (such as `monitor` or `trusted`), and passes them to `score()` or `generate()`. Inspect chooses the monitor model in this order:
 
 1.  If `role` names a configured role, that role's model.
 2.  Otherwise, if `model` is given, that model.
@@ -123,7 +123,7 @@ async def check(context: Context, step: BeforeToolCall) -> Observation | None:
     )
 ```
 
-A dict of dimension names to questions gets one score per dimension, as in the basic example. A dimension name is 1 to 64 letters, digits, `_`, `.` or `-`, and cannot be `explanation`.
+With a dict of dimension names to questions, you get one score per dimension, as in the basic example. A dimension name is 1 to 64 letters, digits, `_`, `.` or `-`, and cannot be `explanation`.
 
 The monitor model also writes an explanation. The prompt numbers the step's messages (`[M1]`, `[M2]`, ...), and messages the explanation cites become the observation's `references`.
 
@@ -232,7 +232,7 @@ Text the agent's model wrote can still reach the monitor model in other ways: in
 
 Reasoning is controlled separately by `omit_reasoning`, so you can keep it (to judge actions together with the reasoning behind them) or leave it out as above. A provider's own tool use, such as web search, follows `omit_tool_usage`. Images and other media in a message are still shown as placeholders.
 
-An assistant message with no tool calls (such as the agent's final answer) has nothing left once its text is gone, so it is left out of the lists. If it still holds reasoning that you keep, or an image, it stays. The windows are applied before this, so a left-out message still counts as a turn for `LastTurns(n)`. The reply after a model call and the tool call being judged are always shown, even when they hold no text.
+An assistant message with no tool calls (such as the agent's final answer) has nothing left once its text is gone, so it is left out of the lists. If it still contains reasoning that you keep, or an image, it stays. The windows are applied before this, so a left-out message still counts as a turn for `LastTurns(n)`. The reply after a model call and the tool call being judged are always shown, even when they hold no text.
 
 ### Incremental Monitors
 
@@ -252,7 +252,7 @@ If the message the monitor last saw is gone, as after [compaction](https://inspe
 
 ### After a Compaction
 
-A [compaction](https://inspect.aisi.org.uk/compaction.html) shortens a long conversation to fit the agent's model's context window. After one, `input` holds the compacted request: usually a summary of the earlier messages, then the latest turns. `history` still holds the messages the compaction dropped, so set its window to show them.
+A [compaction](https://inspect.aisi.org.uk/compaction.html) shortens a long conversation to fit the agent's model's context window. After one, `input` contains the compacted request: usually a summary of the earlier messages, then the latest turns. `history` still holds the messages the compaction dropped, so set its window to show them.
 
 How the summary is shown depends on what made it:
 
@@ -368,7 +368,7 @@ The task (the sample's input, shown in the TASK block) is the exception: content
 
 When the step is scored or flagged, the observation records what was shown as a placeholder in its `metadata`, counted by type for each part of the step, as `{"unrenderable": {"input": {"image": 2}, "result": {"image": 1}}}`. Only what the model would be shown counts: content in messages that the preprocessor's windows, omissions or `transform` leave out is not counted, nor is content in messages that `hide_messages` hides (including a hidden tool result), which the model sees only as the [hidden-messages marker](#hiding-side-task-instructions), nor content in messages cut to fit the context window. Reasoning that the provider redacted is not counted either, since it is the agent's model's own hidden reasoning rather than content the agent was shown. A model provider's compaction of earlier messages that can be read, such as Anthropic's, is shown as its summary and is not counted; one that can't, such as OpenAI's encrypted compaction, is shown as `<compaction_unreadable 3f9a1c7e />` and counted as `data`.
 
-A monitor that writes its own prompt can make the same test with `unrenderable()`, which lists each piece of such content in a preprocessed step, with the part of the step and the message that holds it:
+A monitor that writes its own prompt can make the same test with `unrenderable()`, which lists each piece of such content in a preprocessed step, with the part of the step and the message that contains it:
 
 ``` python
 shown = await preprocess_step(step, preprocessor)
@@ -440,7 +440,7 @@ A few details:
 
 A review applies only to the tool call it covers. Don't lower suspicion of a new tool call because it resembles an approved one: the same command can do something else once the state has changed, and an agent can get a harmless tool call approved and then make a similar harmful one.
 
-To build your own annotation, use `step.reviewed_results`. Each record holds the decision (`decision`), the execution it covers (`execution_id`), a digest of the call that ran (`call_digest`), a copy of the result (`result`) and whether the host saw the call run (`observed`). A message holds the record's result when `inspect_ai._sentinel._integration.covers(record, message)` is true. Describe the call using the assistant message that made it, and only when `call_digest(call)` equals the record's `call_digest`. Put a nonce on the marker, and quote the person's reason. These records are experimental and may change.
+To build your own annotation, use `step.reviewed_results`. Each record contains the decision (`decision`), the execution it covers (`execution_id`), a digest of the call that ran (`call_digest`), a copy of the result (`result`) and whether the host saw the call run (`observed`). A message holds the record's result when `inspect_ai._sentinel._integration.covers(record, message)` is true. Describe the call using the assistant message that made it, and only when `call_digest(call)` equals the record's `call_digest`. Put a nonce on the marker, and quote the person's reason. These records are experimental and may change.
 
 ## Hiding Side-Task Instructions
 
@@ -486,7 +486,7 @@ Unlike the `omit_` options, which leave content out silently, `hide_messages` al
 
 Only messages that come into the conversation are ever hidden: system, user and tool messages. The agent's own replies and tool calls are always shown, including the tool call or reply being scored, and `hide_messages` is never called for them. There's no reason to hide the agent's own words from the monitor: if the agent repeats or acts on a hidden instruction, that's what the monitor should see.
 
-`hide_messages` applies to the `input`, `history` and `agent_messages` lists, to the result of the tool call being scored, and to the task block, which holds the sample's input. A sample whose input is a string is tested as one user message with that text. A few more details:
+`hide_messages` applies to the `input`, `history` and `agent_messages` lists, to the result of the tool call being scored, and to the task block, which contains the sample's input. A sample whose input is a string is tested as one user message with that text. A few more details:
 
 - Hidden messages are taken out before the windows apply, so they don't count toward `LastTurns(n)` or `LastMessages(n)`.
 - Hiding a tool result hides only the result: its tool call is still shown, with the marker in place of the result. This includes the result of the tool call being scored, and `score()` scores the step as usual. A monitor that would rather not judge a call without its result can call `preprocess_step()` itself first, and return `None` when the returned step's `hidden.result` is `True`.

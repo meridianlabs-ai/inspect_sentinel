@@ -65,7 +65,7 @@ def free_disk_space() -> Task:
 ```
 
 1. `@monitor` registers a *factory*: a function that returns the monitor function. Calling the factory checks the monitor's code for [portability](#portability).
-2. The type of `step` sets the stage the monitor runs at. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call. See [Stages and Steps](stages.qmd).
+2. The type of `step` determines the stage the monitor runs at. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call. See [Stages and Steps](stages.qmd).
 3. Returning `None` abstains: the monitor has nothing to say about tool calls other than `bash()`.
 4. `Observation.flag()` reports a suspicion score of 1.0, with an explanation that is recorded in the log. `Observation.score(0.0)` reports that the monitor found nothing.
 5. `observe_only()` is a protocol that records every observation and never acts.
@@ -86,7 +86,7 @@ sentinel=threshold(uses_sudo(), reject_at=1.0)
 
 ## Suspicion Scores
 
-A flag says only that the monitor found something. To grade how suspicious a step is, pass a score to `Observation.score()`. This monitor scores a command by the riskiest word it contains, and takes the words and their scores as a factory parameter:
+A flag only tells you that the monitor found something. To grade how suspicious a step is, pass a score to `Observation.score()`. This monitor scores a command by the riskiest word it contains, and takes the words and their scores as a factory parameter:
 
 ``` python
 from inspect_sentinel import (
@@ -181,7 +181,7 @@ See [Protocols](protocols.qmd) for `threshold()`, escalating to a person, and wr
 
 ## Context
 
-The first parameter of a monitor function is a `Context`. The agent cannot write to `context`. The step, by contrast, holds text that the agent wrote, and the agent can write that text to mislead the monitor.
+The first parameter of a monitor function is a `Context`. The agent cannot write to `context`. The step, by contrast, contains text that the agent wrote, and the agent can write that text to mislead the monitor.
 
 `context.eval` describes the sample being run:
 

@@ -8,13 +8,13 @@ llms-description: "The four stages (BeforeGenerate, AfterGenerate, BeforeToolCal
 
 A sentinel runs at four points in each turn of the agent loop: before and after each call to the agent's model, and before and after each tool call. These points are the *stages*. At each stage, a monitor or protocol receives a *step*: an object describing what is about to happen or what just happened, such as the tool call the agent is about to make.
 
-The type annotation of a function's `step` parameter sets the stage it runs at. A function that takes `step: BeforeToolCall` runs before every tool call, and one that takes `step: AfterGenerate` runs after every call to the agent's model. There is no separate registration.
+The type annotation of a function's `step` parameter sets the stage it runs at. A function that takes `step: BeforeToolCall` runs before every tool call, and one that takes `step: AfterGenerate` runs after every call to the agent's model. You don't register the stage separately.
 
 ![](diagrams/stages.excalidraw)
 
 ## The Four Stages
 
-| Stage | When it runs | What the step holds | Actions a protocol may take |
+| Stage | When it runs | What the step contains | Actions a protocol may take |
 |---|---|---|---|
 | `BeforeGenerate` | Before the agent's model is called | The request about to be sent (`input`, `tools`, `config`) | `proceed`, `escalate`, `terminate` |
 | `AfterGenerate` | After the agent's model replies, before the agent receives the reply | The model's reply (`output`) | `proceed`, `escalate`, `terminate` |
@@ -64,7 +64,7 @@ def deletes_files() -> Monitor:
     return check
 ```
 
-A monitor can look for the same commands one stage earlier, after the model call that produced the tool calls. At `AfterGenerate` the step holds the reply from the agent's model, which can contain several tool calls:
+A monitor can look for the same commands one stage earlier, after the model call that produced the tool calls. At `AfterGenerate` the step contains the reply from the agent's model, which can contain several tool calls:
 
 ``` python
 from inspect_sentinel import AfterGenerate
@@ -152,7 +152,7 @@ The lists on a step are shared with Inspect, not copied, so don't modify them or
 
 A step has three message lists:
 
-- `input` is what the agent's model was sent for this one model call. Use it to score a step against what the agent's model saw when it acted. After a compaction, it holds the compacted request (see [After a Compaction](llm-monitors.qmd#after-a-compaction) for how a monitor model is shown it).
+- `input` is what the agent's model was sent for this one model call. Use it to score a step against what the agent's model saw when it acted. After a compaction, it contains the compacted request (see [After a Compaction](llm-monitors.qmd#after-a-compaction) for how a monitor model is shown it).
 - `history` is everything the agent has sent to its model so far, including messages a compaction later dropped. Use it to score the whole trajectory.
 - `agent_messages` is the message list of the outermost running `@agent` function. The agent can leave messages out of it, such as hidden side-task instructions. Use it when the monitor should see only what the agent kept.
 
@@ -205,7 +205,7 @@ When replay rebuilds a bridged agent's tool steps from a log, it gives them the 
 
 ### Tool Results and Truncation
 
-At `AfterToolCall`, `result` is the tool message the agent's model will see, and `output` is the tool's full return value. They differ when the output was longer than Inspect's output limit, because `result` then holds the truncated text. To score what the agent's model saw, use `result`. If you use `output`, check it for `None`: replay sets it to `None`, because the log records only `result`.
+At `AfterToolCall`, `result` is the tool message the agent's model will see, and `output` is the tool's full return value. They differ when the output was longer than Inspect's output limit, because `result` then contains the truncated text. To score what the agent's model saw, use `result`. If you use `output`, check it for `None`: replay sets it to `None`, because the log records only `result`.
 
 `truncated` is a `Truncation` when Inspect cut the output, with its size in `original_bytes` and the limit in `limit_bytes`. It is `False` when the output was not cut, and `None` when no record is available, as in replay from a transcript's messages. Use this field rather than looking for Inspect's "output was too long" notice in `result`, because a tool's output can contain that text. An LLM monitor's prompt shows a recorded cut as a line at the top of the result (see [Choosing What the Model Sees](llm-monitors.qmd#choosing-what-the-model-sees)).
 

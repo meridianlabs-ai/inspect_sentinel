@@ -11,7 +11,7 @@ Usually you don't want a person asked about every step. A rule, or a `threshold(
 
 ## Asking a Person
 
-`human()` takes the stages to ask at. The stages are given as strings, which correspond to the [stages](stages.qmd) a protocol can run at:
+You tell `human()` which stages to ask at, as strings that correspond to the [stages](stages.qmd) a protocol can run at:
 
 | String | Stage | The person decides about |
 |-------------------|-------------------|--------------------------------------|
@@ -20,7 +20,7 @@ Usually you don't want a person asked about every step. A rule, or a `threshold(
 | `"model_input"` | `BeforeGenerate` | A request to the agent's model, before it is sent (see [Model Requests](#model-requests)). |
 | `"model_output"` | `AfterGenerate` | A whole assistant turn, before the agent acts on it (see [Whole Turns](#whole-turns)). |
 
-`stages` is required, and you can give several. On its own, `human(stages=["tool_call"])` asks about every tool call.
+`stages` is required, and you can list several. On its own, `human(stages=["tool_call"])` asks about every tool call.
 
 To ask only about some tool calls, put `human()` at the end of a `sequential()` after a rule that escalates. Here is `examples/escalate_to_human.py`:
 
@@ -96,7 +96,7 @@ When the agent tries to delete files, the eval pauses and asks you to approve, r
 
 ## Choices
 
-`choices` sets what the person may pick. The defaults depend on the stage:
+`choices` sets the options the person can pick from. The defaults depend on the stage:
 
 | Stage | Default choices |
 |-------------------|---------------------------------------------|
@@ -137,7 +137,7 @@ The prompt has limits. A message the model was sent before is not shown again, e
 Task(..., sentinel=sequential([request_triage(), human(stages=["model_input"])]))
 ```
 
-Here `request_triage()` stands for a rule of your own at `BeforeGenerate`: it reads the request from `step.input` and escalates the ones a person should see. On its own, `human(stages=["model_input"])` asks before every request.
+Here `request_triage()` represents a rule of your own at `BeforeGenerate`: it reads the request from `step.input` and escalates the ones a person should see. On its own, `human(stages=["model_input"])` asks before every request.
 
 ## What the Person Sees
 
@@ -153,7 +153,7 @@ If your team already has a tool for reviewing agent actions, such as a web app o
 2.  Show reviewers every monitor's score, or your own rendering of a turn.
 3.  Let reviewers type the reason the agent is told on a reject.
 
-Pass the tool as `channel`, an `async` function that takes a `HumanQuestion` and returns the person's `HumanAnswer`. Here `review_desk` stands for your team's client for its review tool:
+Pass the tool as `channel`, an `async` function that takes a `HumanQuestion` and returns the person's `HumanAnswer`. Here `review_desk` represents your team's client for its review tool:
 
 ```python
 from inspect_sentinel import HumanAnswer, HumanQuestion, human, sequential
@@ -183,7 +183,7 @@ Task(
 
 ### The Question
 
-The `HumanQuestion` holds what the person needs to decide:
+The `HumanQuestion` contains what the person needs to decide:
 
 | Field | Holds |
 |-------------------|--------------------------------------------------|
@@ -206,7 +206,7 @@ If the function raises an error, returns something other than a `HumanAnswer`, o
 
 ### Waiting and Cancelling
 
-The eval waits as long as your tool takes. The wait doesn't count toward the sample's working limit, but a time limit still applies. There is no timeout of its own. To stop waiting after a while, answer for the person:
+The eval waits as long as your tool takes. The wait doesn't count toward the sample's working limit, but a time limit still applies. The channel has no timeout of its own. To stop waiting after a while, answer for the person:
 
 ```python
 async def ask_review_desk(question: HumanQuestion) -> HumanAnswer:
@@ -243,7 +243,7 @@ Only a channel's file is logged relative to where you ran the eval; every other 
 A channel is also recorded as given, rather than relative to where you ran the eval, when it doesn't reach `human()` directly as its `channel` argument:
 
 - a factory of your own that takes a channel and passes it on, such as `def ask_team(channel): return human(..., channel=channel)`;
-- a `human()` inside a list within a list (`[[human(...)]]`), or in a list or mapping that also holds values other than monitors and protocols.
+- a `human()` inside a list within a list (`[[human(...)]]`), or in a list or mapping that also contains values other than monitors and protocols.
 
 If a task file in another directory uses one of these, identify the channel by a module that can be imported where the retry runs (an installed package, or one on the Python path), such as `channel="review_tools:ask_review_desk"`, rather than by a file's path.
 
@@ -305,7 +305,7 @@ Task(..., sentinel=sequential([triage(), handle_escalation("terminate")]))
 
 There is no `"reject"`, since `reject` is allowed only before a tool call. `handle_escalation()` decides only when it receives escalations and abstains otherwise. Its explanation lists each escalation it handled, such as `escalated by triage: call deletes files (rm)`.
 
-After a `human()`, `handle_escalation()` covers the stages the person is not asked at. In this sentinel, `rule()` stands for a protocol that may escalate before or after a tool call. The person is asked before a tool call, and an escalation after one ends the sample:
+After a `human()`, `handle_escalation()` covers the stages the person is not asked at. In this sentinel, `rule()` represents a protocol that may escalate before or after a tool call. The person is asked before a tool call, and an escalation after one ends the sample:
 
 ``` python
 sequential([rule(), human(stages=["tool_call"]), handle_escalation("terminate")])

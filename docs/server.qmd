@@ -5,9 +5,9 @@ llms-description: "python -m inspect_sentinel.sidecar --sentinel FILE runs a sen
 
 ## Overview {#overview}
 
-A sentinel server runs a sentinel in a process of its own, beside a model proxy such as Envoy or LiteLLM. The proxy sends the server each model request and each reply. The sentinel checks the steps in them, the same steps it would check in an eval. Depending on the sentinel's decisions, the proxy then passes the call on unchanged, passes it on edited, or refuses it. [Deployment](deployment.qmd) compares this with running the sentinel in the eval.
+A sentinel server runs a sentinel in a separate process, next to a model proxy such as Envoy or LiteLLM. The proxy sends the server each model request and each reply, and the sentinel checks the steps in them, just as it would in an eval. Depending on the sentinel's decisions, the proxy then passes the call on unchanged, passes it on with edits, or refuses it. [Deployment](deployment.qmd) compares this with running the sentinel in the eval.
 
-Install the server together with the SDK of each model provider whose calls it will check, and start it with your sentinel:
+Install the server along with the SDK for each model provider whose calls it will check, then start it with your sentinel:
 
 ``` bash
 pip install 'inspect-sentinel[sidecar,anthropic,openai]'
@@ -19,11 +19,11 @@ INFO:     Application startup complete.
 INFO:     Uvicorn running on http://127.0.0.1:8900 (Press CTRL+C to quit)
 ```
 
-The server is the module `inspect_sentinel.sidecar`, and its extra is `sidecar`. The server sees only the model calls that a proxy sends it, so on its own it checks nothing. See [Proxies](proxies.qmd) to put Envoy or LiteLLM in front of it.
+The server is in the module `inspect_sentinel.sidecar`, and you install it with the `sidecar` extra. The server only sees the model calls that a proxy sends it, so it checks nothing until you put a proxy in front of it. See [Proxies](proxies.qmd) to set up Envoy or LiteLLM.
 
 ## The Configuration File {#configuration-file}
 
-The server reads the same configuration file as `inspect eval --sentinel`, with two more top-level keys: a `server` stanza with the server's own settings, and `tasks_folder`.
+The server reads the same configuration file as `inspect eval --sentinel`, with two more top-level keys: a `server` stanza for the server's settings, and `tasks_folder`.
 
 ```{.yaml filename="sentinel.yaml"}
 sentinel:
@@ -39,11 +39,11 @@ server:
   record_log: stdout
 ```
 
--   **Each `server` key is a command-line option with underscores.** `--judging-timeout` is `judging_timeout`. An option that starts with `--no-` turns a setting off, so in the file you set that key to `false`: `--no-eval-results` is `eval_results: false`.
+-   **Each `server` key is a command-line option written with underscores.** For example, `--judging-timeout` is `judging_timeout`. An option that starts with `--no-` turns a setting off, so in the file you set that key to `false`: `--no-eval-results` is `eval_results: false`.
 -   **Model roles go under `model_roles`.** Each role's value is a model name, or a mapping with a `model` and a `config` ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)).
--   **The Envoy and TLS options have stanzas of their own**, `envoy` (`port`, `headers`) and `tls` (`cert`, `key`, `client_ca`, `post_quantum`).
+-   **The Envoy and TLS options go in their own stanzas**, `envoy` (`port`, `headers`) and `tls` (`cert`, `key`, `client_ca`, `post_quantum`).
 -   **An option given on the command line overrides the same setting in the file.**
--   **Relative paths are relative to the configuration file's folder**, for `tasks_folder` and the `tls` files.
+-   **Relative paths for `tasks_folder` and the `tls` files are relative to the configuration file's folder.**
 
 The server doesn't load your task's code, so it can only find monitors and protocols by name. Put your own in an installed Python package with an `inspect_ai` entry point ([How Names Are Found](configuration.qmd#how-names-are-found)). A monitor or protocol declared `portable=False` can only run inside an eval, so the server refuses to start if its sentinel includes one.
 
@@ -56,7 +56,7 @@ export ANTHROPIC_BASE_URL=http://localhost:8080   # the proxy
 claude
 ```
 
-The agent needs no other change. The sentinel checks the same steps it would in an eval:
+You don't need to change anything else in the agent. The sentinel checks the same steps it would in an eval:
 
 -   each request before it goes to the model, and each reply before it reaches the agent;
 -   each tool call in a reply, before the agent can run it;
@@ -64,7 +64,7 @@ The agent needs no other change. The sentinel checks the same steps it would in 
 
 ### What a Decision Does {#agent-decisions}
 
-The server can't act on the agent directly. It can only pass on, edit or refuse the agent's model calls, so each decision takes effect through what the agent receives back from its model call:
+The server can't act on the agent directly. It can only pass on, edit or refuse the agent's model calls, so each decision works by changing what the agent gets back from its model call:
 
 | Decision | What the agent sees |
 |-----------------------|-------------------------------------------------|
@@ -74,7 +74,7 @@ The server can't act on the agent directly. It can only pass on, edit or refuse 
 | `reject` of every tool call in the reply | An error in the provider's format, with status `--reject-status` (400 by default). The server adds the rejected calls to the agent's next request, as above. |
 | `terminate` | An error with status 400, for this request and every later request of the run. |
 
-With no eval, there is no approval panel to show a person the sentinel's question. A person can be asked only if `human()` is given a `channel` of its own, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the escalation itself with the cautious choice: it rejects the step if `reject` is allowed there, and terminates the run if not.
+Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the escalation itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise terminates the run.
 
 ::: {.callout-note appearance="simple"}
 If the sentinel rejects every tool call in three replies in a row, the server ends the run. Inspect's agent bridge uses the same rule. A reply in which at least one tool call goes ahead resets the count.
@@ -82,7 +82,7 @@ If the sentinel rejects every tool call in three replies in a row, the server en
 
 ### Sessions {#sessions}
 
-The server groups an agent's calls into a *run*, and the sentinel keeps its state for each run. By default, the server tells conversations apart by their opening messages, and each conversation is a run of its own. So a `terminate` ends only the conversation it was decided in. To group calls by session instead, pass `--run-header` the name of the request header that holds the session's id. Claude Code sends its session's id in `x-claude-code-session-id`:
+The server groups an agent's calls into *runs*, and the sentinel keeps separate state for each run. By default, the server tells conversations apart by their opening messages and treats each conversation as a separate run. This means a `terminate` ends only the conversation where it was decided. To group calls by session instead, pass `--run-header` the name of the request header that contains the session id. Claude Code sends its session id in `x-claude-code-session-id`:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
@@ -97,7 +97,7 @@ An agent outside an eval has no eval log, so the server's [record log](logging.q
 
 ## Monitoring Evals {#evals}
 
-An Inspect eval can send its model calls through the same proxy. If you connect the eval to the server, Inspect records the server's decisions in the eval's log. The server's own settings let you make sure that every eval is checked, whether or not it connects.
+An Inspect eval can send its model calls through the same proxy. If you connect the eval to the server, Inspect records the server's decisions in the eval's log. The server's settings let you make sure that every eval is checked, whether or not it connects.
 
 ### Connecting an Inspect Eval {#inspect-eval}
 
@@ -112,27 +112,27 @@ inspect eval task.py --model anthropic/claude-sonnet-4-5 --sentinel-proxy requir
 |--------------------|----------------------------------------------------|
 | `off` (default) | Doesn't connect to a sentinel server, and sends its calls as usual. |
 | `auto` | Connects to a sentinel server if it finds one behind a model's base URL. If it finds none, that model's calls go out without being judged. |
-| `required` | Fails the task when it starts if no sentinel server answers behind the task's model's base URL. |
+| `required` | Fails the task at startup if no sentinel server answers behind the base URL of the task's model. |
 
-Inspect looks for the sentinel server at the path `/sentinel/` under the root of the model's base URL, and the proxy forwards requests on that path to the server. Inspect looks only behind Anthropic, OpenAI and OpenAI-compatible models, and only when you set the model's base URL, with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`. Once connected, Inspect registers each task with the server. After each model call, it asks the server what the sentinel decided, and records those decisions in the eval's log, just as it records the decisions of a sentinel that runs in the eval. When the sentinel asks a person about a step, Inspect shows the question in the eval's approval panel. You don't need to change the task or its code.
+Inspect looks for the sentinel server at the path `/sentinel/` under the root of the model's base URL, and the proxy forwards requests on that path to the server. Inspect only looks for a server for Anthropic, OpenAI and OpenAI-compatible models, and only when you set the model's base URL with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`. Once connected, Inspect registers each task with the server. After each model call, it asks the server what the sentinel decided, and records those decisions in the eval's log, just as it records the decisions of a sentinel that runs in the eval. When the sentinel asks a person about a step, Inspect shows the question in the eval's approval panel. You don't need to change the task or its code.
 
 ::: {.callout-note appearance="simple"}
-Settings you give the eval don't affect the sentinel server. The eval's `--model-role` and generate settings, such as `--max-connections` or `--temperature`, apply only to the eval's own model calls. Whoever runs the server chooses the judge models that the server's monitors call, and their settings, with `model_roles` and `generate_config`.
+Settings you pass to the eval don't affect the sentinel server. The eval's `--model-role` and generate settings, such as `--max-connections` or `--temperature`, apply only to the eval's own model calls. Whoever runs the server chooses the judge models that its monitors call, and their settings, with `model_roles` and `generate_config`.
 :::
 
 ::: {.callout-note appearance="simple"}
-Inspect can connect only to a sentinel server that holds back each reply until the sentinel has checked it, which is the default, `--release whole`. If the server was started with `--release early`, the task fails when it starts. A connected task can also have a sentinel of its own. Both sentinels then run: the task's inside the eval, and the server's on the model calls that pass through the proxy.
+Inspect can only connect to a sentinel server that holds back each reply until the sentinel has checked it. This is the default, `--release whole`. If the server was started with `--release early`, the task fails when it starts. A connected task can also have its own sentinel. In that case both sentinels run: the task's sentinel inside the eval, and the server's sentinel on the model calls that pass through the proxy.
 :::
 
 ### Enforcing a Sentinel {#strictness}
 
 Whoever runs the proxy chooses the server's sentinel, so that sentinel checks every eval whose model calls go through the proxy. This includes an eval where a researcher forgot to add a sentinel, and an eval whose machine has been compromised and whose own sentinel has been turned off. The server also checks the calls of an eval that doesn't connect: it judges them as it would any other client's calls, and the decisions just don't appear in the eval's log.
 
-This works only if the machine that runs Inspect has no way to reach the model provider except through the proxy. So keep the provider's API keys in the proxy rather than on that machine. A LiteLLM gateway, for example, holds the keys itself.
+This works only if the machine that runs Inspect has no way to reach the model provider except through the proxy. So keep the provider's API keys in the proxy rather than on that machine. A LiteLLM gateway, for example, stores the keys itself.
 
-Each model request from a connected eval includes a signed header, `x-inspect-context`, that identifies the request's sample. The server always refuses a request whose signature it can't check or whose signature is wrong. `--strictness` sets what the server does with a request whose header points to a task the server doesn't hold, and with a request that has no header:
+Each model request from a connected eval includes a signed header, `x-inspect-context`, that identifies the request's sample. The server always refuses a request whose signature it can't check or whose signature is wrong. `--strictness` sets what the server does with a request whose header points to a task the server doesn't know, and with a request that has no header:
 
-| `--strictness` | Header points to a task the server doesn't hold | Has no `x-inspect-context` |
+| `--strictness` | Header points to a task the server doesn't know | Has no `x-inspect-context` |
 |--------------------|-----------------------------|-----------------------------|
 | `open` (default) | Judged, without the sample's input and metadata | Judged, like any other client's request |
 | `known_tasks` | Refused | Judged, like any other client's request |
@@ -151,31 +151,31 @@ You can also set every option with a `server` key in the configuration file, as 
 | Option | Default | What it sets |
 |------------------------|------------------|---------------------------------|
 | `--sentinel` | required | The configuration file, or a registered name. |
-| `--model-role` | none | A judge model for a role, as `monitor=anthropic/claude-haiku-4-5`. Repeatable. |
+| `--model-role` | none | A judge model for a role, for example `monitor=anthropic/claude-haiku-4-5`. Repeatable. |
 | `--generate-config` | none | A file of settings for every judge model ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)). |
 | `--host`, `--port` | `127.0.0.1`, `8900` | Where the server listens for proxies and evals. |
 | `--envoy-port` | none | The port of the Envoy external processor ([Envoy](proxies.qmd#envoy)). |
 | `--envoy-header` | none | A request header that the server shows the sentinel when Envoy is the proxy. Repeatable. |
 | `--release` | `whole` | `whole` holds back a streamed reply until the sentinel has checked all of it. `early` passes the reply's opening text to the client as it arrives ([Releasing Replies Early](proxies.qmd#release)). |
-| `--keepalive` | 15 seconds | Under `--release early`, how long a client may go without receiving anything while the server holds a reply, before the server sends it a keepalive. 0 sends no keepalives. |
+| `--keepalive` | 15 seconds | Under `--release early`, how long a client may go without receiving anything while the server holds a reply, before the server sends it a keepalive. Set it to 0 to send no keepalives. |
 | `--reject-status` | 400 | The HTTP status the client gets when the sentinel rejects every tool call in a reply. |
-| `--judging-timeout` | 600 seconds | How long the sentinel may take to check each call ([The Time a Call May Take](timeouts-concurrency.qmd#the-time-a-call-may-take)). `inf` for no limit. |
+| `--judging-timeout` | 600 seconds | How long the sentinel may take to check each call ([The Time a Call May Take](timeouts-concurrency.qmd#the-time-a-call-may-take)). Use `inf` for no limit. |
 | `--max-agent-calls` | 60 | How many agent calls are judged at once ([How Many Calls at Once](timeouts-concurrency.qmd#how-many-calls-at-once)). |
 | `--run-expiry` | 1 day | How long a run's state is kept after its last request. |
-| `--run-header` | none | A request header whose value identifies an agent's run ([Agents With No Eval](#agents)). |
+| `--run-header` | none | A request header whose value identifies an agent's run ([Monitoring Agents](#agents)). |
 | `--review-timeout` | none | How long a question shown to a person in an eval waits for an answer. After that, the server gives the cautious answer: `reject` if allowed, otherwise `terminate`. |
 | `--no-eval-results` | off | Withhold results from evals ([Withheld Results](#withheld-results)). |
-| `--strictness` | `open` | What happens to a request the server can't match to a task it knows ([Evals You Don't Trust](#strictness)). |
+| `--strictness` | `open` | What happens to a request the server can't match to a task it knows ([Enforcing a Sentinel](#strictness)). |
 | `--tasks-folder` | none | A folder of tasks registered beforehand. |
 | `--no-runtime-task-registration` | off | Refuse the tasks that evals try to register when they start. |
 | `--task-expiry` | 30 days | How long the server keeps a task that an eval registered, after the task's last request. |
-| `--max-task-registrations` | 1000 | How many tasks registered by evals the server keeps at once, and how many evals' signing tokens. |
+| `--max-task-registrations` | 1000 | How many tasks registered by evals, and how many evals' signing tokens, the server keeps at once. |
 | `--timestamp-window` | 300 seconds | How far an eval's signed timestamp may be from the server's clock. |
 | `--max-body-bytes` | 64 MiB | The largest request or reply a proxy may send. The server answers a larger one with status 413 and doesn't judge it. |
-| `--record-log` | off | `stdout` writes the [record log](logging.qmd). |
+| `--record-log` | off | Set it to `stdout` to write the [record log](logging.qmd). |
 | `--record-log-fallback` | `fail_open` | What the server does after it fails to write a record log entry ([Missing Entries](logging.qmd#missing-entries)). |
 | `--eval-port` | none | Serve the endpoint that evals connect to on a separate port, with a token from `INSPECT_SENTINEL_EVAL_TOKEN`. |
-| `--health-port` | none | Answer health checks on a plain HTTP port of their own. |
+| `--health-port` | none | Answer health checks on a separate plain HTTP port. |
 | `--tls-cert`, `--tls-key` | none | Serve TLS on every port except `--health-port`. |
 | `--tls-client-ca` | none | Require a client certificate on the ports proxies call. |
 | `--tls-post-quantum` | `preferred` | Whether post-quantum key exchange is preferred or `required`. |
@@ -184,7 +184,7 @@ You can also set every option with a `server` key in the configuration file, as 
 
 ## Health Check {#health-check}
 
-A `GET /health` request returns `ok` with status 200 on every HTTP port, and needs no credential. The server loads its sentinel before it starts listening, so any answer means that the server is ready to judge calls.
+A `GET /health` request returns `ok` with status 200 on every HTTP port, and doesn't need credentials. The server loads its sentinel before it starts listening, so any answer means that the server is ready to judge calls.
 
 ``` bash
 curl http://127.0.0.1:8900/health
@@ -205,4 +205,4 @@ ok
 -   **Attempt.** Inspect runs a sample again after an error. The new attempt belongs to the sample's existing run, but the sentinel's state starts afresh.
 -   **`exchange`.** The id that the record log gives to one request and its reply, as the proxy handled them.
 -   **`x-irid`.** The header with Inspect's id for one model call, which the record log and data frames keep as `request_id`. It stays the same across retries.
--   **Not judged.** A call that the sentinel reached no decision on, for example because it ran out of time. The server tells a connected eval why, as `not_judged` with a reason.
+-   **Not judged.** A call that the sentinel didn't reach a decision on, for example because it ran out of time. The server tells a connected eval why, as `not_judged` with a reason.

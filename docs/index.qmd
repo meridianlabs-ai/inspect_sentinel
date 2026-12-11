@@ -115,7 +115,7 @@ def sentinel_example() -> Task:
     )
 ```
 
-The type of `step` says when the rule runs: `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. The rule *abstains* (returns `None`) for tools other than `bash()`. It rejects a `bash()` command that uses any of the `NETWORK_COMMANDS` and lets the rest proceed.
+The type of `step` determines when the rule runs: `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. The rule *abstains* (returns `None`) for tools other than `bash()`. It rejects a `bash()` command that uses any of the `NETWORK_COMMANDS` and lets the rest proceed.
 
 A rejection has two pieces of text. The *explanation*, the first argument, is recorded in the log and never shown to the agent. The *message* is what the agent sees, as the tool call's error. The agent then continues.
 
@@ -150,8 +150,8 @@ The rule catches only the obvious cases: the agent could download the file with 
 
 - [Tutorial](tutorial.qmd) builds up a sentinel from the repository's examples: a rule, an LLM monitor, the two combined, and a person deciding escalated tool calls.
 - [Log Viewer](transcript.qmd) explains what Inspect View shows for each tool call and how to read `SentinelEvent`s in code.
-- [Stages and Steps](stages.qmd) describes the four points in the agent loop where a sentinel runs, and what each step holds.
-- [Monitors](monitors.qmd) and [LLM Monitors](llm-monitors.qmd) cover writing monitors, including ones that ask a model with `context.host.score()`.
+- [Stages and Steps](stages.qmd) describes the four points in the agent loop where a sentinel runs, and what each step contains.
+- [Monitors](monitors.qmd) and [LLM Monitors](llm-monitors.qmd) cover writing monitors, including monitors that ask a model with `context.host.score()`.
 - [Protocols](protocols.qmd) covers writing rules and protocols and combining them with `concurrent()`, `sequential()` and `threshold()`.
 - [Human Decisions](human-decisions.qmd) explains asking a person with `human()` and handling escalations with `handle_escalation()`.
 - [State](state.qmd) shows how to keep state across a sample's steps with `context.store_as()`.

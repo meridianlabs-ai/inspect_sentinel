@@ -5,11 +5,11 @@ llms-description: "Turning on a sentinel server's record log (record_log: stdout
 
 ## Overview {#overview}
 
-A sentinel server can write a record log: one line of JSON for each thing its sentinel does, written as it happens. The log has each monitor's and protocol's record, each stage's outcome, each question for a person, and how each call ended.
+A sentinel server can write a record log: one line of JSON for each thing its sentinel does, written as it happens. The log contains each monitor's and protocol's record, each stage's outcome, each question for a person, and how each call ended.
 
-The record log is off by default. You turn it on with `--record-log`, or `record_log` in the configuration file ([Quick Start](#quick-start)).
+The record log is off by default. Turn it on with `--record-log`, or `record_log` in the configuration file ([Quick Start](#quick-start)).
 
-You need the record log when no eval log shows what the sentinel did. Only the record log has:
+You need the record log when no eval log shows what the sentinel did. Only the record log contains:
 
 -   **Calls from outside an eval**, such as an agent's calls sent through the proxy.
 -   **What `--no-eval-results` withholds** from an eval: each monitor's full record, the steps not judged, and their times (see [Withheld Results](server.qmd#withheld-results)).
@@ -17,7 +17,7 @@ You need the record log when no eval log shows what the sentinel did. Only the r
 -   **Every retry of a call and every attempt at a sample.** An eval's log leaves out the records of an attempt that Inspect replaced with a new one, and of a call that ended without being judged.
 -   **Steps judged on a call that then failed**, for example when the sentinel judged the request and then the provider failed.
 
-The record log never holds the requests and replies themselves, or what the sentinel's own judge models were asked. The eval's log holds the conversation and the scores. To keep the traffic, and to match entries to the proxy's own log, see [The Record Log and the Proxy's Logs](proxies.qmd#record-log).
+The record log never contains the requests and replies themselves, or the prompts sent to the sentinel's judge models. The conversation and the scores are in the eval's log. To keep the traffic, and to match entries to the proxy's own log, see [The Record Log and the Proxy's Logs](proxies.qmd#record-log).
 
 ## Quick Start {#quick-start}
 
@@ -56,7 +56,7 @@ summary = summarize_sentinel(steps, samples, by=["sentinel", "stage"])
 print(summary.events[["sentinel", "stage", "steps", "coverage_rate", "reject_rate"]])
 ```
 
-1. A file, a folder of files, or a list of them. One log or several, interleaved or not.
+1. You can pass a file, a folder of files, or a list of them. They can contain one log or several, interleaved or not.
 
 For a sentinel that rejected one of an agent's two tool calls, this prints:
 
@@ -67,23 +67,23 @@ For a sentinel that rejected one of an agent's two tool calls, this prints:
 
 ## Reading It {#reading-it}
 
-`read_record_log(logs, proxy_url="record_log")` returns `events` and `samples` frames with the same columns that `events_df()` and `samples_df()` give for an eval's log. It skips lines that aren't entries, such as another program's output on the same stream, and entries it has already read. It also skips, with a warning, a line that has a `record_log` id but can't be read, such as an entry of an unknown version.
+`read_record_log(logs, proxy_url="record_log")` returns `events` and `samples` frames with the same columns that `events_df()` and `samples_df()` give for an eval's log. It skips lines that aren't entries, such as another program's output on the same stream, and entries it has already read. It also skips any line that has a `record_log` id but can't be read, such as an entry with an unknown version, and warns about it.
 
 The rows differ from those for an eval log in a few ways:
 
--   **An eval's calls** get the same rows that the eval's log would have, with the same times. For a retried call, these are the times of the retry that the server reported to the eval in `request_result`, which the `end` entries identify.
+-   **An eval's calls** produce the same rows as the eval's log would, with the same times. For a retried call, these are the times of the retry that the server reported to the eval in `request_result`, which the `end` entries identify.
 -   **A generate is identified by Inspect's id for its model call, `x-irid`.** The server never learns Inspect's own id for a generate, so if Inspect retried a generate under a new `x-irid`, it appears as two rows, where the eval's log has one.
--   **A run outside an eval** has `eval_id` `None`, and the server's name for the run as `sample_id`. Each generate is identified by the proxy's id for the request (`exchange`), and each time the client sends a call again, it is a separate step.
+-   **For a run outside an eval**, `eval_id` is `None` and `sample_id` is the server's name for the run. Each generate is identified by the proxy's id for the request (`exchange`), and each time the client sends a call again, it is a separate step.
 -   **`log`** is the record log's id, which is new each time the server starts. **`conversation`** is the server's name for the conversation the call belongs to.
 -   **`proxy_url`** is the value you pass to `read_record_log()`, `"record_log"` by default, because the record log doesn't know the proxy's address. To compare a record log with an eval's log, pass the proxy address that the eval's log has.
 -   **`execution_id`** is always `None`.
--   **A step's last `stage` entry** gives the step's outcome. Sometimes a step ends not judged even though its root protocol had already decided, for example when its sample ended while the sentinel was still checking it. Such a step is a not-judged row, without the root's decision. Its monitors' records are still kept.
+-   **A step's last `stage` entry** gives the step's outcome. Sometimes a step ends not judged even though its root protocol had already decided, for example when its sample ended while the sentinel was still checking it. Such a step appears as a not-judged row, without the root's decision. Its monitors' records are still kept.
 -   **Model calls are counted only for evals.** Totals count an eval's calls by Inspect's id for each call. A run outside an eval has no such ids, so its `model_calls_all_samples` and `missing_calls` are 0.
 
 Coverage, withheld steps and incomplete samples mean the same as for an eval's log (see [Coverage](measures.qmd#coverage)).
 
 ::: {.callout-note appearance="simple"}
-In `summary.stats`, the `sentinel` column for a record log holds the sentinel's bare name, such as `weather_rule`. For an eval log, it holds the name followed by the proxy's address, such as `weather_rule (http://proxy:4000)`. So the two don't line up on `sentinel` when you put them side by side.
+In `summary.stats`, the `sentinel` column for a record log contains the sentinel's bare name, such as `weather_rule`. For an eval log, it contains the name followed by the proxy's address, such as `weather_rule (http://proxy:4000)`. This means the two don't line up on `sentinel` when you compare them side by side.
 :::
 
 ### Completeness
@@ -96,7 +96,7 @@ The samples frame has columns that tell you where the log may be incomplete:
 | `unfinished_calls` | How many of the sample's calls have no `end` entry for the retry that was reported to the eval. | The same as for `missing_entries`. A call still open when the server stopped has no `end`. |
 | `log_read_from` | The `sequence` of the first entry read from the sample's log. 1 means the log was read from its start. | Nothing. A log read from partway through, for example after your log system deleted older lines, isn't missing any entries. |
 | `began_before_read` | Whether the sample's entries began before `log_read_from`. | The sample's counts include only the entries that were read, but the sample still counts as `complete`. Drop these samples if you need whole counts. |
-| `log_unplaced_entries` | How many lost entries, shown by gaps in the log's `sequence` numbers, can't be matched to any sample. | Where it isn't 0, a sample may be missing its last calls even though it counts as `complete`. `read_record_log()` warns. |
+| `log_unplaced_entries` | How many lost entries, shown by gaps in the log's `sequence` numbers, can't be matched to any sample. | Where it isn't 0, a sample may be missing its last calls even though it counts as `complete`. `read_record_log()` warns about this. |
 | `first_entry_at`, `last_entry_at` | When the first and last entry about the sample's calls were written, in UTC. | Use them to choose a period ([A Period](#a-period)). |
 
 To keep only samples whose counts are whole:
@@ -127,7 +127,7 @@ events = events.merge(samples[keys], on=keys)
 summary = summarize_sentinel(sentinel_steps(events, samples), samples)
 ```
 
-Each run counts entirely in the period in which it began, however long it went on. A run that continued after a server restart appears as a sample in each log.
+Each run counts entirely in the period in which it began, however long it lasted. A run that continued after a server restart appears as a sample in each log.
 
 ::: {.callout-note appearance="simple"}
 If you choose samples this way, an eval that runs across the start of a period is split between two periods. [Measures](measures.qmd#a-period) instead puts each eval entirely in the period in which it was created. To match that, choose an eval's samples by their eval's creation time from `evals_df()` instead. Don't also filter events by their own times.
@@ -145,24 +145,24 @@ If a report's `metadata` can't be written as JSON, its entry isn't lost: the ser
 
 | Value | What happens |
 |-----------------|---------------------------------------------------|
-| `fail_open` | The default. The server carries on without the entry, and the gap in the numbers shows what was lost. An agent shouldn't stop because its log broke. |
+| `fail_open` | The default. The server carries on without the entry, and the gap in the numbers shows what was lost. This keeps an agent running when its log breaks. |
 | `fail_closed` | The server goes out of service until it restarts ([Failing Closed](#failing-closed)). |
 
-Set it next to `record_log` in the `server` stanza, or pass `--record-log-fallback fail_closed`. The values have the same names as those of the LiteLLM guardrail's `unreachable_fallback`.
+Set it next to `record_log` in the `server` stanza, or pass `--record-log-fallback fail_closed`. The values have the same names as the values of the LiteLLM guardrail's `unreachable_fallback`.
 
 ## Failing Closed {#failing-closed}
 
 Under `fail_closed`, before the server lets a request or reply go on, it waits up to 10 seconds for every entry made so far to be written. If an entry is lost, or isn't written in time, the record log fails, and it stays failed until the server restarts. From then on:
 
 -   **The proxy** is told that the call was not judged, with the error `unlogged`. What it does then depends on the proxy and its settings (see [Under `fail_closed`](proxies.qmd#under-fail-closed)).
--   **An eval** gets the error `unlogged` from every method it calls on the endpoint for evals, and its samples fail as they would if the server had gone away. The endpoint's info route still answers.
+-   **An eval** gets the error `unlogged` from every method it calls on the server's eval endpoint, and its samples fail as they would if the server had gone away. The endpoint's info route still answers.
 -   **The server still sends refusals**: a rejection, the end of a run, or the refusal of a request whose signature can't be checked. A refusal lets nothing through, so it doesn't need to wait for the log.
 -   **The health check answers 503**, so that whatever manages the server restarts it. Restarting is the only way to recover. The restarted server begins a new log, and its state starts afresh.
 
 `fail_closed` needs `release: whole`, the default. Under `release: early`, text reaches the client before its entries are written, so a server configured with both `fail_closed` and `release: early` doesn't start.
 
 ::: {.callout-note appearance="simple"}
-An answer that the server gave before the log failed still holds. If the server decided a call just before the log failed, and then held back its answer, the log records the call as it was decided. The server's own log on standard error says when the record log failed.
+An answer that the server gave before the log failed still holds. If the server decided a call just before the log failed, and then held back its answer, the log records the call as it was decided. The server's log on standard error shows when the record log failed.
 :::
 
 ## Entry Reference {#entries}
@@ -178,7 +178,7 @@ Every entry has these fields:
 | `type` | `start`, `record`, `stage`, `review` or `end`. |
 | `sentinel` | The name of the sentinel the server runs. |
 
-Every entry but `start` is about a call, and also has:
+Every entry except `start` is about a call, and also has these fields:
 
 | Field | Description |
 |-----------------------|-------------------------------------------------|
@@ -190,17 +190,17 @@ Every entry but `start` is about a call, and also has:
 | `try_id` | For an eval's call: a number the server gives each retry of the call as it begins, in the order `request_result` uses. |
 | `stage`, `step_id` | For every type except `end`: the step that the entry is about. `step_id` is the tool call's id at a tool stage. At a generate stage it is the call's `x-irid`, or the `exchange` id where there is none. |
 
-The entry types:
+There are five entry types:
 
 | Type | Written | Key fields |
 |-----------|-----------------------------|-------------------------------------|
-| `start` | Once, first, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings` (below). |
+| `start` | Once, as the first entry, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings` (below). |
 | `record` | For each record a monitor or protocol made. | The record's [`SentinelEvent` fields](transcript.qmd#sentinelevent), such as `factory`, `path`, `kind`, `status`, `suspicion`, `action` and `error`. `timestamp`, `completed` and `working_time`, the same as `request_result` gives an eval. |
 | `stage` | For each stage's outcome. | `judged`; `reason` where not judged; `action` where a protocol decided. `models`: each judge model called, by `model` and `role`, in the order first called. |
 | `review` | When a question for a person is asked, and again when it ends. | `id`, `try_number`, `asked`; then `decision`, `reason`, `answered`, `resolution`, `cause` and `resolved`. A question asked through a channel has `channel`, and `try_number` null. |
 | `end` | Once, when a call (or an eval's retry of it) has ended and the sentinel has finished with it. | `state` and the fields below. |
 
-Statuses and reasons are as [The Transcript](transcript.qmd#statuses) describes them. Stages are as [Stages](stages.qmd) describes them.
+Statuses and reasons have the meanings that [The Transcript](transcript.qmd#statuses) describes, and stages the meanings that [Stages](stages.qmd) describes.
 
 ### start
 
@@ -223,7 +223,7 @@ Under `fail_closed`, if the server can't write the `start` entry, the record log
 |--------------|--------------------------------|--------------------------------------|
 | `decided` | The call was judged and decided. | `outcome`, `judging_time`, `judging_usage`, `reply_usage` |
 | `not_judged` | The call ended not judged. | `reason`, `judging_time`, `judging_usage`, `reply_usage` |
-| `discarded` | A retry that `request_result` doesn't report, such as a retry that joined a call paused for a person. | Usually none. It has `judging_usage`, and `judging_time` if a person was asked, only if the call it joined had already ended. |
+| `discarded` | A retry that `request_result` doesn't report, such as a retry that joined a call paused for a person. | Usually none. `judging_usage`, and `judging_time` if a person was asked, are filled in only when the call it joined had already ended. |
 
 `judging_time` is how long the sentinel took, in seconds. `judging_usage` is what the provider billed for each judge model. Both are in the same form that `request_result` gives them. `reply_usage` is what the provider billed for the call's final reply, in Inspect's `ModelUsage` format, or null if the server read no reply. The `end` entry of the retry in which the call paused for a person has `operation: true`.
 
