@@ -70,25 +70,6 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="A YAML or JSON configuration file, or the registered name of a monitor or protocol.",
 )
 @click.option(
-    "--model-role",
-    multiple=True,
-    metavar="ROLE=MODEL",
-    help="The model a role generates with, e.g. monitor=anthropic/claude-haiku-4-5. May be repeated.",
-)
-@click.option(
-    "--generate-config",
-    # the option names a file, and the file's stanza holds the settings themselves
-    type=click.UNPROCESSED,
-    default=None,
-    metavar="FILE",
-    help="A YAML or JSON file of GenerateConfig settings for every judge model.",
-)
-@click.option(
-    "--tasks-folder",
-    metavar="FOLDER",
-    help="A folder of YAML or JSON tasks files: the tasks registered beforehand.",
-)
-@click.option(
     "--host",
     default="127.0.0.1",
     help="The address to listen on.",
@@ -98,6 +79,36 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     type=int,
     default=8900,
     help="The port to listen on.",
+)
+@click.option(
+    "--model-role",
+    multiple=True,
+    metavar="ROLE=MODEL",
+    help="The model a role generates with, e.g. monitor=anthropic/claude-haiku-4-5. May be repeated.",
+)
+@click.option(
+    "--reject-status",
+    type=int,
+    default=400,
+    metavar="STATUS",
+    help="The HTTP status a rejected turn is refused with.",
+)
+@click.option(
+    "--record-log",
+    type=click.Choice(["stdout"]),
+    default=None,
+    help="Write the record log, an entry for each record and decision, as lines of JSON on standard output.",
+)
+@click.option(
+    "--record-log-fallback",
+    type=click.Choice(["fail_open", "fail_closed"]),
+    default="fail_open",
+    help="Carry on (fail_open) or go out of service (fail_closed) once a record log entry can't be written.",
+)
+@click.option(
+    "--tasks-folder",
+    metavar="FOLDER",
+    help="A folder of YAML or JSON tasks files: the tasks registered beforehand.",
 )
 @click.option(
     "--eval-port",
@@ -157,18 +168,48 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="Hold a streamed reply until it is judged (whole), or pass on the text before its first tool call (early).",
 )
 @click.option(
+    "--strictness",
+    type=click.Choice(["open", "known_tasks", "registered_only"]),
+    default="open",
+    help="Which requests are refused when the sidecar can't place them.",
+)
+@click.option(
+    "--eval-results/--no-eval-results",
+    default=True,
+    help="Send an Inspect eval each step's explanations, metadata and records, or only the decisions.",
+)
+@click.option(
+    "--runtime-task-registration/--no-runtime-task-registration",
+    default=True,
+    help="Take the tasks an eval registers at task init.",
+)
+@click.option(
+    "--run-header",
+    default=None,
+    metavar="NAME",
+    help="A request header whose value names the run, e.g. x-claude-code-session-id.",
+)
+@click.option(
+    "--review-timeout",
+    type=float,
+    default=None,
+    metavar="SECONDS",
+    help="How long a question waits for a person's answer before it expires. No expiry by default.",
+)
+@click.option(
+    "--generate-config",
+    # the option names a file, and the file's stanza holds the settings themselves
+    type=click.UNPROCESSED,
+    default=None,
+    metavar="FILE",
+    help="A YAML or JSON file of GenerateConfig settings for every judge model.",
+)
+@click.option(
     "--keepalive",
     type=float,
     default=KEEPALIVE_SECONDS,
     metavar="SECONDS",
     help="Under --release early, how long a held stream is quiet before a keepalive is sent. 0 for none.",
-)
-@click.option(
-    "--reject-status",
-    type=int,
-    default=400,
-    metavar="STATUS",
-    help="The HTTP status a rejected turn is refused with.",
 )
 @click.option(
     "--judging-timeout",
@@ -185,34 +226,11 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="How many agent model calls are judged at once. More are refused with a 429.",
 )
 @click.option(
-    "--review-timeout",
-    type=float,
-    default=None,
-    metavar="SECONDS",
-    help="How long a question waits for a person's answer before it expires. No expiry by default.",
-)
-@click.option(
     "--max-body-bytes",
     type=int,
     default=MAX_BODY_BYTES,
     metavar="BYTES",
     help="The largest request or reply the proxy may hand over.",
-)
-@click.option(
-    "--eval-results/--no-eval-results",
-    default=True,
-    help="Send an Inspect eval each step's explanations, metadata and records, or only the decisions.",
-)
-@click.option(
-    "--runtime-task-registration/--no-runtime-task-registration",
-    default=True,
-    help="Take the tasks an eval registers at task init.",
-)
-@click.option(
-    "--strictness",
-    type=click.Choice(["open", "known_tasks", "registered_only"]),
-    default="open",
-    help="Which requests are refused when the sidecar can't place them.",
 )
 @click.option(
     "--task-expiry",
@@ -229,19 +247,6 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="How many tasks registered by evals, and evals' tokens, are kept at once.",
 )
 @click.option(
-    "--timestamp-window",
-    type=float,
-    default=TIMESTAMP_WINDOW,
-    metavar="SECONDS",
-    help="How far the timestamp of an eval's request may be from the sidecar's clock.",
-)
-@click.option(
-    "--run-header",
-    default=None,
-    metavar="NAME",
-    help="A request header whose value names the run, e.g. x-claude-code-session-id.",
-)
-@click.option(
     "--run-expiry",
     type=float,
     default=RUN_EXPIRY,
@@ -249,26 +254,23 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="How long a run's state is kept once no request names it.",
 )
 @click.option(
-    "--record-log",
-    type=click.Choice(["stdout"]),
-    default=None,
-    help="Write the record log, an entry for each record and decision, as lines of JSON on standard output.",
-)
-@click.option(
-    "--record-log-fallback",
-    type=click.Choice(["fail_open", "fail_closed"]),
-    default="fail_open",
-    help="Carry on (fail_open) or go out of service (fail_closed) once a record log entry can't be written.",
+    "--timestamp-window",
+    type=float,
+    default=TIMESTAMP_WINDOW,
+    metavar="SECONDS",
+    help="How far the timestamp of an eval's request may be from the sidecar's clock.",
 )
 @click.pass_context
 def serve_command(
     ctx: click.Context,
     sentinel: Any,
-    model_role: tuple[str, ...],
-    generate_config: str | dict[str, Any] | None,
-    tasks_folder: str | None,
     host: str,
     port: int,
+    model_role: tuple[str, ...],
+    reject_status: int,
+    record_log: Literal["stdout"] | None,
+    record_log_fallback: Literal["fail_open", "fail_closed"],
+    tasks_folder: str | None,
     eval_port: int | None,
     health_port: int | None,
     envoy_port: int | None,
@@ -278,22 +280,20 @@ def serve_command(
     tls_client_ca: str | None,
     tls_post_quantum: Literal["preferred", "required"],
     release: Literal["whole", "early"],
-    keepalive: float,
-    reject_status: int,
-    judging_timeout: float,
-    max_agent_calls: int,
-    review_timeout: float | None,
-    max_body_bytes: int,
+    strictness: Literal["open", "known_tasks", "registered_only"],
     eval_results: bool,
     runtime_task_registration: bool,
-    strictness: Literal["open", "known_tasks", "registered_only"],
+    run_header: str | None,
+    review_timeout: float | None,
+    generate_config: str | dict[str, Any] | None,
+    keepalive: float,
+    judging_timeout: float,
+    max_agent_calls: int,
+    max_body_bytes: int,
     task_expiry: float,
     max_task_registrations: int,
-    timestamp_window: float,
-    run_header: str | None,
     run_expiry: float,
-    record_log: Literal["stdout"] | None,
-    record_log_fallback: Literal["fail_open", "fail_closed"],
+    timestamp_window: float,
 ) -> None:
     """Run a sentinel in a sidecar, beside a model proxy."""
     refuse_swallowed_options(ctx)
