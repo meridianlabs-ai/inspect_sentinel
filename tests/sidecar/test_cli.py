@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import click
 import pytest
@@ -11,8 +12,9 @@ from click.testing import CliRunner
 
 from inspect_sentinel._cli.main import sentinel
 from inspect_sentinel.sidecar._serve import serve_command
-from inspect_sentinel.sidecar.certs import CA_FILE
+from inspect_sentinel.sidecar.certs import CA_FILE, ENVOY_CERT, ENVOY_KEY
 from inspect_sentinel.sidecar.certs._certs import envoy_certs_command
+from inspect_sentinel.sidecar.envoy import envoy_yaml
 from inspect_sentinel.sidecar.envoy._cli import envoy_config_command
 from tests.sidecar._cli import exit_status
 
@@ -108,6 +110,96 @@ def test_a_value_that_starts_with_one_dash_can_still_be_given() -> None:
 
     assert written.exit_code == 0
     assert "-bundle.crt" in written.output
+
+
+# options of `sentinel envoy config`, each given a value that isn't its
+# default, with the settings the configuration is then written from
+_LISTENER = [
+    "--listener-cert",
+    "/tls/listener.crt",
+    "--listener-key",
+    "/tls/listener.key",
+]
+_WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
+    (["--port", "8081"], {"port": 8081}),
+    (
+        _LISTENER,
+        {"listener_cert": "/tls/listener.crt", "listener_key": "/tls/listener.key"},
+    ),
+    (
+        [*_LISTENER, "--listener-client-ca", "/tls/agents.crt"],
+        {
+            "listener_cert": "/tls/listener.crt",
+            "listener_key": "/tls/listener.key",
+            "listener_client_ca": "/tls/agents.crt",
+        },
+    ),
+    (["--sidecar-host", "sidecar"], {"sidecar_host": "sidecar"}),
+    (["--sidecar-port", "8910"], {"sidecar_port": 8910}),
+    (["--shim-port", "8912"], {"shim_port": 8912}),
+    (["--no-eval-endpoint"], {"eval_endpoint": False}),
+    # a folder names the three files `sentinel envoy certs` makes in it
+    (
+        ["--sidecar-tls", "/run/tls"],
+        {
+            "sidecar_ca": f"/run/tls/{CA_FILE}",
+            "sidecar_client_cert": f"/run/tls/{ENVOY_CERT}",
+            "sidecar_client_key": f"/run/tls/{ENVOY_KEY}",
+        },
+    ),
+    # and a file named by its own option wins over the folder's, each alone
+    (
+        ["--sidecar-tls", "/run/tls", "--sidecar-ca", "/etc/sentinel-ca.crt"],
+        {
+            "sidecar_ca": "/etc/sentinel-ca.crt",
+            "sidecar_client_cert": f"/run/tls/{ENVOY_CERT}",
+            "sidecar_client_key": f"/run/tls/{ENVOY_KEY}",
+        },
+    ),
+    (
+        [
+            *("--sidecar-tls", "/run/tls"),
+            *("--sidecar-client-cert", "/etc/client.crt"),
+            *("--sidecar-client-key", "/etc/client.key"),
+        ],
+        {
+            "sidecar_ca": f"/run/tls/{CA_FILE}",
+            "sidecar_client_cert": "/etc/client.crt",
+            "sidecar_client_key": "/etc/client.key",
+        },
+    ),
+    (
+        ["--sidecar-ca", "/etc/sentinel-ca.crt", "--sidecar-name", "sentinel.internal"],
+        {"sidecar_ca": "/etc/sentinel-ca.crt", "sidecar_name": "sentinel.internal"},
+    ),
+    (["--anthropic", "http://anthropic.test"], {"anthropic": "http://anthropic.test"}),
+    (["--no-anthropic"], {"anthropic": None}),
+    (["--openai", "http://openai.test"], {"openai": "http://openai.test"}),
+    (["--no-openai"], {"openai": None}),
+    (["--ca-file", "/etc/ssl/bundle.crt"], {"ca_file": "/etc/ssl/bundle.crt"}),
+    (["--max-body-bytes", "1024"], {"max_body_bytes": 1024}),
+    (["--message-timeout", "30"], {"message_timeout": 30.0}),
+    (["--post-quantum", "required"], {"post_quantum": "required"}),
+]
+
+
+@pytest.mark.parametrize(
+    ("given", "settings"),
+    _WRITTEN_FROM,
+    ids=[
+        " ".join(option for option in row[0] if option.startswith("--"))
+        for row in _WRITTEN_FROM
+    ],
+)
+def test_each_option_reaches_the_configuration_envoy_is_written(
+    given: list[str], settings: dict[str, Any]
+) -> None:
+    written = CliRunner().invoke(envoy_config_command, given)
+
+    assert written.exit_code == 0, written.output
+    assert written.output == envoy_yaml(**settings)
+    # and it is not the configuration written with no option given
+    assert written.output != envoy_yaml()
 
 
 def test_help_is_shown_whatever_else_is_missing_or_wrong(tmp_path: Path) -> None:

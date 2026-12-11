@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, TextIO
+from typing import Any, NamedTuple, TextIO
 
 import click
 import pytest
@@ -61,6 +61,41 @@ def served(
         serve_command.main(list(given), standalone_mode=False)
     [call] = calls
     return call
+
+
+class PassedOn(NamedTuple):
+    """What `sentinel serve` passes on, as `passed_on` gives it."""
+
+    building: dict[str, Any]
+    """The keywords the command builds its handler with, the sentinel among them."""
+
+    serving: dict[str, Any]
+    """The keywords the command serves the handler with."""
+
+
+def passed_on(*given: str) -> PassedOn:
+    """Run `sentinel serve` with a command line, and give what it passes on, by keyword.
+
+    The command itself runs. The two functions it calls, to build the handler and to serve it, are stood in for, so that no sentinel is loaded and no port opened, and standard output is left as it is.
+
+    Args:
+        *given: The arguments, without the program's name.
+    """
+    building: dict[str, Any] = {}
+    serving: dict[str, Any] = {}
+
+    def build(sentinel: Any, **options: Any) -> None:
+        building.update(sentinel=sentinel, **options)
+
+    def serve(handler: None, **options: Any) -> None:
+        serving.update(options)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_serve, "handler_from_options", build)
+        patch.setattr(_serve, "serve", serve)
+        patch.setattr(_serve, "reserve_standard_output", lambda: None)
+        serve_command.main(list(given), standalone_mode=False)
+    return PassedOn(building, serving)
 
 
 def serve_handler(*given: str, record_log_stream: TextIO | None = None) -> Handler:

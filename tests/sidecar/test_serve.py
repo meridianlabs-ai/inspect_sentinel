@@ -1,4 +1,5 @@
 import base64
+import inspect
 import io
 import json
 import logging
@@ -41,9 +42,11 @@ from inspect_sentinel.sidecar._serve import (
     _HealthCheckFilter,
     _quiet_health_checks,
     apps,
+    handler_from_options,
+    serve,
     serve_command,
 )
-from tests.sidecar._cli import exit_status, serve_handler, serve_options, served
+from tests.sidecar._cli import exit_status, passed_on, serve_handler, serve_options
 from tests.sidecar._traffic import (
     holding,
     inspect_headers,
@@ -169,33 +172,80 @@ def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
     assert (arguments["envoy_port"], arguments["envoy_header"]) == (None, ())
 
 
-def test_the_command_serves_with_the_options_for_listening() -> None:
-    _, options = served(
-        "--sentinel",
-        "no_tokyo",
-        *("--host", "0.0.0.0", "--port", "9000"),
-        *("--eval-port", "9001", "--health-port", "9002"),
-        *("--envoy-port", "9003", "--envoy-header", "x-team"),
-        *("--tls-cert", "served.crt", "--tls-key", "served.key"),
-        *("--tls-client-ca", "ca.crt", "--tls-post-quantum", "required"),
-        *("--max-body-bytes", "1024", "--no-eval-results"),
-    )
+def test_the_command_passes_on_every_option_its_functions_take() -> None:
+    passed = passed_on("--sentinel", "no_tokyo")
 
-    assert options == {
-        "host": "0.0.0.0",
-        "port": 9000,
-        "eval_port": 9001,
-        "health_port": 9002,
-        "envoy_port": 9003,
-        "envoy_header": ("x-team",),
-        "tls_cert": "served.crt",
-        "tls_key": "served.key",
-        "tls_client_ca": "ca.crt",
-        "tls_post_quantum": "required",
-        "max_body_bytes": 1024,
-        "eval_results": False,
-        "record_log": None,
-    }
+    # none is left to a function's own default
+    assert passed.building["sentinel"] == "no_tokyo"
+    assert set(passed.building) == set(
+        inspect.signature(handler_from_options).parameters
+    )
+    assert set(passed.serving) == set(inspect.signature(serve).parameters) - {"handler"}
+
+
+# each option of `sentinel serve` but `--sentinel`, given a value that isn't
+# its default, with the keyword it is passed on as and the value it arrives as
+_PASSED_ON: list[tuple[list[str], str, Any]] = [
+    # an option that may be repeated arrives with each of its values
+    (
+        [
+            *("--model-role", "monitor=mockllm/model"),
+            *("--model-role", "grader=mockllm/model"),
+        ],
+        "model_role",
+        ("monitor=mockllm/model", "grader=mockllm/model"),
+    ),
+    (["--generate-config", "generate.yaml"], "generate_config", "generate.yaml"),
+    (["--tasks-folder", "tasks"], "tasks_folder", "tasks"),
+    (["--host", "0.0.0.0"], "host", "0.0.0.0"),
+    (["--port", "9000"], "port", 9000),
+    (["--eval-port", "9001"], "eval_port", 9001),
+    (["--health-port", "9002"], "health_port", 9002),
+    (["--envoy-port", "9003"], "envoy_port", 9003),
+    (
+        ["--envoy-header", "x-team", "--envoy-header", "x-project"],
+        "envoy_header",
+        ("x-team", "x-project"),
+    ),
+    (["--tls-cert", "served.crt"], "tls_cert", "served.crt"),
+    (["--tls-key", "served.key"], "tls_key", "served.key"),
+    (["--tls-client-ca", "ca.crt"], "tls_client_ca", "ca.crt"),
+    (["--tls-post-quantum", "required"], "tls_post_quantum", "required"),
+    (["--release", "early"], "release", "early"),
+    (["--keepalive", "5"], "keepalive", 5.0),
+    (["--reject-status", "503"], "reject_status", 503),
+    (["--judging-timeout", "30"], "judging_timeout", 30.0),
+    (["--max-agent-calls", "12"], "max_agent_calls", 12),
+    (["--review-timeout", "120"], "review_timeout", 120.0),
+    (["--max-body-bytes", "1024"], "max_body_bytes", 1024),
+    (["--no-eval-results"], "eval_results", False),
+    (["--no-runtime-task-registration"], "runtime_task_registration", False),
+    (["--strictness", "known_tasks"], "strictness", "known_tasks"),
+    (["--task-expiry", "60"], "task_expiry", 60.0),
+    (["--max-task-registrations", "5"], "max_task_registrations", 5),
+    (["--timestamp-window", "45"], "timestamp_window", 45.0),
+    (["--run-header", "x-session"], "run_header", "x-session"),
+    (["--run-expiry", "600"], "run_expiry", 600.0),
+    (["--record-log", "stdout"], "record_log", "stdout"),
+    (["--record-log-fallback", "fail_closed"], "record_log_fallback", "fail_closed"),
+]
+
+
+@pytest.mark.parametrize(
+    ("given", "keyword", "value"), _PASSED_ON, ids=[row[0][0] for row in _PASSED_ON]
+)
+def test_each_option_reaches_the_keyword_it_is_passed_on_as(
+    given: list[str], keyword: str, value: Any
+) -> None:
+    plain = passed_on("--sentinel", "no_tokyo")
+
+    passed = passed_on("--sentinel", "no_tokyo", *given)
+
+    assert keyword in plain.building or keyword in plain.serving
+    for before, after in zip(plain, passed, strict=True):
+        # only its own keyword changes, wherever it is passed on
+        changed = {name: after[name] for name in after if after[name] != before[name]}
+        assert changed == ({keyword: value} if keyword in before else {})
 
 
 @pytest.mark.anyio
