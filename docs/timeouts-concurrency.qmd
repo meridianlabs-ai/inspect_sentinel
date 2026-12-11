@@ -1,0 +1,139 @@
+---
+title: "Timeouts and Concurrency"
+aliases:
+  - sidecar-load.html
+description: "How a sentinel server behaves when many agents call models at once, and the settings you size it with."
+llms-description: "A sentinel server under load: --judging-timeout limits the server's own judging of each send of an agent's model call (request and reply together, not the provider's time or a person's review); the client's x-stainless-timeout or x-stainless-read-timeout (the shorter where both are sent) is the deadline of the whole send, never lengthened, and a send past it is refused with a 504; which timeout wins, including Envoy's message_timeout and the LiteLLM guardrail's timeout; --max-agent-calls refuses new requests with a 429 and a Retry-After of 2 to 8 seconds, replies are always judged; generate_config and a model role's config for judge models (adaptive_connections, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout, extra_headers; any other field stops the server at startup); sizing, memory and --run-expiry; limits. Option defaults are on the Sentinel Server page."
+---
+
+## Overview {#overview}
+
+One sentinel server judges the model calls of every eval and agent behind its proxy. A monitor that asks a judge model takes seconds over each call, so when many agents call at once, the server can fall behind. Three settings keep it in hand:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
+  --judging-timeout 300 --max-agent-calls 40 --generate-config generate.yaml
+```
+
+1.  `--judging-timeout` limits how long the server judges each call. The server also keeps to the timeout the client declares.
+2.  `--max-agent-calls` limits how many calls it judges at once, and refuses the rest with an error that clients retry.
+3.  `generate_config` sets how judge models are called.
+
+The defaults, listed in [Options](server.qmd#options), suit a sentinel of two monitors that each ask a judge model about each tool call.
+
+## The Time a Call May Take {#the-time-a-call-may-take}
+
+Each time a client sends an agent's model call, the send is timed on two clocks:
+
+| Clock | Set by | What it counts | When it runs out |
+|-----------------|-----------------|----------------------|-----------------|
+| **The sentinel's time** | You, with `--judging-timeout` | Checking the request and the reply, added together. Not the provider's time. | The call is not judged (`judging_timeout`): the proxy refuses it, or lets it through if set to |
+| **The client's timeout** | The client's SDK, in a header | The whole send, the provider's time included | The call is refused with a 504 (`client_timeout`), whatever the proxy is set to |
+
+A sentinel still judging when either runs out is cancelled, with its judge model calls. `--judging-timeout inf` sets no limit. [What the Caller Sees](proxies.qmd#what-the-caller-sees) shows how each proxy delivers the result.
+
+### The Client's Timeout {#the-clients-timeout}
+
+The Anthropic SDKs send their timeout as `x-stainless-timeout`, and OpenAI's Python SDK as `x-stainless-read-timeout`: 600 seconds unless the client sets another, and 1,800 seconds for most of Inspect's calls to Anthropic models. Where a request has both, the shorter wins. Every proxy passes them to the server.
+
+Both are read timeouts: how long the client waits for its next byte. A held reply sends no byte until it is judged, so the server takes the timeout as the deadline of the whole send. It never lengthens or shortens it. A send past it is refused rather than let through, since the client has stopped waiting, so neither a slow provider nor a short timeout lets a reply through not judged. A client that sends no timeout has no deadline.
+
+::: {.callout-note appearance="simple"}
+A provider's error, a status outside 2xx, is passed on however late it comes. A call a person approved through the eval keeps its approval past the client's timeout: only that send is refused, and the eval sends the call again.
+:::
+
+### When the Clocks Stop {#when-the-clocks-stop}
+
+-   **A retry starts both clocks afresh.**
+-   **A person's review never counts.** Both clocks stop while a sentinel waits for a person.
+-   **Under `--release early`, the client's timeout stops once the client has been sent anything**, since text and keepalives reset it. Only `--judging-timeout` then applies.
+-   **The client's timeout stops once the call is answered "pending review"**, as when a sentinel asks a person through the eval.
+
+### Which Timeout Wins {#which-timeout-wins}
+
+| Timeout | Set by | What happens |
+|-------------------|-------------------|--------------------------------|
+| The SDK's request timeout | The client, or Inspect | The deadline of each send |
+| An eval's `timeout` and `attempt_timeout` | The eval | Nothing at the server: Inspect applies them itself |
+| `--judging-timeout` | You | Cancels the sentinel's check of the call |
+| A judge model's `timeout` and `attempt_timeout` | You, in `generate_config` | Applies to each judge model call, within the two clocks |
+| Envoy's `message_timeout` | Envoy's configuration | A 504 from Envoy, for a request ([Envoy's Wait](proxies.qmd#message-timeout)) |
+| The LiteLLM guardrail's `timeout` | LiteLLM's config | The call is not judged ([LiteLLM](proxies.qmd#litellm)) |
+
+::: {.callout-note appearance="simple"}
+An eval that stops waiting sooner than its SDK's timeout leaves the server judging until one of its clocks runs out.
+:::
+
+## How Many Calls at Once {#how-many-calls-at-once}
+
+Once the server is judging `--max-agent-calls` agent model calls, it refuses a new request at once, before judging anything:
+
+-   **The client gets a 429**, in the provider's error format, with a `Retry-After` of 2 to 8 seconds, chosen afresh for each refusal so that clients don't all come back together.
+-   **Clients retry it.** The Anthropic and OpenAI SDKs wait and send the request again, twice by default. Inspect takes the 429 for a rate limit and lowers its own connections.
+-   **An eval that runs out of retries fails that call as rate-limited**, with Inspect 0.3.296 or later; an earlier Inspect fails the sample. This only arises where the eval sets `max_retries` or `timeout`.
+-   **Replies are always judged.** The provider has already charged for them, so the count can pass the limit for a while.
+
+| A call | Counts? |
+|-----------------------------------------------|-------------------------|
+| Its request or its reply is being judged | Yes, even after its client has gone |
+| It is with the provider, or waiting for a person | No |
+| It is a retry of a call already being judged | It counts once with that call, up to three sends at once |
+
+Behind LiteLLM, `/v1/messages` loses the `Retry-After` ([Differences Between Routes](proxies.qmd#litellm-routes)).
+
+## Settings for Judge Models {#settings-for-judge-models}
+
+Your monitors' judge models take Inspect's [`GenerateConfig`](https://inspect.aisi.org.uk/reference/inspect_ai.model.html#generateconfig) settings: in `generate_config` for every judge model, and in a role's `config` for one role.
+
+``` yaml
+server:
+  model_roles:
+    monitor: anthropic/claude-haiku-4-5
+    escalation_judge:
+      model: anthropic/claude-opus-4-1
+      config:
+        adaptive_connections: 50
+  generate_config:
+    adaptive_connections: 300
+```
+
+On the command line, `--generate-config FILE` names a file of the settings, and `--model-role 'escalation_judge={model: anthropic/claude-opus-4-1, adaptive_connections: 50}'` sets a role's.
+
+| Setting | What it does | Default |
+|-----------------|--------------------------------------|-----------------|
+| `adaptive_connections` | Adapts how many calls run at once to the provider's 429s. A number is the most; a mapping sets `min`, `start` and `max`. | 300 at most |
+| `max_connections` | A fixed number of calls at once, which turns adapting off. | not set |
+| `max_retries` | How many times a failed call is tried again. | no limit |
+| `timeout`, `attempt_timeout` | Seconds for a whole call, or for one attempt of it. | not set |
+| `stream_idle_timeout` | Seconds a streamed reply may go silent before it is retried. | not set |
+| `extra_headers` | HTTP headers sent with every call. | not set |
+
+Any other field stops the server at startup. A field such as `temperature` changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged.
+
+-   **For each call, the most specific setting wins:** a monitor's own `config`, then its role's, then `generate_config`.
+-   **Connection settings are fixed at startup**, per model, from its role or `generate_config`. A monitor's own connection settings are dropped, with a warning. Roles whose models share a provider's connection pool must set it alike, or the server doesn't start.
+-   **Each role's model is made at startup**, so one that can't be made, as without its API key, stops the server before it listens.
+
+## Sizing {#sizing}
+
+One server is one Python process, on one CPU core. Its limits come from that core and from the judge model's rate limit.
+
+**`--max-agent-calls`.** In our load test, each agent call had four judge calls of 3 seconds each and finished in about 6 seconds. Sixty such calls at once need about 40 judge calls a second. With 200 clients and no limit, one server completed 29 agent calls a second on an Apple M5 laptop and 14 on an EC2 m7i.xlarge. Lower the limit for more monitors that call a model, or a slower judge model. Raise it, by a lot, for a sentinel of plain rules, which take milliseconds.
+
+**`adaptive_connections`.** Set it to at least `--max-agent-calls` times the number of monitors that call one judge model at once, and raise it with `--max-agent-calls`. Inspect finds the provider's real rate limit from its 429s, so this is only the most it may try. Use `max_connections` instead only for a benchmark you want to repeat.
+
+**Memory.** A run's state is kept until the eval ends the sample, or for `--run-expiry` after its last request. An agent with no eval never ends its run, so its state is kept for the whole expiry. In the load test that was about 70 KB per call: at 10 calls a second, about 60 GB a day. Give the server more memory, or shorten `--run-expiry`.
+
+::: {.callout-note appearance="simple"}
+`--run-expiry` also bounds two other things. A reply whose request has expired can't be judged, so keep it longer than a provider may take over one call. And a terminated agent that pauses for longer than it comes back as a new run, with its monitors' state reset.
+:::
+
+## Limits {#limits}
+
+-   The server doesn't limit how long a provider may take. A client that sends no timeout can wait without end, as with no sentinel server.
+-   The limit on calls is for the whole server. One busy eval can take most of it.
+-   The server keeps judging a call whose client has gone, until a clock runs out, so that a decision to end a run still takes effect. Those judge calls are paid for.
+-   While a sentinel waits for a person, a monitor of a `concurrent()` still asking a judge model beside the question is neither timed nor counted.
+-   A retry sent while a `human()` channel reviews the same tool result waits with its own clocks running, and counts towards `--max-agent-calls`.
+-   A server keeps its state in its own memory, so one proxy can't yet spread its calls over several servers.
+-   The figures above are from one sentinel, short conversations and a stand-in judge model. Measure your own workload with the load test in the repository's `benchmarks/sidecar_load`.

@@ -1,0 +1,52 @@
+---
+title: "Deployment"
+description: "The two places a sentinel can run, in the eval or on a sentinel server beside a model proxy, and when to use each."
+llms-description: "A sentinel runs either in the eval (Task(sentinel=...), eval(sentinel=...) or inspect eval --sentinel, in Inspect's process) or on a sentinel server (python -m inspect_sentinel.sidecar), a process of its own that a model proxy (Envoy or LiteLLM) calls with each model request and reply. The same monitors and protocols run in both. Use the eval to develop a sentinel and for evals you control; use a sentinel server for agents that run no eval (such as Claude Code), for evals you don't trust to run their own sentinel, and for one sentinel overseeing many evals and agents. Comparison of who chooses the sentinel, what it sees, where results are kept and the setup each needs, and a list of the pages in the Deployment section."
+---
+
+## Overview {#overview}
+
+A sentinel runs in one of two places. The same monitors and protocols run in both, and the same [configuration file](configuration.qmd#configuration-files) describes them.
+
+**In the eval.** You give the task its sentinel with `Task(sentinel=...)`, or override it for one run with `eval(sentinel=...)` or `--sentinel`. The sentinel runs in Inspect's own process:
+
+``` bash
+inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
+```
+
+**On a sentinel server.** The sentinel runs in a process of its own. A model proxy, Envoy or LiteLLM, sits in front of the model provider and calls the server with each model request and each reply:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
+```
+
+## Choosing Where It Runs {#choosing}
+
+Run the sentinel in the eval to develop it, and for evals you control. This is the simplest setup, and the rest of this guide uses it.
+
+Run it on a sentinel server when:
+
+-   the agent makes its own model calls and runs no eval, as Claude Code does;
+-   you don't trust the eval to run its own sentinel, so whoever runs the proxy chooses it;
+-   one sentinel should oversee many evals and agents at once.
+
+## Comparison {#comparison}
+
+| | In the eval | On a sentinel server |
+|------------------|-------------------------------|-------------------------------|
+| Who chooses the sentinel | Whoever writes the task or runs the eval | Whoever runs the server and the proxy |
+| What it sees | Every step of the sample, as Inspect runs it | The model requests and replies the proxy sends it |
+| Where results are kept | The eval log | The eval log, for an eval that connects, plus the server's [record log](logging.qmd) |
+| Extra setup | None | The server, a proxy in front of the model provider, and the agent's model base URL pointed at the proxy |
+
+::: {.callout-note appearance="simple"}
+A sentinel server runs no task file, so its monitors and protocols must be [portable](monitors.qmd#portability) and found by their [registered names](configuration.qmd#how-names-are-found). An eval and a server can also each run a sentinel on the same sample: the eval's runs inside Inspect, and the server's on the model traffic.
+:::
+
+## Pages in This Section {#pages}
+
+-   [Configuration](configuration.qmd) gives a sentinel to a task in Python, in a YAML or JSON file, or on the command line. The file format is the same for a sentinel server.
+-   [Sentinel Server](server.qmd) starts a server, lists its options and their defaults, and connects an Inspect eval to it.
+-   [Proxies](proxies.qmd) puts Envoy or LiteLLM in front of the server, and shows what a client sees when a call is refused or not judged.
+-   [Timeouts and Concurrency](timeouts-concurrency.qmd) covers the time each call may take, how many calls the server judges at once, and how to size it.
+-   [Logging](logging.qmd) turns on the server's record log and reads it into the same data frames as an eval log.

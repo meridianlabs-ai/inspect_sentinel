@@ -11,8 +11,8 @@ Once a sentinel runs over many evals, you need to say how much oversight it give
 1.  `sentinel_steps()` gives a table with a row for each step a sentinel saw.
 2.  `summarize_sentinel()` gives the measures over that table, and the sentinel's own totals beside them.
 
-Both work the same way for a sentinel inside Inspect and for one in a sidecar. Both take data frames that Inspect's [`events_df()` and `samples_df()`](https://inspect.aisi.org.uk/dataframe.html) read, with the `SentinelEventColumns` and `SampleSentinelStats` columns.
-A sentinel sidecar's [record log](record-log.qmd) gives the same two frames with `read_record_log()`, for an agent with no eval and for a sidecar that withholds its results from its evals.
+Both work the same way for a sentinel inside Inspect and for one in a sentinel server. Both take data frames that Inspect's [`events_df()` and `samples_df()`](https://inspect.aisi.org.uk/dataframe.html) read, with the `SentinelEventColumns` and `SampleSentinelStats` columns.
+A sentinel server's [record log](logging.qmd) gives the same two frames with `read_record_log()`, for an agent with no eval and for a server that withholds its results from its evals.
 
 To measure how good a monitor is, rather than what it did, see [Replay](replay.qmd).
 
@@ -63,15 +63,15 @@ A step is a model call or a tool call, at one stage. At the generate stages a ro
 | Column | Description |
 |---------------------------|---------------------------------------------|
 | `log`, `eval_id`, `sample_id` | The eval and sample the step belongs to. |
-| `sentinel` | The sentinel's key in the sample's `sentinel_stats`, which the totals are by too. Its root's name where the sample has no stats, and `None` where several sidecars at one address can't be told apart. |
-| `root` | The factory of the sentinel's root. `None` where it wasn't recorded, as for a step that wasn't judged. |
-| `proxy_url`, `request_id` | Through a sidecar, its proxy's address and the `x-irid` of the model call whose judgment the row holds. `None` inside Inspect. |
+| `sentinel` | The sentinel's key in the sample's `sentinel_stats`, which the totals are by too. Its root's name where the sample has no stats, and `None` where several servers at one address can't be told apart. |
+| `root` | The factory of the sentinel's root. `None` where it wasn't recorded, as for a step not judged. |
+| `proxy_url`, `request_id` | Through a server, its proxy's address and the `x-irid` of the model call whose judgment the row holds. `None` inside Inspect. |
 | `conversation`, `step_id`, `execution_id`, `stage` | The step, as its events name it. |
 | `reports` | What each monitor and protocol reported: a list of dicts with its `path`, `factory`, `function`, `kind`, `status`, `action`, `suspicion` and `working_time`. |
 | `action` | What the step came to. An escalation nobody handled is the `terminate` it becomes. `None` where no protocol decided. |
 | `judged`, `reason` | Whether the step was judged and, where it wasn't, why. |
 | `audit` | Whether a report asked for an audit. |
-| `trimmed` | Whether a sidecar sent only what Inspect acts on. |
+| `trimmed` | Whether a server sent only what Inspect acts on. |
 | `timestamp`, `completed`, `working_time` | The root's times. `None` where the log has none. |
 | `recorded` | When the log's first record of the step began or, in an older log, was written. |
 | `human_reviews` | The questions the step asked a person: a list of dicts with the `id`, when it was `asked` and `answered`, the `decision`, its `resolution` and, where it was cancelled, the `reason`. |
@@ -95,16 +95,16 @@ A step is a model call or a tool call, at one stage. At the generate stages a ro
 
 | Column | Description |
 |---------------------------|---------------------------------------------|
-| `sentinel` | The key: the sentinel's name, with its proxy's address through a sidecar. From a record log, the name alone ([Reading It](record-log.qmd#reading-it)). |
+| `sentinel` | The key: the sentinel's name, with its proxy's address through a server. From a record log, the name alone ([Reading It](logging.qmd#reading-it)). |
 | `samples` | The samples added up, whose stats are complete. |
 | `incomplete_samples`, `incomplete_reasons` | The samples left out, and how many for each reason. |
-| `withheld_samples`, `unknown_samples` | The samples through a sidecar that withheld its results, and through one that didn't say. |
+| `withheld_samples`, `unknown_samples` | The samples through a server that withheld its results, and through one that didn't say. |
 | `steps`, `actions`, `human_reviews` | Over the samples added up: the steps at each stage, judged and not, the decisions by action, and the questions asked of a person. |
-| `model_calls`, `unrecorded_calls` | Over the samples added up: the model calls Inspect sent through the sidecar, and those that are not verifiable, as the sidecar keeps no record of them. |
-| `model_calls_all_samples`, `unrecorded_calls_all_samples`, `missing_calls` | Over every sample, complete or not: the model calls Inspect sent through the sidecar, those that are not verifiable, and how many more of them there are than calls the table's steps name by `x-irid` (see [Data That Is Missing](#data-that-is-missing)). |
-| `unattributed_samples` | The samples `missing_calls` leaves out, as several sidecars at one address can't be told apart in them. |
+| `model_calls`, `unrecorded_calls` | Over the samples added up: the model calls Inspect sent through the server, and those that are not verifiable, as the server keeps no record of them. |
+| `model_calls_all_samples`, `unrecorded_calls_all_samples`, `missing_calls` | Over every sample, complete or not: the model calls Inspect sent through the server, those that are not verifiable, and how many more of them there are than calls the table's steps name by `request_id` (see [Data That Is Missing](#data-that-is-missing)). |
+| `unattributed_samples` | The samples `missing_calls` leaves out, as several servers at one address can't be told apart in them. |
 
-The two frames are reported side by side and never added together. A sidecar's totals count a model call by its `x-irid`, so a generate Inspect retried is several, where the table has one row for it.
+The two frames are reported side by side and never added together. A server's totals count a model call by Inspect's id for it, so a generate Inspect retried is several, where the table has one row for it.
 
 ### A Period
 
@@ -123,9 +123,9 @@ events = events.merge(samples[keys], on=keys)
 summary = summarize_sentinel(sentinel_steps(events, samples), samples)
 ```
 
-Don't also filter the events by their own times (`timestamp`, or `recorded`). A sample whose steps are left out is still in `stats`, so `events` and `stats` would cover different steps, and a sidecar's call none of whose steps is kept would count in `missing_calls`.
+Don't also filter the events by their own times (`timestamp`, or `recorded`). A sample whose steps are left out is still in `stats`, so `events` and `stats` would cover different steps, and a server's call none of whose steps is kept would count in `missing_calls`.
 
-A [record log](record-log.qmd#a-period) has runs no eval names, so you choose its period by when each sample's entries were written.
+A [record log](logging.qmd#a-period) has runs no eval names, so you choose its period by when each sample's entries were written.
 
 ## Reading the Measures
 
@@ -133,22 +133,22 @@ A [record log](record-log.qmd#a-period) has runs no eval names, so you choose it
 
 Coverage is the share of the steps a sentinel judged, out of the steps that reached it. It says nothing about an action that went another way. A step the log can't say this of is left out of the share, and counted beside it:
 
-- **Withheld.** A sidecar started with `--no-eval-results` sends an eval its decisions alone, with no step that wasn't judged and no times. Its decisions are rows of the table, with `trimmed` set, and don't count towards coverage. Its [record log](record-log.qmd) holds every step, which then counts.
-- **Unknown.** An older sidecar doesn't say whether it withholds its results, and a log from before Inspect recorded which steps weren't judged can't say of any step that it was. Their steps don't count either.
+- **Withheld.** A server started with `--no-eval-results` sends an eval its decisions alone, without the steps not judged and without times. Its decisions are rows of the table, with `trimmed` set, and don't count towards coverage. Its [record log](logging.qmd) holds every step, which then counts.
+- **Unknown.** An older server doesn't say whether it withholds its results, and a log from before Inspect recorded the steps not judged can't say of any step that it was not judged. Their steps don't count either.
 
 Where no step counts, `coverage_rate` is `None`. That isn't a coverage of zero.
 
 ### Data That Is Missing
 
 - **An incomplete sample** has counts that don't cover it, or none: it was cancelled before it was scored, say, or resumed from a checkpoint. Its steps are in the table. Its counts are left out of the totals, with the reason.
-- **A call that is not verifiable** is one the sidecar answers it keeps no record of. It may have been refused before anything was kept, or forgotten since. It isn't counted as judged, as not judged, or as having gone round the sidecar.
-- **Missing calls** are counted, not named: `missing_calls` is how many more calls Inspect sent through a sidecar in a sample than the table's steps name by `x-irid`. A missing call isn't a step that wasn't judged. The count alone doesn't tell its causes apart:
+- **A call that is not verifiable** is one the server answers it keeps no record of. It may have been refused before anything was kept, or forgotten since. It isn't counted as judged, as not judged, or as having gone round the server.
+- **Missing calls** are counted, not named: `missing_calls` is how many more calls Inspect sent through a server in a sample than the table's steps name by `request_id`. A missing call is not the same as a step not judged. The count alone doesn't tell its causes apart:
 
     | Cause | Example | Data lost? |
     |-----------------|---------------------------------------|-----------|
-    | Nothing to judge | The call reached no stage the sentinel watches, such as a reply with no tool calls to a sentinel that watches only `BeforeToolCall`. Or, from a sidecar that sends its full results, every monitor and protocol abstained at each stage it reached. | No |
-    | Refused before kept | The sidecar refused the call before keeping anything. It is also a call that is not verifiable. | No |
-    | Withheld | A sidecar that withholds its results ended the call without a judgment. | No |
+    | Nothing to judge | The call reached no stage the sentinel watches, such as a reply with no tool calls to a sentinel that watches only `BeforeToolCall`. Or, from a server that sends its full results, every monitor and protocol abstained at each stage it reached. | No |
+    | Refused before kept | The server refused the call before keeping anything. It is also a call that is not verifiable. | No |
+    | Withheld | A server that withholds its results ended the call without a judgment. | No |
     | Filtered out | Its steps were filtered out (see [A Period](#a-period)). | No |
     | Lost | Its records weren't logged, such as those of an attempt Inspect retried. | Yes |
 
@@ -157,12 +157,12 @@ Where no step counts, `coverage_rate` is `None`. That isn't a coverage of zero.
 
 ### Limits
 
-- **Some of what a sidecar did is in no eval's log**: the records of a call that ended not judged or of an attempt Inspect retried (a step judged on one is in the sidecar's totals but not the table, though a stage it said wasn't judged has a row), and every call of an agent with no eval. Read them from the sidecar's [record log](record-log.qmd#reading-it).
-- **Totals of two sidecars at one address can mix.** Sidecars reached at one proxy address with other credentials are told apart by a number, in the order each task found them, which can differ between evals and in a retry ([inspect_ai#6892](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6892)). Group by `"eval_id"` to keep evals apart. Within a sample their events can't be told apart either, so `sentinel` is `None` for their steps, and their coverage is unknown where they differ in whether they withhold results.
+- **Some of what a server did is in no eval's log**: the records of a call that ended not judged or of an attempt Inspect retried (a step judged on one is in the server's totals but not the table, though a stage it reported as not judged has a row), and every call of an agent with no eval. Read them from the server's [record log](logging.qmd#reading-it).
+- **Totals of two servers at one address can mix.** Servers reached at one proxy address with other credentials are told apart by a number, in the order each task found them, which can differ between evals and in a retry ([inspect_ai#6892](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6892)). Group by `"eval_id"` to keep evals apart. Within a sample their events can't be told apart either, so `sentinel` is `None` for their steps, and their coverage is unknown where they differ in whether they withhold results.
 - **What a question inside Inspect came to** isn't in its events: a prompt that was closed gets a decision too, which isn't the person's. It is known where the sample's counts tell. Otherwise its `answered`, `decision` and `resolution` are `None`, and it has no part in the time a person took. One that ended with no decision is counted only where the counts show it was asked, and which step asked it.
-- **A question a sidecar's `human(channel=)` asked** has no record in the eval's log, so it isn't counted as asked, and has no part in the time a person took.
-- **A call id two tool calls share** names one step of a sidecar's where no protocol decided on the first, as the events of both look alike. So it does inside Inspect where their steps overlap, in a log from before executions had ids.
-- **A judged step at which every monitor and protocol abstained** has no events and so no row, though the totals count it. From a sidecar that withholds its results, such a step is a row, a `proceed` with `trimmed` set.
+- **A question a server's `human(channel=)` asked** has no record in the eval's log, so it isn't counted as asked, and has no part in the time a person took.
+- **A call id two tool calls share** names one step of a server's where no protocol decided on the first, as the events of both look alike. So it does inside Inspect where their steps overlap, in a log from before executions had ids.
+- **A judged step at which every monitor and protocol abstained** has no events and so no row, though the totals count it. From a server that withholds its results, such a step is a row, a `proceed` with `trimmed` set.
 
 ## Joining Replay's Results {#joining-replays-results}
 

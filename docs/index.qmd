@@ -18,6 +18,8 @@ Welcome to Inspect Sentinel, a package for overseeing [Inspect](https://inspect.
 
 Inspect Sentinel runs code you write before and after each tool call that an Inspect agent makes, and before and after each call to the agent's model. You add this code to a task with `Task(sentinel=...)`.
 
+A sentinel can run in your eval, or on a sentinel server beside a model proxy such as Envoy or LiteLLM, where it can also oversee agents that run no eval. See [Deployment](deployment.qmd) for the two.
+
 The guide uses four terms throughout:
 
 - A *monitor* looks at a step, such as a tool call about to run, and reports a suspicion score from 0.0 to 1.0. A monitor never acts.
@@ -154,6 +156,9 @@ The rule catches only the obvious cases: the agent could download the file with 
 - [Protocols](protocols.qmd) covers writing rules and protocols and combining them with `concurrent()`, `sequential()` and `threshold()`.
 - [Human Decisions](human-decisions.qmd) explains asking a person with `human()` and handling escalations with `handle_escalation()`.
 - [State](state.qmd) shows how to keep state across a sample's steps with `context.store_as()`.
+- [Deployment](deployment.qmd) compares running a sentinel in your eval with running it on a sentinel server.
 - [Configuration](configuration.qmd) covers setting a sentinel from Python, YAML files and the command line.
+- [Sentinel Server](server.qmd), [Proxies](proxies.qmd), [Timeouts and Concurrency](timeouts-concurrency.qmd) and [Logging](logging.qmd) cover running a sentinel server behind Envoy or LiteLLM.
+- [Measures](measures.qmd) sums up what a sentinel did, from eval logs or a sentinel server's record log.
 - [Replay](replay.qmd) runs monitors and protocols over existing logs to compare them and choose thresholds.
 - [Reference](reference/index.qmd) documents the Python API.

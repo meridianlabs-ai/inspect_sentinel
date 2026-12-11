@@ -18,6 +18,8 @@ inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
 
 A configuration file lets you change thresholds and swap monitors without editing code. The eval log records the sentinel as a configuration, and `eval_retry()` rebuilds the same sentinel from it.
 
+The configuration file and registered names work the same way for a sentinel in your eval and for one on a [sentinel server](server.qmd#configuration-file).
+
 The examples on this page use the rules and monitors from the repository's `examples/` directory, the `no_network()` and `triage()` rules from the [Tutorial](tutorial.qmd), `protected()` from [Final Decisions](protocols.qmd#final-decisions), and the `suspicion()` LLM monitor.
 
 ## Task Sentinel {#task-sentinel}
@@ -63,7 +65,7 @@ eval(
 `eval_set(sentinel=...)` works the same way. On the command line, pass `--sentinel` a configuration file or a registered name, both described below.
 
 ## Configuration Files {#configuration-files}
-A configuration file is YAML or JSON with one top-level key, `sentinel`. A [sidecar's](sidecar.qmd#configuration-file) configuration file also takes `server` and `tasks_folder`. Each monitor or protocol is an *entry*: a mapping with a `name` and optional `params`. Here is the sentinel from `examples/llm_suspicion.py`, `threshold(suspicion(), reject_at=0.8)`, as a file:
+A configuration file is YAML or JSON with one top-level key, `sentinel`. A [sentinel server's](server.qmd#configuration-file) configuration file also takes `server` and `tasks_folder`. Each monitor or protocol is an *entry*: a mapping with a `name` and optional `params`. Here is the sentinel from `examples/llm_suspicion.py`, `threshold(suspicion(), reject_at=0.8)`, as a file:
 
 ```{.yaml filename="sentinel.yaml"}
 sentinel:
@@ -184,7 +186,7 @@ inspect eval examples/llm_suspicion.py --model openai/gpt-5-mini \
 In Python, pass `model_roles={"monitor": "anthropic/claude-haiku-4-5"}` to `eval()` or `Task()`. Because the model is set outside the configuration, one configuration file works with any monitor model. See [LLM Monitors](llm-monitors.qmd) for choosing the monitor model.
 
 ::: {.callout-note appearance="simple"}
-`--model-role` on `inspect eval` doesn't reach a sentinel running in a sidecar. Whoever runs the sidecar sets its judge models ([Running a Sidecar](sidecar.qmd#inspect-eval)).
+`--model-role` on `inspect eval` doesn't reach a sentinel running in a sentinel server. Whoever runs the server sets its judge models ([Connecting an Inspect Eval](server.qmd#inspect-eval)).
 :::
 
 ## The Sentinel in the Log {#the-sentinel-in-the-log}

@@ -1,4 +1,5 @@
 ---
+aliases: [approval.html]
 title: "Stages and Steps"
 description: "The four points in the agent loop where monitors and protocols run, and what the step at each one holds."
 llms-description: "The four stages (BeforeGenerate, AfterGenerate, BeforeToolCall, AfterToolCall), the actions a protocol may take at each, running at every stage with Step, and every field of the step types: input, history, agent_messages, result, output, truncated, human_decisions and the rest."

@@ -1,26 +1,28 @@
 ---
-title: "Record Log"
-description: "A sentinel sidecar's own record of what its sentinel did with every call, written as each thing happens."
-llms-description: "Turning on a sentinel sidecar's record log (record_log: stdout), reading it into sentinel_steps() and summarize_sentinel() with read_record_log(), checking it is complete, failing closed when it breaks, and what each JSON entry holds."
+title: "Logging"
+description: "A sentinel server's own record of what its sentinel did with every call, written as each thing happens."
+llms-description: "Turning on a sentinel server's record log (record_log: stdout), reading it into sentinel_steps() and summarize_sentinel() with read_record_log(), checking it is complete, failing closed when it breaks, and what each JSON entry holds."
 ---
 
 ## Overview {#overview}
 
-A sentinel sidecar can write a record log: one line of JSON for each thing its sentinel does, written as it happens. Each monitor's and protocol's record, each stage's outcome, each question for a person, and how each call ended.
+A sentinel server can write a record log: one line of JSON for each thing its sentinel does, written as it happens. Each monitor's and protocol's record, each stage's outcome, each question for a person, and how each call ended.
+
+The record log is off by default. You turn it on with `--record-log`, or `record_log` in the configuration file ([Quick Start](#quick-start)).
 
 You need it when no eval's log has what the sentinel did. Only the record log has:
 
 -   **Calls with no eval**, such as an agent's sent through the proxy.
--   **What `--no-eval-results` withholds** from an eval: each monitor's full record, the steps that weren't judged, and their times (see [Running a Sidecar](sidecar.qmd)).
+-   **What `--no-eval-results` withholds** from an eval: each monitor's full record, the steps not judged, and their times (see [Withheld Results](server.qmd#withheld-results)).
 -   **Questions asked through a team's own channel** (`human(channel=...)`), which an eval is never told of.
 -   **Every retry of a call and every attempt at a sample.** An eval's log leaves out the records of an attempt Inspect retried, and of a call that ended not judged.
 -   **Steps judged on a call that then failed**, as when the provider failed after the request was judged.
 
-The record log never holds the requests and replies, nor what the sentinel's own judge models were asked. The eval's log holds the conversation and the scores. To keep the traffic, and to match entries to the proxy's own log, see [Behind a Proxy](proxy.qmd#record-log).
+The record log never holds the requests and replies, nor what the sentinel's own judge models were asked. The eval's log holds the conversation and the scores. To keep the traffic, and to match entries to the proxy's own log, see [The Record Log and the Proxy's Logs](proxies.qmd#record-log).
 
 ## Quick Start {#quick-start}
 
-Name a destination in the `server` stanza of the sidecar's configuration file:
+Name a destination in the `server` stanza of the server's configuration file:
 
 ``` {.yaml filename="sentinel.yaml"}
 sentinel:
@@ -31,13 +33,13 @@ server:
 
 Or pass `--record-log stdout` on the command line. The record log is off unless you turn it on.
 
-`stdout` is the only destination. Each entry is a line of JSON on the sidecar's standard output. To keep it in a file while testing, redirect standard output:
+`stdout` is the only destination. Each entry is a line of JSON on the server's standard output. To keep it in a file while testing, redirect standard output:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml > record.jsonl
 ```
 
-In production, have your container runtime or log system ship standard output somewhere safe (see [Behind a Proxy](proxy.qmd#record-log)).
+In production, have your container runtime or log system ship standard output somewhere safe (see [Keeping It From Being Rewritten](proxies.qmd#keeping-it-from-being-rewritten)).
 
 Then read the log with `read_record_log()`. It gives the same two data frames that [Measures](measures.qmd) reads from eval logs:
 
@@ -71,13 +73,13 @@ For a sentinel that rejected one of an agent's two tool calls, this prints:
 Its rows differ from an eval log's in a few ways:
 
 -   **An eval's calls** get the rows the eval's log would have, with the same times: those of the retry `request_result` reports, as the `end` entries say.
--   **A generate is named by its call's `x-irid`.** The sidecar never learns Inspect's own id for a generate, so a generate Inspect retried under a new `x-irid` is two rows, where the eval's log has one.
--   **A run with no eval** has `eval_id` `None`, and the sidecar's name for the run as `sample_id`. Each generate is named by the proxy's id for its exchange, and a call its client sent again is a step of its own.
--   **`log`** is the record log's id, one for each time the sidecar started. **`conversation`** is the sidecar's name for it.
+-   **A generate is named by Inspect's id for its call, `x-irid`.** The server never learns Inspect's own id for a generate, so a generate Inspect retried under a new `x-irid` is two rows, where the eval's log has one.
+-   **A run with no eval** has `eval_id` `None`, and the server's name for the run as `sample_id`. Each generate is named by the proxy's id for the request (`exchange`), and a call its client sent again is a step of its own.
+-   **`log`** is the record log's id, one for each time the server started. **`conversation`** is the server's name for it.
 -   **`proxy_url`** is what you pass, `"record_log"` by default, as the record log doesn't know the proxy's address. Pass the address an eval's log has to put the two side by side.
 -   **`execution_id`** is always `None`.
--   **A step's last `stage` entry** says what it came to. A step that ended not judged though its root had decided, as when its sample ended mid-judging, is a not judged row without the root's decision. Its monitors' records stand.
--   **Model calls are counted only for evals.** Totals count an eval's calls by `x-irid`. A run with no eval has none, so its `model_calls_all_samples` and `missing_calls` are 0.
+-   **A step's last `stage` entry** says what it came to. A step that ended not judged though its root had decided, as when its sample ended while the sentinel was still checking it, is a not judged row without the root's decision. Its monitors' records stand.
+-   **Model calls are counted only for evals.** Totals count an eval's calls by Inspect's id for each call. A run with no eval has none, so its `model_calls_all_samples` and `missing_calls` are 0.
 
 Coverage, withheld steps and incomplete samples mean the same as for an eval's log (see [Coverage](measures.qmd#coverage)).
 
@@ -92,10 +94,10 @@ The samples frame has columns that say what the log can't vouch for:
 | Column | Meaning | What to do |
 |--------------------|-----------------------------|-----------------------------|
 | `missing_entries` | How many of the sample's entries were lost, from gaps in its `sample_sequence`. | Where it isn't 0, the sample's stats aren't `complete`: its counts are left out of the totals and its coverage is unknown. Look for the gap in your log system. |
-| `unfinished_calls` | How many of the sample's calls have no `end` entry for the retry reported. | As for `missing_entries`. A call still open when the sidecar stopped has no `end`. |
+| `unfinished_calls` | How many of the sample's calls have no `end` entry for the retry reported. | As for `missing_entries`. A call still open when the server stopped has no `end`. |
 | `log_read_from` | The `sequence` of the first entry read from the sample's log. 1 means the log was read from its start. | Nothing: a log read from partway through, as after a log system's retention, loses nothing. |
 | `began_before_read` | Whether the sample's entries began before `log_read_from`. | Its counts are of the entries read, and it still reads as `complete`. Drop these samples where you need whole counts. |
-| `log_unplaced_entries` | How many entries the log's own numbers show were lost that no sample's numbers place. | Where it isn't 0, a sample may be missing its last calls though it reads as `complete`. `read_record_log()` warns. |
+| `log_unplaced_entries` | How many entries the log's own numbers show were lost that can't be matched to any sample. | Where it isn't 0, a sample may be missing its last calls though it reads as `complete`. `read_record_log()` warns. |
 | `first_entry_at`, `last_entry_at` | When the first and last entry about the sample's calls were written, in UTC. | Choose a period by them ([A Period](#a-period)). |
 
 To keep only samples whose counts are whole:
@@ -113,12 +115,12 @@ A log whose first entries were lost reads the same as one read from partway thro
 
 ### A Period {#a-period}
 
-`summarize_sentinel()` sums up everything it is given. To sum up a period, choose its samples, then keep only their events. A run with no eval has no eval creation time, so choose by `first_entry_at`. Filter by `log`, `eval_id` and `sample_id` together: the sidecar can give a run in another log the same name.
+`summarize_sentinel()` sums up everything it is given. To sum up a period, choose its samples, then keep only their events. A run with no eval has no eval creation time, so choose by `first_entry_at`. Filter by `log`, `eval_id` and `sample_id` together: the server can give a run in another log the same name.
 
 ``` python
 from datetime import datetime, timezone
 
-events, samples = read_record_log("./sidecar-logs")
+events, samples = read_record_log("./record-logs")
 since = datetime(2026, 11, 1, tzinfo=timezone.utc)
 samples = samples[samples["first_entry_at"] >= since]
 keys = ["log", "eval_id", "sample_id"]
@@ -134,34 +136,34 @@ Chosen this way, an eval that runs across the start of a period is split between
 
 ## Missing Entries {#missing-entries}
 
-Entries are numbered from 1 in each log (`sequence`), and from 1 within each sample (`sample_sequence`). A gap in the numbers is a lost entry. A new `record_log` id means the sidecar restarted, and its first entry is a `start`.
+Entries are numbered from 1 in each log (`sequence`), and from 1 within each sample (`sample_sequence`). A gap in the numbers is a lost entry. A new `record_log` id means the server restarted, and its first entry is a `start`.
 
-An entry is lost when standard output is closed or its reader goes away, or when 10,000 entries are already waiting to be written. The lost entry keeps its number. The sidecar warns on standard error of the first entry lost, and again with the count and numbers once writing resumes. A line lost later, by your log system, leaves a gap the same way.
+An entry is lost when standard output is closed or its reader goes away, or when 10,000 entries are already waiting to be written. The lost entry keeps its number. The server warns on standard error of the first entry lost, and again with the count and numbers once writing resumes. A line lost later, by your log system, leaves a gap the same way.
 
 A report whose `metadata` can't be written as JSON loses nothing: its entry is written with a note in the metadata's place.
 
-`record_log_fallback` says what the sidecar does once an entry is lost:
+`record_log_fallback` says what the server does once an entry is lost:
 
 | Value | What happens |
 |-----------------|---------------------------------------------------|
-| `fail_open` | The default. The sidecar carries on without the entry, and the gap in the numbers shows what was lost. An agent shouldn't stop because its log broke. |
-| `fail_closed` | The sidecar goes out of service until it restarts ([Failing Closed](#failing-closed)). |
+| `fail_open` | The default. The server carries on without the entry, and the gap in the numbers shows what was lost. An agent shouldn't stop because its log broke. |
+| `fail_closed` | The server goes out of service until it restarts ([Failing Closed](#failing-closed)). |
 
 Set it beside `record_log`, or pass `--record-log-fallback fail_closed`. The values follow the LiteLLM guardrail's `unreachable_fallback`.
 
 ## Failing Closed {#failing-closed}
 
-Under `fail_closed`, each answer that lets a request or reply go on first waits for every entry made so far to be written, for at most 10 seconds. The first entry lost or not written in time fails the record log. It stays failed until the sidecar restarts. From then on:
+Under `fail_closed`, each answer that lets a request or reply go on first waits for every entry made so far to be written, for at most 10 seconds. The first entry lost or not written in time fails the record log. It stays failed until the server restarts. From then on:
 
--   **The proxy** is told the call wasn't judged, with the error `unlogged`. What it does then depends on the proxy and its settings (see [Behind a Proxy](proxy.qmd#record-log)).
--   **An eval** gets the error `unlogged` from every method it calls on the endpoint for evals, and its samples fail as when a sidecar goes away. The endpoint's info route still answers.
+-   **The proxy** is sent the answer that the call was not judged, with the error `unlogged`. What it does then depends on the proxy and its settings (see [Under `fail_closed`](proxies.qmd#under-fail-closed)).
+-   **An eval** gets the error `unlogged` from every method it calls on the endpoint for evals, and its samples fail as when a server goes away. The endpoint's info route still answers.
 -   **Refusals are still given**: a rejection, the end of a run, a request that can't be proven. They let nothing go on.
--   **The health check answers 503**, so whatever runs the sidecar restarts it. A restart is the only way back. It begins a new log, with the sidecar's state afresh.
+-   **The health check answers 503**, so whatever runs the server restarts it. A restart is the only way back. It begins a new log, with the server's state afresh.
 
-`fail_closed` needs `release: whole`, the default. Text released early has gone out before its entries are written, so a sidecar given `fail_closed` and `release: early` doesn't start.
+`fail_closed` needs `release: whole`, the default. Text sent on early has reached the client before its entries are written, so a server given `fail_closed` and `release: early` doesn't start.
 
 ::: {.callout-note appearance="simple"}
-An answer given before the log failed stands. A call decided just before, whose answer was then stopped, is in the log as it was decided. The sidecar's own log on standard error says when the record log failed.
+An answer given before the log failed stands. A call decided just before, whose answer was then stopped, is in the log as it was decided. The server's own log on standard error says when the record log failed.
 :::
 
 ## Entry Reference {#entries}
@@ -170,34 +172,34 @@ Every entry has these fields:
 
 | Field | Description |
 |-----------------------|-------------------------------------------------|
-| `record_log` | The log's id, new each time the sidecar starts. It marks every entry, so a reader can tell entries from other lines. |
+| `record_log` | The log's id, new each time the server starts. It marks every entry, so a reader can tell entries from other lines. |
 | `version` | The entry format's version, `1`. |
 | `sequence` | The entry's number in its log, from 1. |
 | `time` | When the entry was made, in seconds since the epoch. |
 | `type` | `start`, `record`, `stage`, `review` or `end`. |
-| `sentinel` | The name of the sentinel the sidecar runs. |
+| `sentinel` | The name of the sentinel the server runs. |
 
 Every entry but `start` is about a call, and also has:
 
 | Field | Description |
 |-----------------------|-------------------------------------------------|
-| `run`, `conversation` | The sidecar's names for the call's run and conversation. |
+| `run`, `conversation` | The server's names for the call's run and conversation. |
 | `sample_sequence`, `sample_began` | The entry's number among its sample's entries, from 1, and the `sequence` that count began at. A sample is an eval's sample, or the run where no eval names one. The count starts afresh after the sample is idle for `--run-expiry`. Absent where neither is known, as for a request refused before it was read. |
-| `exchange` | The proxy's id for the exchange. |
+| `exchange` | The proxy's id for the request and its reply. |
 | `proxy_call_id` | The proxy's own id for the call, where it sent one. |
 | `eval_id`, `task`, `sample_id`, `epoch`, `sample_uuid`, `attempt`, `attempt_number`, `request_id` | For an eval's call: the sample its `x-inspect-context` named, and the call's `x-irid`. Absent for other calls. |
-| `try_id` | For an eval's call: a number the sidecar gives each retry of the call as it begins, in the order `request_result` uses. |
-| `stage`, `step_id` | For every type but `end`: the step. `step_id` is the tool call's id at a tool stage. At a generate stage it is the call's `x-irid`, or the exchange id where there is none. |
+| `try_id` | For an eval's call: a number the server gives each retry of the call as it begins, in the order `request_result` uses. |
+| `stage`, `step_id` | For every type but `end`: the step. `step_id` is the tool call's id at a tool stage. At a generate stage it is the call's `x-irid`, or the `exchange` id where there is none. |
 
 The entry types:
 
 | Type | Written | Key fields |
 |-----------|-----------------------------|-------------------------------------|
-| `start` | Once, first, before the sidecar takes any call. | `versions`, `host`, `sentinel_config`, `settings` (below). |
+| `start` | Once, first, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings` (below). |
 | `record` | For each record a monitor or protocol made. | The record's [`SentinelEvent` fields](transcript.qmd#sentinelevent), such as `factory`, `path`, `kind`, `status`, `suspicion`, `action` and `error`. `timestamp`, `completed` and `working_time`, as `request_result` gives an eval. |
 | `stage` | For each stage's outcome. | `judged`; `reason` where not judged; `action` where a protocol decided. `models`: each judge model called, by `model` and `role`, in the order first called. |
 | `review` | When a question for a person is asked, and again when it ends. | `id`, `try_number`, `asked`; then `decision`, `reason`, `answered`, `resolution`, `cause` and `resolved`. A question asked through a channel has `channel`, and `try_number` null. |
-| `end` | Once, when a call (or an eval's retry of it) has ended and its judging is over. | `state` and the fields below. |
+| `end` | Once, when a call (or an eval's retry of it) has ended and the sentinel has finished with it. | `state` and the fields below. |
 
 Statuses and reasons are as [The Transcript](transcript.qmd#statuses) describes them. Stages are as [Stages](stages.qmd) describes them.
 
@@ -208,13 +210,13 @@ Statuses and reasons are as [The Transcript](transcript.qmd#statuses) describes 
 | `versions` | The versions of `inspect_sentinel`, `inspect_ai` and Python. |
 | `host` | The name of the machine or container. |
 | `sentinel_config` | The sentinel as an eval's log records it: each monitor and protocol by its registered name, with its params. A file a param names is written as given. |
-| `settings` | The sidecar's settings as configured, such as `release`, `judging_timeout`, `eval_results`, `strictness`, `record_log_fallback` and `keepalive`. A time of null is no limit; for `keepalive`, null sends no keepalives. `tasks` lists the tasks registered beforehand by name. `model_roles` is null for a sidecar built in code with its own host. |
+| `settings` | The server's settings as configured, such as `release`, `judging_timeout`, `eval_results`, `strictness`, `record_log_fallback` and `keepalive`. A time of null is no limit; for `keepalive`, null sends no keepalives. `tasks` lists the tasks registered beforehand by name. `model_roles` is null for a server built in code with its own host. |
 
 ::: {.callout-warning appearance="simple"}
 A monitor's or protocol's params are written as given, as an eval's log writes them. Don't pass a secret as a param: a monitor that needs a credential should read it from its environment.
 :::
 
-Under `fail_closed`, a log that can't take its `start` fails before the sidecar takes its first call.
+Under `fail_closed`, a log that can't take its `start` fails before the server takes its first call.
 
 ### end
 
@@ -224,11 +226,11 @@ Under `fail_closed`, a log that can't take its `start` fails before the sidecar 
 | `not_judged` | The call ended not judged. | `reason`, `judging_time`, `judging_usage`, `reply_usage` |
 | `discarded` | A retry `request_result` doesn't report, such as one that joined a call paused for a person. | Usually none. `judging_usage`, and `judging_time` where a person was asked, only where the call it joined had already ended. |
 
-`judging_time` is how long the sentinel took, in seconds. `judging_usage` is what the provider billed for each judge model, as `request_result` gives both. `reply_usage` is what the provider billed for the reply the call ended at, as Inspect writes `ModelUsage`, or null where the sidecar read no reply. The retry a call paused for a person is has `operation: true`.
+`judging_time` is how long the sentinel took, in seconds. `judging_usage` is what the provider billed for each judge model, as `request_result` gives both. `reply_usage` is what the provider billed for the reply the call ended at, as Inspect writes `ModelUsage`, or null where the server read no reply. The retry a call paused for a person is has `operation: true`.
 
-Summing the `end` entries counts each judge call, and each second of judging, once.
+Summing the `end` entries counts each judge call, and each second the sentinel took, once.
 
-A call with no `end` hasn't ended, or its end was lost. A call still open when the sidecar stops, such as one waiting for a person, has none.
+A call with no `end` hasn't ended, or its end was lost. A call still open when the server stops, such as one waiting for a person, has none.
 
 ### Example
 
