@@ -68,10 +68,12 @@ from inspect_sentinel.sidecar._serve import (
     handler_from_arguments,
     parse_arguments,
     serve,
+    serve_command,
 )
 from inspect_sentinel.sidecar._sign import TIMESTAMP_WINDOW
 from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._wire import UnreadableError
+from tests.sidecar._cli import exit_status
 from tests.sidecar._traffic import (
     STREAM,
     Gate,
@@ -1551,8 +1553,8 @@ def test_a_record_log_that_fails_closed_needs_replies_held_whole(
         _logged(
             weather_rule(), out=io.StringIO(), fallback="fail_closed", release="early"
         )
-    with pytest.raises(SystemExit):
-        parse_arguments(["--sentinel", str(config), "--release", "early"])
+    given = ["--sentinel", str(config), "--release", "early"]
+    assert exit_status(serve_command, given) == 2
     assert "needs --release whole" in capsys.readouterr().err
     # held whole, and released early where the sidecar carries on, are taken
     assert parse_arguments(["--sentinel", str(config)]).release == "whole"

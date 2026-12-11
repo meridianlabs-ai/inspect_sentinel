@@ -1,4 +1,3 @@
-import argparse
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -54,7 +53,7 @@ from inspect_sentinel.sidecar._registration import (
     TaskRegistration,
     UnregisteredSampleError,
 )
-from inspect_sentinel.sidecar._serve import add_arguments, apps
+from inspect_sentinel.sidecar._serve import ServeArguments, apps, parse_arguments
 from inspect_sentinel.sidecar._state import MemoryState
 from tests.sidecar._traffic import (
     TOKEN,
@@ -1465,10 +1464,8 @@ async def test_a_call_larger_than_the_limit_is_not_read() -> None:
     assert answered.status_code == 413
 
 
-def _arguments(*given: str) -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    return parser.parse_args(["--sentinel", "x", *given])
+def _arguments(*given: str) -> ServeArguments:
+    return parse_arguments(["--sentinel", "x", *given])
 
 
 def _paths(app: Starlette) -> set[str]:

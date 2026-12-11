@@ -5,7 +5,6 @@ The sidecar's servers run in this process, with certificates the command makes f
 
 from __future__ import annotations
 
-import argparse
 import logging
 import os
 import re
@@ -41,7 +40,6 @@ from inspect_sentinel.sidecar._serve import (
     _config,
     _envoy_shim,
     _serve_all,
-    add_arguments,
     apps,
     parse_arguments,
 )
@@ -53,9 +51,10 @@ from inspect_sentinel.sidecar.certs import (
     SIDECAR_CERT,
     SIDECAR_KEY,
 )
-from inspect_sentinel.sidecar.certs._certs import main as make_certificates
+from inspect_sentinel.sidecar.certs._certs import envoy_certs_command
 from inspect_sentinel.sidecar.envoy import envoy_config
 from inspect_sentinel.sidecar.envoy._shim import bind_envoy_server
+from tests.sidecar._cli import exit_status
 from tests.sidecar._envoy import Stack, docker_missing, envoy_stack
 from tests.sidecar._traffic import weather_rule
 from tests.sidecar.test_envoy import _answer_with, _body, _path
@@ -97,11 +96,17 @@ def issued(tmp_path_factory: pytest.TempPathFactory) -> _Issued:
 
 
 def _make(folder: Path, days: int | None = None) -> Path:
-    names = [option for name in _NAMES for option in ("--name", name)]
-    make_certificates(
-        [str(folder), *names, *(["--days", str(days)] if days is not None else [])]
-    )
+    assert make_certificates(_given(folder, days)) == 0
     return folder
+
+
+def _given(folder: Path, days: int | None = None) -> list[str]:
+    names = [option for name in _NAMES for option in ("--name", name)]
+    return [str(folder), *names, *(["--days", str(days)] if days is not None else [])]
+
+
+def make_certificates(given: list[str]) -> int:
+    return exit_status(envoy_certs_command, given)
 
 
 def _tls(
@@ -137,9 +142,7 @@ def _sidecar(
     # health check on ports of their own, and the Envoy shim, with `log`
     # taking what the sidecar logs
     monkeypatch.setenv(TOKEN_VARIABLE, _TOKEN)
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    arguments = parser.parse_args(
+    arguments = parse_arguments(
         [
             "--sentinel",
             "weather_rule",
@@ -797,10 +800,9 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     folder = _make(tmp_path / "made")
-    written = capsys.readouterr().out.split()
+    written = capsys.readouterr().out.splitlines()
 
-    with pytest.raises(SystemExit):
-        _make(folder)
+    again = make_certificates(_given(folder))
 
     assert sorted(Path(path).name for path in written) == sorted(
         [CA_FILE, SIDECAR_CERT, SIDECAR_KEY, ENVOY_CERT, ENVOY_KEY]
@@ -811,6 +813,7 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
         for path in folder.iterdir()
         if path.name in (SIDECAR_KEY, ENVOY_KEY)
     } == {SIDECAR_KEY: 0, ENVOY_KEY: 0}
+    assert again == 2
     assert "already holds" in capsys.readouterr().err
     # P-384 keys and SHA-384 signatures, as CNSA 1.0 asks
     for name in (CA_FILE, SIDECAR_CERT, ENVOY_CERT):
@@ -833,9 +836,7 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
 def test_the_command_refuses_days_it_cant_write(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], given: list[str], error: str
 ) -> None:
-    with pytest.raises(SystemExit):
-        make_certificates([str(tmp_path / "made"), *given])
-
+    assert make_certificates([str(tmp_path / "made"), *given]) == 2
     assert error in capsys.readouterr().err
 
 
@@ -845,9 +846,7 @@ def test_the_command_reports_a_folder_it_cant_make(
     a_file = tmp_path / "a-file"
     a_file.write_text("")
 
-    with pytest.raises(SystemExit):
-        make_certificates([str(a_file)])
-
+    assert make_certificates([str(a_file)]) == 2
     assert "File exists" in capsys.readouterr().err
 
 
@@ -863,9 +862,7 @@ def test_the_command_leaves_nothing_behind_when_a_write_fails(
 
     monkeypatch.setattr(os, "open", full_disk)
 
-    with pytest.raises(SystemExit):
-        make_certificates([str(tmp_path / "made")])
-
+    assert make_certificates([str(tmp_path / "made")]) == 2
     assert "No space left on device" in capsys.readouterr().err
     assert list((tmp_path / "made").iterdir()) == []
 
@@ -897,9 +894,7 @@ def test_the_command_leaves_nothing_behind_when_the_disk_fills_mid_file(
 
     monkeypatch.setattr(os, "fdopen", third_fills)
 
-    with pytest.raises(SystemExit):
-        make_certificates([str(tmp_path / "made")])
-
+    assert make_certificates([str(tmp_path / "made")]) == 2
     assert "No space left on device" in capsys.readouterr().err
     assert list((tmp_path / "made").iterdir()) == []
 
@@ -908,7 +903,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
     tmp_path: Path,
 ) -> None:
     long = f"{'a' * 60}.sidecar.example"
-    make_certificates([str(tmp_path / "long"), "--name", long])
+    assert make_certificates([str(tmp_path / "long"), "--name", long]) == 0
 
     issued = x509.load_pem_x509_certificate(
         (tmp_path / "long" / SIDECAR_CERT).read_bytes()
@@ -1109,9 +1104,7 @@ def test_requiring_post_quantum_key_exchange_without_tls_is_refused() -> None:
 def test_requiring_post_quantum_key_exchange_of_the_envoy_shim_needs_envoys_certificate(
     issued: _Issued,
 ) -> None:
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    arguments = parser.parse_args(["--sentinel", "weather_rule", "--envoy-port", "0"])
+    arguments = parse_arguments(["--sentinel", "weather_rule", "--envoy-port", "0"])
 
     with pytest.raises(ValueError, match="needs --tls-client-ca"):
         _envoy_shim(

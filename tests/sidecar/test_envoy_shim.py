@@ -1027,7 +1027,8 @@ def clash() -> None:
 
 if sys.argv[1] == "before":
     clash()
-import inspect_sentinel.sidecar.envoy
+# the shim, which is what loads Envoy's protos
+from inspect_sentinel.sidecar.envoy import EnvoyShim
 if sys.argv[1] == "after":
     clash()
 """

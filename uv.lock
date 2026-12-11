@@ -1539,6 +1539,7 @@ name = "inspect-sentinel"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
+    { name = "click" },
     { name = "inspect-ai" },
     { name = "inspect-scout" },
     { name = "jinja2" },
@@ -1609,6 +1610,7 @@ requires-dist = [
     { name = "anthropic", marker = "extra == 'dev'", specifier = ">=2.0.0" },
     { name = "anyio", specifier = ">=4.0" },
     { name = "build", marker = "extra == 'dist'" },
+    { name = "click", specifier = ">=8.1.3" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=42.0" },
     { name = "cryptography", marker = "extra == 'envoy'", specifier = ">=42.0" },
     { name = "cryptography", marker = "extra == 'sidecar'", specifier = ">=42.0" },

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import copy
 import io
 import json
@@ -14,13 +13,16 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, cast
 
 import anyio
+import click
 import uvicorn
 import yaml
+from click.core import ParameterSource
 from inspect_ai.model import ModelConfig
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.applications import Starlette
 from uvicorn.config import LOGGING_CONFIG
 
+from .._cli.util import StrictValuesCommand
 from .._config import parse_config_file
 from .._decorators import eval_only_names
 from ..config import sentinel_from_config
@@ -39,208 +41,208 @@ from ._state import RUN_EXPIRY, MemoryState
 from ._tls import ServerTls, read_tls
 
 
-def add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the arguments of the sidecar's command line.
-
-    Args:
-        parser: The parser to add them to.
-    """
-    parser.add_argument(
-        "--sentinel",
-        required=True,
-        help="A YAML or JSON configuration file, or the registered name of a monitor or protocol. Beside `sentinel`, the file may hold a `server` stanza with the server's own settings, which the options given here override, and a `tasks_folder`.",
-    )
-    parser.add_argument(
-        "--model-role",
-        action="append",
-        default=[],
-        metavar="ROLE=MODEL",
-        help="The model a role generates with, e.g. monitor=anthropic/claude-haiku-4-5. With settings of its own for the role's calls, a mapping with them beside the model, as Inspect takes it: 'monitor={model: anthropic/claude-haiku-4-5, adaptive_connections: 50}'. The settings are those --generate-config takes. May be repeated.",
-    )
-    parser.add_argument(
-        "--generate-config",
-        default=None,
-        metavar="FILE",
-        help="A YAML or JSON file of settings for every model the sentinel's monitors call, written as Inspect's GenerateConfig: adaptive_connections, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout and extra_headers. Any other field stops the sidecar before it listens: one that changes what a judge model generates belongs in the monitor's code. A role's own settings win over these. Without connection settings, a judge model's connections adapt to its provider, up to 300 at once.",
-    )
-    parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="The address to listen on.",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=8900,
-        help="The port to listen on.",
-    )
-    parser.add_argument(
-        "--eval-port",
-        type=int,
-        default=None,
-        metavar="PORT",
-        help=f"Serve the endpoint for evals on a port of its own, with a token of its own read from {TOKEN_VARIABLE}, for a deployment where something other than the eval can make model calls through the proxy. By default it shares --port, and the proxy's access control.",
-    )
-    parser.add_argument(
-        "--health-port",
-        type=int,
-        default=None,
-        metavar="PORT",
-        help="Answer health checks on a port of their own as well, over plain HTTP whatever the other ports serve, for a probe that can't present a client certificate. It serves only /health, which every HTTP port answers too.",
-    )
-    parser.add_argument(
-        "--tls-cert",
-        default=None,
-        metavar="FILE",
-        help="Serve TLS on every port but --health-port, with this certificate, in PEM, followed by any intermediate certificates. Needs --tls-key. Certificates are read at startup, so a new one needs a restart.",
-    )
-    parser.add_argument(
-        "--tls-key",
-        default=None,
-        metavar="FILE",
-        help="The private key of --tls-cert, in PEM, unencrypted.",
-    )
-    parser.add_argument(
-        "--tls-client-ca",
-        default=None,
-        metavar="FILE",
-        help="Require a client certificate signed by one of the CAs in this PEM file on the ports proxies call: --port and --envoy-port. --eval-port asks for none, as an eval presents its token instead. A file of several CAs lets certificates from a new CA in while the old one's are still in use.",
-    )
-    parser.add_argument(
-        "--tls-post-quantum",
-        choices=["preferred", "required"],
-        default="preferred",
-        help="Whether TLS key exchange with a post-quantum component is preferred or required. preferred, the default, takes OpenSSL's own choice, which puts the hybrid X25519MLKEM768 first from OpenSSL 3.5 and accepts traditional key exchange from a client without it. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange: it needs Python 3.15 or later and OpenSSL 3.5 or later, and, with --envoy-port, --tls-client-ca, as gRPC can't restrict the shim's key exchange and only Envoy, configured with --post-quantum required, may reach it.",
-    )
-    parser.add_argument(
-        "--envoy-port",
-        type=int,
-        default=None,
-        metavar="PORT",
-        help="Serve the Envoy shim, which Envoy's ext_proc filter calls over gRPC, on this port, for a sidecar behind Envoy. Needs the `envoy` extra. `python -m inspect_sentinel.sidecar.envoy` writes Envoy's configuration for it.",
-    )
-    parser.add_argument(
-        "--envoy-header",
-        action="append",
-        default=[],
-        metavar="NAME",
-        help="A request header the Envoy shim shows the sentinel, besides Inspect's own. May be repeated. A credential is never shown.",
-    )
-    parser.add_argument(
-        "--release",
-        choices=["whole", "early"],
-        default="whole",
-        help="How a streamed reply is passed on. whole, the default, holds every reply until the sentinel has judged it. early passes on the text and reasoning before the turn's first tool call as they arrive, and holds the rest of the turn until it has ended and is judged. The sentinel is given the whole turn either way.",
-    )
-    parser.add_argument(
-        "--keepalive",
-        type=float,
-        default=KEEPALIVE_SECONDS,
-        metavar="SECONDS",
-        help=f"Under --release early, how long a client may be sent nothing while a streamed reply is held, after which it is sent a keepalive that every provider SDK skips, so that something between them doesn't close a quiet connection. {KEEPALIVE_SECONDS:g} by default, and 0 for none. A keepalive sends the status, so a turn refused after one is refused with an error event in the stream.",
-    )
-    parser.add_argument(
-        "--reject-status",
-        type=int,
-        default=400,
-        metavar="STATUS",
-        help="The HTTP status a rejected turn is refused with. 400, the default, is final to a client. One a client retries by itself, such as 503, brings it back, and the model is then told of the rejection.",
-    )
-    parser.add_argument(
-        "--judging-timeout",
-        type=float,
-        default=JUDGING_TIMEOUT,
-        metavar="SECONDS",
-        help=f"How much clock time the sidecar may spend judging one HTTP try of an agent's model call: judging its request, and then its reply. The wait for the provider doesn't count, nor does the time a sentinel waits for a person. When it runs out the sentinel is cancelled, and the proxy applies its policy for calls that weren't judged. {JUDGING_TIMEOUT:g} by default, and inf for no limit. Separately, the timeout the client's SDK sends with the request is the deadline of the whole try, the provider's time included, whatever this setting: the sidecar never lengthens it, and when it runs out before the try is judged, the call is refused with a 504, or an error event if the stream has started. Under --release early it stops applying once the client has been sent anything. An approved resend whose client's timeout runs out before dispatch receives a 504 and keeps its approval for the next try.",
-    )
-    parser.add_argument(
-        "--max-agent-calls",
-        type=int,
-        default=MAX_AGENT_CALLS,
-        metavar="COUNT",
-        help=f"How many agent model calls the sidecar judges at once. A request that arrives while that many are being judged is refused at once with a 429 and a Retry-After of {RETRY_AFTER[0]} to {RETRY_AFTER[1]} seconds, which a client's SDK waits before it tries again. A reply is always judged, and a call waiting for a person doesn't count. {MAX_AGENT_CALLS} by default: lower it for a sentinel of many monitors that call a model, and raise it for one of plain rules.",
-    )
-    parser.add_argument(
-        "--no-eval-results",
-        action="store_true",
-        help="Send an Inspect eval only what it acts on: each step's stage, call and decision, and what the turn came to, without the explanations, references, metadata, records or the sentinel's store. A monitor's explanation tells an agent what the monitor looks for, so use this where the eval can't be trusted. The eval is still told how long the judging took and what the judge models' calls cost, by model and role, so it learns which models judge it.",
-    )
-    parser.add_argument(
-        "--tasks-folder",
-        metavar="FOLDER",
-        help="A folder of YAML or JSON tasks files, each with a `tasks` list: the tasks registered beforehand, which an eval can't replace: its registration of one is answered as already registered. A request for a sample of one of them that its file doesn't hold is refused.",
-    )
-    parser.add_argument(
-        "--no-runtime-task-registration",
-        action="store_true",
-        help="Take no tasks registered by an eval at task init. Where an eval can't be trusted, tasks are registered beforehand with --tasks-folder instead.",
-    )
-    parser.add_argument(
-        "--strictness",
-        choices=["open", "known_tasks", "registered_only"],
-        default="open",
-        help="How strict the sidecar is about a request it can't place. Under every setting, a request with an x-inspect-context header must first pass the check of that header: it is refused, and not judged, if the sidecar holds no token for the eval it names, as after a restart or for an eval that never registered, if its timestamp or mac fails the check, or if it names a run another eval started. The setting says what happens to a request that passes, and to one without the header. open, the default, judges each of those, without the task's facts where it holds none. known_tasks refuses a request whose x-inspect-context names a task the sidecar doesn't hold, and judges one without the header. registered_only refuses any request that doesn't name a sample the sidecar holds, including one without the header, such as a grader's or a client's other than an eval's.",
-    )
-    parser.add_argument(
-        "--task-expiry",
-        type=float,
-        default=MAX_TASK_EXPIRY,
-        metavar="SECONDS",
-        help="The longest a task an eval registered is kept once no request has named it, whatever the eval asks. 30 days by default.",
-    )
-    parser.add_argument(
-        "--max-task-registrations",
-        type=int,
-        default=MAX_TASK_REGISTRATIONS,
-        metavar="COUNT",
-        help=f"How many tasks registered by evals are kept at once, and how many evals' tokens. A token is kept until no request has named its eval for --run-expiry, so an eval that has finished holds a place until then, even with runtime registration off. Anything that can reach the endpoint for evals can register, so a registration past this is refused, rather than one still in use dropped. {MAX_TASK_REGISTRATIONS} by default.",
-    )
-    parser.add_argument(
-        "--max-body-bytes",
-        type=int,
-        default=MAX_BODY_BYTES,
-        metavar="BYTES",
-        help="The largest request or reply the proxy may hand over. A larger one is answered with a 413, which a proxy takes as one that couldn't be judged. It has to cover the largest reply the proxy holds, which is sent as base64.",
-    )
-    parser.add_argument(
-        "--run-expiry",
-        type=float,
-        default=RUN_EXPIRY,
-        metavar="SECONDS",
-        help="How long a run's state is kept once no request has named it. A day by default.",
-    )
-    parser.add_argument(
-        "--run-header",
-        default=None,
-        metavar="NAME",
-        help="A request header whose value names the run of a request no Inspect eval names, such as x-claude-code-session-id, which Claude Code sends with its session's id. Conversations that send the same value are one run: a sentinel's tally counts them together, and a sentinel that ends the run ends them all, a subagent's conversation and one compacted to a new opening included. The proxy must pass the header on (--envoy-header, or the LiteLLM guardrail's sidecar_headers). The caller sets the header, so its value is trusted as the caller is. By default such a run is named by how its conversation opens.",
-    )
-    parser.add_argument(
-        "--timestamp-window",
-        type=float,
-        default=TIMESTAMP_WINDOW,
-        metavar="SECONDS",
-        help=f"How far the timestamp of an Inspect eval's model request, or of its call to the endpoint for evals, may be from the sidecar's clock. One further is refused, so a signature copied from a log is of no use once the window has passed. {TIMESTAMP_WINDOW:g} by default.",
-    )
-    parser.add_argument(
-        "--review-timeout",
-        type=float,
-        default=None,
-        metavar="SECONDS",
-        help="How long a question waits for a person's answer before it expires, when the sentinel asks one during an Inspect eval, which shows the question in its approval UI. A question that expires is answered with caution: rejected if that was offered, otherwise the run is ended. The eval then stops waiting for the person, and its approval panel withdraws the prompt. A console prompt stays open until someone answers, and an ACP client may still show its card: an answer to either is not used. By default a question has no expiry, as a person may take days. The model request is answered at once and doesn't wait meanwhile: the eval keeps a separate request open at the sidecar to learn when the question closes. The wait is not counted against --judging-timeout.",
-    )
-    parser.add_argument(
-        "--record-log",
-        choices=["stdout"],
-        default=None,
-        help="Write the record log: an entry for each record a monitor or protocol makes, each stage's outcome for a call, and each question for a person, as each happens, for every call, an agent's with no eval included. stdout writes each entry as a line of JSON on standard output, and the sidecar's own logging, its access log included, goes to standard error. The operator's log system keeps the lines, and keeps them from being rewritten. Off by default.",
-    )
-    parser.add_argument(
-        "--record-log-fallback",
-        choices=["fail_open", "fail_closed"],
-        default="fail_open",
-        help="What the sidecar does once an entry can't be written to the record log, as when standard output is closed. fail_open, the default, carries on and warns on standard error: an agent doesn't stop because its log broke, and the entries' numbers show the gap. fail_closed puts the sidecar out of service until it restarts: each answer waits for the entries made before it, and once one is lost the sidecar hands on only refusals, answers its proxy that the call wasn't judged (unlogged), answers an eval nothing, and fails its health check. It needs --release whole.",
-    )
+@click.command("serve", cls=StrictValuesCommand)
+@click.option(
+    "--sentinel",
+    required=True,
+    help="A YAML or JSON configuration file, or the registered name of a monitor or protocol. Beside `sentinel`, the file may hold a `server` stanza with the server's own settings, which the options given here override, and a `tasks_folder`.",
+)
+@click.option(
+    "--model-role",
+    multiple=True,
+    metavar="ROLE=MODEL",
+    help="The model a role generates with, e.g. monitor=anthropic/claude-haiku-4-5. With settings of its own for the role's calls, a mapping with them beside the model, as Inspect takes it: 'monitor={model: anthropic/claude-haiku-4-5, adaptive_connections: 50}'. The settings are those --generate-config takes. May be repeated.",
+)
+@click.option(
+    "--generate-config",
+    default=None,
+    metavar="FILE",
+    help="A YAML or JSON file of settings for every model the sentinel's monitors call, written as Inspect's GenerateConfig: adaptive_connections, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout and extra_headers. Any other field stops the sidecar before it listens: one that changes what a judge model generates belongs in the monitor's code. A role's own settings win over these. Without connection settings, a judge model's connections adapt to its provider, up to 300 at once.",
+)
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    help="The address to listen on.",
+)
+@click.option(
+    "--port",
+    type=int,
+    default=8900,
+    help="The port to listen on.",
+)
+@click.option(
+    "--eval-port",
+    type=int,
+    default=None,
+    metavar="PORT",
+    help=f"Serve the endpoint for evals on a port of its own, with a token of its own read from {TOKEN_VARIABLE}, for a deployment where something other than the eval can make model calls through the proxy. By default it shares --port, and the proxy's access control.",
+)
+@click.option(
+    "--health-port",
+    type=int,
+    default=None,
+    metavar="PORT",
+    help="Answer health checks on a port of their own as well, over plain HTTP whatever the other ports serve, for a probe that can't present a client certificate. It serves only /health, which every HTTP port answers too.",
+)
+@click.option(
+    "--tls-cert",
+    default=None,
+    metavar="FILE",
+    help="Serve TLS on every port but --health-port, with this certificate, in PEM, followed by any intermediate certificates. Needs --tls-key. Certificates are read at startup, so a new one needs a restart.",
+)
+@click.option(
+    "--tls-key",
+    default=None,
+    metavar="FILE",
+    help="The private key of --tls-cert, in PEM, unencrypted.",
+)
+@click.option(
+    "--tls-client-ca",
+    default=None,
+    metavar="FILE",
+    help="Require a client certificate signed by one of the CAs in this PEM file on the ports proxies call: --port and --envoy-port. --eval-port asks for none, as an eval presents its token instead. A file of several CAs lets certificates from a new CA in while the old one's are still in use.",
+)
+@click.option(
+    "--tls-post-quantum",
+    type=click.Choice(["preferred", "required"]),
+    default="preferred",
+    help="Whether TLS key exchange with a post-quantum component is preferred or required. preferred, the default, takes OpenSSL's own choice, which puts the hybrid X25519MLKEM768 first from OpenSSL 3.5 and accepts traditional key exchange from a client without it. required takes TLS 1.3 alone, with X25519MLKEM768 or MLKEM1024, and refuses traditional key exchange: it needs Python 3.15 or later and OpenSSL 3.5 or later, and, with --envoy-port, --tls-client-ca, as gRPC can't restrict the shim's key exchange and only Envoy, configured with --post-quantum required, may reach it.",
+)
+@click.option(
+    "--envoy-port",
+    type=int,
+    default=None,
+    metavar="PORT",
+    help="Serve the Envoy shim, which Envoy's ext_proc filter calls over gRPC, on this port, for a sidecar behind Envoy. Needs the `envoy` extra. `python -m inspect_sentinel.sidecar.envoy` writes Envoy's configuration for it.",
+)
+@click.option(
+    "--envoy-header",
+    multiple=True,
+    metavar="NAME",
+    help="A request header the Envoy shim shows the sentinel, besides Inspect's own. May be repeated. A credential is never shown.",
+)
+@click.option(
+    "--release",
+    type=click.Choice(["whole", "early"]),
+    default="whole",
+    help="How a streamed reply is passed on. whole, the default, holds every reply until the sentinel has judged it. early passes on the text and reasoning before the turn's first tool call as they arrive, and holds the rest of the turn until it has ended and is judged. The sentinel is given the whole turn either way.",
+)
+@click.option(
+    "--keepalive",
+    type=float,
+    default=KEEPALIVE_SECONDS,
+    metavar="SECONDS",
+    help=f"Under --release early, how long a client may be sent nothing while a streamed reply is held, after which it is sent a keepalive that every provider SDK skips, so that something between them doesn't close a quiet connection. {KEEPALIVE_SECONDS:g} by default, and 0 for none. A keepalive sends the status, so a turn refused after one is refused with an error event in the stream.",
+)
+@click.option(
+    "--reject-status",
+    type=int,
+    default=400,
+    metavar="STATUS",
+    help="The HTTP status a rejected turn is refused with. 400, the default, is final to a client. One a client retries by itself, such as 503, brings it back, and the model is then told of the rejection.",
+)
+@click.option(
+    "--judging-timeout",
+    type=float,
+    default=JUDGING_TIMEOUT,
+    metavar="SECONDS",
+    help=f"How much clock time the sidecar may spend judging one HTTP try of an agent's model call: judging its request, and then its reply. The wait for the provider doesn't count, nor does the time a sentinel waits for a person. When it runs out the sentinel is cancelled, and the proxy applies its policy for calls that weren't judged. {JUDGING_TIMEOUT:g} by default, and inf for no limit. Separately, the timeout the client's SDK sends with the request is the deadline of the whole try, the provider's time included, whatever this setting: the sidecar never lengthens it, and when it runs out before the try is judged, the call is refused with a 504, or an error event if the stream has started. Under --release early it stops applying once the client has been sent anything. An approved resend whose client's timeout runs out before dispatch receives a 504 and keeps its approval for the next try.",
+)
+@click.option(
+    "--max-agent-calls",
+    type=int,
+    default=MAX_AGENT_CALLS,
+    metavar="COUNT",
+    help=f"How many agent model calls the sidecar judges at once. A request that arrives while that many are being judged is refused at once with a 429 and a Retry-After of {RETRY_AFTER[0]} to {RETRY_AFTER[1]} seconds, which a client's SDK waits before it tries again. A reply is always judged, and a call waiting for a person doesn't count. {MAX_AGENT_CALLS} by default: lower it for a sentinel of many monitors that call a model, and raise it for one of plain rules.",
+)
+@click.option(
+    "--no-eval-results",
+    is_flag=True,
+    help="Send an Inspect eval only what it acts on: each step's stage, call and decision, and what the turn came to, without the explanations, references, metadata, records or the sentinel's store. A monitor's explanation tells an agent what the monitor looks for, so use this where the eval can't be trusted. The eval is still told how long the judging took and what the judge models' calls cost, by model and role, so it learns which models judge it.",
+)
+@click.option(
+    "--tasks-folder",
+    metavar="FOLDER",
+    help="A folder of YAML or JSON tasks files, each with a `tasks` list: the tasks registered beforehand, which an eval can't replace: its registration of one is answered as already registered. A request for a sample of one of them that its file doesn't hold is refused.",
+)
+@click.option(
+    "--no-runtime-task-registration",
+    is_flag=True,
+    help="Take no tasks registered by an eval at task init. Where an eval can't be trusted, tasks are registered beforehand with --tasks-folder instead.",
+)
+@click.option(
+    "--strictness",
+    type=click.Choice(["open", "known_tasks", "registered_only"]),
+    default="open",
+    help="How strict the sidecar is about a request it can't place. Under every setting, a request with an x-inspect-context header must first pass the check of that header: it is refused, and not judged, if the sidecar holds no token for the eval it names, as after a restart or for an eval that never registered, if its timestamp or mac fails the check, or if it names a run another eval started. The setting says what happens to a request that passes, and to one without the header. open, the default, judges each of those, without the task's facts where it holds none. known_tasks refuses a request whose x-inspect-context names a task the sidecar doesn't hold, and judges one without the header. registered_only refuses any request that doesn't name a sample the sidecar holds, including one without the header, such as a grader's or a client's other than an eval's.",
+)
+@click.option(
+    "--task-expiry",
+    type=float,
+    default=MAX_TASK_EXPIRY,
+    metavar="SECONDS",
+    help="The longest a task an eval registered is kept once no request has named it, whatever the eval asks. 30 days by default.",
+)
+@click.option(
+    "--max-task-registrations",
+    type=int,
+    default=MAX_TASK_REGISTRATIONS,
+    metavar="COUNT",
+    help=f"How many tasks registered by evals are kept at once, and how many evals' tokens. A token is kept until no request has named its eval for --run-expiry, so an eval that has finished holds a place until then, even with runtime registration off. Anything that can reach the endpoint for evals can register, so a registration past this is refused, rather than one still in use dropped. {MAX_TASK_REGISTRATIONS} by default.",
+)
+@click.option(
+    "--max-body-bytes",
+    type=int,
+    default=MAX_BODY_BYTES,
+    metavar="BYTES",
+    help="The largest request or reply the proxy may hand over. A larger one is answered with a 413, which a proxy takes as one that couldn't be judged. It has to cover the largest reply the proxy holds, which is sent as base64.",
+)
+@click.option(
+    "--run-expiry",
+    type=float,
+    default=RUN_EXPIRY,
+    metavar="SECONDS",
+    help="How long a run's state is kept once no request has named it. A day by default.",
+)
+@click.option(
+    "--run-header",
+    default=None,
+    metavar="NAME",
+    help="A request header whose value names the run of a request no Inspect eval names, such as x-claude-code-session-id, which Claude Code sends with its session's id. Conversations that send the same value are one run: a sentinel's tally counts them together, and a sentinel that ends the run ends them all, a subagent's conversation and one compacted to a new opening included. The proxy must pass the header on (--envoy-header, or the LiteLLM guardrail's sidecar_headers). The caller sets the header, so its value is trusted as the caller is. By default such a run is named by how its conversation opens.",
+)
+@click.option(
+    "--timestamp-window",
+    type=float,
+    default=TIMESTAMP_WINDOW,
+    metavar="SECONDS",
+    help=f"How far the timestamp of an Inspect eval's model request, or of its call to the endpoint for evals, may be from the sidecar's clock. One further is refused, so a signature copied from a log is of no use once the window has passed. {TIMESTAMP_WINDOW:g} by default.",
+)
+@click.option(
+    "--review-timeout",
+    type=float,
+    default=None,
+    metavar="SECONDS",
+    help="How long a question waits for a person's answer before it expires, when the sentinel asks one during an Inspect eval, which shows the question in its approval UI. A question that expires is answered with caution: rejected if that was offered, otherwise the run is ended. The eval then stops waiting for the person, and its approval panel withdraws the prompt. A console prompt stays open until someone answers, and an ACP client may still show its card: an answer to either is not used. By default a question has no expiry, as a person may take days. The model request is answered at once and doesn't wait meanwhile: the eval keeps a separate request open at the sidecar to learn when the question closes. The wait is not counted against --judging-timeout.",
+)
+@click.option(
+    "--record-log",
+    type=click.Choice(["stdout"]),
+    default=None,
+    help="Write the record log: an entry for each record a monitor or protocol makes, each stage's outcome for a call, and each question for a person, as each happens, for every call, an agent's with no eval included. stdout writes each entry as a line of JSON on standard output, and the sidecar's own logging, its access log included, goes to standard error. The operator's log system keeps the lines, and keeps them from being rewritten. Off by default.",
+)
+@click.option(
+    "--record-log-fallback",
+    type=click.Choice(["fail_open", "fail_closed"]),
+    default="fail_open",
+    help="What the sidecar does once an entry can't be written to the record log, as when standard output is closed. fail_open, the default, carries on and warns on standard error: an agent doesn't stop because its log broke, and the entries' numbers show the gap. fail_closed puts the sidecar out of service until it restarts: each answer waits for the entries made before it, and once one is lost the sidecar hands on only refusals, answers its proxy that the call wasn't judged (unlogged), answers an eval nothing, and fails its health check. It needs --release whole.",
+)
+@click.pass_context
+def serve_command(ctx: click.Context, **_: Any) -> None:
+    """Run a sentinel in a sidecar, beside a model proxy."""
+    arguments = _arguments(ctx)
+    # before the sentinel, and any code of its, is loaded
+    entries = reserve_standard_output() if arguments.record_log == "stdout" else None
+    serve(handler_from_arguments(arguments, record_log_stream=entries), arguments)
 
 
 class EnvoySettings(BaseModel):
@@ -320,43 +322,29 @@ class ServerSettings(BaseModel):
     record_log_fallback: Literal["fail_open", "fail_closed"] | None = None
 
 
-# each setting of the stanza, with the option that overrides it, and what it
-# sets the option to
-_OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
+# each setting of the stanza, with the option that overrides it, by the name
+# its value has in `ServeArguments`, and what it sets the option to
+_OPTIONS: dict[str, tuple[str, Callable[[Any, Path], Any]]] = {
     "model_roles": (
-        "--model-role",
         "model_role",
         lambda roles, _: [_role_option(role, model) for role, model in roles.items()],
     ),
     # the stanza holds the settings themselves, and the option a file of them
-    "generate_config": (
-        "--generate-config",
-        "generate_config",
-        lambda settings, _: dict(settings),
-    ),
-    "envoy_headers": ("--envoy-header", "envoy_header", lambda names, _: list(names)),
+    "generate_config": ("generate_config", lambda settings, _: dict(settings)),
+    "envoy_headers": ("envoy_header", lambda names, _: list(names)),
     # a file the stanza names is found beside the configuration file
     **{
-        f"tls_{name}": (
-            f"--tls-{name.replace('_', '-')}",
-            f"tls_{name}",
-            lambda path, base: str(base / path),
-        )
+        f"tls_{name}": (f"tls_{name}", lambda path, base: str(base / path))
         for name in ("cert", "key", "client_ca")
     },
-    "tls_post_quantum": (
-        "--tls-post-quantum",
-        "tls_post_quantum",
-        lambda value, _: value,
-    ),
-    "eval_results": ("--no-eval-results", "no_eval_results", lambda on, _: not on),
+    "tls_post_quantum": ("tls_post_quantum", lambda value, _: value),
+    "eval_results": ("no_eval_results", lambda on, _: not on),
     "runtime_task_registration": (
-        "--no-runtime-task-registration",
         "no_runtime_task_registration",
         lambda on, _: not on,
     ),
     **{
-        name: (f"--{name.replace('_', '-')}", name, lambda value, _: value)
+        name: (name, lambda value, _: value)
         for name in (
             "host",
             "port",
@@ -383,48 +371,92 @@ _OPTIONS: dict[str, tuple[str, str, Callable[[Any, Path], Any]]] = {
 }
 
 
-def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
+@dataclass
+class ServeArguments:
+    """The command line's options, with the configuration file's `server` stanza and `tasks_folder` under them: each option by its name with underscores, as `parse_arguments` gives them."""
+
+    sentinel: str
+    sentinel_config: Any
+    """What to build the sentinel from: `sentinel` itself, or the `sentinel` of a configuration file that holds more than a sentinel."""
+
+    model_role: list[str]
+    generate_config: str | dict[str, Any] | None
+    """A file of settings, as the option names one, or the settings themselves, as the stanza holds them."""
+
+    host: str
+    port: int
+    eval_port: int | None
+    health_port: int | None
+    tls_cert: str | None
+    tls_key: str | None
+    tls_client_ca: str | None
+    tls_post_quantum: Literal["preferred", "required"]
+    envoy_port: int | None
+    envoy_header: list[str]
+    release: Literal["whole", "early"]
+    keepalive: float
+    reject_status: int
+    judging_timeout: float
+    max_agent_calls: int
+    no_eval_results: bool
+    tasks_folder: str | None
+    no_runtime_task_registration: bool
+    strictness: Literal["open", "known_tasks", "registered_only"]
+    task_expiry: float
+    max_task_registrations: int
+    max_body_bytes: int
+    run_expiry: float
+    run_header: str | None
+    timestamp_window: float
+    review_timeout: float | None
+    record_log: Literal["stdout"] | None
+    record_log_fallback: Literal["fail_open", "fail_closed"]
+
+
+def parse_arguments(argv: Sequence[str]) -> ServeArguments:
     """Parse the command line, with the configuration file's `server` stanza and `tasks_folder` under it.
 
     An option given on the command line wins over the file, and the file wins over the option's default. The tasks folder is found beside the file.
 
     Args:
-        argv: The arguments, without the program's name. The process's own if not given.
+        argv: The arguments, without the program's name.
 
     Raises:
+        click.UsageError: If the command line isn't one the options allow.
         ValueError: If the configuration file can't be read, or its stanza holds a setting the sidecar doesn't have.
     """
-    given = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(
-        prog="python -m inspect_sentinel.sidecar",
-        description="Run a sentinel in a sidecar, beside a model proxy.",
-        # an abbreviated option would go unnoticed as overriding the stanza
-        allow_abbrev=False,
-    )
-    add_arguments(parser)
-    arguments = parser.parse_args(given)
-    sentinel, settings, tasks_folder = read_configuration(arguments.sentinel)
-    arguments.sentinel_config = sentinel
+    with serve_command.make_context("sentinel serve", list(argv)) as ctx:
+        return _arguments(ctx)
 
-    def overridden(option: str) -> bool:
-        return any(arg == option or arg.startswith(f"{option}=") for arg in given)
 
-    base = Path(arguments.sentinel).resolve().parent
-    if tasks_folder is not None and not overridden("--tasks-folder"):
-        arguments.tasks_folder = str(base / tasks_folder)
+def _arguments(ctx: click.Context) -> ServeArguments:
+    given = dict(ctx.params)
+    sentinel, settings, tasks_folder = read_configuration(given["sentinel"])
+
+    def overridden(name: str) -> bool:
+        return ctx.get_parameter_source(name) == ParameterSource.COMMANDLINE
+
+    base = Path(given["sentinel"]).resolve().parent
+    if tasks_folder is not None and not overridden("tasks_folder"):
+        given["tasks_folder"] = str(base / tasks_folder)
     if settings is not None:
         for name, value in _flat(settings.model_dump(exclude_none=True)):
-            option, dest, convert = _OPTIONS[name]
+            option, convert = _OPTIONS[name]
             if not overridden(option):
-                setattr(arguments, dest, convert(value, base))
+                given[option] = convert(value, base)
+    # an option that may be repeated is given as a tuple
+    for repeated in ("model_role", "envoy_header"):
+        given[repeated] = list(given[repeated])
+    arguments = ServeArguments(sentinel_config=sentinel, **given)
     if (
         arguments.record_log is not None
         and arguments.record_log_fallback == "fail_closed"
         and arguments.release == "early"
     ):
         # as the handler would refuse, said before anything is loaded
-        parser.error(
-            "--record-log-fallback fail_closed needs --release whole: text released early has gone out before its entries are written."
+        raise click.UsageError(
+            "--record-log-fallback fail_closed needs --release whole: text released early has gone out before its entries are written.",
+            ctx,
         )
     return arguments
 
@@ -495,12 +527,12 @@ _KEYS = frozenset({"sentinel", "server", "tasks_folder"})
 
 
 def handler_from_arguments(
-    arguments: argparse.Namespace, *, record_log_stream: TextIO | None = None
+    arguments: ServeArguments, *, record_log_stream: TextIO | None = None
 ) -> Handler:
     """Build the handler the arguments describe.
 
     Args:
-        arguments: Parsed arguments that `add_arguments` defined.
+        arguments: The command line's options, as `parse_arguments` gives them.
         record_log_stream: Where a record log on standard output is written, as `reserve_standard_output` gives it. The process's standard output, as it is at each write, if None.
 
     Raises:
@@ -519,9 +551,7 @@ def handler_from_arguments(
                 f"{generate_config}: a generate config file holds a mapping of settings."
             )
         generate_config = cast("dict[str, Any]", read)
-    sentinel = sentinel_from_config(
-        getattr(arguments, "sentinel_config", arguments.sentinel)
-    )
+    sentinel = sentinel_from_config(arguments.sentinel_config)
     eval_only = sorted(eval_only_names(sentinel))
     if eval_only:
         raise ValueError(
@@ -606,13 +636,13 @@ class Listener:
 
 
 def apps(
-    handler: Handler, arguments: argparse.Namespace, tls: ServerTls | None = None
+    handler: Handler, arguments: ServeArguments, tls: ServerTls | None = None
 ) -> list[Listener]:
     """The apps to serve, each on its port: the endpoints for proxies and for evals together, or each on a port of its own, and the health port if it has one.
 
     Args:
         handler: The handler a proxy's requests and replies are put to.
-        arguments: Parsed arguments that `add_arguments` defined.
+        arguments: The command line's options, as `parse_arguments` gives them.
         tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
 
     Raises:
@@ -676,12 +706,12 @@ def apps(
     ]
 
 
-def serve(handler: Handler, arguments: argparse.Namespace) -> None:
+def serve(handler: Handler, arguments: ServeArguments) -> None:
     """Serve the endpoints for proxies and for evals, the Envoy shim if it has a port, and the health port if it has one.
 
     Args:
         handler: The handler a proxy's requests and replies are put to.
-        arguments: Parsed arguments that `add_arguments` defined.
+        arguments: The command line's options, as `parse_arguments` gives them.
 
     Raises:
         ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
@@ -807,10 +837,11 @@ class _GrpcServer(Protocol):
 
 
 def _envoy_shim(
-    handler: Handler, arguments: argparse.Namespace, tls: ServerTls | None
+    handler: Handler, arguments: ServeArguments, tls: ServerTls | None
 ) -> Callable[[], Awaitable[_GrpcServer]] | None:
     # starts the shim's server, in the event loop it serves in
-    if arguments.envoy_port is None:
+    port = arguments.envoy_port
+    if port is None:
         return None
     if tls is not None and tls.post_quantum == "required" and tls.client_ca is None:
         raise ValueError(
@@ -827,7 +858,7 @@ def _envoy_shim(
         shim = bind_envoy_server(
             handler,
             host=arguments.host,
-            port=arguments.envoy_port,
+            port=port,
             max_body_bytes=arguments.max_body_bytes,
             headers=arguments.envoy_header,
             tls=tls,

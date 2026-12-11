@@ -1,4 +1,3 @@
-import argparse
 import base64
 import io
 import json
@@ -39,13 +38,15 @@ from inspect_sentinel.sidecar._registration import (
     UnregisteredSampleError,
 )
 from inspect_sentinel.sidecar._serve import (
+    ServeArguments,
     _HealthCheckFilter,
     _quiet_health_checks,
-    add_arguments,
     apps,
     handler_from_arguments,
     parse_arguments,
+    serve_command,
 )
+from tests.sidecar._cli import exit_status
 from tests.sidecar._traffic import (
     holding,
     inspect_headers,
@@ -118,10 +119,8 @@ def no_tokyo() -> Protocol:
     return decide
 
 
-def _arguments(*given: str) -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    return parser.parse_args(list(given))
+def _arguments(*given: str) -> ServeArguments:
+    return parse_arguments(list(given))
 
 
 class _Refuses:
@@ -588,10 +587,11 @@ def test_a_judging_timeout_given_as_an_option_wins_over_the_stanzas(
 def test_the_judging_timeouts_old_option_is_refused(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    with pytest.raises(SystemExit):
-        parse_arguments(["--sentinel", "no_tokyo", "--time-limit", "5"])
+    given = ["--sentinel", "no_tokyo", "--time-limit", "5"]
 
-    assert "unrecognized arguments: --time-limit" in capsys.readouterr().err
+    assert exit_status(serve_command, given) == 2
+    refused = capsys.readouterr().err
+    assert "No such option" in refused and "--time-limit" in refused
 
 
 @pytest.mark.anyio

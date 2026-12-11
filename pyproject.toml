@@ -42,6 +42,10 @@ dependencies = [
     # with no transform is a StepPreprocessor[Step]. Imported directly, so
     # declared, though pydantic and inspect-ai depend on it too.
     "typing-extensions>=4.12",
+    # The `sentinel` command. inspect-ai depends on click too, but it is
+    # imported directly here, and a transitive dependency is not a promise.
+    # The floor is inspect-ai's own.
+    "click>=8.1.3",
 ]
 
 [project.urls]
@@ -51,6 +55,9 @@ Documentation = "https://meridianlabs-ai.github.io/inspect_sentinel/"
 
 [project.entry-points.inspect_ai]
 inspect_sentinel = "inspect_sentinel._entrypoint"
+
+[project.scripts]
+sentinel = "inspect_sentinel._cli.main:main"
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]
