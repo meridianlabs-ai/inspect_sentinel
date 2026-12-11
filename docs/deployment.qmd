@@ -15,21 +15,27 @@ A sentinel runs in one of two places. The same monitors and protocols run in bot
 inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
 ```
 
+![](diagrams/deploy-eval.excalidraw)
+
 **On a sentinel server.** The sentinel runs in a process of its own. A model proxy, Envoy or LiteLLM, sits in front of the model provider and calls the server with each model request and each reply:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
 ```
 
+![](diagrams/deploy-server.excalidraw)
+
 ## Choosing Where It Runs {#choosing}
 
 Run the sentinel in the eval to develop it, and for evals you control. This is the simplest setup, and the rest of this guide uses it.
 
-Run it on a sentinel server when:
+A sentinel server does two things a sentinel in the eval can't.
 
--   the agent makes its own model calls and runs no eval, as Claude Code does;
--   you don't trust the eval to run its own sentinel, so whoever runs the proxy chooses it;
--   one sentinel should oversee many evals and agents at once.
+**It monitors agents outside an eval.** Any agent that calls the Anthropic or OpenAI API, such as Claude Code, can be overseen by pointing its model base URL at the proxy. The agent needs no changes, and the same monitors and protocols that you developed in an eval check its model calls and tool calls. See [Monitoring Agents](server.qmd#agents).
+
+**It enforces a sentinel on eval traffic.** The sentinel is chosen by whoever runs the proxy, not by the eval. So it runs on every eval whose model calls go through the proxy, including one where a researcher forgot to add a sentinel. And it keeps running if the machine that runs Inspect is compromised and its own sentinel is turned off. See [Monitoring Evals](server.qmd#evals).
+
+In both cases, one server can oversee many agents and evals at once.
 
 ## Comparison {#comparison}
 
@@ -41,7 +47,7 @@ Run it on a sentinel server when:
 | Extra setup | None | The server, a proxy in front of the model provider, and the agent's model base URL pointed at the proxy |
 
 ::: {.callout-note appearance="simple"}
-A sentinel server runs no task file, so its monitors and protocols must be [portable](monitors.qmd#portability) and found by their [registered names](configuration.qmd#how-names-are-found). An eval and a server can also each run a sentinel on the same sample: the eval's runs inside Inspect, and the server's on the model traffic.
+To run your own monitors and protocols on a sentinel server, put them in an installed Python package. The server doesn't load your task's code, so it finds them by [name](configuration.qmd#how-names-are-found) in the package, and they must be [portable](monitors.qmd#portability). An eval and a server can also both run a sentinel on the same sample.
 :::
 
 ## Pages in This Section {#pages}
