@@ -8,7 +8,9 @@ llms-description: "A sentinel runs either in the eval (Task(sentinel=...), eval(
 
 A sentinel runs in one of two places. The same monitors and protocols run in both, and the same [configuration file](configuration.qmd#configuration-files) describes them.
 
-**In the eval.** You give the task its sentinel with `Task(sentinel=...)`, or override it for one run with `eval(sentinel=...)` or `--sentinel`. The sentinel runs in Inspect's own process:
+### In the Eval {#in-the-eval}
+
+You give the task its sentinel with `Task(sentinel=...)`, or override it for one run with `eval(sentinel=...)` or `--sentinel`. The sentinel runs in Inspect's own process:
 
 ``` bash
 inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
@@ -16,7 +18,9 @@ inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
 
 ![](diagrams/deploy-eval.excalidraw)
 
-**On a sentinel server.** The sentinel runs in a process of its own. A model proxy, Envoy or LiteLLM, sits in front of the model provider and calls the server with each model request and each reply:
+### On a Sentinel Server {#on-a-server}
+
+The sentinel runs in a process of its own. A model proxy, Envoy or LiteLLM, sits in front of the model provider and calls the server with each model request and each reply:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
