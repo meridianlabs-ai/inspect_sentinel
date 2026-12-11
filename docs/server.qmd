@@ -7,23 +7,15 @@ llms-description: "python -m inspect_sentinel.sidecar --sentinel FILE runs a sen
 
 A sentinel server runs a sentinel in a separate process, next to a model proxy such as Envoy or LiteLLM. The proxy sends the server each model request and each reply, and the sentinel checks the steps in them, just as it would in an eval. Depending on the sentinel's decisions, the proxy then passes the call on unchanged, passes it on with edits, or refuses it. [Deployment](deployment.qmd) compares this with running the sentinel in the eval.
 
-Install the server along with the SDK for each model provider whose calls it will check, then start it with your sentinel:
+Install the server along with the SDK for each model provider whose calls it will check:
 
 ``` bash
 pip install 'inspect-sentinel[sidecar,anthropic,openai]'
-python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
 ```
-
-``` text
-INFO:     Application startup complete.
-INFO:     Uvicorn running on http://127.0.0.1:8900 (Press CTRL+C to quit)
-```
-
-The server only sees the model calls that a proxy sends it, so it checks nothing until you set up a proxy. See [Proxies](proxies.qmd) to set up Envoy or LiteLLM.
 
 ## The Configuration File {#configuration-file}
 
-The server reads the same configuration file as `inspect eval --sentinel`, with two more top-level keys: `server`, for the server's own settings, and `tasks_folder`, for [tasks you register beforehand](#strictness).
+The server reads the same [configuration file](configuration.qmd#configuration-files) as `inspect eval --sentinel`, with one more top-level key beside `sentinel`: `server`, for the server's own settings. A third key, `tasks_folder`, is covered later in [Registering Tasks Yourself](#tasks-folder).
 
 ```{.yaml filename="sentinel.yaml"}
 sentinel:
@@ -39,13 +31,44 @@ server:
   record_log: stdout
 ```
 
--   **Each `server` key is a command-line option written with underscores.** For example, `--judging-timeout` is `judging_timeout`. An option that starts with `--no-` turns a setting off, so in the file you set that key to `false`: `--no-eval-results` is `eval_results: false`.
--   **Model roles go under `model_roles`.** Each role's value is a model name, or a mapping with a `model` and a `config` ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)).
--   **The Envoy and TLS options go in their own stanzas**, `envoy` (`port`, `headers`) and `tls` (`cert`, `key`, `client_ca`, `post_quantum`).
--   **An option given on the command line overrides the same setting in the file.**
--   **Relative paths for `tasks_folder` and the `tls` files are relative to the configuration file's folder.**
+Each key under `server` is one of the server's [command-line options](#options), written with underscores: `--judging-timeout` becomes `judging_timeout`. A few options are written differently in the file:
 
-The server doesn't load your task's code, so it can only find monitors and protocols by their registered names. Put your own in an installed Python package with an `inspect_ai` entry point ([How Names Are Found](configuration.qmd#how-names-are-found)). A monitor or protocol declared `portable=False` can only run inside an eval, so the server refuses to start if its sentinel includes one.
+| On the command line | In the file |
+|------------------------|------------------------------------------------|
+| An option that starts with `--no-`, such as `--no-eval-results` | The key without `no_`, set to `false`: `eval_results: false` |
+| `--model-role` | A `model_roles` mapping. Each role's value is a model name, or a mapping with a `model` and a `config` ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)) |
+| `--envoy-port`, `--envoy-header` | An `envoy` stanza with `port` and `headers` |
+| `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-post-quantum` | A `tls` stanza with `cert`, `key`, `client_ca` and `post_quantum` |
+
+An option given on the command line overrides the same setting in the file. Relative paths for `tasks_folder` and the `tls` files are relative to the configuration file's folder.
+
+The configuration file only names your monitors and protocols. Their Python code must be installed where the server runs, in a package that declares an `inspect_ai` entry point in its `pyproject.toml`:
+
+``` toml
+[project.entry-points.inspect_ai]
+security_rules = "security_rules"
+```
+
+You then refer to each one in the configuration file as `package/name`. In the example above, `security_rules/suspicion` is the `suspicion` monitor from the `security_rules` package ([How Names Are Found](configuration.qmd#how-names-are-found)).
+
+This differs from an eval, which also picks up monitors and protocols written in the same Python file as its task. The server doesn't run that file, so move anything you want the server to use into a package.
+
+A monitor or protocol declared `portable=False` can only run inside an eval, so the server refuses to start if its sentinel includes one.
+
+## Starting the Server {#starting}
+
+Start the server with your configuration file:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
+```
+
+``` text
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8900 (Press CTRL+C to quit)
+```
+
+The server only sees the model calls that a proxy sends it, so it checks nothing until you set up a proxy. See [Proxies](proxies.qmd) to set up Envoy or LiteLLM.
 
 ## Monitoring Agents {#agents}
 
@@ -74,22 +97,30 @@ The server can't act on the agent directly. It can only pass on, edit or refuse 
 | `reject` of every tool call in the reply | An error in the provider's format, with status `--reject-status` (400 by default). The server adds the rejected calls to the agent's next request, as above. |
 | `terminate` | An error with status 400, for this request and every later request of the run. |
 
+At every step it checks, a sentinel can `proceed`, `escalate` or `terminate`. For a tool call in a reply, before the agent runs it, a sentinel can also `modify` or `reject` the call ([The Four Stages](stages.qmd#the-four-stages)).
+
+The table has no row for `escalate` because the agent never sees one. An escalation passes the step to whatever comes next in your sentinel, such as `human()` or `handle_escalation()`, which answers with one of the other decisions. If nothing answers it, the run ends, as it does for a `terminate` ([Handling Escalations](human-decisions.qmd#handling-escalations)).
+
 Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the question itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise terminates the run.
 
 ::: {.callout-note appearance="simple"}
 If the sentinel rejects every tool call in three replies in a row, the server ends the run. A reply in which at least one tool call goes ahead resets the count.
 :::
 
-### Sessions {#sessions}
+### Runs {#sessions}
 
-The server groups an agent's calls into *runs*, and the sentinel keeps separate state for each run. By default, the server tells conversations apart by their opening messages and treats each conversation as a separate run. This means a `terminate` ends only the conversation where it was decided. To group calls by session instead, pass `--run-header` the name of the request header that contains the session id. Claude Code sends its session id in `x-claude-code-session-id`:
+The server groups an agent's model calls into *runs*. The sentinel keeps separate state for each run, and a `terminate` ends one run. What counts as a run depends on how you start the server.
+
+**By default, a run is one conversation.** The server tells conversations apart by how they open: their system prompt and first user message. Two conversations that open identically count as the same run. A `terminate` ends only the run where it was decided.
+
+**With `--run-header`, a run is one session.** A session is everything the agent does under one session id, which can be several conversations, including its subagents'. Pass `--run-header` the name of the request header that carries the id. Claude Code sends its session id in `x-claude-code-session-id`:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
   --run-header x-claude-code-session-id
 ```
 
-A `terminate` then ends every conversation in the session, including its subagents' conversations. The proxy must forward the header to the server ([Headers the Sentinel Sees](proxies.qmd#headers)).
+A `terminate` then ends every conversation in the session. The proxy must forward the header to the server ([Headers the Sentinel Sees](proxies.qmd#headers)).
 
 ### Results {#agent-results}
 
@@ -114,7 +145,18 @@ inspect eval task.py --model anthropic/claude-sonnet-4-5 --sentinel-proxy requir
 | `auto` | Connects to a sentinel server if it finds one behind a model's base URL. If it finds none, that model's calls go out without being judged. |
 | `required` | Fails the task at startup if no sentinel server answers behind the base URL of the task's model. |
 
-Inspect looks for the sentinel server at the path `/sentinel/` under the root of the model's base URL, and the proxy forwards requests on that path to the server. Inspect only looks for a server for Anthropic, OpenAI and OpenAI-compatible models, and only when you set the model's base URL with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`.
+To find the server, Inspect asks at the path `/sentinel/` on the host and port of the model's base URL. The proxy must be configured to forward that path to the server ([Proxies](proxies.qmd) shows how for Envoy and LiteLLM).
+
+Inspect currently looks for a server only when both of these hold:
+
+-   **The model's provider is supported.** That is Anthropic, OpenAI, and OpenAI-compatible providers. Anthropic models served through Bedrock or Vertex, OpenAI models served through Azure or Bedrock, and other providers such as Google are not supported yet.
+-   **You set the model's base URL yourself**, with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`. Without one, Inspect doesn't look for a server.
+
+Otherwise Inspect doesn't connect for that model, and the eval's log records no decisions for its calls.
+
+::: {.callout-note appearance="simple"}
+Inspect ignores any path in the base URL, because an OpenAI base URL ends in `/v1` and an Anthropic one doesn't. For `http://localhost:8080/v1`, it asks at `http://localhost:8080/sentinel/`. So the proxy must be reachable at the root of its host, not under a path prefix.
+:::
 
 Once connected, Inspect registers each task with the server. After each model call, it asks the server what the sentinel decided, and records those decisions in the eval's log, just as it records the decisions of a sentinel that runs in the eval. When the sentinel asks a person about a step, Inspect shows the question in the eval's approval panel. You don't need to change the task or its code.
 
@@ -149,7 +191,7 @@ A sentinel is given the task and sample that each model call belongs to: the tas
 If you can't trust the eval, you can't trust what it says about its task either. Instead, describe the tasks yourself in a file, and start the server so that it uses only your file:
 
 ``` bash
-python -m inspect_sentinel.sidecar --sentinel sentinel.py \
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
   --tasks-folder tasks/ \
   --no-runtime-task-registration \
   --strictness registered_only
@@ -242,7 +284,7 @@ ok
 
 ## Glossary {#glossary}
 
--   **Run.** A group of calls that share one copy of the sentinel's state: one sample in one epoch of an eval, or one agent session.
+-   **Run.** A group of calls that share one copy of the sentinel's state. For an eval, a run is one sample in one epoch. For an agent, it is one conversation, or one session under `--run-header`.
 -   **Retry.** The client sends the same model call again, for example when a provider SDK retries after an error. Each send is timed separately. The record log numbers the sends with `try_id`.
 -   **Attempt.** Inspect runs a sample again after an error. The new attempt belongs to the sample's existing run, but the sentinel's state starts afresh.
 -   **`exchange`.** The id that the record log gives to one request and its reply, as the proxy handled them.
