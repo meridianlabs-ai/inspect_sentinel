@@ -91,6 +91,28 @@ Every reference resolves in the transcript. A step whose message the transcript 
 
 A label a monitor gave its own reference is replaced with that reference's transcript label, and the monitor's explanation is rewritten to match. The explanation leads with the step's label and names any other reference the report's explanation doesn't, so Scout View links each one.
 
+### Joining a Sentinel's Measures {#joining-measures}
+
+A row of [`sentinel_steps()`](measures.qmd) has the `step_id` its events name. Replay keys a step its own way, by `metadata.step_id` with `as_scanner()` and `metadata.replay_step_id` with `as_reader()`. So the two don't join on `step_id`:
+
+- **A call id that runs again**, as in a retry after a tool error, has one `step_id` in `sentinel_steps()` for each run, told apart by `execution_id`, in a log that records execution ids. Replay keeps the call id for the first run it builds, which an earlier run it didn't build can come before, and gives a later run its execution id. So neither `step_id` nor `execution_id` matches replay's key for every run. Rows read from a [record log](record-log.qmd#reading-it) have no `execution_id` at all.
+- **A tool call of an agent run through an agent bridge** is `<model call id>/<call id>` in replay, so no tool row of `sentinel_steps()` joins it.
+
+They do join by sample, and within a sample by stage and, with `as_reader()`, by conversation:
+
+| `sentinel_steps()` | Scout's results |
+|---------------------------|---------------------------------------------|
+| `sample_id` | `transcript_id` |
+| `eval_id` | `transcript_source_id` |
+| `stage` | `metadata.stage` |
+| `conversation` | `metadata.conversation` of `as_reader()` |
+
+These keys name a group of steps, not one step. Add up each side by them before you merge, or the merge pairs each row of one side with each row of the other.
+
+::: {.callout-note appearance="simple"}
+A replay's `metadata.conversation` isn't always the table's, even where its `metadata.turns` is `"recorded"`. Replay puts a tool call in the conversation of the model call that proposed it. `sentinel_steps()` puts it in the one where the sentinel checked it, which can differ, as for a call an agent proposed and its caller ran.
+:::
+
 ## Measuring a Monitor
 
 To measure a monitor, you need its scores on steps whose correct answer you already know. Both measurements below use ordinary pandas over the results dataframe.
