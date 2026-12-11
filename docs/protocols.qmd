@@ -215,7 +215,7 @@ def no_network() -> Protocol:
         used = find_words(call_text(step.call), NETWORK_COMMANDS)
         if used:
             return Decision.reject( # <4>
-                f"command uses {', '.join(used)}",
+                explanation=f"command uses {', '.join(used)}",
                 message=f"`{used[0]}` needs the network, which this task does not allow.",
             )
         return Decision.proceed()
@@ -237,7 +237,7 @@ def network_rule() -> Task:
 1. `@protocol` registers the *factory*, the function that returns the protocol function. Factory parameters configure the protocol.
 2. The type of `step` sets the stage the protocol runs at: here, before each tool call.
 3. Returning `None` means the rule abstains: it has no opinion about tool calls to other tools.
-4. The first argument is the explanation, which is recorded in the log and never shown to the agent. The `message` is what the agent sees.
+4. The `explanation` is recorded in the log and never shown to the agent. The `message` is what the agent sees.
 5. When you pass a protocol on its own, it is the top of the sentinel.
 
 Run it from the repository root:

@@ -66,7 +66,7 @@ def no_network() -> Protocol:
         used = find_words(call_text(step.call), NETWORK_COMMANDS) # <4>
         if used:
             return Decision.reject(
-                f"command uses {', '.join(used)}", # <5>
+                explanation=f"command uses {', '.join(used)}", # <5>
                 message=f"`{used[0]}` needs the network, which this task does not allow.",
             )
         return Decision.proceed() # <6>
@@ -89,7 +89,7 @@ def network_rule() -> Task:
 2. The type of `step` determines when the function runs. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. This rule ignores `escalations`, which we use in [Asking a Person](#asking-a-person).
 3. Returning `None` means the rule abstains for tools other than `bash()`.
 4. `call_text()` returns every string in the tool call's arguments, here the command. `find_words()` returns the listed words that appear as whole words, so `curl` matches `curl -O x` but not `libcurl`.
-5. The first argument is the explanation, recorded in the log. The `message` is what the agent sees, as the tool call's error.
+5. The `explanation` is recorded in the log. The `message` is what the agent sees, as the tool call's error.
 6. `Decision.proceed()` records that the rule looked at the tool call and let it run. Returning `None` records no decision: the rule has no opinion, and in a `sequential()` the next protocol decides.
 7. The rule is the whole sentinel.
 

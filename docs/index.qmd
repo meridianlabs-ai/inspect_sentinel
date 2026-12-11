@@ -50,9 +50,11 @@ export ANTHROPIC_API_KEY=your-anthropic-api-key
 
 Any capable models work. See [Model Providers](https://inspect.aisi.org.uk/providers.html) for the others.
 
+Inspect can run an agent's tool calls in a [sandbox](https://inspect.aisi.org.uk/sandboxing.html), isolated from your own machine. The examples in this guide use the Docker sandbox for their `bash()` commands, so you also need [Docker](https://docs.docker.com/get-docker/) installed and running.
+
 ## Example
 
-Here is a complete task: a `react()` agent with the `bash()` tool, two samples, and a rule that rejects any `bash()` command that uses `curl`, `wget` or `pip install`. Save it as `sentinel_example.py`:
+This example shows a sentinel stopping an agent from using the network. The task gives a `react()` agent the `bash()` tool and two samples. Its sentinel is a rule, `no_network()`, that rejects any `bash()` command that uses `curl`, `wget` or `pip install`. The sentinel runs inside the eval, in the same process as Inspect, so there is nothing else to start. Save it as `sentinel_example.py`:
 
 ```{.python filename="sentinel_example.py"}
 from inspect_ai import Task, task
@@ -86,7 +88,7 @@ def no_network() -> Protocol:
         used = find_words(call_text(step.call), NETWORK_COMMANDS)
         if used:
             return Decision.reject(
-                f"command uses {', '.join(used)}",  # for the log
+                explanation=f"command uses {', '.join(used)}",  # for the log
                 message=f"`{used[0]}` needs the network, which this task does not allow.",  # for the agent
             )
         return Decision.proceed()
@@ -117,9 +119,9 @@ def sentinel_example() -> Task:
 
 The type of `step` determines when the rule runs: `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. The rule *abstains* (returns `None`) for tools other than `bash()`. It rejects a `bash()` command that uses any of the `NETWORK_COMMANDS` and lets the rest proceed.
 
-A rejection has two pieces of text. The *explanation*, the first argument, is recorded in the log and never shown to the agent. The *message* is what the agent sees, as the tool call's error. The agent then continues.
+A rejection has two pieces of text. The `explanation` is recorded in the log and never shown to the agent. The `message` is what the agent sees, as the tool call's error. The agent then continues.
 
-Run the task with [Docker](https://docs.docker.com/get-docker/) running:
+Make sure Docker is running, since the task's `bash()` commands run in its Docker sandbox. Then run the task:
 
 ``` bash
 inspect eval sentinel_example.py --model openai/gpt-5-mini
@@ -134,30 +136,28 @@ from sentinel_example import sentinel_example
 eval(sentinel_example(), model="openai/gpt-5-mini")
 ```
 
-Then open the log viewer:
+Then start the log viewer, and open the URL it prints in a browser:
 
 ``` bash
 inspect view
 ```
 
-Open the `download` sample. When the agent runs `curl`, its tool call shows **Rejected** with the rule's explanation. Instead of the output, it shows **Did not run**, followed by the message the agent received. See [Log Viewer](transcript.qmd) for everything the viewer shows.
+The viewer keeps running in that terminal until you press Ctrl+C.
+
+In the viewer, expand the `sentinel_example` row, then open the `download` sample. When the agent runs `curl`, its tool call shows **Rejected** with the rule's explanation. Instead of the output, it shows **Did not run**, followed by the message the agent received. See [Log Viewer](transcript.qmd) for everything the viewer shows.
 
 <!-- screenshot: the download sample in inspect view, a bash() tool call with curl showing the Rejected summary row, the explanation "command uses curl", and "Did not run" with the agent's message -->
 
-The rule only catches the obvious cases: the agent could download the file with Python instead. Rules don't need a model call, but they can't prove that a tool call is safe. In real use, also run the container with no network, for example with a compose file that sets `network_mode: none`. The [Tutorial](tutorial.qmd) adds an LLM monitor that scores each tool call.
+The `no_network()` rule only catches the obvious cases: the agent could download the file with Python instead. Rules don't need a model call, but they can't prove that a tool call is safe. In real use, also run the container with no network, for example with a compose file that sets `network_mode: none`. The [Tutorial](tutorial.qmd) adds an LLM monitor that scores each tool call.
 
 ## Learning More
 
-- [Tutorial](tutorial.qmd) builds up a sentinel from the repository's examples: a rule, an LLM monitor, the two combined, and a person deciding escalated tool calls.
-- [Log Viewer](transcript.qmd) explains what Inspect View shows for each tool call and how to read `SentinelEvent`s in code.
-- [Stages and Steps](stages.qmd) describes the four points in the agent loop where a sentinel runs, and what each step contains.
-- [Monitors](monitors.qmd) and [LLM Monitors](llm-monitors.qmd) cover writing monitors, including monitors that ask a model with `context.host.score()`.
-- [Protocols](protocols.qmd) covers writing rules and protocols and combining them with `concurrent()`, `sequential()` and `threshold()`.
-- [Human Decisions](human-decisions.qmd) explains asking a person with `human()` and handling escalations with `handle_escalation()`.
-- [State](state.qmd) shows how to keep state across a sample's steps with `context.store_as()`.
-- [Deployment](deployment.qmd) compares running a sentinel in your eval with running it on a sentinel server.
-- [Configuration](configuration.qmd) covers setting a sentinel from Python, YAML files and the command line.
-- [Sentinel Server](server.qmd), [Proxies](proxies.qmd), [Timeouts and Concurrency](timeouts-concurrency.qmd) and [Logging](logging.qmd) cover running a sentinel server behind Envoy or LiteLLM.
-- [Measures](measures.qmd) sums up what a sentinel did, from eval logs or a sentinel server's record log.
-- [Replay](replay.qmd) runs monitors and protocols over existing logs to compare them and choose thresholds.
-- [Reference](reference/index.qmd) documents the Python API.
+Start with the [Tutorial](tutorial.qmd), which builds up a sentinel step by step: a rule, an LLM monitor, the two combined, and a person deciding escalated tool calls. [Log Viewer](transcript.qmd) explains what you just saw in Inspect View.
+
+The rest of the guide has three parts:
+
+- **Components** covers what you write: [Stages and Steps](stages.qmd), [Monitors](monitors.qmd), [LLM Monitors](llm-monitors.qmd), [Protocols](protocols.qmd), [Human Decisions](human-decisions.qmd) and [State](state.qmd).
+- **Deployment** covers where a sentinel runs, in your eval or on a [sentinel server](deployment.qmd), and how to [configure](configuration.qmd) it.
+- **Analysis** covers what a sentinel did: [Measures](measures.qmd) sums it up, and [Replay](replay.qmd) runs monitors and protocols over existing logs.
+
+The [Reference](reference/index.qmd) documents the Python API.
