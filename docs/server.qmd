@@ -140,7 +140,47 @@ Each model request from a connected eval includes a signed header, `x-inspect-co
 | `known_tasks` | Refused | Judged, like any other client's request |
 | `registered_only` | Refused | Refused |
 
-When a connected eval starts, it normally registers its task with the server, sending each sample's input and metadata. If you can't trust the eval to describe its own task truthfully, register the tasks yourself beforehand: put them in a folder of YAML or JSON files, each with a `tasks` list, pass the folder with `--tasks-folder`, and run the server with `--no-runtime-task-registration` and `--strictness registered_only`. Under `registered_only`, the server also refuses the calls of a model-graded scorer whose grader model goes through the proxy, because the grader's requests have no `x-inspect-context` header.
+Under `registered_only`, the server also refuses the calls of a model-graded scorer whose grader model goes through the proxy, because the grader's requests have no `x-inspect-context` header.
+
+### Registering Tasks Yourself {#tasks-folder}
+
+A sentinel is given the task and sample that each model call belongs to: the task's description, and the sample's input and metadata. When a connected eval starts, it sends this information to the server. That's called *registering* the task.
+
+If you can't trust the eval, you can't trust what it says about its task either. Instead, describe the tasks yourself in a file, and start the server so that it uses only your file:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.py \
+  --tasks-folder tasks/ \
+  --no-runtime-task-registration \
+  --strictness registered_only
+```
+
+`--tasks-folder` names a folder of YAML or JSON files. Each file has a `tasks` list, and each task gives its name and every one of its samples:
+
+``` {.yaml filename="tasks/weather.yaml"}
+tasks:
+  - task: weather_report
+    task_description: File the weather report.
+    metadata:
+      desk: weather
+    samples:
+      - sample_id: 1
+        sample_input: File today's report for Philadelphia.
+      - sample_id: 2
+        sample_input:
+          - role: system
+            content: You report the weather.
+          - role: user
+            content: File today's report for Boston.
+        metadata:
+          city: boston
+```
+
+A sample's input is either a string or a list of chat messages, as in the eval's dataset. A sample's metadata is merged with its task's. Each task name can appear only once in the folder.
+
+If one of the task's own tools has the same name as one of inspect_ai's built-in tools, such as `bash`, add a `tools` entry that maps the name to your tool's registry name, such as `bash: weather_tools/bash`. Otherwise the server formats that tool's calls for the sentinel as if they were calls to inspect_ai's tool.
+
+With `--no-runtime-task-registration`, the server refuses the information an eval sends when it starts, and with `--strictness registered_only` it refuses calls from any task that isn't in the folder.
 
 ### Withheld Results {#withheld-results}
 
@@ -168,7 +208,7 @@ You can also set every option with a `server` key in the [configuration file](#c
 | `--review-timeout` | none | How long a question shown to a person in an eval waits for an answer. After that, the server gives the cautious answer: `reject` if allowed, otherwise `terminate`. |
 | `--no-eval-results` | off | Withhold results from evals ([Withheld Results](#withheld-results)). |
 | `--strictness` | `open` | What happens to a request the server can't match to a task it knows ([Enforcing a Sentinel](#strictness)). |
-| `--tasks-folder` | none | A folder of tasks registered beforehand. |
+| `--tasks-folder` | none | A folder of task files you write yourself (see [Registering Tasks Yourself](#tasks-folder)). |
 | `--no-runtime-task-registration` | off | Refuse the tasks that evals try to register when they start. |
 | `--task-expiry` | 30 days | How long the server keeps a task that an eval registered, after the task's last request. |
 | `--max-task-registrations` | 1000 | How many tasks registered by evals, and how many evals' signing tokens, the server keeps at once. |

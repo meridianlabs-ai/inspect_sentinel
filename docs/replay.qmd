@@ -416,8 +416,6 @@ If the replay's `metadata.turns` is `"recorded"`, rows are matched by transcript
 
 Replay gives the monitor the sample's final metadata, so if a solver changed the metadata during the run, earlier steps show an `eval` difference.
 
-If you recorded `replay_check()` with inspect_sentinel 0.4.0 or earlier, every step shows a `step.reviewed_results` difference when you replay it with a later version. Record it again with the version you replay with.
-
 `replay_check()` digests a message list by its length and last message, so it misses an edit in the middle of the list.
 
 ## What a Replayed Step Holds
@@ -516,7 +514,7 @@ Each step then contains what it would contain from a newer log, with its `histor
 -   If two agents take turns in one conversation, replay follows only the one whose turns continue.
 -   If two calls continue the same turn and no later call shows which one the conversation followed, replay doesn't use the sample's final messages to pick one.
 -   A failed call's input may leave an earlier fork in the conversation unresolved.
--   A custom solver's own calls may be inferred as agent turns when its only agent is unwrapped.
+-   If a custom solver runs a single agent and also calls a model itself, outside the agent, replay counts the solver's own calls as the agent's turns.
 
 Inspect logs record origins on every model call or on none. If a transcript mixes the two, replay uses the recorded origins where they exist and infers the rest, and its `metadata.turns` is `"inferred"`. The turns may not line up where the two meet.
 
