@@ -41,9 +41,11 @@ inspect-docs:
     - text: Running
       contents:
         - href: configuration.qmd
-        - href: measures.qmd
-        - href: record-log.qmd
+        - href: sidecar.qmd
+        - href: proxy.qmd
         - href: sidecar-load.qmd
+        - href: record-log.qmd
+        - href: measures.qmd
     - text: Development
       contents:
         - href: replay.qmd

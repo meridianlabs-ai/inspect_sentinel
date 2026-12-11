@@ -1,122 +1,93 @@
 ---
 title: "Sidecar Under Load"
-description: "How a sentinel sidecar behaves when many agents call models at once, and the settings an operator sizes it with."
-llms-description: "A sentinel sidecar's settings for load: --judging-timeout (600 seconds; how long the sidecar may spend judging one HTTP try of an agent's model call, its request and its reply together, not counting the provider's time or a person's review; the client's own x-stainless-timeout or x-stainless-read-timeout is the deadline of the whole try and is never lengthened, and a try past it is refused with a 504); --max-agent-calls (60; past it a request is refused with a 429 and a Retry-After of 2 to 8 seconds, replies are always judged); generate_config and a model role's config for judge models (adaptive_connections, 300 by default, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout, extra_headers; any other field stops the sidecar at startup); how to size them and the sidecar's memory, what --run-expiry also controls, and clients that time out before a held reply starts."
+description: "How a sentinel sidecar behaves when many agents call models at once, and the settings you size it with."
+llms-description: "A sentinel sidecar under load: --judging-timeout limits the sidecar's own judging of each send of an agent's model call (request and reply together, not the provider's time or a person's review); the client's x-stainless-timeout or x-stainless-read-timeout (the shorter where both are sent) is the deadline of the whole send, never lengthened, and a send past it is refused with a 504; which timeout wins, including Envoy's message_timeout and the LiteLLM guardrail's timeout; --max-agent-calls refuses new requests with a 429 and a Retry-After of 2 to 8 seconds, replies are always judged; generate_config and a model role's config for judge models (adaptive_connections, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout, extra_headers; any other field stops the sidecar at startup); sizing, memory and --run-expiry; limits. Option defaults are on the Running a Sidecar page."
 ---
 
-## Overview
+## Overview {#overview}
 
-One sidecar judges the model calls of every eval and agent behind its proxy. A sentinel whose monitors ask a judge model takes seconds over each call, so when many agents call at once, the sidecar has more to judge than it can keep up with. It then does three things:
+One sidecar judges the model calls of every eval and agent behind its proxy. A monitor that asks a judge model takes seconds over each call, so when many agents call at once, the sidecar can fall behind. Three settings keep it in hand:
 
-1.  It limits how long it spends judging each HTTP try, and keeps to the timeout the client declares for the whole try.
-2.  It judges only so many calls at once, and refuses the rest at once with an error that clients retry.
-3.  It calls judge models with connection, retry and timeout settings that the operator chooses.
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
+  --judging-timeout 300 --max-agent-calls 40 --generate-config generate.yaml
+```
 
-This page says what each does, and how to size the settings. The sidecar's defaults suit a sentinel of two monitors that each ask a judge model about each tool call.
+1.  `--judging-timeout` limits how long the sidecar judges each call. The sidecar also keeps to the timeout the client declares.
+2.  `--max-agent-calls` limits how many calls it judges at once, and refuses the rest with an error that clients retry.
+3.  `generate_config` sets how judge models are called.
 
-| Setting | Default | What it sets |
-|-----------------|-----------------|--------------------------------------|
-| `--judging-timeout` | 600 seconds | How long the sidecar may spend judging one try of an agent's model call. |
-| `--max-agent-calls` | 60 | How many agent model calls are judged at once. |
-| `generate_config` | `adaptive_connections: 300` | How judge models are called. |
+The defaults, listed in [Options](sidecar.qmd#options), suit a sentinel of two monitors that each ask a judge model about each tool call.
 
-Each is also a key of the configuration file's `server` stanza, with underscores: `judging_timeout`, `max_agent_calls` and `generate_config`.
+## The Time a Call May Take {#the-time-a-call-may-take}
 
-## The Time a Call May Take
-
-Each try of an agent's model call is timed on two clocks. Each belongs to the side that sets it.
+Each time a client sends an agent's model call, the send is timed on two clocks:
 
 | Clock | Set by | What it counts | When it runs out |
 |-----------------|-----------------|----------------------|-----------------|
-| **Judging** | You, with `--judging-timeout`, 600 seconds by default | Only the sidecar's own judging of the try: its request, and then its reply. | The call was not judged. The proxy refuses it, or lets it through if you have set it to. |
-| **The client's timeout** | The client's SDK, in a header | The whole try, from when the request reaches the sidecar. The provider's time counts. | The call is refused with a 504, whatever the proxy is set to. |
+| **Judging** | You, with `--judging-timeout` | Judging the request and the reply, added together. Not the provider's time. | The call is not judged (`judging_timeout`): the proxy refuses it, or lets it through if set to |
+| **The client's timeout** | The client's SDK, in a header | The whole send, the provider's time included | The call is refused with a 504 (`client_timeout`), whatever the proxy is set to |
 
-A sentinel still judging when either runs out is cancelled.
+A sentinel still judging when either runs out is cancelled, with its judge model calls. `--judging-timeout inf` sets no limit. [What the Caller Sees](proxy.qmd#what-the-caller-sees) shows how each proxy delivers the result.
 
-### The Judging Clock
+### The Client's Timeout {#the-clients-timeout}
 
-`--judging-timeout` is how long your sentinel may take over one try: the time judging the request and the time judging the reply, added together. The wait for the provider doesn't count, so a slow provider never uses it up. It also bounds your judge models: a judge model's call still running when the time runs out is cancelled.
+The Anthropic SDKs send their timeout as `x-stainless-timeout`, and OpenAI's Python SDK as `x-stainless-read-timeout`: 600 seconds unless the client sets another, and 1,800 seconds for most of Inspect's calls to Anthropic models. Where a request has both, the shorter wins. Every proxy passes them to the sidecar.
 
-When it runs out, the call was not judged, and your proxy does what you chose for such calls:
+Both are read timeouts: how long the client waits for its next byte. A held reply sends no byte until it is judged, so the sidecar takes the timeout as the deadline of the whole send. It never lengthens or shortens it. A send past it is refused rather than let through, since the client has stopped waiting, so neither a slow provider nor a short timeout can get a reply through unjudged. A client that sends no timeout has no deadline.
 
--   **Envoy** returns a 504 while it can still set the HTTP status. Once the reply stream has started, it sends an error event.
--   **A proxy hook** refuses the call unless you have set it to let unjudged calls through. If the stream has started, the sidecar sends the hook an `error_event` marked `not_judged="judging_timeout"`. With `unreachable_fallback: fail_open`, the LiteLLM guardrail can still pass the original reply after keepalives alone. Once it has sent model content, it delivers the error event.
--   **An eval** is told by `request_result` that the call was not judged, for the reason `judging_timeout`. That is a reason of its own, so an eval can tell a sentinel that ran out of time from one that failed.
+::: {.callout-note appearance="simple"}
+A provider's error, a status outside 2xx, is passed on however late it comes. A call a person approved through the eval keeps its approval past the client's timeout: only that send is refused, and the eval sends the call again.
+:::
 
-`--judging-timeout inf` sets no limit. Before this release the setting had no default, and limited the judging of a request and of a reply separately.
+### When the Clocks Stop {#when-the-clocks-stop}
 
-### The Client's Timeout
+-   **A retry starts both clocks afresh.**
+-   **A person's review never counts.** Both clocks stop while a sentinel waits for a person.
+-   **Under `--release early`, the client's timeout stops once the client has been sent anything**, since text and keepalives reset it. Only your judging limit then applies.
+-   **The client's timeout stops once the call is answered "pending review"**, as when a sentinel asks a person through the eval.
 
-The Anthropic SDKs send their timeout with every request as `x-stainless-timeout`, and OpenAI's Python SDK sends `x-stainless-read-timeout`. Both are 600 seconds unless the client sets another, and Inspect raises it to 1,800 seconds for most calls to Anthropic models. A header that isn't a positive number of seconds is ignored. The Envoy shim and the LiteLLM guardrail always pass these headers to the sidecar. Your sentinel is shown them only if you list them (`--envoy-header`, or the guardrail's `sidecar_headers`).
+### Which Timeout Wins {#which-timeout-wins}
 
-The sidecar takes that timeout as the deadline of the whole try:
-
--   **It is never lengthened or shortened.** A client that declares 1,800 seconds has 1,800 seconds for the try, whatever `--judging-timeout` is. Only the judging within it is limited by your setting.
--   **The provider's time counts.** That is the client's choice: it is the client that waits for the provider.
--   **A try past it is refused, never let through.** By then the client has stopped waiting. The sidecar answers with a 504, or with an error event if part of the reply has already gone out, whatever the proxy is set to. So neither a slow provider nor a header the client chose can have a reply let through unjudged. The sidecar has to still hold the request for that, so keep `--run-expiry` longer than a provider may take ([Sizing](#sizing)). A provider's error to a call that is still open, an answer with a status outside 2xx, is not a reply to judge, and is passed on however late it comes.
--   **A client that sends no timeout has no deadline.** The sidecar doesn't limit how long a provider may take. Only your judging limit applies.
-
-An eval is told by `request_result` that such a call was not judged, for the reason `client_timeout`, so it can tell its own client's timeout from your judging limit.
-
-The client's timeout never ends a call a person has approved through the eval. If it runs out while the sidecar prepares to send the approved request on, or before the reply to it is judged, only that try is refused with a 504. The call waits to be sent again, and the approval stands: `request_result` reports it as `awaiting_resend`, not as `client_timeout`.
-
-### What Neither Clock Counts
-
--   **A try that the client sends again starts both clocks afresh.**
--   **A person's review never counts.** Both clocks stop while a sentinel waits for a person, whether the sidecar asks through the eval or `human()` asks through your own review tool.
--   **Under `--release early`, the client's timeout stops applying once the client has been sent anything.** Text and keepalives reset the client's timeout, so the client keeps waiting. From then on only your judging limit applies. So a long streamed turn is never cut off for taking longer than the client's timeout. A reply held whole sends nothing until it is judged, so the client's timeout applies throughout.
--   **The client's timeout stops applying once the call is answered "pending review".** When a sentinel asks a person through the eval, the client gets that answer at once and nobody waits on the try any longer. The judging that goes on after the person answers is limited by your judging limit alone.
-
-### Which Timeout Wins
-
-Several timeouts bear on one agent call. This is how they rank:
-
-| Timeout | Where it is set | What the sidecar does with it |
+| Timeout | Set by | What happens |
 |-------------------|-------------------|--------------------------------|
-| The SDK's request timeout | The client, or Inspect for its model | Keeps to it as the deadline of the try. It reaches the sidecar in the headers above. |
-| An eval's `timeout` and `attempt_timeout` | The eval | Nothing. Inspect applies them itself: `attempt_timeout` ends one try, and `timeout` ends the retrying. Neither is sent to the sidecar. An eval that stops waiting sooner than its SDK's timeout leaves the sidecar judging until one of its own clocks runs out. For a call a person approved, Inspect can tell the sidecar to close the call if the eval's `timeout` runs out while the call is with the provider. |
-| `--judging-timeout` | You | Cancels the judging of a try, even where the client would wait longer. |
-| A judge model's `timeout` and `attempt_timeout`, in `generate_config` or a role's `config` | You | Applies them to each judge model call. `--judging-timeout` still cancels a judge model call that is running when it runs out, and so does the client's timeout. |
+| The SDK's request timeout | The client, or Inspect | The deadline of each send |
+| An eval's `timeout` and `attempt_timeout` | The eval | Nothing at the sidecar: Inspect applies them itself |
+| `--judging-timeout` | You | Cancels the judging of a send |
+| A judge model's `timeout` and `attempt_timeout` | You, in `generate_config` | Applies to each judge model call, within the two clocks |
+| Envoy's `message_timeout` | Envoy's configuration | A 504 from Envoy, for a request ([Envoy's Wait](proxy.qmd#message-timeout)) |
+| The LiteLLM guardrail's `timeout` | LiteLLM's config | The call is not judged ([LiteLLM](proxy.qmd#litellm)) |
 
-### Clients That Stop Waiting Sooner
+::: {.callout-note appearance="simple"}
+An eval that stops waiting sooner than its SDK's timeout leaves the sidecar judging until one of its clocks runs out.
+:::
 
-A held reply sends its first byte only once it is judged. Some clients have a deadline for that first byte, apart from their timeout for the whole call. If Claude Code times out before a held reply starts, raise `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, and `API_TIMEOUT_MS` for the whole call. A load balancer between the client and the proxy may also close a connection that is silent for too long.
+## How Many Calls at Once {#how-many-calls-at-once}
 
-## How Many Calls at Once
+Once the sidecar is judging `--max-agent-calls` agent model calls, it refuses a new request at once, before judging anything:
 
-Once the sidecar is judging `--max-agent-calls` agent model calls, 60 by default, it refuses a new request at once, before judging anything:
-
--   **The client gets a 429**, in the provider's own error format, with a `Retry-After` of 2 to 8 seconds. Each refusal picks its own delay, so that the clients refused together don't come back together.
--   **Clients retry it.** The Anthropic and OpenAI SDKs wait for the `Retry-After` and send the request again, twice by default. Inspect takes a 429 for a rate limit, so an eval also lowers its own number of connections, and slows down.
--   **An eval that runs out of retries fails that call as rate-limited**, with an Inspect that has [inspect_ai#7170](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7170). An earlier Inspect fails the sample with "the sentinel sidecar couldn't judge the call (busy)". This only arises where the eval sets `max_retries` or `timeout`: by default Inspect retries a rate limit without end.
--   **Behind LiteLLM, the `Retry-After` is lost on `/v1/messages`.** LiteLLM writes that route's errors with its own headers, so the client gets the 429 without the delay, and its SDK waits its own backoff. `/chat/completions` and `/responses` carry it.
--   **Replies are always judged.** The provider has already done the work and charged for it, so refusing a reply would make the agent pay again. The number of calls being judged can therefore pass the limit for a while.
-
-What counts as one of the calls being judged:
+-   **The client gets a 429**, in the provider's error format, with a `Retry-After` of 2 to 8 seconds, chosen afresh for each refusal so that clients don't all come back together.
+-   **Clients retry it.** The Anthropic and OpenAI SDKs wait and send the request again, twice by default. Inspect takes the 429 for a rate limit and lowers its own connections.
+-   **An eval that runs out of retries fails that call as rate-limited**, with Inspect 0.3.296 or later; an earlier Inspect fails the sample. This only arises where the eval sets `max_retries` or `timeout`.
+-   **Replies are always judged.** The provider has already charged for them, so the count can pass the limit for a while.
 
 | A call | Counts? |
 |-----------------------------------------------|-------------------------|
-| Its request or its reply is being judged | Yes, including after its client has gone. |
-| It is with the provider | No. |
-| Its sentinel is waiting for a person | No. |
-| It is another try of a call already being judged | It shares that call's place, up to three tries at once. |
+| Its request or its reply is being judged | Yes, even after its client has gone |
+| It is with the provider, or waiting for a person | No |
+| It is a retry of a call already being judged | It shares that call's place, up to three sends at once |
 
-An eval's try is told by its request id. Any other client's try is one that sends the same request again, as an SDK's retry does. An SDK sends a call three times at most, so a fourth try at once takes a place of its own: sending one request many times is no way past the limit.
+Behind LiteLLM, `/v1/messages` loses the `Retry-After` ([Differences Between Routes](proxy.qmd#litellm-routes)).
 
-Without a limit, too much traffic shows only as longer and longer waits, until the clients' own timeouts run out.
+## Settings for Judge Models {#settings-for-judge-models}
 
-## Settings for Judge Models
-
-The models your monitors call are Inspect models, and take Inspect's own [`GenerateConfig`](https://inspect.aisi.org.uk/reference/inspect_ai.model.html#generateconfig) settings. The operator sets them for every judge model in `generate_config`, and for one role in the role's `config`:
+Your monitors' judge models take Inspect's [`GenerateConfig`](https://inspect.aisi.org.uk/reference/inspect_ai.model.html#generateconfig) settings: in `generate_config` for every judge model, and in a role's `config` for one role.
 
 ``` yaml
-sentinel:
-  name: security_rules/block_exfiltration
 server:
-  max_agent_calls: 60
   model_roles:
     monitor: anthropic/claude-haiku-4-5
-    escalation_reviewer:
+    escalation_judge:
       model: anthropic/claude-opus-4-1
       config:
         adaptive_connections: 50
@@ -124,65 +95,43 @@ server:
     adaptive_connections: 300
 ```
 
-On the command line they are written as `inspect eval` takes them: `--generate-config FILE` names a YAML or JSON file of the settings, and a role's settings sit beside its model:
-
-``` bash
-python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
-  --model-role 'escalation_reviewer={model: anthropic/claude-opus-4-1, adaptive_connections: 50}' \
-  --generate-config generate.yaml
-```
-
-The sidecar takes these settings:
+On the command line, `--generate-config FILE` names a file of the settings, and `--model-role 'escalation_judge={model: anthropic/claude-opus-4-1, adaptive_connections: 50}'` sets a role's.
 
 | Setting | What it does | Default |
 |-----------------|--------------------------------------|-----------------|
-| `adaptive_connections` | Adapts how many calls run at once to the provider: more while it keeps up, fewer when it answers with a 429. A number is the most it may reach; a mapping sets `min`, `start` and `max`. | 300 at most |
-| `max_connections` | A fixed number of calls at once. It turns adapting off. | not set |
-| `max_retries` | How many times a failed call is tried again. | not set: no limit |
-| `timeout` | Seconds for a whole call, its retries included. | not set |
-| `attempt_timeout` | Seconds for one try, after which it is tried again. | not set |
-| `stream_idle_timeout` | Seconds a streamed reply may go silent before the try is dropped and tried again. | not set |
-| `extra_headers` | HTTP headers sent with every call, such as a gateway's routing header. | not set |
+| `adaptive_connections` | Adapts how many calls run at once to the provider's 429s. A number is the most; a mapping sets `min`, `start` and `max`. | 300 at most |
+| `max_connections` | A fixed number of calls at once, which turns adapting off. | not set |
+| `max_retries` | How many times a failed call is tried again. | no limit |
+| `timeout`, `attempt_timeout` | Seconds for a whole call, or for one try of it. | not set |
+| `stream_idle_timeout` | Seconds a streamed reply may go silent before it is tried again. | not set |
+| `extra_headers` | HTTP headers sent with every call. | not set |
 
-Whatever time limit is set here, a judge model's call is cancelled when `--judging-timeout` or the client's timeout runs out ([Which Timeout Wins](#which-timeout-wins)).
+Any other field stops the sidecar at startup. A field such as `temperature` changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged.
 
-Any other field stops the sidecar when it starts, with an error that names the field. A field that changes what a judge model generates, such as `temperature`, changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged. An eval's own settings never reach the sidecar: the operator chooses what judges an eval.
+-   **For each call, the most specific setting wins:** a monitor's own `config`, then its role's, then `generate_config`.
+-   **Connection settings are fixed at startup**, per model, from its role or `generate_config`. A monitor's own connection settings are dropped, with a warning. Roles whose models share a provider's connection pool must set it alike, or the sidecar doesn't start.
+-   **Each role's model is made at startup**, so one that can't be made, as without its API key, stops the sidecar before it listens.
 
-### Which Setting a Call Gets
+## Sizing {#sizing}
 
-The two connection settings belong to a connection pool, and the others to each call:
+One sidecar is one Python process, on one CPU core. Its limits come from that core and from the judge model's rate limit.
 
--   **Each call's settings: the most specific wins.** A monitor's own `config`, then its role's `config`, then `generate_config`.
--   **A pool's connections are fixed when the sidecar starts.** Each role's model has a pool with the role's connection settings, or `generate_config`'s where the role sets none. Every call to that model uses that pool, including a call that names the model with `model=`. A model first named while the sidecar runs gets a pool from `generate_config`.
--   **A monitor's own connection settings are dropped**, with a warning in the sidecar's log, once for each monitor. Otherwise one monitor's call would resize the pool for every run.
--   **Roles that share a pool must set its connections alike.** A provider decides which models share a pool, usually those of one account. The sidecar stops at startup if two such roles differ.
+**`--max-agent-calls`.** In our load test, each agent call had four judge calls of 3 seconds each and finished in about 6 seconds. Sixty such calls at once need about 40 judge calls a second. With 200 clients and no limit, one sidecar completed 29 agent calls a second on an Apple M5 laptop and 14 on an EC2 m7i.xlarge. Lower the limit for more monitors that call a model, or a slower judge model. Raise it, by a lot, for a sentinel of plain rules, which take milliseconds.
 
-The sidecar makes each role's model when it starts, so a model it can't make, as without its provider's API key, stops the sidecar before it listens.
+**`adaptive_connections`.** Set it to at least `--max-agent-calls` times the number of monitors that call one judge model at once, and raise it with `--max-agent-calls`. Inspect finds the provider's real rate limit from its 429s, so this is only the most it may try. Use `max_connections` instead only for a benchmark you want to repeat.
 
-## Sizing
+**Memory.** A run's state is kept until the eval ends the sample, or for `--run-expiry` after its last request. An agent with no eval never ends its run, so its state is kept for the whole expiry. In the load test that was about 70 KB per call: at 10 calls a second, about 60 GB a day. Give the sidecar more memory, or shorten `--run-expiry`.
 
-One sidecar is one Python process, which uses one CPU core. Its limits come from that core and from the judge model's rate limit.
+::: {.callout-note appearance="simple"}
+`--run-expiry` also bounds two other things. A reply whose request has expired can't be judged, so keep it longer than a provider may take over one call. And a terminated agent that pauses for longer than it comes back as a new run, with its monitors' state reset.
+:::
 
-**`--max-agent-calls`.** Count the judge model calls for each agent call, and how long each takes. In our load test, each agent call had four judge calls of 3 seconds each, two monitors on each of two tool calls, and finished in about 6 seconds. Sixty such calls at once need about 40 judge calls a second. With 200 clients and no limit, one sidecar completed 29 agent calls a second on an Apple M5 laptop and 14 on an EC2 m7i.xlarge, where its one core was the limit. So:
+## Limits {#limits}
 
--   lower the limit for a sentinel with more monitors that call a model, or a slower judge model;
--   raise it, by a lot, for a sentinel of plain rules, which take milliseconds.
-
-**`adaptive_connections`.** Inspect finds a provider's real rate limit from its 429s and stays under it, so the setting is only the most it may try. Set it to at least `--max-agent-calls` times the number of monitors that call one judge model at once. The default of 300 allows five such monitors at 60 agent calls. If you raise `--max-agent-calls`, raise this too. A pool starts at 20 connections and grows while the provider keeps up, so a restarted sidecar doesn't send a burst of calls at once.
-
-**`max_connections`.** A fixed number turns adapting off. Use it for a benchmark you want to repeat. For anything else, a ceiling on `adaptive_connections` does the job: a self-hosted model that sends no 429s, a provider's reserved capacity, or room left for other work on a shared account.
-
-**Memory.** The sidecar keeps each run's state until the eval ends the sample, or until no request has named the run for `--run-expiry`, a day by default. An agent with no eval never says its run has ended, so its state is kept for the whole expiry. In the load test, with a fresh, short conversation for each call, that was about 70 KB for each call: at 10 such calls a second, a day's traffic would take about 60 GB. Give the sidecar more memory, or shorten `--run-expiry`.
-
-**What `--run-expiry` also controls.** It is how long the sidecar keeps a request while its provider answers: keep it longer than the longest a provider may take over one call, since a reply whose request has expired can't be judged. It is also how long the sidecar remembers that a sentinel ended a run. If you set it below the longest pause one of your agents might take, a terminated agent can come back as a new run, with its monitors' state reset.
-
-**More than one sidecar.** A sidecar keeps its state in its own memory, so one proxy can't yet spread its calls over several sidecars.
-
-## Limits
-
--   The sidecar doesn't limit how long a provider may take. A client that sends no timeout header can wait on a provider without end, as it would with no sidecar.
--   The limit on calls is for the whole sidecar. One busy eval can take most of it: capacity isn't shared out between evals.
--   The sidecar goes on judging a call whose client has gone, until `--judging-timeout` or the client's own timeout runs out, so that a decision to end a run still takes effect. Those judge model calls are paid for.
--   While a sentinel waits for a person about a call, both of the call's clocks are stopped and the call isn't counted, including any monitor of a `concurrent()` that is still asking a judge model beside the question.
--   A try sent again while a `human()` channel reviews the same tool result waits for that review with its own clocks running, and holds a place meanwhile.
--   The figures above are from one sentinel, short conversations and a stand-in judge model with a fixed delay. Measure your own workload: the load test is in the repository's `benchmarks/sidecar_load`.
+-   The sidecar doesn't limit how long a provider may take. A client that sends no timeout can wait without end, as with no sidecar.
+-   The limit on calls is for the whole sidecar. One busy eval can take most of it.
+-   The sidecar keeps judging a call whose client has gone, until a clock runs out, so that a decision to end a run still takes effect. Those judge calls are paid for.
+-   While a sentinel waits for a person, a monitor of a `concurrent()` still asking a judge model beside the question is neither timed nor counted.
+-   A retry sent while a `human()` channel reviews the same tool result waits with its own clocks running, and holds a place.
+-   A sidecar keeps its state in its own memory, so one proxy can't yet spread its calls over several sidecars.
+-   The figures above are from one sentinel, short conversations and a stand-in judge model. Measure your own workload with the load test in the repository's `benchmarks/sidecar_load`.
