@@ -572,6 +572,28 @@ def test_an_option_given_wins_over_the_stanza_even_at_its_default(
     assert arguments["port"] == 9000
 
 
+@pytest.mark.parametrize("first", ["the file", "the options"])
+def test_an_option_turns_back_on_what_the_stanza_turned_off(
+    tmp_path: Path, first: str
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        "sentinel:\n  name: no_tokyo\n"
+        "server:\n  eval_results: false\n  runtime_task_registration: false\n"
+    )
+    file = ["--sentinel", str(config)]
+    on = ["--eval-results", "--runtime-task-registration"]
+
+    off = serve_options(*file)
+    arguments = serve_options(*(file + on if first == "the file" else on + file))
+
+    assert (off["eval_results"], off["runtime_task_registration"]) == (False, False)
+    assert (arguments["eval_results"], arguments["runtime_task_registration"]) == (
+        True,
+        True,
+    )
+
+
 def test_a_judging_timeout_given_as_an_option_wins_over_the_stanzas(
     tmp_path: Path,
 ) -> None:
