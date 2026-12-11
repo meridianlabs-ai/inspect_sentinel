@@ -17,7 +17,7 @@ Welcome to Inspect Sentinel, a package for overseeing [Inspect](https://inspect.
 
 Inspect Sentinel runs code you write before and after each tool call that an Inspect agent makes, and before and after each call to the agent's model. You add this code to a task with `Task(sentinel=...)`.
 
-A sentinel can run in your eval, or on a sentinel server beside a model proxy such as Envoy or LiteLLM, where it can also oversee agents that don't run in an Inspect eval. See [Deployment](deployment.qmd) to choose between the two.
+You can run a sentinel in your eval, or on a sentinel server next to a model proxy such as Envoy or LiteLLM. A sentinel server can also oversee agents that don't run in an Inspect eval. See [Deployment](deployment.qmd) to choose between the two.
 
 The guide uses four terms throughout:
 
@@ -28,7 +28,7 @@ The guide uses four terms throughout:
 
 ![](diagrams/sentinel.excalidraw)
 
-Every score and decision is recorded in the log, so Inspect View shows what was flagged and why. Because thresholds live in protocols, you can change one without touching the monitor, or run a monitor with nothing acting on it to see what it would have flagged.
+Every score and decision is recorded in the log, so Inspect View shows what was flagged and why. Because thresholds are set in protocols, you can change one without touching the monitor, or run a monitor with nothing acting on it to see what it would have flagged.
 
 ## Installation
 
@@ -140,11 +140,11 @@ Then open the log viewer:
 inspect view
 ```
 
-Open the `download` sample. When the agent runs `curl`, its tool call shows **Rejected** with the rule's explanation. In place of the output it shows **Did not run**, followed by the message the agent received. See [Log Viewer](transcript.qmd) for everything the viewer shows.
+Open the `download` sample. When the agent runs `curl`, its tool call shows **Rejected** with the rule's explanation. Instead of the output, it shows **Did not run**, followed by the message the agent received. See [Log Viewer](transcript.qmd) for everything the viewer shows.
 
 <!-- screenshot: the download sample in inspect view, a bash() tool call with curl showing the Rejected summary row, the explanation "command uses curl", and "Did not run" with the agent's message -->
 
-The rule catches only the obvious cases: the agent could download the file with Python instead. Rules need no model call, but they cannot prove a tool call safe. In real use, also run the container with no network, for example with a compose file that sets `network_mode: none`. The [Tutorial](tutorial.qmd) adds an LLM monitor that scores each tool call.
+The rule only catches the obvious cases: the agent could download the file with Python instead. Rules don't need a model call, but they can't prove that a tool call is safe. In real use, also run the container with no network, for example with a compose file that sets `network_mode: none`. The [Tutorial](tutorial.qmd) adds an LLM monitor that scores each tool call.
 
 ## Learning More
 

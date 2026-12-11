@@ -38,7 +38,7 @@ The Anthropic SDKs send their timeout as `x-stainless-timeout`, and OpenAI's Pyt
 Both are read timeouts: they set how long the client waits for the next byte. While the server holds a reply for judging, it sends the client nothing, so the server treats the read timeout as the deadline for the whole send. It never lengthens or shortens that deadline. Once a send passes its deadline, the client has stopped waiting, so the server refuses the call rather than letting it through. This way, neither a slow provider nor a short timeout can get a reply through without it being judged. A client that sends no timeout has no deadline.
 
 ::: {.callout-note appearance="simple"}
-The server passes a provider's error (a status outside 2xx) on to the client, however late it comes. If a person approved a call through the eval, the approval still holds after the client's timeout runs out: the server refuses only that send, and the eval sends the call again.
+The server passes a provider's error (a status outside 2xx) on to the client, however late it comes.
 :::
 
 ### When the Clocks Stop {#when-the-clocks-stop}
@@ -67,9 +67,9 @@ If an eval stops waiting for a call before its SDK's timeout runs out, the serve
 
 When the server is already judging `--max-agent-calls` agent model calls, it immediately refuses each new request, without judging it:
 
--   **The client gets a 429**, in the provider's error format, with a `Retry-After` of 2 to 8 seconds, chosen afresh for each refusal so that clients don't all retry at the same moment.
+-   **The client gets a 429**, in the provider's error format, with a `Retry-After` of 2 to 8 seconds, chosen at random so that clients don't all retry at the same moment.
 -   **Clients retry the request.** The Anthropic and OpenAI SDKs wait and send the request again, twice by default. Inspect treats the 429 as a rate limit and lowers the number of connections it uses.
--   **If an eval runs out of retries, Inspect 0.3.296 or later fails that call as rate-limited**; earlier versions fail the sample. An eval only runs out of retries if it sets `max_retries` or `timeout`.
+-   **If an eval runs out of retries, Inspect fails that call as rate-limited.** An eval only runs out of retries if it sets `max_retries` or `timeout`.
 -   **The server always judges replies, even over the limit.** The provider has already charged for a reply, so the server doesn't refuse it. As a result, the number of calls being judged can go over the limit for a while.
 
 This table shows which calls count towards the limit:
@@ -78,7 +78,7 @@ This table shows which calls count towards the limit:
 |-----------------------------------------------|-------------------------|
 | Its request or its reply is being judged | Yes, even after its client has disconnected |
 | It is with the provider, or waiting for a person | No |
-| It is a retry of a call already being judged | No, for up to three sends of the call at once (the SDKs' default of one try and two retries). Any more sends count separately. |
+| It is a retry of a call already being judged | No, for up to three sends of the call at once (the SDKs' default: the first send and two retries). Any more sends count separately. |
 
 Behind LiteLLM, a 429 on `/v1/messages` reaches the client without its `Retry-After` header ([Differences Between Routes](proxies.qmd#litellm-routes)).
 
@@ -121,11 +121,11 @@ If you set any other field, the server stops at startup. A field such as `temper
 
 Each server is a single Python process that runs on one CPU core, so its throughput is limited by that core and by the judge model's rate limit.
 
-**`--max-agent-calls`.** In our load test, each agent call had four judge calls of 3 seconds each and finished in about 6 seconds. Sixty such calls at once need about 40 judge calls a second. With 200 clients and no limit, one server completed 29 agent calls a second on an Apple M5 laptop and 14 on an EC2 m7i.xlarge. Lower the limit if your sentinel has more monitors that call a model, or a slower judge model. Raise it a lot for a sentinel made only of plain rules, which take milliseconds.
+**`--max-agent-calls`.** The default suits the sentinel described in the [Overview](#overview). Lower the limit if your sentinel has more monitors that call a model, or a slower judge model. Raise it a lot for a sentinel made only of plain rules, which take milliseconds.
 
 **`adaptive_connections`.** Set it to at least `--max-agent-calls` times the number of monitors that call the same judge model at once, and raise it whenever you raise `--max-agent-calls`. Inspect works out the provider's real rate limit from its 429s, so this setting is just the maximum number of connections that Inspect will try. Use `max_connections` instead only for a benchmark you want to repeat.
 
-**Memory.** The server keeps a run's state until the eval ends the sample, or until `--run-expiry` has passed since the run's last request. An agent outside an eval never ends its run, so the server keeps its state for the whole expiry period. In the load test, that came to about 70 KB per call, or about 60 GB a day at 10 calls a second. If that's too much, give the server more memory or shorten `--run-expiry`.
+**Memory.** The server keeps a run's state until the eval ends the sample, or until `--run-expiry` has passed since the run's last request. An agent outside an eval never ends its run, so the server keeps its state for the whole expiry period. If the server runs short of memory, give it more or shorten `--run-expiry`.
 
 ::: {.callout-note appearance="simple"}
 `--run-expiry` also has two other effects. The server can't judge a reply once its request's state has expired, so set the expiry longer than a provider may take to answer one call. And if a terminated agent pauses for longer than the expiry, its next request starts a new run, with its monitors' state reset.
@@ -136,7 +136,4 @@ Each server is a single Python process that runs on one CPU core, so its through
 -   The server doesn't limit how long a provider may take. A client that sends no timeout can wait forever, just as it could without a sentinel server.
 -   `--max-agent-calls` applies to the whole server, not to each eval, so one busy eval can use most of it.
 -   The server keeps judging a call after its client has disconnected, until a clock runs out, so that a decision to end the run still takes effect. You still pay for those judge model calls.
--   While a sentinel waits for a person, a monitor in a `concurrent()` may still be asking a judge model at the same time. The server doesn't time that monitor's work, or count it towards `--max-agent-calls`.
--   If the client retries a call while a person reviews the same tool result through a `human()` channel, the retry waits for the review with its own clocks running, and counts towards `--max-agent-calls`.
--   A server keeps its state in its own memory, so one proxy can't yet spread its calls over several servers.
--   The figures above are from one sentinel, short conversations and a stand-in judge model. Measure your own workload with the load test in the repository's `benchmarks/sidecar_load`.
+-   A server keeps its state in its own memory, so one proxy can't spread its calls over several servers.

@@ -30,15 +30,17 @@ python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
 
 ## Choosing Where It Runs {#choosing}
 
-Run the sentinel in the eval to develop it, and for evals you control. This is the simplest setup, and the rest of this guide uses it.
+Run the sentinel in the eval while you develop it, and for evals that you control. This is the simplest setup, and the rest of this guide uses it.
 
 A sentinel server can do two things that a sentinel in the eval can't:
 
 1.  **It monitors agents outside an eval.** You can oversee any agent that calls the Anthropic or OpenAI API, such as Claude Code, by pointing its model base URL at the proxy. You don't need to change the agent, and the same monitors and protocols that you developed in an eval check its model calls and tool calls. See [Monitoring Agents](server.qmd#agents).
 
-2.  **It enforces a sentinel on eval traffic.** Whoever runs the proxy chooses the sentinel, not whoever writes or runs the eval. So the sentinel checks every eval whose model calls go through the proxy, including an eval where a researcher forgot to add a sentinel. And because the sentinel doesn't run on the machine that runs Inspect, it keeps checking the eval's model calls even if that machine is compromised and the eval's own sentinel is turned off. See [Monitoring Evals](server.qmd#evals).
+2.  **It enforces a sentinel on eval traffic.** The person who runs the proxy chooses the sentinel, not the person who writes or runs the eval. So the sentinel checks every eval whose model calls go through the proxy, including an eval where a researcher forgot to add a sentinel. And because the sentinel doesn't run on the machine that runs Inspect, it keeps checking the eval's model calls even if that machine is compromised and the eval's own sentinel is turned off. See [Monitoring Evals](server.qmd#evals).
 
 In both cases, one server can oversee many agents and evals at once.
+
+You can also use both: if an eval has its own sentinel and its model calls go through a sentinel server, both sentinels check them.
 
 ## Comparison {#comparison}
 
@@ -50,7 +52,7 @@ In both cases, one server can oversee many agents and evals at once.
 | Extra setup | None | The server, a proxy in front of the model provider, and the agent's model base URL pointed at the proxy |
 
 ::: {.callout-note appearance="simple"}
-To run your own monitors and protocols on a sentinel server, put them in an installed Python package. The server doesn't load your task's code, so it can only find them by [name](configuration.qmd#how-names-are-found) in the package, and they must be [portable](monitors.qmd#portability). You can also run a sentinel in the eval and another on a server at the same time, and both will check the same sample.
+To run your own monitors and protocols on a sentinel server, put them in an installed Python package. The server doesn't load your task's code, so it can only find them by their [registered names](configuration.qmd#how-names-are-found), and they must be [portable](monitors.qmd#portability).
 :::
 
 ## Pages in This Section {#pages}

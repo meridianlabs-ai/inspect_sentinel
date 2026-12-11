@@ -9,7 +9,7 @@ You can set a task's sentinel in two places:
 1.  **In the task**, with `Task(sentinel=...)`. Use this when the sentinel is part of the task's design.
 2.  **When you run the eval**, with `eval(sentinel=...)`, `eval_set(sentinel=...)` or `inspect eval --sentinel`. This replaces the task's sentinel for that run, for example to try a different monitor on the same task.
 
-In Python, you can pass a sentinel you built in code, the path of a YAML or JSON [configuration file](#configuration-files), or a [registered name](#registered-names). On the command line, you pass a file or a name:
+In Python, you can pass a sentinel that you build in code, the path of a YAML or JSON [configuration file](#configuration-files), or a [registered name](#registered-names). On the command line, you can pass a configuration file or a registered name:
 
 ``` bash
 inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
@@ -19,7 +19,7 @@ A configuration file lets you change thresholds and swap monitors without editin
 
 Configuration files and registered names work the same way whether the sentinel runs in your eval or on a [sentinel server](server.qmd#configuration-file).
 
-The examples on this page use the rules and monitors from the repository's `examples/` directory, the `no_network()` and `triage()` rules from the [Tutorial](tutorial.qmd), `protected()` from [Final Decisions](protocols.qmd#final-decisions), and the `suspicion()` LLM monitor.
+The examples on this page use monitors and protocols from the repository's `examples/` directory: the `no_network()` and `triage()` rules from the [Tutorial](tutorial.qmd), `protected()` from [Final Decisions](protocols.qmd#final-decisions), and the `suspicion()` monitor from [LLM Monitors](llm-monitors.qmd#basic-example).
 
 ## Task Sentinel {#task-sentinel}
 You can pass `Task(sentinel=...)` one of three things. The first is a single protocol:
@@ -93,7 +93,7 @@ inspect eval examples/llm_suspicion.py --model openai/gpt-5-mini \
 You can also pass the file's path to `Task(sentinel=...)`, `eval(sentinel=...)` or `eval_set(sentinel=...)`.
 
 ### Lists and Mappings {#lists-and-mappings}
-The value of `sentinel`, and of `monitors` or `children`, can be one entry, a list of entries, or a mapping of instance names to entries, just as in Python. This file writes out the mapping from `examples/nested.py`, where the `concurrent()` has its own mapping of children:
+The value of `sentinel`, and of `monitors` or `children`, can be one entry, a list of entries, or a mapping of instance names to entries, just as in Python. This file holds the mapping from `examples/nested.py`, in which the `concurrent()` has its own mapping of children:
 
 ```{.yaml filename="nested.yaml"}
 sentinel:
@@ -108,7 +108,7 @@ sentinel:
     name: suspicion
 ```
 
-This file writes out the `sequential()` from `examples/escalate_to_human.py`. Its children are a list: the `triage()` rule, then `human()`, which asks a person about the tool calls that `triage()` escalates. Write a parameter whose value is a list, such as the `stages` parameter of `human()`, as a YAML list:
+This file holds the `sequential()` from `examples/escalate_to_human.py`. Its children are a list: the `triage()` rule, then `human()`, which asks a person about the tool calls that `triage()` escalates. Write a parameter whose value is a list, such as the `stages` parameter of `human()`, as a YAML list:
 
 ```{.yaml filename="human.yaml"}
 sentinel:
@@ -131,7 +131,7 @@ The same format works in JSON. This file lists two rules:
 }
 ```
 
-In Python, you can also pass the same structure to `Task(sentinel=...)` or `eval(sentinel=...)` without a file: a dictionary in the entry format, or a list or mapping of them.
+In Python, you can also pass the same structure to `Task(sentinel=...)` or `eval(sentinel=...)` without a file, as a dictionary in the entry format, or as a list or mapping of such dictionaries.
 
 ## Registered Names {#registered-names}
 To use a single monitor or protocol without a file, pass its registered name to `--sentinel`. Pass the factory's arguments with `--sentinel-arg key=value`, once for each argument:
@@ -143,14 +143,14 @@ inspect eval examples/no_network.py --model openai/gpt-5-mini \
 
 This replaces the task's `no_network()` rule with `human(stages=["tool_call"])`, which asks a person about every tool call. Inspect parses each value as YAML, the same way it parses `-T` task arguments, so `stages=[tool_call]` is a list and `0.8` is a number.
 
-You can use a registered name only for a factory whose arguments are all plain values, such as numbers, strings and lists. A factory that takes monitors or protocols as arguments, such as `threshold()`, needs a configuration file. You can't use `--sentinel-arg` with a configuration file, so put the arguments under `params` in the file instead.
+You can use a registered name only for a factory whose arguments are all plain values, such as numbers, strings and lists. A factory that takes monitors or protocols as arguments, such as `threshold()`, needs a configuration file. With a configuration file, put the arguments under `params` in the file instead of using `--sentinel-arg`.
 
 You can also set `--sentinel` and `--sentinel-arg` with the `INSPECT_EVAL_SENTINEL` and `INSPECT_EVAL_SENTINEL_ARGS` environment variables.
 
 ## How Names Are Found {#how-names-are-found}
-Inspect looks up each name that you use in a configuration file or on the command line among the registered monitor and protocol factories. Factories are registered in three ways:
+Inspect looks up each name in a configuration file or on the command line among the registered monitor and protocol factories. A factory is registered in one of three ways:
 
--   The built-in protocols (`threshold`, `concurrent`, `sequential`, `observe_only`, `human` and `handle_escalation`) are registered as `inspect_sentinel/threshold` and so on. The bare name `threshold` finds the same factory.
+-   The built-in protocols (`threshold`, `concurrent`, `sequential`, `observe_only`, `human` and `handle_escalation`) are registered as `inspect_sentinel/threshold` and so on. You can also use the bare name, such as `threshold`.
 -   The `@monitor` and `@protocol` decorators register a factory in your own code under its function name when Python imports the factory's module. When you run a task file, Inspect imports it, which registers every factory that the task file defines or imports. This means a configuration for that task can use those factories' names. For example, `examples/nested.py` imports `suspicion` and `no_network`, so you can use both names with it.
 -   A factory in an installed package is registered as `package/name`, such as `my_rules/no_network`. Inspect finds the package's factories when the package declares an `inspect_ai` entry point in its `pyproject.toml`:
 
@@ -189,7 +189,7 @@ If the sentinel runs on a sentinel server, `--model-role` on `inspect eval` has 
 :::
 
 ## The Sentinel in the Log {#the-sentinel-in-the-log}
-The log records the sentinel that ran in `eval.config.sentinel`, whether you set it in the task, in `eval()` or on the command line. The record uses the configuration file format:
+The eval log records the sentinel in `eval.config.sentinel`, whether you set it in the task, in `eval()` or on the command line. The record uses the configuration file format:
 
 ``` python
 from inspect_ai.log import read_eval_log
@@ -198,6 +198,6 @@ log = read_eval_log("logs/<file>.eval")
 print(log.eval.config.sentinel.model_dump_json(indent=2))
 ```
 
-`eval_retry()` and `inspect eval-retry` rebuild the sentinel from this record, so a retried eval runs the same monitors and protocols under the same instance paths. When you retry, the names in the record must still be registered. Running the task file again registers the factories that it defines or imports.
+`eval_retry()` and `inspect eval-retry` rebuild the sentinel from this record, so a retried eval runs the same monitors and protocols with the same instance names. When you retry, the names in the record must still be registered. Running the task file again registers the factories that it defines or imports.
 
 If a factory declares a version with `@monitor(version=...)` or `@protocol(version=...)`, the record includes it. If the recorded version differs from the installed factory's version, Inspect still rebuilds the entry, and logs a warning that shows both versions.

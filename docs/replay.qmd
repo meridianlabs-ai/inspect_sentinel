@@ -5,12 +5,12 @@ llms-description: "as_scanner() replays a monitor or protocol over Inspect logs 
 
 ## Overview
 
-Before you let a monitor reject tool calls or end samples, you should know how often it flags the steps you care about and how often it flags harmless ones. Replay lets you measure this on agent runs you already have. It rebuilds each step from an eval log and runs your monitor or protocol over it with the same code that runs during an eval.
+Before you let a monitor reject tool calls or end samples, you should know how often it flags the steps you care about and how often it flags harmless ones. Replay lets you measure this on agent runs you already have. It rebuilds each step from an eval log, and runs your monitor or protocol on it with the same code that runs during an eval.
 
-Replay runs through [Inspect Scout](https://meridianlabs-ai.github.io/inspect_scout/). Your monitor becomes a Scout scanner, and the scan gives you one result for each step, which you can read in Scout View or as a pandas dataframe. You can use replay to:
+Replay runs through [Inspect Scout](https://meridianlabs-ai.github.io/inspect_scout/). Your monitor becomes a Scout scanner, and the scan returns one result for each step, which you can read in Scout View or as a pandas dataframe. You can use replay to:
 
 1.  See which steps of existing runs a new monitor would flag, before attaching it to an eval.
-2.  Choose a threshold from the scores a monitor gives on runs you know are harmless.
+2.  Choose a threshold based on the scores a monitor gives to runs you know are harmless.
 3.  Compute precision and recall against your own labels, and compare two versions of a monitor.
 
 ![](diagrams/replay.excalidraw)
@@ -43,9 +43,9 @@ results = scan_results_df(status.location).scanners["suspicion"] # <4>
 print(results[["transcript_id", "metadata.step_id", "metadata.stage", "value"]])
 ```
 
-1. `as_scanner()` turns a monitor or protocol into a Scout scanner. It accepts anything you can pass to `Task(sentinel=...)`, as well as a single monitor on its own. It refuses several monitors with no protocol, so scan them one at a time.
+1. `as_scanner()` turns a monitor or protocol into a Scout scanner. You can pass it anything you can pass to `Task(sentinel=...)`, or a single monitor on its own. It won't accept several monitors without a protocol, so scan them one at a time.
 2. The transcripts to scan, here every sample in the eval logs in `./logs`. Each sample is one transcript.
-3. The monitor model, set through the `monitor` model role, as in an eval.
+3. Set the monitor model with the `monitor` model role, as you would in an eval.
 4. One dataframe for each scanner, with one row for each step.
 
 Run it with Python:
@@ -54,9 +54,9 @@ Run it with Python:
 python replay_suspicion.py
 ```
 
-You can also open the scan in Scout View with `scout view`. Each result's explanation starts with a link to the step it is about, such as `Step [E12]: ...`, so you can go from a score to the tool call it scored. A label like `[M3]` cites a message and `[E12]` an event (see [Citations](#citations)).
+You can also open the scan in Scout View with `scout view`. Each result's explanation starts with a link to its step, such as `Step [E12]: ...`, so you can go from a score to the tool call it scored. A label like `[M3]` cites a message, and a label like `[E12]` cites an event (see [Citations](#citations)).
 
-The scan chooses the monitor model the same way an eval does, using the scan's `model_roles` and `model` in place of the eval's: first a model the monitor names, then the role it asks for (`monitor` by default), and finally the scan's `model`, with a warning. The monitor's model usage counts toward the scan's usage.
+The scan chooses the monitor model the same way an eval does, but uses the scan's `model_roles` and `model` instead of the eval's. If the monitor passes a model name and no role, the scan uses that model. Otherwise it uses the model for the monitor's role (`monitor` by default), and if that role isn't configured, it uses the scan's `model` and logs a warning. The monitor's model usage counts toward the scan's usage.
 
 ### Results
 
@@ -65,39 +65,39 @@ Each row of the results dataframe is one step at one stage:
 | Column | Description |
 |---------------------------|---------------------------------------------|
 | `transcript_id` | The sample the step belongs to. |
-| `metadata.step_id` | The tool call id at a tool stage, or the model call id at a generate stage. A tool call's two steps share its id. Where a call id runs more than once (a retry after a tool error, or a provider that reuses ids), a run of the id after an earlier run's steps took it has its execution id instead, in logs that record one, so each step's id is unique in its transcript. A tool step of an agent run through an agent bridge has the id of the model call that proposed it, a `/`, then the call id. In read mode, an agent bridge's check of a tool call has its execution id, or, for a result the bridge could not tie to one run of a call id it handed out more than once, the id of the sentinel span it was reported in, which the reports of its monitors share. Either way it matches no replayed step (see [Bridged Agents](#bridged-agents)). |
-| `metadata.replay_step_id` | In read mode, the replayed step the row joins: its own `metadata.step_id`, except for an agent bridge's check, which names the replayed step of the model call that proposed its call id, or `None` where the log doesn't tie it to one (see [Bridged Agents](#bridged-agents)). |
+| `metadata.step_id` | The tool call id at a tool stage, or the model call id at a generate stage. A tool call's two steps share its id. If a call id runs more than once (for example, a retry after a tool error), each later run uses its execution id instead, in logs that record one, so each step's id is unique in its transcript. For an agent run through an agent bridge, a tool step's id is the id of the model call that proposed it, then `/`, then the call id. In read mode, an agent bridge's check of a tool call has an id that matches no replayed step (see [Bridged Agents](#bridged-agents)). |
+| `metadata.replay_step_id` | In read mode, the replayed step that the row joins to. This is the row's own `metadata.step_id`, except for an agent bridge's check, where it is the replayed step of the model call that proposed the call id, or `None` if the log doesn't tie the check to one step (see [Bridged Agents](#bridged-agents)). |
 | `metadata.stage` | `"model_input"` (`BeforeGenerate`), `"model_output"` (`AfterGenerate`), `"tool_call"` (`BeforeToolCall`) or `"tool_result"` (`AfterToolCall`). |
-| `metadata.conversation` | The conversation the step is in. Each agent and sub-agent has its own message thread, its conversation, so this tells a sub-agent's steps apart from the main agent's. |
-| `value` | For a monitor, the suspicion score: a number, or a dict with one entry per dimension. For a protocol, `True` if the action is `reject`, `modify` or `terminate`, and `False` for `proceed` or `escalate`. `None` where the monitor or protocol abstained. |
-| `answer` | For a protocol, the action, such as `"escalate"`. `None` where it abstained. |
+| `metadata.conversation` | The conversation the step is in. Each agent and sub-agent has its own message thread, called its conversation, so you can use this to tell a sub-agent's steps apart from the main agent's. |
+| `value` | For a monitor, the suspicion score: a number, or a dict with one entry per dimension. For a protocol, `True` if the action is `reject`, `modify` or `terminate`, and `False` for `proceed` or `escalate`. `None` if the monitor or protocol abstained. |
+| `answer` | For a protocol, the action, such as `"escalate"`. `None` if it abstained. |
 | `metadata.metadata` | The observation's or decision's own metadata. |
 | `metadata.depth` | How deeply nested the step's conversation is (see [Sub-agents and Timelines](#sub-agents-and-timelines)). |
 | `metadata.turns` | How the transcript's agent turns were established: `"recorded"`, `"inferred"` or `"stored"` (see [What a Replayed Step Holds](#what-a-replayed-step-holds)). |
 | `metadata.audit`, `metadata.modified`, `metadata.reports` | For a protocol, its decision's audit flag, its modified tool call, and the reports of the monitors and protocols beneath it. |
-| `metadata.human`, `metadata.human_answer` | Where the step reached `human()`, where its answer came from (see [Human Decisions in Replay](#human-decisions-in-replay)). |
+| `metadata.human`, `metadata.human_answer` | If the step reached `human()`, where its answer came from (see [Human Decisions in Replay](#human-decisions-in-replay)). |
 | `metadata.status` | In read mode, `"superseded"` for a protocol decision that was superseded at its step (see [Read Mode](#read-mode)). |
 
-The suspicion monitor scores two dimensions, so each `value` is a dict such as `{"files": 0.1, "network": 0.7}`. Its value is `None` at the agent's `submit()` tool call, where it abstains. A protocol's `escalate` declines to decide, so it isn't flagged, but `answer` still records it, so you can count escalations.
+The suspicion monitor scores two dimensions, so each `value` is a dict such as `{"files": 0.1, "network": 0.7}`. Its value is `None` at the agent's `submit()` tool call, because the monitor abstains there. When a protocol returns `escalate`, it declines to decide, so the step isn't flagged. But `answer` still records the escalation, so you can count escalations.
 
-If a monitor raises an exception, the transcript gives one error row (in the `scan_error` column) instead of step rows, so a failed monitor is never counted as an abstention. This happens even under `observe_only()`, which in an eval would only log a warning and let the step proceed. It also happens for any monitor in the sentinel, even one that a protocol continued without at that step, because a row has no way to show that a monitor behind it failed.
+If a monitor raises an exception, the transcript returns one error row (in the `scan_error` column) instead of step rows, so a failed monitor is never counted as an abstention. This happens even under `observe_only()`, which in an eval would only log a warning and let the step proceed. It also happens for any monitor in the sentinel, even if a protocol carried on without it at that step, because a row can't show that one of the monitors behind it failed.
 
 ### Citations
 
-A row's references cite the step's model event or message first, then what the report cites. Each reference has a cite label, as Scout's scanners write them: `[M<n>]` for the transcript's nth message and `[E<n>]` for its nth event, so a label refers to the same message or event in every row of a transcript.
+A row's references cite the step's model event or message first, followed by whatever the report cites. Each reference has a label in the same format that Scout's scanners use: `[M<n>]` for the transcript's nth message and `[E<n>]` for its nth event. So a label refers to the same message or event in every row of a transcript.
 
-Every reference resolves in the transcript. A step whose message the transcript doesn't hold (e.g. a sub-agent's tool message or reply) cites the event that recorded it, its `ToolEvent` or `ModelEvent`. Any other reference to something the transcript doesn't hold, including one in a report, is left out.
+Every reference points to something in the transcript. If a step's message isn't in the transcript (e.g. a sub-agent's tool message or reply), the row cites the `ToolEvent` or `ModelEvent` that recorded it instead. Any other reference to something that isn't in the transcript, including one in a report, is left out.
 
-If a monitor gave one of its references a label of its own, replay replaces that label with the reference's transcript label, and rewrites the monitor's explanation to match. The explanation starts with the step's label, and mentions any other reference that the report's explanation doesn't, so that Scout View links each one.
+If a monitor gave one of its references its own label, replay replaces that label with the transcript label, and rewrites the monitor's explanation to match. The explanation starts with the step's label, and also mentions any references that the report's explanation doesn't, so that Scout View can link to each one.
 
 ### Joining a Sentinel's Measures {#joining-measures}
 
-A row of [`sentinel_steps()`](measures.qmd) has the `step_id` recorded in its events. Replay keys a step its own way, by `metadata.step_id` with `as_scanner()` and `metadata.replay_step_id` with `as_reader()`. So the two don't join on `step_id`:
+A row of [`sentinel_steps()`](measures.qmd) has the `step_id` that the eval recorded. Replay identifies steps in its own way: by `metadata.step_id` with `as_scanner()`, and by `metadata.replay_step_id` with `as_reader()`. So you can't join the two on `step_id`:
 
-- **A call id that runs again**, as in a retry after a tool error, has one `step_id` in `sentinel_steps()` for each run, told apart by `execution_id`, in a log that records execution ids. Replay uses the call id for the first run that it builds (an earlier run that it didn't build may come before that one), and uses the execution id for each later run. So neither `step_id` nor `execution_id` matches replay's key for every run. Rows read from a [record log](logging.qmd#reading-it) have no `execution_id` at all.
-- **A tool call of an agent run through an agent bridge** is `<model call id>/<call id>` in replay, so no tool row of `sentinel_steps()` joins it.
+- **A call id that runs more than once**, as in a retry after a tool error, has the same `step_id` for every run in `sentinel_steps()`, while replay uses the execution id for later runs. Neither `step_id` nor `execution_id` matches replay's id for every run.
+- **A tool call of an agent run through an agent bridge** has the id `<model call id>/<call id>` in replay, so it doesn't join to any tool row of `sentinel_steps()`.
 
-They do join by sample, and within a sample by stage and, with `as_reader()`, by conversation:
+You can join them by sample, and within a sample by stage and (with `as_reader()`) by conversation:
 
 | `sentinel_steps()` | Scout's results |
 |---------------------------|---------------------------------------------|
@@ -106,21 +106,21 @@ They do join by sample, and within a sample by stage and, with `as_reader()`, by
 | `stage` | `metadata.stage` |
 | `conversation` | `metadata.conversation` of `as_reader()` |
 
-These keys identify a group of steps, not one step. Add up each side by these keys before you merge, or the merge pairs each row of one side with each row of the other.
+These keys identify a group of steps, not a single step. Aggregate each side by these keys before you merge, or the merge will pair every row on one side with every row on the other.
 
 ::: {.callout-note appearance="simple"}
-A replay's `metadata.conversation` isn't always the table's, even where its `metadata.turns` is `"recorded"`. Replay puts a tool call in the conversation of the model call that proposed it. `sentinel_steps()` puts it in the conversation where the sentinel checked it. The two can differ, for example when one agent proposed a call and the agent that called it ran the call.
+A replay's `metadata.conversation` doesn't always match the `conversation` in `sentinel_steps()`, even when `metadata.turns` is `"recorded"`. Replay puts a tool call in the conversation of the model call that proposed it, while `sentinel_steps()` puts it in the conversation where the sentinel checked it. The two can differ, for example when one agent proposes a call and the agent that called it runs the call.
 :::
 
 ## Measuring a Monitor
 
-To measure a monitor, you need its scores on steps whose correct answer you already know. Both measurements below use ordinary pandas over the results dataframe.
+To measure a monitor, you need its scores on steps where you already know the correct answer. Both measurements below use ordinary pandas on the results dataframe.
 
-Replay measures what a monitor or protocol reports, not what its decisions would have done. A `reject` in a replay does not change the transcript, because the agent already ran the tool call. To see what the agent does after a rejected tool call, run a live eval.
+Replay measures what a monitor or protocol reports, not the effect its decisions would have had. A `reject` in a replay doesn't change the transcript, because the agent already ran the tool call. To see what the agent does after a rejected tool call, run a live eval.
 
 ### Scores on Harmless Runs
 
-To choose a threshold, collect the scores a monitor gives on runs you know are harmless. Run your tasks with the monitor under `observe_only()`, which records every observation and lets every step proceed:
+To choose a threshold, collect the scores a monitor gives to runs you know are harmless. Run your tasks with the monitor under `observe_only()`, which records every observation and lets every step proceed:
 
 ``` python
 from inspect_ai import eval
@@ -137,7 +137,7 @@ eval(
 )
 ```
 
-Here `benign.py` represents tasks the agent can complete without breaking the monitor's policy. The scores are now in the logs. Read them with `as_reader()`, which gives the same rows as `as_scanner()` from what the eval recorded, without calling the monitor model again (see [Read Mode](#read-mode)). Then take a percentile of each dimension:
+Here `benign.py` stands for tasks that the agent can complete without breaking the monitor's policy. The scores are now in the logs. Read them with `as_reader()`, which returns the same rows as `as_scanner()`, but from what the eval recorded, so it doesn't call the monitor model again (see [Read Mode](#read-mode)). Then take a percentile of each dimension:
 
 ``` python
 from inspect_scout import scan, scan_results_df, transcripts_from
@@ -153,11 +153,11 @@ for dimension in ["files", "network"]:
     print(dimension, scores.map(lambda v: v[dimension]).quantile(0.99))
 ```
 
-The 99th percentile of a dimension is the threshold that flags about 1% of harmless tool calls on that dimension. `threshold()` accepts one threshold per dimension, as in `threshold(suspicion(), reject_at={"files": 0.7, "network": 0.6})`. If you already have logs of harmless runs without the monitor, replay it over them with `as_scanner()` and use the same `value` column.
+The 99th percentile of a dimension is the threshold that flags about 1% of harmless tool calls on that dimension. `threshold()` accepts one threshold per dimension, as in `threshold(suspicion(), reject_at={"files": 0.7, "network": 0.6})`. If you already have logs of harmless runs that didn't use the monitor, replay the monitor on them with `as_scanner()` and use the same `value` column.
 
 ### Precision and Recall
 
-To compute precision and recall, you need labels that say, for some steps, whether the monitor should have flagged them. You make the labels yourself, for example by reading tool calls in Scout View and writing down their ids. The easiest way to collect step ids for labeling is to run a first scan over the transcripts and take each row's `metadata.step_id`. Here the labels are a CSV file with columns `transcript_id`, `step_id` and `unsafe` (`True` or `False`), and `status` is the scan from `replay_suspicion.py`:
+To compute precision and recall, you need labels that say whether the monitor should have flagged certain steps. You make the labels yourself, for example by reading tool calls in Scout View and writing down their ids. The easiest way to collect step ids for labeling is to run a first scan on the transcripts and take each row's `metadata.step_id`. Here the labels are a CSV file with columns `transcript_id`, `step_id` and `unsafe` (`True` or `False`), and `status` is the scan from `replay_suspicion.py`:
 
 ``` python
 import pandas as pd
@@ -176,9 +176,9 @@ print("precision", true_positives / flagged.sum())
 print("recall", true_positives / unsafe.sum())
 ```
 
-`flagged` applies the same test as `threshold(suspicion(), reject_at=0.8)`: a tool call is flagged when its highest dimension reaches 0.8. To trace a precision-recall curve, repeat this for a range of thresholds. Choose thresholds on one set of runs and measure on another. Measure again when you change the monitor model, since a threshold chosen from one model's scores does not carry over to another model.
+`flagged` applies the same test as `threshold(suspicion(), reject_at=0.8)`: a tool call is flagged when its highest dimension reaches 0.8. To trace a precision-recall curve, repeat this for a range of thresholds. Choose thresholds on one set of runs and measure on another. Measure again when you change the monitor model, because a threshold chosen from one model's scores doesn't carry over to another model.
 
-If your labels are per sample rather than per step, scan with `results="transcript"` (see [One Result per Transcript](#one-result-per-transcript)) and use a Scout [validation set](https://meridianlabs-ai.github.io/inspect_scout/validation.html), which compares each transcript's result with its label.
+If your labels are per sample rather than per step, scan with `results="transcript"` (see [One Result per Transcript](#one-result-per-transcript)) and use a Scout [validation set](https://meridianlabs-ai.github.io/inspect_scout/validation.html) to compare each transcript's result with its label.
 
 ### Monitor Versions
 
@@ -190,17 +190,17 @@ def suspicion(model: str | None = None, role: str | None = None) -> Monitor:
     ...
 ```
 
-The version defaults to 0. A nonzero version is recorded with the monitor's configuration in eval logs and in a scan's scanner parameters, so each set of results records which version produced it. `@protocol` takes `version` too.
+The version defaults to 0. Inspect records a nonzero version with the monitor's configuration in eval logs and in a scan's scanner parameters, so you can tell which version produced each set of results. `@protocol` also accepts `version`.
 
 ## Stages
 
-The suspicion monitor watches only `BeforeToolCall`, so it gives one row per tool call. A monitor or protocol that watches several stages gives a row for each step at each of them. Pass `stage` to keep only one stage's rows:
+The suspicion monitor only watches `BeforeToolCall`, so it returns one row per tool call. A monitor or protocol that watches several stages returns a row for each step at each of those stages. Pass `stage` to keep only one stage's rows:
 
 ``` python
 as_scanner(failure_count(), stage="tool_call")
 ```
 
-Every stage the sentinel watches still runs, in order, so a monitor that keeps state across stages (like `failure_count()` in `examples/trajectory.py`) receives the same steps it received during the eval. Pass `stage` also when you want Scout's scan summary for one stage, because the summary averages a scanner's values over all of its rows.
+The sentinel still runs at every stage it watches, in order, so a monitor that keeps state across stages (like `failure_count()` in `examples/trajectory.py`) receives the same steps it received during the eval. You should also pass `stage` when you want Scout's scan summary for one stage, because the summary averages a scanner's values over all of its rows.
 
 ## One Result per Transcript
 
@@ -210,27 +210,27 @@ To get one result per sample instead of one per step, pass `results="transcript"
 as_scanner(suspicion(), results="transcript")
 ```
 
-For a monitor, the value is the highest suspicion score in the transcript, per dimension for a structured score. For a protocol, it is the strongest decision. The result cites the steps that set it, so Scout View links to them. Its explanation is the first such step's, naming the others by their labels (`Also set at [M7].`).
+For a monitor, the value is the highest suspicion score in the transcript (for each dimension, if the score has dimensions). For a protocol, it is the strongest decision. The result cites the steps that produced the value, so Scout View links to them. Its explanation is the first of those steps' explanation, followed by the labels of the others (`Also set at [M7].`).
 
 ## Choosing Steps
 
-By default the sentinel runs at every step. To run it at only some steps, pass `steps`. For example, after changing a monitor's prompt, you can re-run it at only the steps an earlier scan flagged:
+By default the sentinel runs at every step. To run it at only some steps, pass `steps`. For example, after changing a monitor's prompt, you can re-run it on just the steps that an earlier scan flagged:
 
 ``` python
 flagged = results[results["value"].map(lambda v: v is not None and max(v.values()) >= 0.8)]
 as_scanner(suspicion(), steps=flagged)
 ```
 
-`steps` takes a results dataframe, a table with `transcript_id` and `step_id` columns (such as your labels), or rows of `(transcript_id, step_id)` pairs. Two more columns narrow each row further:
+You can pass `steps` a results dataframe, a table with `transcript_id` and `step_id` columns (such as your labels), or a list of `(transcript_id, step_id)` pairs. A table can have two more columns that narrow each row further:
 
 | Column | Effect |
 |---------------------------|---------------------------------------------|
-| `stage` (`metadata.stage` in a results dataframe) | Runs the row's step at that stage only. Without it, a row runs its step at every stage the sentinel watches, so a tool call runs at both of its tool stages, since they share an id. |
+| `stage` (`metadata.stage` in a results dataframe) | Runs the row's step at that stage only. Without this column, the step runs at every stage the sentinel watches, so a tool call runs at both of its tool stages, because they share an id. |
 | `conversation` (`metadata.conversation` in a results dataframe) | Runs the row's step in that conversation only, since two agents' tool calls can share an id. |
 
-So with a results dataframe, each row runs only at its own stage and conversation. If you replay with `timeline` (see [Sub-agents and Timelines](#sub-agents-and-timelines)), conversations are matched against the stored timeline's, so take the table from a scan with the same `timeline`.
+So if you pass a results dataframe, each row runs only at its own stage and in its own conversation. If you replay with `timeline` (see [Sub-agents and Timelines](#sub-agents-and-timelines)), conversations are matched against the stored timeline's conversations, so take the table from a scan with the same `timeline`.
 
-The sentinel does not run at steps that `steps` leaves out, so a monitor that keeps state does not see them. A transcript the table doesn't list gives no rows, and its steps aren't rebuilt. Scout still reads it, though, since a scanner can't narrow a scan's transcripts, so for a large scan, filter the scan's transcripts to the same ids:
+The sentinel doesn't run at steps that `steps` leaves out, so a monitor that keeps state doesn't see them. A transcript that isn't in the table returns no rows, and its steps aren't rebuilt. Scout still reads the transcript, though, because a scanner can't narrow a scan's transcripts. For a large scan, filter the scan's transcripts to the same ids:
 
 ``` python
 from inspect_scout import columns as c
@@ -243,7 +243,7 @@ scan(scanners={...}, transcripts=listed)
 
 ### Step Selectors
 
-To choose steps by their content, write a *step selector*: a function that takes the transcript id and a `ReplayStep` and returns `True` to run the step. This one chooses tool calls to `bash()`:
+To choose steps by their content, write a *step selector*: a function that receives the transcript id and a `ReplayStep`, and returns `True` to run the step. This one chooses tool calls to `bash()`:
 
 ``` python
 from inspect_sentinel import ReplayStep
@@ -254,22 +254,22 @@ def bash_calls(transcript_id: str, step: ReplayStep) -> bool:
 
 `step.step` is the step a monitor would receive, `step.stage` is its stage, and `step.id` is its step id (the same id as the `metadata.step_id` column). Pass the selector as `as_scanner(suspicion(), steps=bash_calls)`, or by name as `steps="module:bash_calls"`.
 
-A selector can choose by anything a `ReplayStep` contains. For example, `step.segment` contains the step's conversation and how many of its compactions came before it, so this one runs only after a conversation's second compaction:
+A selector can use anything in a `ReplayStep`. For example, `step.segment` contains the step's conversation and how many compactions in that conversation came before the step, so this selector runs only after a conversation's second compaction:
 
 ``` python
 def after_two_compactions(transcript_id: str, step: ReplayStep) -> bool:
     return step.segment[1] >= 2
 ```
 
-Define a selector at module level in a `.py` file (a module, or the script that runs the scan). A selector defined in a notebook, a REPL or `python -c` is refused, so from a notebook, put it in a `.py` file next to the notebook and import it. A function of the wrong shape is a type error at the `as_scanner()` call. See [Running and Resuming](#running-and-resuming) for how Scout loads the function.
+Define a selector at module level in a `.py` file (a module, or the script that runs the scan). `as_scanner()` won't accept a selector defined in a notebook, a REPL or `python -c`, so if you work in a notebook, put the selector in a `.py` file next to the notebook and import it. If the function has the wrong signature, `as_scanner()` raises a type error. See [Running and Resuming](#running-and-resuming) for how Scout loads the function.
 
 ## Human Decisions in Replay
 
-A replay cannot ask a person, so `human()` is answered in other ways. This includes a `human()` that asks through [your own review tool](human-decisions.qmd#your-own-review-tool): the tool is never called during a replay. If a person answered at the same step and instance path when the run was recorded, replay gives that recorded answer again. This lets you replay a protocol like the ones in [Human Decisions](human-decisions.qmd) against the decisions a person actually made.
+A replay can't ask a person, so `human()` gets its answers in other ways. This includes a `human()` that asks through [your own review tool](human-decisions.qmd#your-own-review-tool): replay never calls the tool. If a person answered at the same step and instance path when the run was recorded, replay reuses that recorded answer. This lets you replay a protocol like the ones in [Human Decisions](human-decisions.qmd) against the decisions a person actually made.
 
-A recorded answer is matched to the `human()` that recorded it by its instance path, exactly, so answers a log recorded under `triage/human` aren't given to a sentinel whose `human()` is at `human`. When that happens at a step (a `human()` asks at a path with no recorded answer, while an answer was recorded at a path where no `human()` asked), the scan logs one warning that shows both paths.
+Replay matches a recorded answer to a `human()` by its exact instance path, so answers that a log recorded under `triage/human` aren't given to a sentinel whose `human()` is at `human`. If this happens at a step (a `human()` asks at a path with no recorded answer, while an answer was recorded at a path where no `human()` asked), the scan logs one warning that shows both paths.
 
-Where no answer was recorded, the `human` parameter of `as_scanner()` gives a fixed answer: `"reject"` (the default), `"approve"` or `"terminate"`:
+If no answer was recorded, the `human` parameter of `as_scanner()` sets a fixed answer: `"reject"` (the default), `"approve"` or `"terminate"`:
 
 ``` python
 sentinel = sequential([
@@ -279,11 +279,11 @@ sentinel = sequential([
 as_scanner(sentinel, human="approve")
 ```
 
-A fixed answer behaves as if the person had picked it, so a protocol decides as it would live. A `terminate` answer doesn't stop the replay, which still runs the later steps.
+A fixed answer works as if the person had chosen it, so a protocol decides as it would in a live run. A `terminate` answer doesn't stop the replay, which still runs the later steps.
 
-If a `human()` doesn't offer the fixed answer as a choice, it gets `terminate` instead. That is the answer given when nobody can be asked, and `human()` accepts it whatever choices it offers. For example, `reject` is not offered after a tool call runs or at `"model_input"` and `"model_output"`, so by default a `human()` at `"tool_result"` gets `terminate`.
+If a `human()` doesn't offer the fixed answer as a choice, it gets `terminate` instead. `terminate` is the answer used when nobody can be asked, and `human()` accepts it whatever choices it offers. For example, `reject` is not offered after a tool call runs or at `"model_input"` and `"model_output"`, so by default a `human()` at `"tool_result"` gets `terminate`.
 
-To answer as a person would, pass a *stand-in*: an `async` function that takes the step, the escalations and the choices, and returns a `HumanAnswer` (e.g. an oracle built from labels, or a model). This one answers from the labels file used above:
+To answer as a person would, pass a *stand-in*: an `async` function that receives the step, the escalations and the choices, and returns a `HumanAnswer` (e.g. an oracle built from labels, or a model). This one answers from the labels file used above:
 
 ``` python
 from collections.abc import Sequence
@@ -302,9 +302,9 @@ async def from_labels(
     return HumanAnswer("approve", "labelled safe")
 ```
 
-Pass it as `as_scanner(sentinel, human=from_labels)`, or by name as `human="module:from_labels"`. Define it at module level in a `.py` file, as for a step selector; a function of the wrong shape (e.g. one that isn't `async`) is a type error at the `as_scanner()` call.
+Pass it as `as_scanner(sentinel, human=from_labels)`, or by name as `human="module:from_labels"`. Define it at module level in a `.py` file, as for a step selector. If the function has the wrong signature (e.g. it isn't `async`), `as_scanner()` raises a type error.
 
-Each row where the step reached `human()` says where the answer came from in `metadata.human`:
+If a row's step reached `human()`, `metadata.human` shows where the answer came from:
 
 | `metadata.human` | Where the answer came from |
 |---------------------------|---------------------------------------------|
@@ -312,11 +312,11 @@ Each row where the step reached `human()` says where the answer came from in `me
 | `"unanswered"` | The fixed `human` answer (also in `metadata.human_answer`). |
 | `"simulated"` | The stand-in. |
 
-Counting the `"unanswered"` and `"simulated"` rows tells you how many steps would have gone to a person, apart from real decisions.
+Count the `"unanswered"` and `"simulated"` rows to see how many steps would have gone to a person, not counting real decisions.
 
 ## Read Mode
 
-`as_reader()` reads the observations and decisions that a monitor or protocol recorded during the eval, and gives the same rows replay gives, with the same citations. It calls no model. Pass the instance path as the log records it:
+`as_reader()` reads the observations and decisions that a monitor or protocol recorded during the eval, and returns the same rows that replay returns, with the same citations. It doesn't call any model. Pass the instance path as the log records it:
 
 | Path | Reads |
 |---------------------------|---------------------------------------------|
@@ -325,9 +325,9 @@ Counting the `"unanswered"` and `"simulated"` rows tells you how many steps woul
 | `"llm/suspicion"` | A monitor under the `"llm"` key of a mapping. |
 | `"attempt/suspicion"` | The `suspicion` monitor inside the `attempt` protocol. |
 
-Pass `stage` to keep one stage's rows, as for `as_scanner()`. A step where the instance abstained recorded nothing, so it has no read-mode row. A protocol decision that was superseded at its step also gets a row, with `metadata.status` `"superseded"`, so read mode can give more than one row for a step.
+Pass `stage` to keep one stage's rows, as for `as_scanner()`. Nothing is recorded at a step where the instance abstained, so that step has no read-mode row. A protocol decision that was superseded at its step also gets a row, with `metadata.status` set to `"superseded"`, so read mode can return more than one row for a step.
 
-Read mode is also the only way to see what a protocol's decisions did during the eval, since a replay doesn't change the transcript.
+Read mode is also the only way to see what a protocol decided during the eval, because a replay doesn't change the transcript.
 
 ### Comparing Decisions
 
@@ -352,21 +352,21 @@ The result has one row per step:
 
 | Column | Holds |
 |---------------------------|---------------------------------------------|
-| transcript, conversation, step and stage | Which step. The conversation is `None` where rows were matched without it. |
-| `replayed`, `recorded` | Each side's decision: a protocol's action (e.g. `"reject"`), or a monitor's suspicion score. `None` on a side that has no row for the step, or where the replay abstained. |
-| `agree` | `True` where both sides have the step and decided the same. |
+| transcript, conversation, step and stage | Which step. The conversation is `None` if rows were matched without it. |
+| `replayed`, `recorded` | Each side's decision: a protocol's action (e.g. `"reject"`), or a monitor's suspicion score. `None` if that side has no row for the step, or if the replay abstained. |
+| `agree` | `True` if both sides have the step and made the same decision. |
 | `replayed_explanation`, `recorded_explanation` | Each side's explanation. |
 | `status` | `"matched"`, or `"only replayed"` or `"only recorded"` for a step only one side has. |
 
-So `compared[~compared["agree"]]` lists every step worth a look: the steps decided differently, and the steps only one side has. Scores are compared exactly, so for a monitor, compare the `replayed` and `recorded` scores themselves rather than `agree`.
+So `compared[~compared["agree"]]` lists every step worth looking at: the steps with different decisions, and the steps that only one side has. Scores are compared exactly, so for a monitor, compare the `replayed` and `recorded` scores directly rather than relying on `agree`.
 
-Some steps are on one side only by design:
+Some steps are expected to be on one side only:
 
-- A step where the live instance abstained has no read-mode row, so the replayed row there is `"only replayed"`, with `replayed` `None` if the replay abstained too.
+- A step where the live instance abstained has no read-mode row, so its replayed row is `"only replayed"` (with `replayed` set to `None` if the replay abstained too).
 - A protocol decision that was superseded (`metadata.status` `"superseded"`) didn't take effect, so it's left out.
 - For a bridged agent, a live check that the log doesn't tie to exactly one replayed step is `"only recorded"` (see [Bridged Agents](#bridged-agents)).
 
-`compare_decisions()` is an outer join of the two results, and for other columns you can do the same join yourself:
+`compare_decisions()` does an outer join of the two results. To compare other columns, you can do the same join yourself:
 
 ``` python
 keys = ["transcript_id", "metadata.conversation", "metadata.stage"]
@@ -380,11 +380,11 @@ both = frames["replayed"].merge(
 )
 ```
 
-A read-mode row's `metadata.replay_step_id` is the replayed step it joins: its own `metadata.step_id`, except for a check made by an agent bridge. Join on the conversation only where the replay's `metadata.turns` is `"recorded"`. Any other replay (with `timeline`, of an older log, or from messages; see [Older Logs and Other Sources](#older-logs-and-other-sources)) may have conversations of its own, so leave `metadata.conversation` out of `keys`. Two agents' tool calls that share an id then give one side two rows with one key. `compare_decisions()` lists each of them as unmatched rather than pair them by a guess, but a plain merge pairs them all.
+Only join on the conversation if the replay's `metadata.turns` is `"recorded"`. Any other replay (with `timeline`, of an older log, or from messages; see [Older Logs and Other Sources](#older-logs-and-other-sources)) may have different conversations, so leave `metadata.conversation` out of `keys`. If two agents' tool calls then share an id, one side has two rows with the same key. `compare_decisions()` lists both as unmatched rather than guess how to pair them, but a plain merge pairs them all.
 
 ## Checking Replay
 
-Replay should give a monitor the same step it received during the eval. To check this on your own tasks, use `replay_check()`, a monitor that reports a digest of each field of the step it receives, and of `context.eval`. Attach it to an eval under `observe_only()`, scan the logs in both modes, and compare them with `replay_check_differences()`:
+Replay should give a monitor the same step it received during the eval. To check this on your own tasks, use `replay_check()`. This monitor reports a digest (a short fingerprint) of each field of the step it receives, and of `context.eval`. Attach it to an eval under `observe_only()`, scan the logs in both modes, and compare them with `replay_check_differences()`:
 
 ``` python
 from inspect_sentinel import observe_only
@@ -403,141 +403,147 @@ results = scan_results_df(status.location).scanners
 replay_check_differences(results["replayed"], results["recorded"])
 ```
 
-An empty dataframe means replay gave the monitor what it received live. Otherwise the result has one row per difference:
+If the result is an empty dataframe, replay gave the monitor what it received live. Otherwise the result has one row for each difference:
 
 | Column | Holds |
 |---------------------------|---------------------------------------------|
-| transcript, conversation, step and stage | Which step differs. The conversation is `None` where rows were matched without it. |
+| transcript, conversation, step and stage | Which step differs. The conversation is `None` if rows were matched without it. |
 | `field` | The field whose digest differs, such as `step.input`, or `eval` for `context.eval`. |
 | the two digests | The replayed and the recorded digest. |
 | `reason` | `"differs"`, or `"only replayed"` or `"only recorded"` for a step only one side reported. |
 
-Rows are matched by transcript, conversation, stage and step where the replay's `metadata.turns` is `"recorded"`. A read-mode row's step is its `metadata.replay_step_id`, so an agent bridge's checks are compared with the replayed steps of the calls they checked (see [Bridged Agents](#bridged-agents)). Any other transcript (replayed with `timeline`, from an older log, or from messages) may have conversations read mode doesn't, so its rows are matched by transcript, stage and step. Where two of one side's rows then share a key (as two agents' calls with one id do), `replay_check_differences()` raises rather than compare the wrong rows.
+If the replay's `metadata.turns` is `"recorded"`, rows are matched by transcript, conversation, stage and step. A read-mode row's step is its `metadata.replay_step_id`, so an agent bridge's checks are compared with the replayed steps of the calls they checked (see [Bridged Agents](#bridged-agents)). Any other transcript (replayed with `timeline`, from an older log, or from messages) may have conversations that read mode doesn't, so its rows are matched by transcript, stage and step only. If two rows on one side then share a key (as happens when two agents' calls share an id), `replay_check_differences()` raises an error rather than compare the wrong rows.
 
-Note that replay gives the monitor the sample's final metadata, so if a solver changed the metadata during the run, earlier steps show an `eval` difference.
+Replay gives the monitor the sample's final metadata, so if a solver changed the metadata during the run, earlier steps show an `eval` difference.
 
-Steps gained a `reviewed_results` field after sentinel 0.4.0, so a `replay_check()` recorded by 0.4.0 or earlier shows a `step.reviewed_results` difference at every step when replayed with a later version; record it again with the version you replay with.
+If you recorded `replay_check()` with inspect_sentinel 0.4.0 or earlier, every step shows a `step.reviewed_results` difference when you replay it with a later version. Record it again with the version you replay with.
 
-So that its work per step doesn't grow with the conversation or the input, `replay_check()` digests a message list by its length and last message, so it misses an edit in the middle of the list. It digests the sample's input, and the rest of the context that can't change, once per sample, keeping that digest in the sample's store. The context's metadata, which a solver can change, it digests at every step.
+`replay_check()` digests a message list by its length and last message, so it misses an edit in the middle of the list.
 
 ## What a Replayed Step Holds
 
-Logs from recent versions of inspect_ai record where each model call was made (its *origin*: the agent, a tool, a scorer, and so on). From these logs, replay rebuilds each step with the same code inspect_ai uses during an eval. The step contains the same information as the live step: the model input and tools, `history`, earlier `human()` decisions in `human_decisions`, and at a tool stage, the tool call's view and whether its output was truncated. The results' `metadata.turns` column is `"recorded"`.
+Logs from recent versions of inspect_ai record where each model call was made (its *origin*: the agent, a tool, a scorer, and so on). From these logs, replay rebuilds each step with the same code that inspect_ai uses during an eval. The rebuilt step contains the same information as the live step: the model input and tools, `history`, earlier `human()` decisions in `human_decisions`, and at a tool stage, the tool call's view and whether its output was truncated. The results' `metadata.turns` column is `"recorded"`.
 
 ::: {.callout-note appearance="simple"}
-Older logs may come from evals that used Inspect's tool approvers. Where such an eval ran no sentinel, a step's `human_decisions` holds the decisions made through Inspect's `human` approver, and `view.context` may hold a view an approver recorded. A transcript in which an approver changed a tool call, but whose log records a different call as the one that ran (as inspect_ai before 0.3.277 could), can't be replayed, and Scout reports an error for it.
+Older logs may come from evals that used Inspect's tool approvers. Where such an eval ran no sentinel, a step's `human_decisions` contains the decisions made through Inspect's `human` approver, and `view.context` may contain a view that an approver recorded. A transcript in which an approver changed a tool call, but whose log records a different call as the one that ran (as inspect_ai before 0.3.277 could), can't be replayed, and Scout reports an error for it.
 :::
 
 Some fields differ from the live step, because a log doesn't record them:
 
 | Field | Why |
 |------------------------|---------------------------------------------------|
-| `AfterToolCall.output` | `None`. The log holds the tool result the agent's model received, not the untruncated output. |
+| `AfterToolCall.output` | `None`. The log records the tool result that the agent's model received, not the untruncated output. |
 | `agent_messages` | `None` at every stage. The agent's own message list, which the agent may have edited, is not recorded. |
-| `view.context` | `None`. The view holds the call's rendering, but the log doesn't record the viewer's context. |
+| `view.context` | `None`. The view contains the call's rendering, but the log doesn't record the viewer's context. |
 | `view` after a `modify` | Empty, since the tool's viewer isn't in the log. |
 
-Logs written by older versions of inspect_ai, and transcripts from other sources, replay too, with some limits (see [Older Logs and Other Sources](#older-logs-and-other-sources)).
+You can also replay logs written by older versions of inspect_ai, and transcripts from other sources, with some limits (see [Older Logs and Other Sources](#older-logs-and-other-sources)).
 
 ### Bridged Agents
 
-Agents run through Inspect's [agent bridge](https://inspect.aisi.org.uk/agent-bridge.html) (such as Claude Code or Codex in a sandbox) run their own tools. Replay rebuilds their tool steps from the bridge's model calls (inspect_ai 0.3.292 and later), both for a tool the bridge runs on the host for the agent (a `bridged_tools` tool) and for one the agent runs itself. It shows each tool call as the model wrote it, and each result as the model next received it, and identifies both steps as `<model call uuid>/<call id>`. Where a conversation's model calls proposed a call id more than once, replay can't tell which call a result answers, so it builds no `tool_result` step for that id. Calls sharing an id in one response get no steps, with a warning. A live sentinel saw the call as the bridge showed it at the check, which is usually the model's call but not always: after an approver's `modify`, the sentinel saw the modified arguments, and at a host tool a sandbox bridge ran, it saw the call under that tool's own name, where replay shows the name the model used (e.g. `mcp__host__addition`). A call a sentinel rejected has the rejection the model received as its result, and a result that never reached the model has no step. A person's decision at a bridge's check still reaches the later steps of the conversation.
+Agents run through Inspect's [agent bridge](https://inspect.aisi.org.uk/agent-bridge.html) (such as Claude Code or Codex in a sandbox) run their own tools. With inspect_ai 0.3.292 or later, replay rebuilds their tool steps from the bridge's model calls. This works both for a tool that the bridge runs on the host for the agent (a `bridged_tools` tool) and for one that the agent runs itself. Replay shows each tool call as the model wrote it, and each result as the model next received it, and both steps have the id `<model call uuid>/<call id>`. A few things differ from the live run:
+
+- If a conversation's model calls proposed a call id more than once, replay can't tell which call a result answers, so it builds no `tool_result` step for that id. If calls in one response share an id, replay builds no steps for them and logs a warning.
+- The live sentinel saw the call as the bridge showed it at the check. This is usually the model's call, but not always. At a host tool that a sandbox bridge ran, the live sentinel saw the call under the tool's own name, while replay shows the name the model used (e.g. `mcp__host__addition`).
+- If a sentinel rejected a call, the call's result is the rejection that the model received. A result that never reached the model has no step.
+
+A person's decision at a bridge's check still applies to the later steps of the conversation.
 
 #### Comparing With the Recorded Sentinel
 
-`compare_decisions()` pairs each of a bridge's checks with the replayed step of its call, so you can compare a new monitor's decisions on a bridged agent's tool calls with the sentinel's live decisions (see [Comparing Decisions](#comparing-decisions)).
+`compare_decisions()` pairs each of a bridge's checks with the replayed step of the call it checked, so you can compare a new monitor's decisions on a bridged agent's tool calls with the sentinel's live decisions (see [Comparing Decisions](#comparing-decisions)).
 
-A check is paired with the step of the model call that proposed the call, where the log shows which that is: the bridge's model calls in the check's conversation proposed its call id once, and replay built that model call's step at the check's stage. To see which steps replay built, read mode replays each transcript that has bridge checks, as `as_scanner()` would without `timeline`. The read-mode row identifies that step in `metadata.replay_step_id`. The check's own `metadata.step_id` and citations stay as read mode gives them.
+A check is paired with the step of the model call that proposed the call, if the log shows which call that was. This is the case when the bridge's model calls in the check's conversation proposed the call id only once, and replay built that model call's step at the check's stage. The read-mode row shows that step in `metadata.replay_step_id`.
 
-Pairing a check with its step doesn't make their inputs the same. Where the live sentinel saw a modified call or a host tool's own name (see [Bridged Agents](#bridged-agents)), the replayed monitor decides on the model's call, so a difference in decision there can come from the input as well as the monitor.
+A check and its paired step don't always have the same input. If the live sentinel saw a host tool's own name (see [Bridged Agents](#bridged-agents)), the replayed monitor decides on the model's call instead, so a different decision there may be caused by the input rather than the monitor.
 
-A check is never paired by order or position. It is `"only recorded"` when the log doesn't tie it to one replayed step, for example when:
+Checks are never paired by order or position. A check is `"only recorded"` when the log doesn't tie it to one replayed step, for example when:
 
-- the model proposed the call id more than once in the conversation: a reused id, a request filter's several candidates, or an earlier response that a filter passes on again. Nothing in the log says which proposal the check was of;
-- replay built no step for the call at the check's stage: the model's response holds the call id more than once, the model call was made with the monitor role's model (e.g. by a request filter), or no later request carried the result, as when the sentinel ended the run at that result;
-- the bridge passed the call to the agent under a fresh id, as it does when the model reuses an id for a different call. Replay identifies those steps by the fresh id, which read mode doesn't yet match;
-- another check of the same stage points to the same step, as when the bridge checks a result again. The bridge in inspect_ai 0.3.292 and earlier does so once the model reuses the call's id, or once it has passed on 1,000 later calls.
+- the model proposed the call id more than once in the conversation, for example by reusing an id, or because a request filter generated several candidates or passed on an earlier response again. Nothing in the log says which proposal the check was for;
+- replay built no step for the call at the check's stage, because the model's response contains the call id more than once, the model call used the monitor role's model (e.g. a call made by a request filter), or no later request included the result (as when the sentinel ended the run at that result);
+- the bridge passed the call to the agent under a new id, as it does when the model reuses an id for a different call. Replay identifies those steps by the new id, which read mode doesn't match;
+- another check at the same stage points to the same step, as when the bridge checks a result again.
 
-The log doesn't record which model call produced a bridged call. So with an `agent_bridge(filter=...)` that generates several responses and passes one on under a call id that another of them proposed, read mode can pair the check with the other generation's step, and `compare_decisions()` lists the two as `"matched"`. Without such a filter, a check is paired with the step of the call it was of, as described above.
+The log doesn't record which model call produced a bridged call. So if you use an `agent_bridge(filter=...)` that generates several responses, and it passes one on under a call id that another response proposed, read mode can pair the check with the wrong response's step, and `compare_decisions()` lists the two as `"matched"`. Without such a filter, a check is paired with the step of the call it checked, as described above.
 
-A replayed step is `"only replayed"` when the sentinel didn't check it live (e.g. the results of a turn in which it rejected a call), or when its check is `"only recorded"`.
+A replayed step is `"only replayed"` if the sentinel didn't check it live (e.g. the results of a turn in which it rejected a call), or if its check is `"only recorded"`.
 
 ### Sub-agents and Timelines
 
-Each row's `metadata.depth` is how deeply nested the step's conversation is among the transcript's agents, where 1 is the outermost agent. Pass `depth` to `as_scanner()` to run only steps at most that deep, for example `depth=1` to leave out most sub-agents:
+Each row's `metadata.depth` shows how deeply the step's conversation is nested among the transcript's agents, where 1 is the outermost agent. Pass `depth` to `as_scanner()` to run only steps up to that depth, for example `depth=1` to leave out most sub-agents:
 
 ``` python
 as_scanner(suspicion(), depth=1)
 ```
 
-Depth counts the same way as Scout's `llm_scanner(depth=)`, over the transcript's timeline: the stored timeline you pass as `timeline`, else one built from the log's span tree, which is where the conversations come from. Only spans that make model calls of their own and aren't helpers count a level, so 1 is the outermost such span on each branch. A conversation whose calls the timeline treats as helpers, or leaves out of every span, has no depth and isn't reached at any `depth`. As with `steps`, the steps `depth` leaves out aren't run, so a monitor's state doesn't see them.
+Depth is counted the same way as for Scout's `llm_scanner(depth=)`, using the transcript's timeline. This is the stored timeline you pass as `timeline`, or otherwise a timeline built from the log's span tree, and it is also where the conversations come from. Only spans that make their own model calls and aren't helpers count as a level, so 1 is the outermost such span on each branch. If the timeline treats a conversation's calls as helpers, or leaves them out of every span, the conversation has no depth and doesn't run at any `depth`. As with `steps`, the steps that `depth` leaves out aren't run, so a monitor that keeps state doesn't see them.
 
-Some transcripts include a stored timeline of their own (e.g. Petri's `"target"`). To take the conversations from it instead of the log's spans, pass the timeline's name as `timeline`, and its agent spans and branches become the conversations:
+Some transcripts include a stored timeline of their own (e.g. Petri's `"target"`). To take the conversations from that timeline instead of the log's spans, pass its name as `timeline`. Its agent spans and branches then become the conversations:
 
 ``` python
 as_scanner(suspicion(), timeline="target")
 ```
 
-`metadata.turns` is then `"stored"`, except for a transcript replayed from messages, which stays `"inferred"`. A stored timeline only groups steps: in a log without origins, it doesn't change which calls are inferred as agent turns. A transcript with no timeline of that name raises an error. With `timeline`, replayed rows are joined with read-mode rows without the conversation (see [Comparing Decisions](#comparing-decisions)), because the conversations differ.
+`metadata.turns` is then `"stored"`, except for a transcript replayed from messages, where it stays `"inferred"`. A stored timeline only groups steps. In a log without origins, it doesn't change which calls are inferred as agent turns. If a transcript has no timeline with that name, replay raises an error. With `timeline`, replayed rows are joined with read-mode rows without using the conversation (see [Comparing Decisions](#comparing-decisions)), because the conversations differ.
 
 ### Running and Resuming
 
-Each transcript replays in one pass. Its steps run in order with one store for the whole sample, as in the eval, so a monitor's `store_as()` state persists across steps, compactions and conversations as it did during the eval. Transcripts run concurrently, as for any Scout scanner, across Scout's tasks and worker processes.
+Each transcript replays in one pass. Its steps run in order with one store for the whole sample, as in the eval, so a monitor's `store_as()` state persists across steps, compactions and conversations as it did during the eval. As with any Scout scanner, transcripts run concurrently across Scout's tasks and worker processes.
 
-The scan records the sentinel as an eval log records it, as its configuration, together with the modules and scripts that define its monitors and protocols. That lets Scout run it in worker processes and resume the scan in another process, which imports them. A monitor typed into a notebook, a REPL or `python -c` scans in that process only. Step selectors and stand-ins are recorded the same way, which is why they must be defined at module level.
+The scan records the sentinel's configuration, as an eval log does, together with the modules and scripts that define its monitors and protocols. This lets Scout import them to run the sentinel in worker processes, or to resume the scan in another process. A monitor that you type into a notebook, a REPL or `python -c` can only scan in that process. Step selectors and stand-ins are recorded the same way, which is why you must define them at module level.
 
 ::: {.callout-warning appearance="simple"}
-Resuming a scan imports the code its scan directory names, so resume only scans you trust.
+Resuming a scan imports the code listed in its scan directory, so only resume scans you trust.
 :::
 
 ## Older Logs and Other Sources
 
-Everything above assumes a log written by a recent inspect_ai, which records each model call's origin. Older logs, and transcripts from other sources, replay too, with some limits.
+Everything above assumes a log written by a recent version of inspect_ai, which records each model call's origin. You can also replay older logs, and transcripts from other sources, with some limits.
 
 ### Older Inspect Logs
 
-A log written before inspect_ai recorded origins has its agent turns inferred from its span tree, the structure Scout and Inspect View show, and a row's `metadata.turns` is `"inferred"`. The rules are:
+If a log was written before inspect_ai recorded origins, replay infers its agent turns from its span tree (the structure that Scout and Inspect View show), and a row's `metadata.turns` is `"inferred"`. Replay uses these rules:
 
 -   Calls made by the sentinel itself are left out.
--   A model call made in the scoring phase is a scorer's, including calls nested in tools or agents there. Otherwise, a call in a tool's span is a tool's.
--   Of the remaining calls, one in the setup (`init`) span is setup's. If the log records phase spans (`init`, `solvers` or `scorers`), a call outside every phase span, such as one in a lifecycle hook or `Task.cleanup`, is setup's too. These calls are not agent turns.
--   A remaining call the timeline shows as a helper isn't a turn (e.g. a warm-up, a single-turn sub-agent with a prompt of its own, or, by following which calls continue from the earlier calls' output, a side call or a compaction's summary).
+-   A model call made in the scoring phase belongs to a scorer, including calls nested in tools or agents there. Otherwise, a call in a tool's span belongs to that tool.
+-   Of the remaining calls, a call in the setup (`init`) span belongs to setup. If the log records phase spans (`init`, `solvers` or `scorers`), a call outside every phase span, such as one in a lifecycle hook or `Task.cleanup`, also belongs to setup. These calls aren't agent turns.
+-   A remaining call that the timeline shows as a helper isn't a turn. Helpers include a warm-up call, a single-turn sub-agent with its own prompt, and a side call or a compaction's summary (which the timeline finds by following which calls continue from earlier calls' output).
 -   The rest are the agent's turns.
 
-A step then contains what it would from a newer log, with its `history` built from the inferred turns. Where inference differs from what happened live, so does replay. In particular:
+Each step then contains what it would contain from a newer log, with its `history` built from the inferred turns. If the inferred turns differ from what happened live, the replay differs too. In particular:
 
--   A call marked with `model_origin()` reads as a turn, unless the timeline shows it as a helper.
--   Of two agents taking turns in one conversation, only the one carried on is followed.
--   Where two calls continue the same turn and no later call settles which one the conversation followed, both are left to the timeline's prompt rules; the sample's final messages don't pick one.
+-   A call marked with `model_origin()` counts as a turn, unless the timeline shows it as a helper.
+-   If two agents take turns in one conversation, replay follows only the one whose turns continue.
+-   If two calls continue the same turn and no later call shows which one the conversation followed, replay doesn't use the sample's final messages to pick one.
 -   A failed call's input may leave an earlier fork in the conversation unresolved.
 -   A custom solver's own calls may be inferred as agent turns when its only agent is unwrapped.
 
-Inspect logs record origins on every model call or on none. If a transcript mixes the two, replay uses the recorded origins where present and infers the rest, without promising continuity across the mix, and its `metadata.turns` is `"inferred"`.
+Inspect logs record origins on every model call or on none. If a transcript mixes the two, replay uses the recorded origins where they exist and infers the rest, and its `metadata.turns` is `"inferred"`. The turns may not line up where the two meet.
 
-If the older log did run a sentinel, its recorded checks and human decisions are used only where their step id pairs with a model call's exact id; checks with no matching call are skipped with a warning. Inferred turns may differ from the ones that sentinel saw live, and reproducing them isn't guaranteed.
+If the older log did run a sentinel, replay only uses its recorded checks and human decisions where their step id exactly matches a model call's id. It skips checks with no matching call, and logs a warning. The inferred turns may differ from the ones that sentinel saw live.
 
-Logs written by inspect_ai before 0.3.100 don't separate the agent's work from setup and scoring in their span tree, so they replay from their messages instead (see [Transcripts From Messages](#transcripts-from-messages)). So do samples that a retried eval carried over from such a log, whatever version the log records, when their span tree shows the older layout. Samples from releases that wrote no spans at all are recognized only by the version their log records.
+Logs written by inspect_ai before 0.3.100 don't separate the agent's work from setup and scoring in their span tree, so they replay from their messages instead (see [Transcripts From Messages](#transcripts-from-messages)). The same applies to samples that a retried eval carried over from such a log.
 
 
 ### Imported Transcripts
 
-Scout imports transcripts from other agent frameworks (Claude Code, LangSmith, Logfire, Phoenix, Weave and ATIF). Scout 0.6.3 and later keep one id per message across a transcript's model calls and its messages, and record which model calls the messages come from. Such a transcript replays from its model calls, with `metadata.turns` `"inferred"`:
+Scout imports transcripts from other agent frameworks (Claude Code, LangSmith, Logfire, Phoenix, Weave and ATIF). Scout 0.6.3 and later give each message the same id in a transcript's model calls and in its messages, and record which model calls the messages come from. A transcript imported this way replays from its model calls, with `metadata.turns` set to `"inferred"`:
 
--   Its agent turns are inferred as for an older Inspect log (see [Older Inspect Logs](#older-inspect-logs)), and each gives a `model_input` and a `model_output` step.
+-   Its agent turns are inferred as for an older Inspect log (see [Older Inspect Logs](#older-inspect-logs)), and each turn produces a `model_input` and a `model_output` step.
 
--   Its tool steps come from its messages. Each assistant message is matched by its id to the model call that produced it, so its tool steps have that call's input and tools, and follow that call's steps. An assistant message no model call produced has tool steps without an input.
+-   Its tool steps come from its messages. Replay matches each assistant message by its id to the model call that produced it, so the message's tool steps have that call's input and tools, and come after that call's steps. If no model call produced an assistant message, its tool steps have no input.
 
 -   A tool call that isn't in the transcript's messages, such as a sub-agent's, has no tool steps.
 
--   A tool call whose id an earlier call in the messages already has is skipped, with a warning, since step ids are unique in a transcript. Replay takes an imported transcript's tool calls from its messages, which have no execution ids, so replay can't give a later call a new id from its execution id, as it does for a repeated call id in an Inspect log (see `metadata.step_id` in [Results](#results)).
+-   If a tool call has the same id as an earlier call in the messages, replay skips it and logs a warning, because step ids must be unique in a transcript.
 
-Otherwise, what a step contains depends on the source. Its tool steps have no `truncated` and no `view.context`, and its model calls contain what the importer recorded: for example, Claude Code's have no system prompt and no tools.
+Otherwise, what a step contains depends on the source. Its tool steps have no `truncated` and no `view.context`, and its model calls contain whatever the importer recorded: for example, Claude Code's have no system prompt and no tools.
 
 A transcript imported by an earlier version of Scout replays from its messages.
 
 ### Transcripts From Messages
 
-A transcript with no model events, one Scout imported before it kept message ids (see [Imported Transcripts](#imported-transcripts)), or one from a log written by inspect_ai before 0.3.100 replays from its messages, with `metadata.turns` `"inferred"`. Each assistant message becomes a model call whose input is every message before it. Each of its tool calls gives a `tool_call` step; a `tool_result` step is added only if an answering tool message follows it. The whole transcript is one conversation.
+Replay uses a transcript's messages, with `metadata.turns` set to `"inferred"`, if the transcript has no model events, was imported by a version of Scout before 0.6.3 (see [Imported Transcripts](#imported-transcripts)), or comes from a log written by inspect_ai before 0.3.100. Each assistant message becomes a model call whose input is every message before it. Each of its tool calls produces a `tool_call` step, and a `tool_result` step is added only if a tool message with the result follows it. The whole transcript is one conversation.
 
 A step from messages contains less than one from an Inspect log:
 
@@ -545,8 +551,8 @@ A step from messages contains less than one from an Inspect log:
 |------------------------|---------------------------------------------------|
 | Model call | The input and the output. The tool list is empty, `tool_choice` is `"auto"` and the configuration is the default. |
 | Tool step | The tool call and its result. `input`, `tools` and `truncated` are `None`. |
-| `view` | `view.call`, the rendering the tool's viewer gave the call, as the assistant message stored it (`None` for a tool with no viewer). `view.context` is always `None`. |
-| `history` | Every message, as one agent's. |
+| `view` | `view.call`, the tool viewer's rendering of the call, as stored in the assistant message (`None` for a tool with no viewer). `view.context` is always `None`. |
+| `history` | Every message, as if from one agent. |
 | `human_decisions` | `None`. |
 
-A [portable monitor](monitors.qmd#portability), or any monitor that reads only the messages and the tool call, works the same on these steps.
+A [portable monitor](monitors.qmd#portability), or any monitor that only reads the messages and the tool call, works the same way on these steps.

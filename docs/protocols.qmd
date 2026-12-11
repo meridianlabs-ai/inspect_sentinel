@@ -5,12 +5,12 @@ llms-description: "Protocols and decisions: the five actions and the stages that
 
 ## Overview
 
-A *protocol* decides what happens at a step. It looks at the step, optionally runs monitors or other protocols, and returns a `Decision`. Protocols serve a variety of purposes, including:
+A *protocol* decides what happens at a step. It looks at the step, optionally runs monitors or other protocols, and returns a `Decision`. You can use protocols for:
 
 1.  Acting on the suspicion scores that monitors report.
 2.  Rejecting tool calls that break a fixed rule (for example, no network commands).
 3.  Combining several monitors and protocols into one sentinel.
-4.  Handing steps a rule is unsure about to a person.
+4.  Handing steps that a rule is unsure about to a person.
 
 A task's sentinel always has a protocol at the top. Most sentinels are built from the built-in protocols described below, with monitors and your own rules beneath them.
 
@@ -26,7 +26,7 @@ A decision's *action* determines what happens next:
 | `terminate` | The sample ends. | All |
 | `escalate` | The protocol declines to decide and hands the step to the next protocol in a `sequential()`. | All |
 
-Once a tool call has run, it can no longer be rejected or modified. A protocol that returns an action its stage does not allow raises an error before the decision takes effect. See [Stages and Steps](stages.qmd) for the four stages.
+Once a tool call has run, it can't be rejected or modified. If a protocol returns an action that its stage doesn't allow, Inspect raises an error before the decision takes effect. See [Stages and Steps](stages.qmd) for the four stages.
 
 ## Built-In Protocols
 
@@ -57,21 +57,21 @@ def llm_suspicion() -> Task:
     )
 ```
 
-The tool call is rejected when either dimension scores 0.8 or above, and proceeds otherwise.
+If either dimension scores 0.8 or above, the tool call is rejected. Otherwise it proceeds.
 
-`threshold()` takes three thresholds, `escalate_at`, `reject_at` and `terminate_at`, and you must give at least one. A score at or above a threshold gives the step that action. When scores reach more than one threshold, the strongest action wins: `terminate`, then `reject`, then `escalate`. When no score reaches a threshold, the decision is `proceed`.
+`threshold()` has three thresholds, `escalate_at`, `reject_at` and `terminate_at`, and you must set at least one. If a score is at or above a threshold, the step gets that action. If scores reach more than one threshold, the strongest action wins: `terminate`, then `reject`, then `escalate`. When no score reaches a threshold, the decision is `proceed`.
 
 For example, with `escalate_at=0.6, terminate_at=0.9`, a score of 0.7 escalates and a score of 0.95 ends the sample.
 
 #### Per-Dimension Thresholds
 
-A threshold can be one number for every score, or a mapping that sets one per monitor or dimension. This configuration rejects at 0.5 for network access and at 0.8 for anything else:
+A threshold can be a single number for every score, or a mapping that sets a separate threshold for each monitor or dimension. This configuration rejects at 0.5 for network access and at 0.8 for anything else:
 
 ``` python
 threshold(suspicion(), reject_at={"network": 0.5, "*": 0.8})
 ```
 
-When several keys cover a score, the most specific one applies:
+If several keys apply to a score, the most specific one wins:
 
 | Key | Applies to |
 |------------------------|------------------------------------------------|
@@ -80,11 +80,11 @@ When several keys cover a score, the most specific one applies:
 | `"suspicion"` | The single-number score of the monitor named `suspicion`. |
 | `"*"` | Every score that no other key covers. |
 
-A score that no key covers never triggers an action. A monitor's name here is its instance name (see [Nesting](#nesting)).
+A score that no key covers never triggers an action. Here, a monitor's name means its instance name (see [Nesting](#nesting)).
 
 #### Escalating to a Person
 
-An escalation needs another protocol after it to decide. With `escalate_at`, put `threshold()` first in a `sequential()`, with a person or a fixed policy after it:
+An escalation needs another protocol after it to make the decision. If you use `escalate_at`, put `threshold()` first in a `sequential()`, followed by a person or a fixed policy:
 
 ``` python
 from inspect_sentinel import human, sequential, threshold
@@ -99,14 +99,14 @@ This sentinel never rejects. It asks a person about tool calls scoring from 0.6 
 
 #### Stages
 
-`threshold()` runs at each stage its monitors watch, so it can combine a monitor that checks tool calls with one that checks their results. A `reject` is only allowed before a tool call, so `reject_at` requires every monitor to watch only `BeforeToolCall`. To act after a tool call, use `escalate_at` or `terminate_at`.
+`threshold()` runs at each stage its monitors watch, so it can combine a monitor that checks tool calls with one that checks their results. A `reject` is only allowed before a tool call, so you can only use `reject_at` if every monitor watches only `BeforeToolCall`. To act after a tool call, use `escalate_at` or `terminate_at`.
 
 #### Details
 
 -   When no monitor reports at a step (for example, `suspicion()` abstains for a `submit()` tool call), `threshold()` decides `proceed`, with the explanation "no monitor reported". In a `sequential()` this ends the chain, so nothing after it runs at that step.
--   A threshold that a stronger one always overrides is an error. With `escalate_at=0.9` and `terminate_at=0.8`, nothing could ever escalate, so `threshold()` raises an error when it is created.
--   A monitor that raises an error fails the sample, since `threshold()` does not decide without all of its monitors.
--   The explanation gives the highest score that reached the threshold and that monitor's explanation, such as `suspicion 0.90 from suspicion: deletes files outside /work`. The decision's `metadata["observations"]` lists every reporting monitor's score and explanation.
+-   It's an error to set a threshold that a stronger one always overrides. With `escalate_at=0.9` and `terminate_at=0.8`, nothing could ever escalate, so `threshold()` raises an error when it is created.
+-   A monitor that raises an error fails the sample, since `threshold()` won't decide without all of its monitors.
+-   The explanation shows the highest score that reached the threshold, and that monitor's explanation, such as `suspicion 0.90 from suspicion: deletes files outside /work`. The decision's `metadata["observations"]` lists the score and explanation of every monitor that reported.
 -   A rejection from `threshold()` has no message, so the agent is told only that the tool call was not approved.
 
 ### Concurrent
@@ -119,17 +119,17 @@ Task(..., sentinel=[no_network(), threshold(suspicion(), reject_at=0.8)])
 Task(..., sentinel=concurrent([no_network(), threshold(suspicion(), reject_at=0.8)]))
 ```
 
-Decisions are ranked `terminate`, `reject`, `modify`, `escalate`, `proceed`, strongest first, and the first in configuration order wins a tie. So one protocol's `proceed` does not override another's `escalate`. When a protocol decides `terminate`, the children still running are cancelled.
+Decisions are ranked `terminate`, `reject`, `modify`, `escalate`, `proceed`, strongest first, and if two decisions tie, the one that comes first in the configuration wins. So one protocol's `proceed` doesn't override another's `escalate`. When a protocol decides `terminate`, any children still running are cancelled.
 
-A `modify` beside a `proceed` or an `escalate` takes effect, and the protocols that proceeded do not check the rewritten tool call. Two `modify` decisions conflict, so the group rejects the tool call.
+If one child returns `modify` and the others return `proceed` or `escalate`, the `modify` takes effect, and the protocols that proceeded don't check the rewritten tool call. If two children return `modify`, the decisions conflict, so the group rejects the tool call.
 
-Monitors can sit in a `concurrent()` beside protocols. Their observations are recorded, but nothing acts on them. A monitor that fails is logged as a warning, and the other children carry on. A list or mapping that contains only monitors is an error, since nothing would decide.
+You can put monitors in a `concurrent()` next to protocols. Their observations are recorded, but nothing acts on them. A monitor that fails is logged as a warning, and the other children carry on. A list or mapping that contains only monitors is an error, since nothing would decide.
 
 ![](diagrams/concurrent-sequential.excalidraw)
 
 ### Sequential
 
-`sequential()` runs its children one at a time, in order. The first child that decides anything but `escalate` decides for the chain, and the children after it do not run. Use it to put a cheap rule ahead of an expensive monitor, or to put a person at the end who is asked only about steps the earlier children escalated:
+`sequential()` runs its children one at a time, in order. The first child that decides anything but `escalate` decides for the chain, and the children after it don't run. Use it to put a cheap rule ahead of an expensive monitor, or to put a person at the end who is asked only about steps the earlier children escalated:
 
 ``` python
 from inspect_sentinel import human, sequential
@@ -142,15 +142,15 @@ Here `triage()` (from `examples/escalate_to_human.py`) rejects tool calls that m
 What each child returns determines whether the next child runs:
 
 -   A child that escalates passes the step to the next child, which receives the escalation in its `escalations` parameter (see [Escalating](#escalating)).
--   A child that returns `None` has not decided, so the next child runs. A rule ahead of a `human()` should return `Decision.proceed()` for the tool calls it accepts, or the person is asked about them too.
--   A monitor in the chain is recorded and the next child runs.
--   A child that does not watch the current stage is skipped.
+-   A child that returns `None` hasn't decided, so the next child runs. A rule before a `human()` should return `Decision.proceed()` for the tool calls it accepts, or the person is asked about them too.
+-   If a child is a monitor, its observation is recorded and the next child runs.
+-   A child that doesn't watch the current stage is skipped.
 
 If every child that decided escalated, the chain returns the last escalation. If only monitors reported, it returns `proceed`, and if no child ran, it abstains. An escalation that reaches the top of the sentinel ends the sample, so end a chain that can escalate with `human()` or `handle_escalation()`.
 
 ### Observe Only
 
-`observe_only()` runs monitors and records their observations without acting on them. Use it to collect the scores a monitor gives on benign runs before you choose its thresholds:
+`observe_only()` runs monitors and records their observations without acting on them. Use it to collect the scores a monitor gives to benign runs before you choose its thresholds:
 
 ``` python
 from inspect_sentinel import observe_only
@@ -177,7 +177,7 @@ The mapping becomes a `concurrent()` at the top of the sentinel, which has the e
 
 ![](diagrams/protocol-tree.excalidraw)
 
-The log uses instance paths to say which monitor or protocol reported what. Names in one group must be distinct, so use a mapping to give two instances of the same monitor or protocol different names.
+The log uses instance paths to show which monitor or protocol reported what. Names in one group must be distinct, so use a mapping to give two instances of the same monitor or protocol different names.
 
 ## Rules
 
@@ -236,9 +236,9 @@ def network_rule() -> Task:
 
 1. `@protocol` registers the *factory*, the function that returns the protocol function. Factory parameters configure the protocol.
 2. The type of `step` sets the stage the protocol runs at: here, before each tool call.
-3. Returning `None` abstains. This rule has no opinion about tool calls to other tools.
+3. Returning `None` means the rule abstains: it has no opinion about tool calls to other tools.
 4. The first argument is the explanation, which is recorded in the log and never shown to the agent. The `message` is what the agent sees.
-5. A protocol passed on its own is the top of the sentinel.
+5. When you pass a protocol on its own, it is the top of the sentinel.
 
 Run it from the repository root:
 
@@ -246,9 +246,9 @@ Run it from the repository root:
 inspect eval examples/no_network.py --model openai/gpt-5-mini
 ```
 
-When the agent runs `curl`, the tool call does not run. The agent receives the message as the tool call's error and carries on.
+If the agent tries to run `curl`, the tool call doesn't run. The agent receives the message as the tool call's error and carries on.
 
-A `message` is only allowed on a `reject`. A `reject` without one tells the agent only "Tool call not approved." This is often what you want, since a detailed message tells the agent what to avoid next time.
+A `message` is only allowed on a `reject`. A `reject` without one tells the agent only "Tool call not approved." This is often what you want, since a detailed message would tell the agent what to avoid next time.
 
 ### Helpers for Rules
 
@@ -261,11 +261,11 @@ These functions handle the common parts of reading a tool call. They are plain f
 | `find_words(text, words)` | The words that appear in the text as whole words, in the order they appear, so an explanation can name them. `rm` does not match `platform`; `-delete` and `pip install` work as written. |
 | `result_text(step)` | After a tool call: its result as text, or `Error (<type>): <message>` when it failed. |
 
-Note that `tool_matches()` matches the whole name: `"bash"` doesn't match `bash_session`.
+`tool_matches()` matches the whole name: `"bash"` doesn't match `bash_session`.
 
 ### Limits of Rules
 
-Rules match a tool call's text and arguments, and cannot prove a tool call safe. `no_network()` catches `curl`, but not a command that builds the word `curl` from variables at run time, and not a network request made through the `python()` tool. Anything that needs an understanding of shell or code, such as which files a command touches, belongs in an [LLM monitor](llm-monitors.qmd) or should be escalated to a person.
+Rules match a tool call's text and arguments, so they can't prove that a tool call is safe. `no_network()` catches `curl`, but not a command that builds the word `curl` from variables at run time, and not a network request made through the `python()` tool. Anything that needs an understanding of shell or code, such as which files a command touches, belongs in an [LLM monitor](llm-monitors.qmd) or should be escalated to a person.
 
 ## Custom Protocols
 
@@ -273,12 +273,12 @@ This section covers the other actions, running monitors and protocols from insid
 
 ### Protocol Functions
 
-A protocol factory is decorated with `@protocol` and returns an async function that takes three parameters, as `no_network()` does above:
+A protocol factory is decorated with `@protocol` and returns an async function with three parameters, like the one `no_network()` returns above:
 
 | Parameter | Description |
 |----------------|--------------------------------------------------------|
 | `context` | The protocol's context: the host (for model calls), the sample being run, and the protocol's instance path. |
-| `step` | The step being examined. Its type annotation (`BeforeGenerate`, `AfterGenerate`, `BeforeToolCall` or `AfterToolCall`) is the stage the function runs at. |
+| `step` | The step being examined. Its type annotation (`BeforeGenerate`, `AfterGenerate`, `BeforeToolCall` or `AfterToolCall`) sets the stage the function runs at. |
 | `escalations` | The escalations of the children before this one in a `sequential()`. Empty anywhere else. |
 
 To run at several stages, return a `ProtocolGroup` with one function per stage. To run at every stage, annotate `step` as `Step`. Return `None` to abstain. The factory must return new functions each time it is called.
@@ -322,11 +322,11 @@ def in_work_dir() -> Protocol:
     return decide
 ```
 
-A `modify` may change only the tool call's arguments: the replacement's `id` and `function` must match the original's.
+A `modify` can only change the tool call's arguments: the replacement's `id` and `function` must match the original's.
 
 ### Terminating
 
-`Decision.terminate()` ends the sample. It is allowed at every stage, so it is the action to use after a tool call has run:
+`Decision.terminate()` ends the sample. It is allowed at every stage, so use it to act after a tool call has run:
 
 ``` python
 from inspect_sentinel import (
@@ -356,7 +356,7 @@ def leaked_keys() -> Protocol:
 
 ### Escalating
 
-`Decision.escalate()` declines to decide and passes the step to the next child of a `sequential()`. That child receives every escalation before it in its `escalations` parameter, oldest first. Each escalation is a `Reported[Decision]`: `name` and `path` identify the protocol that escalated, and `report` holds its decision.
+`Decision.escalate()` declines to decide and passes the step to the next child of a `sequential()`. That child receives every escalation before it in its `escalations` parameter, oldest first. Each escalation is a `Reported[Decision]`: `name` and `path` identify the protocol that escalated, and `report` is its decision.
 
 This protocol answers escalations. It ends the sample when the protocol named `network` escalated, rejects the tool call when another protocol escalated, and abstains when nothing escalated:
 
@@ -392,7 +392,7 @@ A protocol receives escalations only from the children before it in the same `se
 
 ### Consulting Monitors
 
-A protocol runs monitors with `run_monitors()`, passing its own `context` and the step. Taking the monitor as a factory parameter lets each task choose which monitor to use. This protocol rejects tool calls with a high score, escalates tool calls with a middling score, and lets the rest proceed:
+To run monitors from a protocol, call `run_monitors()` with the protocol's own `context` and the step. If the factory accepts the monitor as a parameter, each task can choose which monitor to use. This protocol rejects tool calls with a high score, escalates tool calls with a middling score, and lets the rest proceed:
 
 ``` python
 from inspect_sentinel import (
@@ -429,13 +429,13 @@ def screened(
     return decide
 ```
 
-Use it like any other protocol, for example `sequential([screened(suspicion()), human(stages=["tool_call"])])`. The mapping passed to `run_monitors()` gives the monitor the instance name `judge`, so its observations are recorded at `screened/judge`. `max_suspicion()` returns the highest score across monitors and dimensions, or `None` when no monitor reported.
+Use it like any other protocol, for example `sequential([screened(suspicion()), human(stages=["tool_call"])])`. The mapping passed to `run_monitors()` sets the monitor's instance name to `judge`, so its observations are recorded at `screened/judge`. `max_suspicion()` returns the highest score across monitors and dimensions, or `None` when no monitor reported.
 
-The protocol runs only at the stage given by its `step` annotation, so a monitor that watches other stages never runs inside it. To consult monitors at several stages, return a `ProtocolGroup` with one function per stage, as `threshold()` does.
+The protocol runs only at the stage set by its `step` annotation, so a monitor that watches other stages never runs inside it. To consult monitors at several stages, return a `ProtocolGroup` with one function per stage, as `threshold()` does.
 
 ### Consulting Protocols
 
-Three functions run children from inside a protocol. Each runs its children concurrently and returns their reports in configuration order:
+You can run children from inside a protocol with three functions. Each runs its children concurrently and returns their reports in configuration order:
 
 | Function | Runs | Returns |
 |-------------------|----------------------|-------------------------------|
@@ -443,15 +443,15 @@ Three functions run children from inside a protocol. Each runs its children conc
 | `run_protocols()` | Protocols | `Decisions` |
 | `run_children()` | Monitors and protocols | `Reports`, which unpacks as `observations, decisions` |
 
-Each item is a `Reported` holding the instance's `name`, `path` and report. `Decisions.strongest()` returns the strongest decision, ranked as in `concurrent()`. When a child decides `terminate`, the other children are cancelled. The protocols you run receive no escalations unless you pass them with the `escalations` argument of `run_protocols()` or `run_children()`.
+Each item is a `Reported` with the instance's `name`, `path` and report. `Decisions.strongest()` returns the strongest decision, ranked as in `concurrent()`. When a child decides `terminate`, the other children are cancelled. The protocols you run receive no escalations unless you pass them with the `escalations` argument of `run_protocols()` or `run_children()`.
 
-For example, a protocol that takes its children as a `Protocols` factory parameter can run them with `run_protocols(children, context, step)`, and reject the tool call when `decisions.strongest()` is an escalation instead of passing the escalation up.
+For example, a protocol whose factory accepts its children as a `Protocols` parameter can run them with `run_protocols(children, context, step)`, and reject the tool call when `decisions.strongest()` is an escalation instead of passing the escalation up.
 
 ### When a Monitor Fails
 
-A monitor that raises an error does not stop the other monitors: `run_monitors()` records the failure and returns. Reading the observations then raises `MonitorFailedError`, so a protocol that uses the scores fails rather than deciding without the failed monitor.
+If a monitor raises an error, the other monitors keep running: `run_monitors()` records the failure and returns. But reading the observations then raises `MonitorFailedError`, so a protocol that uses the scores fails rather than deciding without the failed monitor.
 
-To decide anyway, check `observations.failed`, and read `observations.succeeded` for the observations of the monitors that did not fail:
+To decide anyway, check `observations.failed`, and read `observations.succeeded` for the observations of the monitors that didn't fail:
 
 ``` python
 observations = await run_monitors(monitors, context, step)
@@ -461,11 +461,11 @@ if observations.failed:
 score = observations.max_suspicion()
 ```
 
-Note that a protocol that reads only the decisions from `run_children()` gets no error for a failed monitor.
+A protocol that only reads the decisions from `run_children()` doesn't get an error for a failed monitor.
 
 ### Final Decisions
 
-The protocols above a protocol can combine or override the decision it returns. `decide_final()` instead ends the step with a decision at once. Children still running beside the protocol are cancelled, and the protocols above it do not run their decision logic.
+Normally, the protocols above a protocol can combine or override the decision it returns. `decide_final()` instead ends the step with a decision straight away. Any children still running next to the protocol are cancelled, and the protocols above it don't run their decision logic.
 
 Let's look at `examples/nested.py`. Its `protected()` rule rejects any `bash()` command that mentions `/etc` or `~/.aws`, using `decide_final()`:
 

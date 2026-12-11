@@ -19,11 +19,11 @@ INFO:     Application startup complete.
 INFO:     Uvicorn running on http://127.0.0.1:8900 (Press CTRL+C to quit)
 ```
 
-The server is in the module `inspect_sentinel.sidecar`, and you install it with the `sidecar` extra. The server only sees the model calls that a proxy sends it, so it checks nothing until you put a proxy in front of it. See [Proxies](proxies.qmd) to set up Envoy or LiteLLM.
+The server only sees the model calls that a proxy sends it, so it checks nothing until you set up a proxy. See [Proxies](proxies.qmd) to set up Envoy or LiteLLM.
 
 ## The Configuration File {#configuration-file}
 
-The server reads the same configuration file as `inspect eval --sentinel`, with two more top-level keys: a `server` stanza for the server's settings, and `tasks_folder`.
+The server reads the same configuration file as `inspect eval --sentinel`, with two more top-level keys: `server`, for the server's own settings, and `tasks_folder`, for [tasks you register beforehand](#strictness).
 
 ```{.yaml filename="sentinel.yaml"}
 sentinel:
@@ -45,7 +45,7 @@ server:
 -   **An option given on the command line overrides the same setting in the file.**
 -   **Relative paths for `tasks_folder` and the `tls` files are relative to the configuration file's folder.**
 
-The server doesn't load your task's code, so it can only find monitors and protocols by name. Put your own in an installed Python package with an `inspect_ai` entry point ([How Names Are Found](configuration.qmd#how-names-are-found)). A monitor or protocol declared `portable=False` can only run inside an eval, so the server refuses to start if its sentinel includes one.
+The server doesn't load your task's code, so it can only find monitors and protocols by their registered names. Put your own in an installed Python package with an `inspect_ai` entry point ([How Names Are Found](configuration.qmd#how-names-are-found)). A monitor or protocol declared `portable=False` can only run inside an eval, so the server refuses to start if its sentinel includes one.
 
 ## Monitoring Agents {#agents}
 
@@ -74,10 +74,10 @@ The server can't act on the agent directly. It can only pass on, edit or refuse 
 | `reject` of every tool call in the reply | An error in the provider's format, with status `--reject-status` (400 by default). The server adds the rejected calls to the agent's next request, as above. |
 | `terminate` | An error with status 400, for this request and every later request of the run. |
 
-Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the escalation itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise terminates the run.
+Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the question itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise terminates the run.
 
 ::: {.callout-note appearance="simple"}
-If the sentinel rejects every tool call in three replies in a row, the server ends the run. Inspect's agent bridge uses the same rule. A reply in which at least one tool call goes ahead resets the count.
+If the sentinel rejects every tool call in three replies in a row, the server ends the run. A reply in which at least one tool call goes ahead resets the count.
 :::
 
 ### Sessions {#sessions}
@@ -101,7 +101,7 @@ An Inspect eval can send its model calls through the same proxy. If you connect 
 
 ### Connecting an Inspect Eval {#inspect-eval}
 
-To connect an eval, point its model base URL at the proxy, and turn on Inspect's sentinel server client with `--sentinel-proxy`:
+To connect an eval, point its model base URL at the proxy, and turn on the connection with `--sentinel-proxy`:
 
 ``` bash
 export ANTHROPIC_BASE_URL=http://localhost:8080   # the proxy
@@ -114,7 +114,9 @@ inspect eval task.py --model anthropic/claude-sonnet-4-5 --sentinel-proxy requir
 | `auto` | Connects to a sentinel server if it finds one behind a model's base URL. If it finds none, that model's calls go out without being judged. |
 | `required` | Fails the task at startup if no sentinel server answers behind the base URL of the task's model. |
 
-Inspect looks for the sentinel server at the path `/sentinel/` under the root of the model's base URL, and the proxy forwards requests on that path to the server. Inspect only looks for a server for Anthropic, OpenAI and OpenAI-compatible models, and only when you set the model's base URL with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`. Once connected, Inspect registers each task with the server. After each model call, it asks the server what the sentinel decided, and records those decisions in the eval's log, just as it records the decisions of a sentinel that runs in the eval. When the sentinel asks a person about a step, Inspect shows the question in the eval's approval panel. You don't need to change the task or its code.
+Inspect looks for the sentinel server at the path `/sentinel/` under the root of the model's base URL, and the proxy forwards requests on that path to the server. Inspect only looks for a server for Anthropic, OpenAI and OpenAI-compatible models, and only when you set the model's base URL with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`.
+
+Once connected, Inspect registers each task with the server. After each model call, it asks the server what the sentinel decided, and records those decisions in the eval's log, just as it records the decisions of a sentinel that runs in the eval. When the sentinel asks a person about a step, Inspect shows the question in the eval's approval panel. You don't need to change the task or its code.
 
 ::: {.callout-note appearance="simple"}
 Settings you pass to the eval don't affect the sentinel server. The eval's `--model-role` and generate settings, such as `--max-connections` or `--temperature`, apply only to the eval's own model calls. Whoever runs the server chooses the judge models that its monitors call, and their settings, with `model_roles` and `generate_config`.
@@ -138,15 +140,15 @@ Each model request from a connected eval includes a signed header, `x-inspect-co
 | `known_tasks` | Refused | Judged, like any other client's request |
 | `registered_only` | Refused | Refused |
 
-When a connected eval starts, it normally registers its task with the server, sending each sample's input and metadata. If you can't trust the eval to describe its own task truthfully, register the tasks yourself beforehand in the tasks folder, and run the server with `--no-runtime-task-registration` and `--strictness registered_only`. Under `registered_only`, the server also refuses the calls of a model-graded scorer whose grader model goes through the proxy, because the grader's requests have no `x-inspect-context` header.
+When a connected eval starts, it normally registers its task with the server, sending each sample's input and metadata. If you can't trust the eval to describe its own task truthfully, register the tasks yourself beforehand: put them in a folder of YAML or JSON files, each with a `tasks` list, pass the folder with `--tasks-folder`, and run the server with `--no-runtime-task-registration` and `--strictness registered_only`. Under `registered_only`, the server also refuses the calls of a model-graded scorer whose grader model goes through the proxy, because the grader's requests have no `x-inspect-context` header.
 
 ### Withheld Results {#withheld-results}
 
-By default, the server sends a connected eval everything the sentinel recorded about the eval's calls, including the monitors' explanations. An explanation can tell an agent what a monitor looks for, so if you can't trust the eval, start the server with `--no-eval-results`. The server then sends the eval only what the eval needs to act on: each step's decision, the message for the model, and how long the sentinel took and what it cost. The server also stops sending the sentinel's questions to the eval for a person to answer. Instead, it answers each one itself with the cautious choice, as it does for an agent outside an eval. Everything else is still in the server's [record log](logging.qmd), where the [measures](measures.qmd) can read it.
+By default, the server sends a connected eval everything the sentinel recorded about the eval's calls, including the monitors' explanations. An explanation can tell an agent what a monitor looks for, so if you can't trust the eval, start the server with `--no-eval-results`. The server then sends the eval only what the eval needs to act on: each step's decision, the message for the model, and how long the sentinel took and what it cost. The server also stops sending the sentinel's questions to the eval for a person to answer. Instead, it answers each one itself with the cautious choice, as it does for an agent outside an eval. Everything else is still in the server's [record log](logging.qmd), and the [measures](measures.qmd) can read it from there.
 
 ## Options {#options}
 
-You can also set every option with a `server` key in the configuration file, as described above. This table is the only place in these docs that lists the options' defaults.
+You can also set every option with a `server` key in the [configuration file](#configuration-file).
 
 | Option | Default | What it sets |
 |------------------------|------------------|---------------------------------|
@@ -180,7 +182,7 @@ You can also set every option with a `server` key in the configuration file, as 
 | `--tls-client-ca` | none | Require a client certificate on the ports proxies call. |
 | `--tls-post-quantum` | `preferred` | Whether post-quantum key exchange is preferred or `required`. |
 
-`python -m inspect_sentinel.sidecar --help` describes each option in full.
+`python -m inspect_sentinel.sidecar --help` lists every option and describes each in full.
 
 ## Health Check {#health-check}
 

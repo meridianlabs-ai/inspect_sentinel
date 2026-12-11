@@ -11,6 +11,7 @@ Once a sentinel runs over many evals, you need a way to say how much oversight i
 2.  `summarize_sentinel()` computes the measures from that table, and reports the sentinel's own totals beside them.
 
 Both work the same way whether the sentinel ran inside Inspect or on a sentinel server. Both take the data frames that Inspect's [`events_df()` and `samples_df()`](https://inspect.aisi.org.uk/dataframe.html) return when you read logs with the `SentinelEventColumns` and `SampleSentinelStats` columns.
+
 You can also read the same two frames from a sentinel server's [record log](logging.qmd) with `read_record_log()`. Use it for an agent outside an eval, and for a server that withholds its results from evals.
 
 To measure how good a monitor is, rather than what it did, see [Replay](replay.qmd).
@@ -63,7 +64,7 @@ A step is a model call or a tool call at one stage. At the generate stages, each
 |---------------------------|---------------------------------------------|
 | `log`, `eval_id`, `sample_id` | The eval and sample the step belongs to. |
 | `sentinel` | The sentinel's key in the sample's `sentinel_stats`, which the totals in `summary.stats` also use. Where the sample has no stats, the name of the sentinel's root. `None` where several servers at one address can't be told apart. |
-| `root` | The factory of the sentinel's root. `None` where it wasn't recorded, for example for a step that wasn't judged. |
+| `root` | The factory of the sentinel's root, its top-level protocol. `None` where it wasn't recorded, for example for a step that wasn't judged. |
 | `proxy_url`, `request_id` | For a sentinel on a server: the proxy's address, and the `x-irid` of the model call whose judgment the row records. `None` for a sentinel inside Inspect. |
 | `conversation`, `step_id`, `execution_id`, `stage` | The step, as its events identify it. |
 | `reports` | What each monitor and protocol reported: a list of dicts with its `path`, `factory`, `function`, `kind`, `status`, `action`, `suspicion` and `working_time`. |
@@ -72,7 +73,7 @@ A step is a model call or a tool call at one stage. At the generate stages, each
 | `audit` | Whether a report asked for an audit. |
 | `trimmed` | Whether the server sent the eval only what Inspect needs to act on (`--no-eval-results`). |
 | `timestamp`, `completed`, `working_time` | The root's times. `None` where the log has none. |
-| `recorded` | When the log's first record of the step began or, in an older log, was written. |
+| `recorded` | When the log's first record of the step began. |
 | `human_reviews` | The questions the step asked a person: a list of dicts with the `id`, when it was `asked` and `answered`, the `decision`, its `resolution` and, where it was cancelled, the `reason`. |
 | `coverage` | Whether the step counts towards coverage: `"counted"`, `"withheld"` or `"unknown"` (see [Coverage](#coverage)). |
 
@@ -130,10 +131,10 @@ A [record log](logging.qmd#a-period) has runs that don't belong to any eval, so 
 
 ### Coverage
 
-Coverage is the share of the steps reaching a sentinel that it judged. It tells you nothing about an action that reached the model or the tools some other way, without passing the sentinel. If the log doesn't show whether a step was judged, the step is left out of the share and counted separately:
+Coverage is the share of the steps that reached a sentinel that it judged. It tells you nothing about an action that reached the model or the tools some other way, without passing the sentinel. If the log doesn't show whether a step was judged, the step is left out of the share and counted separately:
 
 - **Withheld.** A server started with `--no-eval-results` sends an eval only its decisions, without the steps it didn't judge and without times. Those decisions are rows of the table, with `trimmed` set, and don't count towards coverage. The server's [record log](logging.qmd) contains every step, and when you read the record log, those steps do count.
-- **Unknown.** Older servers don't report whether they withhold their results. And a log written before Inspect recorded the steps that weren't judged can't show that any step went unjudged. Steps from either source don't count towards coverage.
+- **Unknown.** Some servers don't report whether they withhold their results, and some logs from older versions of Inspect don't record the steps that weren't judged. Neither can show whether a step was judged, so their steps don't count towards coverage.
 
 Where no step counts, `coverage_rate` is `None`. That isn't the same as zero coverage.
 
@@ -152,15 +153,14 @@ Where no step counts, `coverage_rate` is `None`. That isn't the same as zero cov
     | Lost | Its records weren't logged, such as the records of an earlier attempt of a sample that Inspect retried. | Yes |
 
     In a sample resumed from a checkpoint, the table includes the steps of earlier attempts, but the count of calls sent includes only the last attempt's calls. So the earlier attempts' steps can hide a missing call.
-- **A log written before Inspect added these fields** produces rows with no times, and no totals.
+- **A log from a version of Inspect that doesn't record sentinel times and totals** produces rows with no times, and adds nothing to the totals.
 
 ### Limits
 
 - **Some of what a server did isn't in any eval's log**: the records of a call that ended not judged, the records of an earlier attempt of a sample that Inspect retried, and every call of an agent outside an eval. A step judged during such a call or attempt is in the server's totals but not in the table, although a stage that the server reported as not judged does have a row. Read these records from the server's [record log](logging.qmd#reading-it).
-- **Totals of two servers at one address can mix.** If an eval reaches several servers at the same proxy address with different credentials, Inspect tells them apart only by a number, given in the order in which each task found them. That order can differ between evals, and in a retry ([inspect_ai#6892](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6892)). Group by `"eval_id"` to keep evals apart. Within a sample, the servers' events can't be told apart either, so `sentinel` is `None` for their steps. If the servers differ in whether they withhold results, their coverage is unknown.
+- **Totals of two servers at one address can mix.** If an eval reaches several sentinel servers at the same proxy address, for example with different credentials, their totals can be mixed up between evals, and in a retried eval. Group by `"eval_id"` to keep evals apart. Within a sample, the servers' events can't be told apart either, so `sentinel` is `None` for their steps. If the servers differ in whether they withhold results, their coverage is unknown.
 - **The outcome of a question asked inside Inspect** can't be read from the sample's events, because a prompt that was closed without an answer also gets a decision, one that the person didn't make. The outcome is known only where the sample's counts show it. Otherwise the question's `answered`, `decision` and `resolution` are `None`, and it isn't included in the time a person took. A question that ended with no decision is counted only where the counts show that it was asked, and which step asked it.
 - **A question that a server's `human(channel=)` asked** has no record in the eval's log, so it isn't counted as asked, and isn't included in the time a person took.
-- **Two tool calls with the same call id** are counted as one step from a sentinel server when no protocol decided on the first, because their events look the same. The same happens inside Inspect when their steps overlap, in logs written before executions had ids.
 - **A judged step at which every monitor and protocol abstained** has no events and so no row, though the totals count it. From a server that withholds its results, such a step does have a row: a `proceed` with `trimmed` set.
 
 ## Joining Replay's Results {#joining-replays-results}
