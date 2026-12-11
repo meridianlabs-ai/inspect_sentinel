@@ -1,6 +1,6 @@
 ---
 title: Analysis
-description: What a sentinel did, added up over many logs.
+llms-description: What a sentinel did, added up over many logs.
 reference: inspect_sentinel.analysis
 ---
 

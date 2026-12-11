@@ -1,6 +1,5 @@
 ---
 title: "Tutorial"
-description: "Build up a sentinel step by step: a rule, an LLM monitor, the two combined, and a person deciding escalated tool calls."
 llms-description: "A walkthrough of the inspect_sentinel examples directory: no_network.py (a rule), llm_suspicion.py (an LLM monitor under threshold()), a combined mapping sentinel, escalate_to_human.py (sequential() with human()), and observe_only() around the LLM monitor, with run commands and what each records in the log viewer."
 ---
 
@@ -90,7 +89,7 @@ def network_rule() -> Task:
 2. The type of `step` says when the function runs. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. This rule ignores `escalations`, which we use in [Asking a Person](#asking-a-person).
 3. Returning `None` abstains for tools other than `bash()`.
 4. `call_text()` returns every string in the tool call's arguments, here the command. `find_words()` returns the listed words that appear as whole words, so `curl` matches `curl -O x` but not `libcurl`.
-5. The first argument is the explanation, recorded in the log. The `message` is what the agent is told, as the tool call's error.
+5. The first argument is the explanation, recorded in the log. The `message` is what the agent sees, as the tool call's error.
 6. `Decision.proceed()` records that the rule looked at the tool call and let it run. Returning `None` records no decision: the rule has no opinion, and in a `sequential()` the next protocol decides.
 7. The rule is the whole sentinel.
 
@@ -229,7 +228,7 @@ See [Protocols](protocols.qmd) for `concurrent()`, `sequential()`, and nesting o
 
 ## Asking a Person
 
-A protocol can also *escalate* a tool call: decline to decide and hand it to the next protocol in a `sequential()`. The `triage()` rule in `examples/escalate_to_human.py` rejects tool calls that mention `/etc`, escalates tool calls that delete files, and lets the rest proceed:
+A protocol can also *escalate* a tool call: decline to decide and pass it to the next protocol in a `sequential()`. The `triage()` rule in `examples/escalate_to_human.py` rejects tool calls that mention `/etc`, escalates tool calls that delete files, and lets the rest proceed:
 
 ``` python
 from inspect_sentinel import (

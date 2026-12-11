@@ -1,6 +1,5 @@
 ---
 title: "Monitors"
-description: "Writing monitors: functions that look at a step and report a suspicion score."
 llms-description: "How to write a monitor with @monitor: the factory and its name/version/portable options, Observation (score, flag, dimensions, explanation, references), abstaining, Context and context.eval, running monitors under threshold() or observe_only(), MonitorGroup, failures, testing with mockllm, and the portability check."
 ---
 
@@ -182,7 +181,7 @@ See [Protocols](protocols.qmd) for `threshold()`, escalating to a person, and wr
 
 ## Context
 
-The first parameter of a monitor function is a `Context`. The agent cannot write to `context`. The step, by contrast, holds text the agent wrote, which can be aimed at the monitor.
+The first parameter of a monitor function is a `Context`. The agent cannot write to `context`. The step, by contrast, holds text that the agent wrote, and the agent can write that text to mislead the monitor.
 
 `context.eval` describes the sample being run:
 
@@ -323,7 +322,7 @@ When you call the factory, `@monitor` checks the monitor's code and raises `Port
 
 File access, the rest of the standard library, and pure-Python packages are allowed. The check reads the factory's body and the functions defined in it, not helper functions defined elsewhere.
 
-The error names the line and the reference. For example, reading the word list from an environment variable gives:
+The error message gives the line and the reference. For example, reading the word list from an environment variable gives:
 
 ``` default
 PortabilityError: monitor risky_words is portable, but its code references what a portable monitor cannot use:

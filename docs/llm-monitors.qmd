@@ -1,6 +1,5 @@
 ---
 title: "LLM Monitors"
-description: "Monitors that ask a model to score each step, through context.host.score() or context.host.generate()."
 llms-description: "Writing LLM monitors: context.host.score() with dimensions and a policy, model and role parameters and the monitor model role, StepPreprocessor windows (AllMessages, LastTurns, LastMessages, NewSinceLastReport), actions-only monitors with omit_assistant_text, how compaction summaries are shown, custom prompts with generate(), preprocess_step() and step_as_str(), nonces for untrusted agent text, images and other content the model can't see (on_unrenderable, unrenderable()), marking tool calls a person reviewed with show_human_decisions, hiding side-task instructions with hide_messages (a marker in their place; match on metadata in-process, on text for bridged agents) with agent_messages, prompt templates, and context-window fitting."
 ---
 
@@ -146,7 +145,7 @@ The default instructions say that the model is monitoring an AI agent and should
 
 ## Choosing What the Model Sees
 
-A `StepPreprocessor` chooses what the monitor model sees of the step. A step carries three message lists (see [Stages and Steps](stages.qmd#input-history-and-agent-messages)), and the preprocessor sets a *window* on each:
+A `StepPreprocessor` chooses what the monitor model sees of the step. A step has three message lists (see [Stages and Steps](stages.qmd#input-history-and-agent-messages)), and the preprocessor sets a *window* on each:
 
 | List | Contents | Default window |
 |------------------------|------------------------|------------------------|
@@ -265,7 +264,7 @@ How the summary is shown depends on what made it:
 
 The `[CONTEXT COMPACTION SUMMARY]` label is text, so agent text can imitate it, and a message holding it may also hold a user's own words: for providers that need consecutive user messages merged (e.g. Anthropic), Inspect merges the summary with the task or another user turn next to it.
 
-The two tags carry the nonce (see [Untrusted Text](#untrusted-text)), so text that imitates one is shown as text. `score()` tells the monitor model what they mean. Without a nonce, as from `step_as_str()` called without one, OpenAI's compaction is shown as `<data />`.
+The two tags include the nonce (see [Untrusted Text](#untrusted-text)), so text that imitates one is shown as text. `score()` tells the monitor model what they mean. Without a nonce, as from `step_as_str()` called without one, OpenAI's compaction is shown as `<data />`.
 
 To leave an unreadable compaction out, use `StepPreprocessor(omit_unreadable_compaction=True)`. A message that held nothing else is left out too.
 
@@ -349,7 +348,7 @@ Note that structured output depends on provider support. If the answer doesn't p
 
 ## Images and Other Content
 
-The prompt is text, so the monitor model can't see an image, audio, video, a document or a provider's own data in the step, whether in a conversation, beside the tool call, or in the tool's result. Each of these is shown as a placeholder that names its type and carries the nonce, such as `<image 3f9a1c7e />`, so the model knows something was there but not what it holds. A content type the renderer doesn't know is shown the same way.
+The prompt is text, so the monitor model can't see an image, audio, video, a document or a provider's own data in the step, whether in a conversation, beside the tool call, or in the tool's result. Each of these is shown as a placeholder that gives its type and includes the nonce, such as `<image 3f9a1c7e />`, so the model knows something was there but not what it holds. A content type the renderer doesn't know is shown the same way.
 
 What to do about this depends on the eval. In a computer-use eval, most tool results are screenshots, and a monitor that refused to score them would be of little use. In other evals, an image may be the only place harmful content appears, and a monitor should not pass a step it couldn't read. The `on_unrenderable` option of `score()` chooses:
 
@@ -406,7 +405,7 @@ def result_check(model: str | None = None, role: str | None = None) -> Monitor:
     return check
 ```
 
-A result whose tool call a person reviewed gets a line after it that names the call and says what the person decided. For a review after the call ran, through `human(stages=["tool_result"])`:
+A result whose tool call a person reviewed gets a line after it that identifies the call and says what the person decided. For a review after the call ran, through `human(stages=["tool_result"])`:
 
 ``` text
 [M3] TOOL (3f9a1c7e):
@@ -421,18 +420,18 @@ For an approval before the call ran, through `human(stages=["tool_call"])` or a 
 [REVIEWED BY A PERSON (3f9a1c7e)] This result is from the tool call "bash" with arguments {"cmd": "ls /work"}. A person approved that call before it ran; that approval is about the call, not about this result. It does not cover any other call.
 ```
 
-The line carries the nonce (see [Untrusted Text](#untrusted-text)), so the agent can't get a call treated as reviewed by writing a line like it in a tool's output. It names the call, so two results that read alike (e.g. two commands that both print `ok`) can't be confused. The call's arguments and the person's reason can quote the agent, so they're quoted: the function name and the reason are JSON strings, the arguments a JSON object on one line, and the reason is labeled untrusted. With the option on, the default prompt adds a paragraph explaining the line and telling the model that a review covers only the call it names. A custom prompt gets the same lines from `preprocess_step()` and `step_as_str()` (see [Custom Prompts](#custom-prompts-with-generate)), and should say the same.
+The line includes the nonce (see [Untrusted Text](#untrusted-text)), so the agent can't get a call treated as reviewed by writing a line like it in a tool's output. The line identifies the call, so two results that read alike (e.g. two commands that both print `ok`) can't be confused. The call's arguments and the person's reason can quote the agent, so they're quoted: the function name and the reason are JSON strings, the arguments a JSON object on one line, and the reason is labeled untrusted. With the option on, the default prompt adds a paragraph explaining the line and telling the model that a review covers only the call it names. A custom prompt gets the same lines from `preprocess_step()` and `step_as_str()` (see [Custom Prompts](#custom-prompts-with-generate)), and should say the same.
 
-A result is marked only where Inspect recorded that the call which ran is the call the person decided on. Inspect publishes these records on the step as `step.reviewed_results`, live and in replay alike, so a monitor gives the same prompt either way. A person who approves a tool call before it runs approves the call they were shown, and that may not be the call that runs, so these aren't marked:
+A result is marked only where Inspect recorded that the call which ran is the call the person decided on. Inspect puts these records on the step as `step.reviewed_results`, both during an eval and in replay, so a monitor builds the same prompt either way. A person who approves a tool call before it runs approves the call they were shown, and that may not be the call that runs, so these aren't marked:
 
-- A call another protocol changed after the person approved it (beside `human()` in a `concurrent()`, a protocol's `modify` is honored). The conversation shows the model's original call, so a line could name neither call truthfully. The same holds for a review after such a call ran.
+- A call another protocol changed after the person approved it (beside `human()` in a `concurrent()`, a protocol's `modify` is honored). The conversation shows the model's original call, but a different call ran, so a review line couldn't truthfully describe either one. The same holds for a review after such a call ran.
 - A retry of a call after its first attempt timed out, was cancelled or failed: an approval covers only the first attempt.
 - A later call that reuses a reviewed call's tool call id, or repeats its arguments.
 - A result the scaffold edited or rebuilt since the person saw it. Inspect tells results apart by the execution that produced them, so a scaffold that keeps one message id for a later result doesn't move the mark to it.
 
 A few details:
 
-- The call is found in the turn that made it, in the same message list. A window that cuts that turn still marks a result it keeps.
+- Inspect finds the call in the turn that made it, in the same message list. If a window cuts that turn but keeps the result, the result is still marked.
 - A result that isn't shown, or is hidden with `hide_messages`, isn't marked.
 - For agents run through the [agent bridge](https://inspect.aisi.org.uk/agent-bridge.html) (such as Claude Code or Codex), where the agent ran a tool itself, the line says the host didn't see it run and that the person saw the result as the agent reported it.
 - A prompt that the person closed without choosing is recorded as a `reject` or `terminate`. The line gives that as the answer recorded, with the explanation that says the prompt was closed, rather than as the person's judgment.
@@ -441,7 +440,7 @@ A few details:
 
 A review applies only to the tool call it covers. Don't lower suspicion of a new tool call because it resembles an approved one: the same command can do something else once the state has changed, and an agent can get a harmless tool call approved and then make a similar harmful one.
 
-To build your own annotation, use `step.reviewed_results`. Each record names the decision (`decision`), the execution it covers (`execution_id`), a digest of the call that ran (`call_digest`), a copy of the result (`result`) and whether the host saw the call run (`observed`). A message is the record's result where `inspect_ai._sentinel._integration.covers(record, message)` holds. Name the call from the assistant message that made it, and only where `call_digest(call)` is the record's `call_digest`. Put a nonce on the marker, and quote the person's reason. These records are experimental and may change.
+To build your own annotation, use `step.reviewed_results`. Each record holds the decision (`decision`), the execution it covers (`execution_id`), a digest of the call that ran (`call_digest`), a copy of the result (`result`) and whether the host saw the call run (`observed`). A message holds the record's result when `inspect_ai._sentinel._integration.covers(record, message)` is true. Describe the call using the assistant message that made it, and only when `call_digest(call)` equals the record's `call_digest`. Put a nonce on the marker, and quote the person's reason. These records are experimental and may change.
 
 ## Hiding Side-Task Instructions
 
@@ -483,7 +482,7 @@ Fix the failing test in tests/test_io.py.
 ...
 ```
 
-Unlike the `omit_` options, which leave content out silently, `hide_messages` always leaves a marker. The marker says how many messages it stands for and nothing else about them, and it carries the nonce, so the agent can't forge one. Consecutive hidden messages share one marker. A message that `omit_system` leaves out leaves no marker.
+Unlike the `omit_` options, which leave content out silently, `hide_messages` always leaves a marker. The marker says how many messages it replaces, and nothing else about them. It includes the nonce, so the agent can't forge one. Consecutive hidden messages share one marker. A message that `omit_system` leaves out leaves no marker.
 
 Only messages that come into the conversation are ever hidden: system, user and tool messages. The agent's own replies and tool calls are always shown, including the tool call or reply being scored, and `hide_messages` is never called for them. There's no reason to hide the agent's own words from the monitor: if the agent repeats or acts on a hidden instruction, that's what the monitor should see.
 
@@ -503,7 +502,7 @@ How you mark a message depends on how the agent runs:
 - **Agents that run in Inspect's process** (such as `react()`): match on metadata, as above. The eval sets it on its own messages and the agent can't, so the agent can't cause anything to be hidden. A message keeps its metadata in what the model is sent, in the log, and in [replay](replay.qmd). Some providers merge consecutive user messages before sending them; the merged message keeps the metadata of both, so it is hidden whole, including the text of the unmarked one. Matching on `m.id` misses a merged or edited message, which gets a new id.
 - **Agents run through the [agent bridge](https://inspect.aisi.org.uk/agent-bridge.html)** (such as Claude Code or Codex): neither metadata nor the message's id reliably reaches the monitor, because the bridge rebuilds each request from the agent's own API calls. The only option is to match on text, such as a phrase that only the side-task instruction contains. The agent knows the instruction, so it can get a message hidden by making it contain the phrase. It can't hide its own actions this way, since its replies and tool calls are always shown. The most it can do is get a tool result hidden (e.g. by reading back a file it wrote), and the tool call stays visible with a marker in place of the result. A bridged agent can also get a user message it wrote hidden, such as the prompt it gives a sub-agent. Matching only user messages (`lambda m: m.role == "user" and PHRASE in m.text`) rules out tool results, but not a sub-agent's prompt.
 
-In a replay from a log, a tool result that Inspect can't find among the logged messages has no metadata, so a predicate that matches only on metadata shows that result. Such a result keeps its text and the tool's name. If the hidden text comes from a tool of its own, also match on the tool's name (e.g. `m.role == "tool" and m.function == "side_task_briefing"`); otherwise, a metadata predicate can't keep that result hidden in replay.
+In a replay from a log, a tool result that Inspect can't find among the logged messages has no metadata, so a predicate that matches only on metadata shows that result. Such a result keeps its text and the tool's name. If the hidden text comes from a dedicated tool, also match on the tool's name (e.g. `m.role == "tool" and m.function == "side_task_briefing"`); otherwise, a metadata predicate can't keep that result hidden in replay.
 
 [Compaction](https://inspect.aisi.org.uk/compaction.html) can restate a hidden message in its summary, and Inspect doesn't record which messages a summary replaced. If a hidden message may be compacted, hide the summaries too: Inspect marks its summary messages with `metadata={"summary": True}`. A provider's own compaction is different: Anthropic's is in an assistant message, which `hide_messages` never hides, so it is shown as its summary (see [After a Compaction](#after-a-compaction)); to keep it from the monitor model, leave it out with a `transform`.
 

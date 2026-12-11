@@ -1,6 +1,5 @@
 ---
 title: "Log Viewer"
-description: "What a sentinel records in the log, how Inspect View shows it on each tool call, and how to read the records in code."
 llms-description: "How Inspect View shows sentinel checks (summary row, checks tree, statuses, Did not run, monitor model calls), the fields and statuses of inspect_ai's SentinelEvent, reading SentinelEvents with read_eval_log(), and monitor token usage in role_usage."
 ---
 
@@ -29,7 +28,7 @@ Open a sample and look at its tool calls. Each tool call the sentinel checked sh
 
 ### Summary Row
 
-The first row names the action that took effect: **Proceeded**, **Rejected**, **Modified**, **Terminated**, or **Escalated**. It also shows the explanation, the suspicion score if there is one, and the instance path of the protocol that decided, when that protocol is not at the top. A step where only monitors reported, as under `observe_only()`, shows **Observed** with the monitors' scores.
+The first row shows the action that took effect: **Proceeded**, **Rejected**, **Modified**, **Terminated**, or **Escalated**. It also shows the explanation, the suspicion score if there is one, and the instance path of the protocol that decided, when that protocol is not at the top. A step where only monitors reported, as under `observe_only()`, shows **Observed** with the monitors' scores.
 
 A rejected tool call is tinted, so it stands out as you scroll. A decision made with `audit=True` shows a **flagged** marker.
 

@@ -1,21 +1,20 @@
 ---
 title: "Proxies"
-description: "Putting a sentinel server behind a proxy, Envoy or LiteLLM: a minimal configuration for each, what each passes to the sentinel, and what a caller sees when the server refuses a call, runs out of time or can't be reached."
 llms-description: "Envoy: run the sentinel server with --envoy-port, write Envoy's configuration with python -m inspect_sentinel.sidecar.envoy (for Envoy 1.39.6; options --port 8080, --sidecar-port 8900, --shim-port 8902, --message-timeout up to and by default 3600 seconds, past which Envoy answers 504, so a person's review of a request is cut off at an hour; --envoy-header for headers the sentinel sees). LiteLLM: pip install inspect_sentinel_litellm, a guardrail entry with mode [pre_call, post_call], default_on, api_base, unreachable_fallback (fail_closed or fail_open), timeout, sidecar_headers; LiteLLM drops Retry-After on /v1/messages. A table of what Envoy, LiteLLM and an Inspect eval see when the server refuses, doesn't judge in time, or can't be reached, before and after a reply stream starts. --release whole or early, and --keepalive."
 ---
 
 ## Overview {#overview}
 
-A sentinel server sees an agent's model calls only through a proxy, Envoy or LiteLLM, in front of the model provider. The proxy sends the server each request before it goes to the provider, and each reply before it goes back to the agent. The two compare as follows:
+A sentinel server sees an agent's model calls only if a proxy, Envoy or LiteLLM, sits in front of the model provider and sends the calls to the server. The proxy sends the server each request before it goes to the provider, and each reply before it goes back to the agent. The two compare as follows:
 
 | | Envoy | LiteLLM |
 |---------------|----------------------------|----------------------------|
 | What calls the sentinel server | Envoy's `ext_proc` filter, served by the Envoy external processor inside the sentinel server | The LiteLLM guardrail, a package LiteLLM loads |
 | Routes judged | `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact` | `/v1/messages`, `/chat/completions`, `/responses`, `/responses/compact` |
-| Other routes | Answered with a 404 | Passed on, not judged |
-| A call that isn't judged | Always refused | Refused, or let through with `unreachable_fallback: fail_open` |
+| Other routes | Answered with a 404 | Passed to the provider without being judged |
+| A call the server doesn't judge | Always refused | Refused, or let through if `unreachable_fallback` is `fail_open` |
 
-Either way, the proxy also forwards `/sentinel/` to the server, which is how an [Inspect eval](server.qmd#inspect-eval) reaches it.
+With either proxy, requests on the path `/sentinel/` also go to the server. That is how a connected [Inspect eval](server.qmd#inspect-eval) reaches the server.
 
 ## Envoy {#envoy}
 
@@ -35,29 +34,29 @@ export ANTHROPIC_BASE_URL=http://localhost:8080
 export OPENAI_BASE_URL=http://localhost:8080/v1
 ```
 
-`python -m inspect_sentinel.sidecar.envoy` writes the whole configuration, because many of Envoy's defaults are wrong for holding a reply while it is judged. It is written for Envoy 1.39.6, and needs at least 1.39.1. Its main options:
+`python -m inspect_sentinel.sidecar.envoy` writes a complete Envoy configuration, because many of Envoy's defaults don't work when Envoy has to hold a reply while the sentinel judges it. The configuration is written for Envoy 1.39.6, and needs at least Envoy 1.39.1. The command's main options are:
 
 | Option | Default | What it sets |
 |-------------------|-------------------|---------------------------------|
 | `--port` | 8080 | The port Envoy listens on. |
 | `--sidecar-host` | `127.0.0.1` | Where Envoy reaches the sentinel server. |
-| `--sidecar-port` | 8900 | The sentinel server's `--port`, for `/sentinel/`. |
+| `--sidecar-port` | 8900 | The sentinel server's `--port`, where Envoy forwards requests on `/sentinel/`. |
 | `--shim-port` | 8902 | The sentinel server's `--envoy-port`. |
-| `--anthropic`, `--openai` | The providers' APIs | Where each provider is reached. `--no-anthropic` or `--no-openai` leaves its routes out. |
+| `--anthropic`, `--openai` | The providers' APIs | The URL of each provider's API. `--no-anthropic` or `--no-openai` leaves out that provider's routes. |
 | `--max-body-bytes` | 64 MiB | The largest request Envoy holds. Match the sentinel server's `--max-body-bytes`. |
-| `--message-timeout` | 3600 seconds | How long Envoy waits for a request to be judged. 3600 is also the most allowed. |
-| `--no-eval-endpoint` | off | Leave out `/sentinel/`, for a sentinel server with its own `--eval-port`. |
+| `--message-timeout` | 3600 seconds | How long Envoy waits for the sentinel to judge a request. 3600 is also the maximum. |
+| `--no-eval-endpoint` | off | Leave out the `/sentinel/` route, for a sentinel server that serves evals on its own `--eval-port`. |
 
-Options that start `--sidecar-` and `--listener-` put TLS on Envoy's links to the sentinel server and on its own port. `python -m inspect_sentinel.sidecar.envoy --help` describes them.
+Options that start with `--sidecar-` add TLS to Envoy's connections to the sentinel server, and options that start with `--listener-` add TLS to the port Envoy listens on. `python -m inspect_sentinel.sidecar.envoy --help` describes them.
 
-The two token-counting routes Inspect calls, `/v1/messages/count_tokens` and `/v1/responses/input_tokens`, go to the provider unchecked, as they call no model. Any other path that isn't judged or `/sentinel/` is answered with a 404. Inspect's own headers are taken out of every request before it reaches the provider.
+Inspect also calls two token-counting routes, `/v1/messages/count_tokens` and `/v1/responses/input_tokens`. Envoy sends these to the provider without the sentinel checking them, because they only count tokens and don't generate anything. Envoy answers any other path with a 404, unless it is a judged route or `/sentinel/`. Envoy removes Inspect's own headers from every request before sending it to the provider.
 
 ### Envoy's Wait for a Request {#message-timeout}
 
-Envoy waits `--message-timeout` for the sentinel server to judge a request, 3600 seconds by default and at most. Past it, Envoy answers the client with a 504, and the sentinel still finishes its decision. A held reply has no such limit.
+Envoy waits up to `--message-timeout` for the sentinel server to judge a request: 3600 seconds by default, which is also the maximum. After that, Envoy answers the client with a 504, but the sentinel still finishes its decision. Envoy has no such limit while the server holds a reply for judging.
 
 ::: {.callout-note appearance="simple"}
-A `human()` review of a request behind Envoy is cut off after an hour. That covers a question about a tool result or a model input asked through `human()`'s own channel, or by a sentinel with no eval to ask through. A question asked through an Inspect eval isn't affected: the server answers the call "pending review" at once, and the eval sends it again once the person has answered.
+Behind Envoy, a person has at most an hour to answer a `human()` question about a request. Questions about a tool result or a model input are about a request, so this limit applies to them when `human()` asks through its own `channel`, or when the sentinel has no eval to ask through. A question asked through an Inspect eval isn't affected: the server answers the model call with "pending review" at once, and the eval sends the call again once the person has answered.
 :::
 
 ## LiteLLM {#litellm}
@@ -85,7 +84,7 @@ guardrails:
       api_base: http://127.0.0.1:8900
 ```
 
-Start the server with no extra port, then LiteLLM, and point the agent at LiteLLM:
+Start the server without `--envoy-port`, then start LiteLLM, and point the agent at LiteLLM:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
@@ -97,67 +96,67 @@ export ANTHROPIC_BASE_URL=http://localhost:4000
 |-------------------|-------------------|---------------------------------|
 | `api_base` | — | The server's address. |
 | `mode` | — | `[pre_call, post_call]`, so the guardrail sees replies as well as requests. |
-| `default_on` | off | `true` judges every request, not only those that name the guardrail. |
-| `unreachable_fallback` | `fail_closed` | What happens to a call the server gives no usable answer for. `fail_open` lets it through. |
+| `default_on` | off | `true` applies the guardrail to every request, not only to requests that ask for it by name. |
+| `unreachable_fallback` | `fail_closed` | What the guardrail does with a call when it gets no usable answer from the server. `fail_open` lets the call through. |
 | `timeout` | none | How many seconds the guardrail waits for the server's answer. |
-| `sidecar_headers` | none | Request headers the sentinel is shown, as names or prefixes ending in `*`. |
-| `max_reply_bytes` | 32 MiB | The largest reply held to be judged. |
+| `sidecar_headers` | none | Request headers that the guardrail passes to the sentinel, as names or as prefixes ending in `*`. |
+| `max_reply_bytes` | 32 MiB | The largest reply that the guardrail holds for the sentinel to judge. |
 
-`timeout` has no default because a sentinel may wait for a person. For a streamed reply, it counts from when the server has the whole reply. The guardrail's [README](https://github.com/meridianlabs-ai/inspect_sentinel/blob/main/src/proxies/litellm/README.md) describes the guardrail in full.
+`timeout` has no default because a sentinel may wait for a person to answer, which can take a long time. For a streamed reply, the timeout starts once the server has received the whole reply. The guardrail's [README](https://github.com/meridianlabs-ai/inspect_sentinel/blob/main/src/proxies/litellm/README.md) describes the guardrail in full.
 
 ### Differences Between Routes {#litellm-routes}
 
-LiteLLM serves any provider's model on any of its routes, in the route's format, and the guardrail judges each. Some behaviour differs by route and LiteLLM version. The guardrail is tested with LiteLLM 1.83 and 1.105.
+LiteLLM can serve any provider's model on any of its routes, in that route's format, and the guardrail judges calls on each route. Some behaviour differs by route and LiteLLM version. The guardrail is tested with LiteLLM 1.83 and 1.105.
 
--   **On `/v1/messages`, a busy refusal loses its `Retry-After`.** LiteLLM writes that route's errors with its own headers, so the client's SDK waits its own backoff before it sends the request again. `/chat/completions` and `/responses` carry it.
--   **With LiteLLM 1.83, only `/v1/messages` passes on keepalives** under `--release early`.
--   **A request that sets a field LiteLLM rewrites it from is refused**, whatever `unreachable_fallback` says. These include `extra_body` sent to LiteLLM, its prompt management fields such as `prompt_id`, and its prompt template fields. A provider's SDK sends none of them.
--   **A request with a tool LiteLLM's own MCP gateway would run is refused**, since LiteLLM would make follow-up calls the guardrail never sees.
+-   **On `/v1/messages`, LiteLLM drops the `Retry-After` header when the server refuses a call because it is busy.** LiteLLM replaces that route's error headers with its own, so the client's SDK waits for its own backoff time before it sends the request again. `/chat/completions` and `/responses` keep the header.
+-   **With LiteLLM 1.83, only `/v1/messages` passes the server's keepalives on to the client** under `--release early`.
+-   **The guardrail refuses a request that sets a field LiteLLM uses to rewrite the request**, whatever `unreachable_fallback` says. LiteLLM rewrites the request after the sentinel has judged it, so the provider would be sent something the sentinel never saw. These fields include `extra_body` sent to LiteLLM, LiteLLM's prompt management fields such as `prompt_id`, and its prompt template fields. A provider's SDK sends none of them.
+-   **The guardrail refuses a request with a tool that LiteLLM's own MCP gateway would run**, because LiteLLM would then make follow-up model calls that the guardrail never sees.
 
 ## Headers the Sentinel Sees {#headers}
 
-A sentinel is shown Inspect's own two headers, `x-inspect-context` and `x-irid`, and any you list: `--envoy-header` on the server behind Envoy, `sidecar_headers` in the guardrail behind LiteLLM. A credential is never shown, whatever you list.
+The sentinel sees Inspect's own two headers, `x-inspect-context` and `x-irid`, and any other request headers you list. Behind Envoy, list them with the server's `--envoy-header` option. Behind LiteLLM, list them in the guardrail's `sidecar_headers`. The sentinel never sees a credential, even if you list its header.
 
-The client's SDK timeout headers, `x-stainless-timeout` and `x-stainless-read-timeout`, always reach the server, which keeps to them ([The Client's Timeout](timeouts-concurrency.qmd#the-clients-timeout)). The sentinel is shown them only if you list them.
+The client's SDK timeout headers, `x-stainless-timeout` and `x-stainless-read-timeout`, always reach the server, and the server keeps to the deadline they set ([The Client's Timeout](timeouts-concurrency.qmd#the-clients-timeout)). The sentinel itself sees them only if you list them.
 
 ## What the Caller Sees {#what-the-caller-sees}
 
-The server can refuse a call, fail to judge it in time, or be out of reach. This is what each client gets while nothing of the reply has gone out, which is always so under the default `--release whole`:
+The server may refuse a call, fail to judge it in time, or be unreachable. This table shows what each client gets in each case, as long as no part of the reply has been sent to the client yet. Under the default, `--release whole`, that is always the case:
 
 | Client | Refused | Not judged in time | Sentinel server can't be reached |
 |---------------|-------------------|-------------------|-------------------|
 | Envoy | The refusal's status, in the provider's error format | 504 | 500, from Envoy |
-| LiteLLM | The refusal's status, as LiteLLM's error | 504 for the client's timeout. For `--judging-timeout`, 503, or the call goes through under `fail_open` | 503, or the call goes through under `fail_open` |
-| Inspect eval | Acts on the decision, as a sentinel in the task would. Retries a busy refusal as a rate limit | Fails the sample, or uses a reply the proxy let through and records why it was not judged | Under `required`, fails the sample. Under `auto`, the call stands and the decision is recorded as unavailable |
+| LiteLLM | The refusal's status, as LiteLLM's error | 504 if the client's timeout ran out. If `--judging-timeout` ran out, 503, or the call goes through under `fail_open` | 503, or the call goes through under `fail_open` |
+| Inspect eval | Acts on the decision, just as it does for a sentinel in the task. Retries a refusal from a busy server as it would a rate limit | Fails the sample, or uses a reply the proxy let through and records why it was not judged | Under `required`, fails the sample. Under `auto`, keeps the model call's result and records the decision as unavailable |
 
-A refusal's status is `--reject-status` for a rejected turn, 400 for a run a sentinel ended, and 429 when the server is [busy](timeouts-concurrency.qmd#how-many-calls-at-once). A rejected tool call is not a refusal: the server takes it out of the reply, and the model is sent the reason.
+The status of a refusal is `--reject-status` when the sentinel rejected every tool call in the reply, 400 when a sentinel has ended the run, and 429 when the server is [busy](timeouts-concurrency.qmd#how-many-calls-at-once). Rejecting one tool call doesn't refuse the whole model call: the server takes that tool call out of the reply, and the model is told the reason on the next request.
 
-Once part of a reply has gone out, which happens only under `--release early`, the status has been sent:
+Under `--release early`, part of a reply may already have gone out to the client. The HTTP status has then already been sent, so the client gets a refusal in a different way:
 
 | Client | Refused, or not judged, after the reply started |
 |---------------|------------------------------------------------|
-| Envoy | An error event in the stream, which the provider's SDK raises on |
+| Envoy | An error event in the stream, which the provider's SDK raises as an error |
 | LiteLLM | An error event in the stream, or `response.failed` on `/responses`. If only keepalives have gone out, `fail_open` can still pass the original reply |
-| Inspect eval | Doesn't arise: Inspect refuses a sentinel server started with `--release early` |
+| Inspect eval | Can't happen: Inspect won't connect to a sentinel server started with `--release early` |
 
 ## Releasing Replies Early {#release}
 
-By default, `--release whole`, the server holds back each reply until the sentinel has checked it, then sends it on whole. The client sees nothing meanwhile, and a refusal has its real HTTP status.
+By default (`--release whole`), the server holds back each reply until the sentinel has checked it, then sends all of it to the client. The client receives nothing in the meantime, so a refusal can use a real HTTP status.
 
-With `--release early`, the text and reasoning before the turn's first tool call reach the client as they arrive. The rest of the turn is held until the turn ends and is judged. A user of a chat agent sees the model write, and the sentinel is still given whole turns.
+With `--release early`, the server passes the text and reasoning that come before the turn's first tool call to the client as they arrive. It holds back the rest of the turn until the turn ends and the sentinel has judged it. So a user of a chat agent sees the model's text appear as it is written, and the sentinel still judges whole turns.
 
--   **Text that has gone out can't be recalled.** A sentinel that ends the run fails the turn, but the client already has its opening text. Use `whole` where a decision must withhold that text too.
+-   **Text that has gone out can't be recalled.** If the sentinel ends the run, the server fails the turn, but the client already has the turn's opening text. Use `whole` if the sentinel's decisions must be able to withhold that text too.
 -   **A refusal after text has gone out is an error event** in the stream, not a status ([What the Caller Sees](#what-the-caller-sees)).
--   **The client is sent keepalives** every `--keepalive` seconds of silence, which provider SDKs skip, so that nothing between them closes a quiet connection.
+-   **The server sends the client keepalives** after each `--keepalive` seconds of silence, so that nothing between the client and the server closes the quiet connection. Provider SDKs ignore the keepalives.
 -   **Inspect evals and `record_log_fallback: fail_closed` need `whole`.**
 
 ::: {.callout-note appearance="simple"}
-A reply held whole sends no byte until it is judged. Some clients have a deadline for the first byte apart from the one for the whole call. If Claude Code times out before a held reply starts, raise `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, and `API_TIMEOUT_MS` for the whole call. A load balancer between the client and the proxy may also close a connection that is silent for too long.
+Under `--release whole`, the client receives no bytes of a reply until the sentinel has judged it. Some clients have a deadline for the first byte, separate from the deadline for the whole call. If Claude Code times out while the server is still holding a reply, raise `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, and `API_TIMEOUT_MS` for the whole call. A load balancer between the client and the proxy may also close a connection that is silent for too long.
 :::
 
 ## The Record Log and the Proxy's Logs {#record-log}
 
-The server's [record log](logging.qmd) holds what the sentinel did with each call. It doesn't hold the requests and replies, nor what the proxy knows of each call, such as its method, path, status, sizes and duration. Keep the proxy's own log for those, and match the two on the ids each record log entry carries.
+The server's [record log](logging.qmd) holds what the sentinel did with each call. It doesn't hold the requests and replies themselves, or the details that only the proxy knows about each call, such as its method, path, status, sizes and duration. Keep the proxy's own log for those, and match the proxy's log lines to record log entries by the ids in each entry.
 
 ### What Each Log Holds {#what-each-log-holds}
 
@@ -167,21 +166,21 @@ The server's [record log](logging.qmd) holds what the sentinel did with each cal
 | The record log | The sentinel server | What the sentinel did with every call, as it happened. No requests or replies. |
 | The proxy's log | The proxy | Requests and replies, where the proxy keeps them. Not what the sentinel did. |
 
-LiteLLM keeps requests and replies in its spend logs when told to. Envoy's access log keeps no bodies in its default format. Behind Envoy, if you need the traffic kept, you need something of your own for it.
+LiteLLM keeps requests and replies in its spend logs if you configure it to. Envoy's access log doesn't keep request or reply bodies in its default format, so behind Envoy you need your own way to keep the traffic, if you need it.
 
 ### Standard Output {#standard-output}
 
-With `record_log: stdout`, started with `python -m inspect_sentinel.sidecar`, standard output carries record log entries alone. Everything else goes to standard error: uvicorn's access log, the server's own logging, and anything the sentinel's code prints. Every entry carries `record_log`, its log's id, so a log system that merges the two streams can still tell entries from other lines.
+With `record_log: stdout`, a server started with `python -m inspect_sentinel.sidecar` writes only record log entries to standard output. Everything else goes to standard error: uvicorn's access log, the server's own logging, and anything the sentinel's code prints. Every entry has a `record_log` field that holds its log's id, so a log system that merges the two streams can still tell entries apart from other lines.
 
 ::: {.callout-note appearance="simple"}
-A server started with standard output closed still starts, but can write no entry. Each call then meets `record_log_fallback` (see [Missing Entries](logging.qmd#missing-entries)).
+If standard output is closed, the server still starts, but it can't write any entries. Each call is then handled as `record_log_fallback` says (see [Missing Entries](logging.qmd#missing-entries)).
 :::
 
 ### Keeping It From Being Rewritten {#keeping-it-from-being-rewritten}
 
-The server only adds entries. Keeping them from being changed is up to you, in the log system that takes them.
+The server only ever adds entries to the record log. It's up to you to keep the entries from being changed, in the log system that receives them.
 
-Have your container runtime or process supervisor ship the server's standard output to storage that neither the server's process nor the agents it watches can change or delete. For example, a log service they hold no credentials for, or a bucket with write-once retention, such as S3 Object Lock. A log file on the server's own host isn't safe: the server's process could open it.
+Have your container runtime or process supervisor ship the server's standard output to storage that neither the server's process nor the agents it watches can change or delete. For example, a log service they hold no credentials for, or a bucket with write-once retention, such as S3 Object Lock. A log file on the server's own host isn't safe: the server's process could open the file and change it.
 
 ### Matching the Proxy's Log {#matching-the-proxys-log}
 
@@ -190,21 +189,21 @@ Each record log entry about a call has two ids:
 | Field | What it is |
 |-------------------|-----------------------------------------------------|
 | `exchange` | An id made fresh for each request and its reply. Match on this one. |
-| `proxy_call_id` | The proxy's own id for the call, where it sent one. A caller can set it, so two calls can share one. |
+| `proxy_call_id` | The proxy's own id for the call, if the proxy sent one. A caller can set this id, so two calls can have the same one. |
 
 #### LiteLLM
 
-The LiteLLM guardrail writes each call's `exchange` id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, before anything else. So a request the guardrail refuses carries it too. Match an entry's `exchange` to `inspect_sentinel_id` in LiteLLM's logging callbacks (the standard logging payload) or its spend-log rows.
+The LiteLLM guardrail writes each call's `exchange` id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, before it does anything else with the call. So even a request that the guardrail refuses has the id. Match an entry's `exchange` to `inspect_sentinel_id` in LiteLLM's logging callbacks (the standard logging payload) or its spend-log rows.
 
 The guardrail also sends LiteLLM's call id as `proxy_call_id`. Prefer `inspect_sentinel_id`: a successful call's spend-log row is filed under the provider's reply id, not LiteLLM's call id.
 
 ::: {.callout-note appearance="simple"}
-A call on a route the guardrail doesn't judge has no `inspect_sentinel_id` and no entry. A call refused on `/v1/messages` has no `inspect_sentinel_id` in its spend-log row, as LiteLLM builds that row from `metadata` alone. Its logging callbacks still carry it.
+A call on a route the guardrail doesn't judge has no `inspect_sentinel_id` and no record log entry. A call refused on `/v1/messages` has no `inspect_sentinel_id` in its spend-log row, because LiteLLM builds that row from `metadata` alone. The id is still in the payload that LiteLLM's logging callbacks receive.
 :::
 
 #### Envoy
 
-The Envoy external processor gives Envoy each call's `exchange` id as dynamic metadata. The configuration written by `python -m inspect_sentinel.sidecar.envoy` has no access log. Add one to its `http_connection_manager` that writes the id:
+The Envoy external processor passes each call's `exchange` id to Envoy as dynamic metadata. The configuration written by `python -m inspect_sentinel.sidecar.envoy` has no access log. Add one to its `http_connection_manager` that writes the id:
 
 ``` yaml
 access_log:
@@ -224,17 +223,17 @@ access_log:
         duration: "%DURATION%"
 ```
 
-Then match each record log entry's `exchange` to the line's `exchange`. Don't match on `request_id` (the entry's `proxy_call_id`): Envoy keeps an `x-request-id` the caller sent, so two calls can share one.
+Then match each record log entry's `exchange` to the line's `exchange`. Don't match on `request_id` (the entry's `proxy_call_id`): if the caller sends an `x-request-id`, Envoy keeps it rather than making a new one, so two calls can have the same id.
 
 ::: {.callout-note appearance="simple"}
-A request the external processor never answered has no `exchange` in its line. That includes a path Envoy has no route for, and a request Envoy failed because the sentinel server was out of service under `record_log_fallback: fail_closed`. Envoy flushes its access log every ten seconds unless started with another `--file-flush-interval-msec`. The line has no request or reply bodies.
+If the external processor never answered a request, the request's access log line has no `exchange`. This happens for a path Envoy has no route for, and for a request that Envoy failed because the sentinel server was out of service under `record_log_fallback: fail_closed`. Envoy flushes its access log every ten seconds unless started with another `--file-flush-interval-msec`. The line has no request or reply bodies.
 :::
 
 ### Under `fail_closed` {#under-fail-closed}
 
-Once the record log fails under `record_log_fallback: fail_closed` (see [Failing Closed](logging.qmd#failing-closed)), the server answers the proxy that each call is not judged, with the error `unlogged`:
+Under `record_log_fallback: fail_closed`, once the server fails to write the record log (see [Failing Closed](logging.qmd#failing-closed)), it tells the proxy that it didn't judge each call, with the error `unlogged`:
 
 -   **LiteLLM** refuses such a call unless its `unreachable_fallback` is `fail_open`. Its default, `fail_closed`, refuses it.
--   **Envoy** fails the request, as the configuration the server writes says to.
+-   **Envoy** fails the request, as the configuration written by `python -m inspect_sentinel.sidecar.envoy` tells it to.
 
-Behind LiteLLM, a call its provider failed reaches its caller with LiteLLM's own error, whatever the server says of it.
+Behind LiteLLM, if the provider fails a call, the caller gets LiteLLM's own error, whatever the server decided about the call.

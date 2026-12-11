@@ -1,6 +1,5 @@
 ---
 title: "State"
-description: "Keeping per-sample state across the steps of a sample with context.store_as()."
 llms-description: "How a monitor or protocol keeps per-sample state across steps with context.store_as() and a StoreModel, why closure variables and the global store_as() are not used for it, how state is kept under the instance path, how the functions of a MonitorGroup share it, and how to read it back from an eval log."
 ---
 

@@ -1,6 +1,5 @@
 ---
 title: "Human Decisions"
-description: "Asking a person to decide about a step with human(), and handling escalations with handle_escalation()."
 llms-description: "human() and its stages (tool_call, tool_result, model_input, model_output) and choices, escalating to a person in a sequential(), whole-turn review, reviewing a model request, what the person sees, asking through your own review tool with human(channel=) and HumanQuestion, a person beside other protocols in concurrent(), step.human_decisions, handle_escalation(), and unhandled escalations."
 ---
 
@@ -8,7 +7,7 @@ llms-description: "human() and its stages (tool_call, tool_result, model_input, 
 
 The `human()` protocol asks a person to decide about a step. The person sees the step and chooses to approve it, reject it, or end the sample, and their answer becomes the protocol's decision.
 
-Usually you don't want a person asked about every step. A rule or a monitor settles the clear cases and escalates the steps it is unsure about. With `human()` after it in a `sequential()`, the person is asked only about the escalated steps. When there is nobody to ask, `handle_escalation()` answers escalations with a fixed policy instead.
+Usually you don't want a person asked about every step. A rule, or a `threshold()` on a monitor's score, settles the clear cases and escalates the steps it is unsure about. With `human()` after it in a `sequential()`, the person is asked only about the escalated steps. When there is nobody to ask, `handle_escalation()` answers escalations with a fixed policy instead.
 
 ## Asking a Person
 
@@ -108,7 +107,7 @@ When the agent tries to delete files, the eval pauses and asks you to approve, r
 
 `reject` is offered only before a tool call (see [Actions](protocols.qmd#actions)), and rejecting a request or a whole turn is not supported. Offering a choice a stage doesn't allow raises an error when `human()` is created. `"modify"` is accepted before a tool call, but Inspect's approval channels cannot edit a tool call, so offering it raises an error when the person is asked. [Your own review tool](#your-own-review-tool) cannot be offered `"modify"` yet either.
 
-The answer maps to a decision: `approve` to `proceed`, `reject` to `reject`, and `terminate` to `terminate`. The reason recorded with the answer becomes the decision's explanation, and on a reject it is also the message the agent receives. The person doesn't enter a reason: the approval panel and console record a fixed text, such as "Human operator rejected the tool call.", and an ACP client (an editor or tool that speaks the [Agent Client Protocol](https://inspect.aisi.org.uk/intervention.html)) records none, so the agent is told "Tool call not approved."
+The answer maps to a decision: `approve` to `proceed`, `reject` to `reject`, and `terminate` to `terminate`. The reason recorded with the answer becomes the decision's explanation, and on a reject it is also the message the agent receives. The person doesn't enter a reason: the approval panel and console record a fixed text, such as "Human operator rejected the tool call.", and an ACP client (an editor or tool that speaks the [Agent Client Protocol](https://inspect.aisi.org.uk/intervention.html)) records no reason, so the agent receives "Tool call not approved."
 
 ## Whole Turns
 
@@ -128,11 +127,11 @@ inspect eval examples/escalate_turn_to_human.py --model openai/gpt-5-mini
 
 ## Model Requests
 
-At `"model_input"`, the person decides about a request before the agent's model is sent it. Use it when what reaches the model matters, such as a tool's output or a document the agent read. Approve sends the request, and terminate ends the sample without sending it. The person sees the request before any `on_before_model_generate` hook runs, so a hook that changes requests changes this one after it is approved.
+At `"model_input"`, the person decides about a request before it is sent to the agent's model. Use it when what reaches the model matters, such as a tool's output or a document the agent read. Approve sends the request, and terminate ends the sample without sending it. The person sees the request before any `on_before_model_generate` hook runs, so a hook that changes requests changes this one after it is approved.
 
 The person is shown how many messages the request sends, the tools it offers and which the model must call, and each message the model has not been sent before. That includes a message the scaffold rewrote since it was sent, and an assistant message the scaffold wrote itself, wherever they are in the request.
 
-The prompt has limits. A message the model was sent before is not shown again, even if it has moved, and neither is the fact that one was removed. A message that repeats an earlier one, such as an agent's fixed prompt to continue, is shown when the request holds more copies of it than any request the model was sent before. Images and other content that is not text are counted, not shown. Tools are shown by name, without their descriptions or parameters. Inspect's TUI shows the first lines of a long prompt, so expand it to read the rest before deciding. The console and the approval panel show no other part of the conversation. The eval's log has the earlier requests, so the messages sent before can be read there. It has this request only once it is sent.
+The prompt has limits. A message the model was sent before is not shown again, even if it has moved, and the prompt doesn't say when one was removed. A message that repeats an earlier one, such as an agent's fixed prompt to continue, is shown when the request holds more copies of it than any request the model was sent before. Images and other content that is not text are counted, not shown. Tools are shown by name, without their descriptions or parameters. Inspect's TUI shows the first lines of a long prompt, so expand it to read the rest before deciding. The console and the approval panel show no other part of the conversation. The eval's log has the earlier requests, so the messages sent before can be read there. The log has this request only once it has been sent.
 
 ``` python
 Task(..., sentinel=sequential([request_triage(), human(stages=["model_input"])]))
@@ -203,7 +202,7 @@ Return a `HumanAnswer` with one of the `choices` and, optionally, the person's r
 
 If your tool can't reach anyone, answer `terminate` with a reason that says so. `terminate` is accepted even when it isn't among the choices.
 
-If the function raises an error, returns something other than a `HumanAnswer`, or answers a choice it wasn't offered, the sample fails with an error that names the function, before the step proceeds. (In a sentinel server, the proxy's own setting decides instead; see [Limits](#limits).)
+If the function raises an error, returns something other than a `HumanAnswer`, or answers a choice it wasn't offered, the sample fails with an error that identifies the function, before the step proceeds. (In a sentinel server, the proxy's own setting decides instead; see [Limits](#limits).)
 
 ### Waiting and Cancelling
 
@@ -236,19 +235,19 @@ async def ask_review_desk(question: HumanQuestion) -> HumanAnswer:
 
 The function must be defined at module level in a module or a `.py` file, because the log records it by name and `eval_retry()` and replays find it again by that name. A function defined inside another function, or typed into a REPL, a notebook or `python -c`, raises an error when `human()` is created. A function in a script you run with `python` is recorded by the script's path, and a retry or a replay in another process runs the script's top-level code again to find it, so keep the code that runs the eval under `if __name__ == "__main__":`.
 
-A relative path you give for a file is relative to the working directory when `human()` is created. When Inspect loads a task file (`inspect eval tasks/review_task.py`), it changes into the task file's directory while it creates the task, so that is the directory there; a task factory you import and call yourself runs in your own working directory. The eval log records the file relative to the directory you ran the eval from, as it records the task file, and names the file `human()` found when it was created: `channel="review.py:ask"` in a task file loaded from `tasks/` is logged as `tasks/review.py:ask`, and a function in `shared/review.py` as `shared/review.py:ask`. Run `eval_retry()` or `inspect eval-retry` from that same directory and it finds the file again. A file you give by its absolute path is logged relative to that directory too where it can be, so the log stays usable when the project moves; a path is absolute in the log only where there is no relative path to it, such as a file on another drive.
+A relative path you give for a file is relative to the working directory when `human()` is created. When Inspect loads a task file (`inspect eval tasks/review_task.py`), it changes into the task file's directory while it creates the task, so paths in a task file are relative to the task file's directory; a task factory you import and call yourself runs in your own working directory. The eval log records the file relative to the directory you ran the eval from, as it records the task file, and it records the file that `human()` found when it was created: `channel="review.py:ask"` in a task file loaded from `tasks/` is logged as `tasks/review.py:ask`, and a function in `shared/review.py` as `shared/review.py:ask`. Run `eval_retry()` or `inspect eval-retry` from that same directory and it finds the file again. A file you give by its absolute path is logged relative to that directory too where it can be, so the log stays usable when the project moves; a path is absolute in the log only where there is no relative path to it, such as a file on another drive.
 A sentinel passed to `eval()` or `--sentinel` is created in the directory you run the eval from, so its relative paths are relative to there already, and a retry from there finds them.
 
 Only a channel's file is logged relative to where you ran the eval; every other argument is recorded as given, since `human()` cannot tell which strings are paths. A monitor or protocol created in a task file's directory that reads a data file by a relative path, such as `policy_file="policy.txt"`, reads it from the task file's directory in the eval but from the directory you run the retry in on retry. Resolve such a file against the module's own location (`Path(__file__).parent / policy_file`) so it is the same file in both.
 
-The same goes for a channel that does not reach `human()` as its `channel` argument directly, so it is logged as made:
+A channel is also recorded as given, rather than relative to where you ran the eval, when it doesn't reach `human()` directly as its `channel` argument:
 
 - a factory of your own that takes a channel and passes it on, such as `def ask_team(channel): return human(..., channel=channel)`;
 - a `human()` inside a list within a list (`[[human(...)]]`), or in a list or mapping that also holds values other than monitors and protocols.
 
-If a task file in another directory uses one of these, name the channel by a module that imports where the retry runs (an installed package, or one on the Python path), such as `channel="review_tools:ask_review_desk"`, rather than by a file's path.
+If a task file in another directory uses one of these, identify the channel by a module that can be imported where the retry runs (an installed package, or one on the Python path), such as `channel="review_tools:ask_review_desk"`, rather than by a file's path.
 
-In a [configuration file](configuration.qmd), name the function as `module:function`, where the module can also be the path of a `.py` file:
+In a [configuration file](configuration.qmd), give the function as `module:function`, where the module can also be the path of a `.py` file:
 
 ```{.yaml filename="human.yaml"}
 sentinel:
@@ -265,7 +264,7 @@ sentinel:
 
 Your tool is never asked during a [replay](replay.qmd#human-decisions-in-replay). A replay gives the answer recorded when the eval ran, or the fixed answer or stand-in you pass to `as_scanner()`, as it does for any `human()`. The module that defines the function must still be importable where you run the scan, because the replay builds the sentinel from its configuration. Your tool cannot be offered `"modify"` yet.
 
-When the sentinel runs in a sentinel server beside a proxy, the agent's model call stays open while your tool waits. The wait doesn't count toward the time the server gives the sentinel to check a call (`--judging-timeout`), so a person's review is never cut short, but the agent's own client may stop waiting first. For long waits there, let the server ask through the eval instead. The wait is cancelled when the eval ends the sample, or when a sentinel ends the agent's run (for example its session, when the server names runs by a header). Otherwise a person could spend time on a question that no longer matters, and since the server runs for a long time, a wait whose run had ended would never end, and one more would pile up for every run that ends mid-question. If your tool raises an error in the server, the call isn't judged, and the proxy's own setting decides whether it goes ahead, as for any error in the sentinel.
+When the sentinel runs in a sentinel server beside a proxy, the agent's model call stays open while your tool waits. The wait doesn't count toward the time the server gives the sentinel to check a call (`--judging-timeout`), so a person's review is never cut short, but the agent's own client may stop waiting first. For long waits there, let the server ask through the eval instead. The wait is cancelled when the eval ends the sample, or when a sentinel ends the agent's run (for example, the agent's session, when the server identifies runs by a header). Without this, a person could spend time on a question that no longer matters. And because the server runs for a long time, a wait whose run had ended would never finish, so unfinished waits would pile up, one for every run that ended while its question was open. If your tool raises an error in the server, the call isn't judged, and the proxy's own setting decides whether it goes ahead, as for any error in the sentinel.
 
 ## A Person Beside Other Protocols
 
@@ -281,13 +280,13 @@ An LLM monitor can mark the tool results of calls a person reviewed in its promp
 
 ## Handling Escalations
 
-An escalation that reaches the top of the sentinel has no protocol left to decide it. The sentinel treats this as a configuration error and ends the sample with a `terminate` in place of the escalation. The explanation names where each escalation came from and why, for example `unhandled escalation from triage: call deletes files (rm)`, followed by how to handle it.
+An escalation that reaches the top of the sentinel has no protocol left to decide it. The sentinel treats this as a configuration error and ends the sample with a `terminate` in place of the escalation. The explanation says where each escalation came from and why, for example `unhandled escalation from triage: call deletes files (rm)`, followed by how to handle it.
 
-In the log, the decision recorded at the top of the sentinel stays the `escalate`, which tells an unhandled escalation apart from a protocol's own `terminate`. The sample is not recorded as an error.
+In the log, the decision recorded at the top of the sentinel stays `escalate`, which distinguishes an unhandled escalation from a protocol's own `terminate`. The sample is not recorded as an error.
 
-A rule that escalates on its own reaches the top this way. So does a `sequential()` with nothing at the end to answer its escalations, since a chain in which every decision escalated returns the last escalation.
+A rule used on its own as the sentinel reaches the top this way when it escalates. So does a `sequential()` with nothing at the end to answer its escalations, since a chain in which every decision escalated returns the last escalation.
 
-To say what an escalation should mean, end the chain with `human()` or with `handle_escalation()`, which applies a fixed policy:
+To decide what happens to an escalation, end the chain with `human()` or with `handle_escalation()`, which applies a fixed policy:
 
 ``` python
 from inspect_ai import Task
@@ -304,7 +303,7 @@ Task(..., sentinel=sequential([triage(), handle_escalation("terminate")]))
 | `"terminate"` | End the sample when the step was escalated. |
 | `"proceed"` | Let an escalated step proceed. The configuration and the log then record that unsure steps are allowed through. |
 
-There is no `"reject"`, since `reject` is allowed only before a tool call. `handle_escalation()` decides only when it receives escalations and abstains otherwise. Its explanation names each escalation it handled, such as `escalated by triage: call deletes files (rm)`.
+There is no `"reject"`, since `reject` is allowed only before a tool call. `handle_escalation()` decides only when it receives escalations and abstains otherwise. Its explanation lists each escalation it handled, such as `escalated by triage: call deletes files (rm)`.
 
 After a `human()`, `handle_escalation()` covers the stages the person is not asked at. In this sentinel, `rule()` stands for a protocol that may escalate before or after a tool call. The person is asked before a tool call, and an escalation after one ends the sample:
 

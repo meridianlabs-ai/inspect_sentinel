@@ -1,6 +1,5 @@
 ---
 title: "Inspect Sentinel"
-description: "Run monitors and protocols before and after each tool call and model call that an Inspect agent makes."
 llms-description: "What Inspect Sentinel is (sentinels, monitors, protocols and rules on Task(sentinel=...)), how to install it, and a short complete example: a rule that rejects network commands, run with inspect eval and read in inspect view."
 ---
 
@@ -18,13 +17,13 @@ Welcome to Inspect Sentinel, a package for overseeing [Inspect](https://inspect.
 
 Inspect Sentinel runs code you write before and after each tool call that an Inspect agent makes, and before and after each call to the agent's model. You add this code to a task with `Task(sentinel=...)`.
 
-A sentinel can run in your eval, or on a sentinel server beside a model proxy such as Envoy or LiteLLM, where it can also oversee agents that run no eval. See [Deployment](deployment.qmd) for the two.
+A sentinel can run in your eval, or on a sentinel server beside a model proxy such as Envoy or LiteLLM, where it can also oversee agents that don't run in an Inspect eval. See [Deployment](deployment.qmd) to choose between the two.
 
 The guide uses four terms throughout:
 
 - A *monitor* looks at a step, such as a tool call about to run, and reports a suspicion score from 0.0 to 1.0. A monitor never acts.
 - A *protocol* decides what happens at a step: `proceed`, `reject`, `modify`, `terminate`, or `escalate`. It may run monitors first and act on their scores.
-- A *rule* is a protocol that runs no monitors.
+- A *rule* is a protocol that decides by itself, without running any monitors.
 - A *sentinel* is what you pass to `Task(sentinel=...)`: one protocol, possibly with monitors and other protocols under it.
 
 ![](diagrams/sentinel.excalidraw)
@@ -118,7 +117,7 @@ def sentinel_example() -> Task:
 
 The type of `step` says when the rule runs: `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. The rule *abstains* (returns `None`) for tools other than `bash()`. It rejects a `bash()` command that uses any of the `NETWORK_COMMANDS` and lets the rest proceed.
 
-A reject carries two texts. The *explanation*, the first argument, is recorded in the log and never shown to the agent. The *message* is what the agent is told, as the tool call's error. The agent then continues.
+A rejection has two pieces of text. The *explanation*, the first argument, is recorded in the log and never shown to the agent. The *message* is what the agent sees, as the tool call's error. The agent then continues.
 
 Run the task with [Docker](https://docs.docker.com/get-docker/) running:
 
@@ -141,7 +140,7 @@ Then open the log viewer:
 inspect view
 ```
 
-Open the `download` sample. When the agent runs `curl`, its tool call shows **Rejected** with the rule's explanation. In place of the output it shows **Did not run**, followed by the message the agent was told. See [Log Viewer](transcript.qmd) for everything the viewer shows.
+Open the `download` sample. When the agent runs `curl`, its tool call shows **Rejected** with the rule's explanation. In place of the output it shows **Did not run**, followed by the message the agent received. See [Log Viewer](transcript.qmd) for everything the viewer shows.
 
 <!-- screenshot: the download sample in inspect view, a bash() tool call with curl showing the Rejected summary row, the explanation "command uses curl", and "Did not run" with the agent's message -->
 

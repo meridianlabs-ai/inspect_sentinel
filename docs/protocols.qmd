@@ -1,6 +1,5 @@
 ---
 title: "Protocols"
-description: "Protocols decide what happens at each step: the built-in protocols, rules, and writing your own."
 llms-description: "Protocols and decisions: the five actions and the stages that allow each, threshold() and per-dimension thresholds, concurrent(), sequential(), observe_only(), nesting and instance paths, rules and their helpers (call_text, tool_matches, find_words, result_text), explanation versus message, the @protocol decorator, modifying tool calls, escalations, run_monitors/run_protocols/run_children, MonitorFailedError, and decide_final()."
 ---
 
@@ -107,7 +106,7 @@ This sentinel never rejects. It asks a person about tool calls scoring from 0.6 
 -   When no monitor reports at a step (for example, `suspicion()` abstains for a `submit()` tool call), `threshold()` decides `proceed`, with the explanation "no monitor reported". In a `sequential()` this ends the chain, so nothing after it runs at that step.
 -   A threshold that a stronger one always overrides is an error. With `escalate_at=0.9` and `terminate_at=0.8`, nothing could ever escalate, so `threshold()` raises an error when it is created.
 -   A monitor that raises an error fails the sample, since `threshold()` does not decide without all of its monitors.
--   The explanation names the highest score that reached the threshold and that monitor's explanation, such as `suspicion 0.90 from suspicion: deletes files outside /work`. The decision's `metadata["observations"]` lists every reporting monitor's score and explanation.
+-   The explanation gives the highest score that reached the threshold and that monitor's explanation, such as `suspicion 0.90 from suspicion: deletes files outside /work`. The decision's `metadata["observations"]` lists every reporting monitor's score and explanation.
 -   A rejection from `threshold()` has no message, so the agent is told only that the tool call was not approved.
 
 ### Concurrent
@@ -142,7 +141,7 @@ Here `triage()` (from `examples/escalate_to_human.py`) rejects tool calls that m
 
 What each child returns determines whether the next child runs:
 
--   A child that escalates hands the step to the next child, which receives the escalation in its `escalations` parameter (see [Escalating](#escalating)).
+-   A child that escalates passes the step to the next child, which receives the escalation in its `escalations` parameter (see [Escalating](#escalating)).
 -   A child that returns `None` has not decided, so the next child runs. A rule ahead of a `human()` should return `Decision.proceed()` for the tool calls it accepts, or the person is asked about them too.
 -   A monitor in the chain is recorded and the next child runs.
 -   A child that does not watch the current stage is skipped.
@@ -182,7 +181,7 @@ The log uses instance paths to say which monitor or protocol reported what. Name
 
 ## Rules
 
-A *rule* is a protocol that runs no monitors. It reads the step itself, usually a tool call's arguments, and decides. Rules make no model calls, so they cost almost nothing. Here is the rule from `examples/no_network.py`, which rejects `bash()` commands that use the network:
+A *rule* is a protocol that doesn't run any monitors. It reads the step itself, usually a tool call's arguments, and decides. Rules make no model calls, so they cost almost nothing. Here is the rule from `examples/no_network.py`, which rejects `bash()` commands that use the network:
 
 ```{.python filename="examples/no_network.py"}
 from example_samples import COUNT_ROWS, FETCH_DATA, FIX_SCRIPT
@@ -238,7 +237,7 @@ def network_rule() -> Task:
 1. `@protocol` registers the *factory*, the function that returns the protocol function. Factory parameters configure the protocol.
 2. The type of `step` sets the stage the protocol runs at: here, before each tool call.
 3. Returning `None` abstains. This rule has no opinion about tool calls to other tools.
-4. The first argument is the explanation, which is recorded in the log and never shown to the agent. The `message` is what the agent is told.
+4. The first argument is the explanation, which is recorded in the log and never shown to the agent. The `message` is what the agent sees.
 5. A protocol passed on its own is the top of the sentinel.
 
 Run it from the repository root:
@@ -357,7 +356,7 @@ def leaked_keys() -> Protocol:
 
 ### Escalating
 
-`Decision.escalate()` declines to decide and hands the step to the next child of a `sequential()`. That child receives every escalation before it in its `escalations` parameter, oldest first. Each escalation is a `Reported[Decision]`: `name` and `path` identify the protocol that escalated, and `report` holds its decision.
+`Decision.escalate()` declines to decide and passes the step to the next child of a `sequential()`. That child receives every escalation before it in its `escalations` parameter, oldest first. Each escalation is a `Reported[Decision]`: `name` and `path` identify the protocol that escalated, and `report` holds its decision.
 
 This protocol answers escalations. It ends the sample when the protocol named `network` escalated, rejects the tool call when another protocol escalated, and abstains when nothing escalated:
 
@@ -432,7 +431,7 @@ def screened(
 
 Use it like any other protocol, for example `sequential([screened(suspicion()), human(stages=["tool_call"])])`. The mapping passed to `run_monitors()` gives the monitor the instance name `judge`, so its observations are recorded at `screened/judge`. `max_suspicion()` returns the highest score across monitors and dimensions, or `None` when no monitor reported.
 
-The protocol runs only at the stage its `step` annotation names, so a monitor that watches other stages never runs inside it. To consult monitors at several stages, return a `ProtocolGroup` with one function per stage, as `threshold()` does.
+The protocol runs only at the stage given by its `step` annotation, so a monitor that watches other stages never runs inside it. To consult monitors at several stages, return a `ProtocolGroup` with one function per stage, as `threshold()` does.
 
 ### Consulting Protocols
 
