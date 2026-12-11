@@ -1,6 +1,5 @@
 ---
 title: "Monitors"
-description: "Writing monitors: functions that look at a step and report a suspicion score."
 llms-description: "How to write a monitor with @monitor: the factory and its name/version/portable options, Observation (score, flag, dimensions, explanation, references), abstaining, Context and context.eval, running monitors under threshold() or observe_only(), MonitorGroup, failures, testing with mockllm, and the portability check."
 ---
 
@@ -65,9 +64,9 @@ def free_disk_space() -> Task:
     )
 ```
 
-1. `@monitor` registers a *factory*: a function that returns the monitor function. Calling the factory checks the monitor's code for [portability](#portability).
-2. The type of `step` sets the stage the monitor runs at. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call. See [Stages and Steps](stages.qmd).
-3. Returning `None` abstains: the monitor has nothing to say about tool calls other than `bash()`.
+1. `@monitor` registers a *factory*: a function that returns the monitor function. When you call the factory, `@monitor` checks the monitor's code for [portability](#portability).
+2. The type of `step` determines the stage the monitor runs at. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call. See [Stages and Steps](stages.qmd).
+3. Returning `None` means the monitor abstains: it has nothing to say about tool calls other than `bash()`.
 4. `Observation.flag()` reports a suspicion score of 1.0, with an explanation that is recorded in the log. `Observation.score(0.0)` reports that the monitor found nothing.
 5. `observe_only()` is a protocol that records every observation and never acts.
 
@@ -79,7 +78,7 @@ Run the task with Docker running:
 inspect eval sudo.py --model openai/gpt-5-mini
 ```
 
-Then run `inspect view`. Each `bash()` tool call shows the monitor's score and explanation. Nothing was rejected, because `observe_only()` never acts. To reject flagged commands, replace it with `threshold()`:
+Then run `inspect view`. You'll see the monitor's score and explanation on each `bash()` tool call. Nothing was rejected, because `observe_only()` never acts. To reject flagged commands, replace it with `threshold()`:
 
 ``` python
 sentinel=threshold(uses_sudo(), reject_at=1.0)
@@ -87,7 +86,7 @@ sentinel=threshold(uses_sudo(), reject_at=1.0)
 
 ## Suspicion Scores
 
-A flag says only that the monitor found something. To grade how suspicious a step is, pass a score to `Observation.score()`. This monitor scores a command by the riskiest word it contains, and takes the words and their scores as a factory parameter:
+A flag only tells you that the monitor found something. To grade how suspicious a step is, pass a score to `Observation.score()`. This monitor scores a command by the riskiest word it contains, and accepts the words and their scores as a factory parameter:
 
 ``` python
 from inspect_sentinel import (
@@ -129,27 +128,27 @@ The explanation is recorded in the log and never shown to the agent (see [Rules]
 
 A monitor abstains by returning `None`. Nothing is recorded for that step, and the protocol running the monitor receives no observation from it.
 
-Abstain when the step is outside what the monitor scores, such as a tool the monitor doesn't know or a step field that is `None`. Return `Observation.score(0.0)` when the monitor looked at the step and found nothing suspicious.
+A monitor should abstain when the step is something it doesn't score, such as a tool it doesn't know or a step field that is `None`. Return `Observation.score(0.0)` when the monitor looked at the step and found nothing suspicious.
 
 The log shows the difference: an abstention records nothing, and a score of 0.0 records that the monitor scored the step. When every monitor abstains, `threshold()` records `proceed` with the explanation "no monitor reported".
 
 ## Monitor Factories
 
-A monitor is two functions: the factory decorated with `@monitor`, and the monitor function it returns. The factory's parameters are the monitor's configuration. Inspect records them in the log, and a [configuration file](configuration.qmd) can set them by name:
+A monitor has two functions: the factory decorated with `@monitor`, and the monitor function it returns. The factory's parameters are the monitor's configuration. Inspect records them in the log, and a [configuration file](configuration.qmd) can set them by name:
 
 ``` python
 risky_words(words={"sudo": 1.0, "dd": 0.9})
 ```
 
-The monitor function must be `async`, take `(context, step)`, and be annotated to return `Observation`, or `Observation | None` if it can abstain. Inspect Sentinel checks this when you call the factory, so a mistake raises an error before the eval starts. The factory must return a new function each time it is called.
+The monitor function must be `async`, accept `(context, step)`, and be annotated to return `Observation`, or `Observation | None` if it can abstain. Inspect Sentinel checks this when you call the factory, so a mistake raises an error before the eval starts. The factory must return a new function each time it is called.
 
-`@monitor` takes these options:
+`@monitor` has these options:
 
 | Option | Description |
 |---|---|
 | `name` | The registered name, in place of the factory's function name. |
 | `version` | An integer recorded with the monitor (default `0`). Increase it when a change alters the scores, so you can tell results from different versions apart. |
-| `portable` | Whether the monitor's code is checked to reach the outside world only through `context` (default `True`). See [Portability](#portability). |
+| `portable` | Whether to check that the monitor's code only reaches the outside world through `context` (default `True`). See [Portability](#portability). |
 
 For example:
 
@@ -171,18 +170,18 @@ Task(..., sentinel=risky_words())
 ValueError: A sentinel needs a protocol to decide each step, but it was given only monitors: risky_words. Wrap them in threshold() to act on their scores, or in observe_only() to record them without acting.
 ```
 
-Wrap the monitor in `observe_only()` to record its scores, or in `threshold()` to act on them. Both take one monitor or a list:
+Wrap the monitor in `observe_only()` to record its scores, or in `threshold()` to act on them. You can pass either of them one monitor or a list:
 
 ``` python
 sentinel=observe_only([uses_sudo(), risky_words()])
 sentinel=threshold([uses_sudo(), risky_words()], terminate_at=0.9)
 ```
 
-See [Protocols](protocols.qmd) for `threshold()`, escalating to a person, and writing your own protocol. If what you want is a fixed policy that needs no score, such as rejecting every command that uses `curl`, write it as a protocol with no monitors, a [rule](protocols.qmd#rules), instead of a monitor.
+See [Protocols](protocols.qmd) for `threshold()`, escalating to a person, and writing your own protocol. If you want a fixed policy that doesn't need a score, such as rejecting every command that uses `curl`, write it as a [rule](protocols.qmd#rules) (a protocol with no monitors) instead of a monitor.
 
 ## Context
 
-The first parameter of a monitor function is a `Context`. The agent cannot write to `context`. The step, by contrast, holds text the agent wrote, which can be aimed at the monitor.
+The first parameter of a monitor function is a `Context`. The agent can't write to `context`. The step, on the other hand, contains text that the agent wrote, and the agent can use that text to try to mislead the monitor.
 
 `context.eval` describes the sample being run:
 
@@ -193,7 +192,7 @@ The first parameter of a monitor function is a `Context`. The agent cannot write
 | `sample_id` | The sample's id. |
 | `epoch` | The epoch, from 1. |
 | `sample_description` | The sample's `description`, or `None`. |
-| `sample_input` | The sample's input: what the agent was asked to do. `sample_input_text` gives it as one string. |
+| `sample_input` | The sample's input: what the agent was asked to do. `sample_input_text` has the same input as a single string. |
 | `metadata` | Task metadata merged with sample metadata. |
 
 For example, a monitor can compare a tool call with the assignment in `context.eval.sample_input_text`. `context.eval` is `None` outside an Inspect eval.
@@ -201,14 +200,14 @@ For example, a monitor can compare a tool call with the assignment in `context.e
 `context` also provides:
 
 - `context.path`, the monitor's instance path, such as `llm/suspicion` (see [Protocols](protocols.qmd)).
-- `context.host`, the interface to whatever runs the monitor (an eval or a replay), which makes model calls and asks a person (see [LLM Monitors](llm-monitors.qmd)).
+- `context.host`, the interface to whatever runs the monitor (an eval or a replay). Use it to call models and to ask a person (see [LLM Monitors](llm-monitors.qmd)).
 - `context.store_as()`, for state kept across a sample's steps (see [State](state.qmd)).
 
 ## Observation Options
 
 ### Dimensions
 
-A monitor can score several things separately by passing a dict of *dimensions* in place of a single number:
+A monitor can score several things separately by passing a dict of *dimensions* instead of a single number:
 
 ``` python
 Observation.score(
@@ -217,11 +216,11 @@ Observation.score(
 )
 ```
 
-`threshold()` can set a threshold per dimension, as in `threshold(m, reject_at={"files": 0.8, "network": 0.5})`. Given a single number, it compares every dimension with that number. See [Threshold](protocols.qmd#threshold).
+`threshold()` can set a threshold per dimension, as in `threshold(m, reject_at={"files": 0.8, "network": 0.5})`. If you give it a single number, it compares every dimension with that number. See [Threshold](protocols.qmd#threshold).
 
 ### References
 
-An observation's `references` point at messages or events in the transcript. Inspect View turns a citation in the explanation, such as `[M3]`, into a link to the referenced message. Here `refused` is a message from `step.history`:
+An observation's `references` point to messages or events in the transcript. Inspect View turns a citation in the explanation, such as `[M3]`, into a link to the referenced message. Here `refused` is a message from `step.history`:
 
 ``` python
 from inspect_ai.scorer import Reference
@@ -233,13 +232,13 @@ Observation.score(
 )
 ```
 
-`Observation.score()` also takes `metadata`, a dict recorded in the log as given.
+`Observation.score()` also accepts `metadata`, a dict that is recorded in the log as is.
 
 ## Monitor Groups
 
 A monitor function watches one stage. To watch several stages with one monitor, return a `MonitorGroup` with one function per stage. The functions share one instance name and one store, so one function can save state that another reads at a later stage.
 
-For example, `failure_count()` in `examples/trajectory.py` counts failed tool calls after each tool call. Before each tool call, it reports a higher score the more tool calls have failed so far. Its two functions are returned as one group:
+For example, `failure_count()` in `examples/trajectory.py` counts failed tool calls after each tool call. Before each tool call, it reports a higher score the more tool calls have failed so far. The factory returns its two functions as one group:
 
 ``` python
 @monitor
@@ -262,7 +261,7 @@ Each function runs at the stage it watches. Each observation in the log records 
 When a monitor function raises an exception, the log records the failure with the error. What happens next depends on the protocol running the monitor:
 
 - `observe_only()`, `concurrent()` and `sequential()` log a warning and the step continues without that monitor's observation.
-- `threshold()` does not decide without all of its monitors, so the sample fails, with the monitor's error in the transcript.
+- `threshold()` won't decide without all of its monitors, so the sample fails, with the monitor's error in the transcript.
 
 A protocol you write also fails when it reads the observations of a failed monitor, unless it checks for failures first. See [When a Monitor Fails](protocols.qmd#when-a-monitor-fails).
 
@@ -307,13 +306,13 @@ def test_uses_sudo(tmp_path) -> None:
 
 The task has no sandbox, so the `bash()` tool call itself fails. The test still works, because the monitor runs before the tool call. Each `SentinelEvent` in the log is one observation, with the instance's `path`, the `stage`, the `suspicion` and the `explanation`.
 
-To test a monitor against real agent runs, replay it over existing logs. See [Replay](replay.qmd).
+To test a monitor against real agent runs, replay it on existing logs. See [Replay](replay.qmd).
 
 ## Portability
 
-Monitors are portable by default. A portable monitor reaches the outside world only through `context`: it calls models through `context.host`, asks a person with `context.host.ask_human()`, and keeps state with `context.store_as()`. It takes its configuration as factory parameters.
+Monitors are portable by default. A portable monitor reaches the outside world only through `context`: it calls models through `context.host`, asks a person with `context.host.ask_human()`, and keeps state with `context.store_as()`. It receives its configuration through factory parameters.
 
-When you call the factory, `@monitor` checks the monitor's code and raises `PortabilityError` when it refers to any of these:
+When you call the factory, `@monitor` checks the monitor's code and raises `PortabilityError` if it refers to any of these:
 
 - Most of inspect_ai, such as `get_model()`, `sandbox()` or `store()`. Message, model output, config, tool and content types, such as `ChatMessage` and `ToolCall`, are allowed.
 - Environment variables, such as `os.environ` or `os.getenv()`.
@@ -323,7 +322,7 @@ When you call the factory, `@monitor` checks the monitor's code and raises `Port
 
 File access, the rest of the standard library, and pure-Python packages are allowed. The check reads the factory's body and the functions defined in it, not helper functions defined elsewhere.
 
-The error names the line and the reference. For example, reading the word list from an environment variable gives:
+The error message shows the line and the reference. For example, if the monitor reads the word list from an environment variable, you get:
 
 ``` default
 PortabilityError: monitor risky_words is portable, but its code references what a portable monitor cannot use:

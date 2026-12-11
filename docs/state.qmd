@@ -1,6 +1,5 @@
 ---
 title: "State"
-description: "Keeping per-sample state across the steps of a sample with context.store_as()."
 llms-description: "How a monitor or protocol keeps per-sample state across steps with context.store_as() and a StoreModel, why closure variables and the global store_as() are not used for it, how state is kept under the instance path, how the functions of a MonitorGroup share it, and how to read it back from an eval log."
 ---
 
@@ -12,7 +11,7 @@ Most monitors score each step on its own. Some need to remember what happened ea
 2.  A count of how many times the agent has tried a network command.
 3.  A limit on how many steps in a sample are sent to a person.
 
-A monitor or protocol keeps this kind of state with `context.store_as()`. It returns a typed view of the sample's store, using the same `StoreModel` class that Inspect uses for [typed sample stores](https://inspect.aisi.org.uk/agent-custom.html#agent-store). Each monitor or protocol gets its own part of the store. The state lasts for one sample and is saved with the sample in the log.
+To keep this kind of state, a monitor or protocol uses `context.store_as()`. This returns a typed view of the sample's store, using the same `StoreModel` class that Inspect uses for [typed sample stores](https://inspect.aisi.org.uk/agent-custom.html#agent-store). Each monitor or protocol has its own part of the store. The state lasts for one sample and is saved with the sample in the log.
 
 ## Basic Example
 
@@ -77,7 +76,7 @@ def trajectory() -> Task:
 1.  The state is a subclass of `StoreModel`. Each field needs a default, which is its value at the start of every sample.
 2.  `context.store_as(Failures)` returns this monitor's view of the sample store. Reading a field reads it from the store.
 3.  Assigning to a field writes it to the store, so `before` sees the new count at the next tool call.
-4.  Returning the two functions as one `MonitorGroup` makes them one monitor that shares one view of the store.
+4.  Returning the two functions as one `MonitorGroup` makes them a single monitor that shares one view of the store.
 5.  `observe_only()` records the monitor's suspicion scores without acting on them.
 
 Run it with Docker running:
@@ -88,15 +87,15 @@ inspect eval failure_count.py --model openai/gpt-5-mini
 
 In the log, the monitor's observations alternate between `before` and `after`. Each failure that `after` counts adds 0.2 to the suspicion score that `before` reports at the next tool call.
 
-Note that `context.store_as()` works only while the monitor or protocol is running at a step. Anywhere else, such as in the body of the factory, it raises `RuntimeError`.
+`context.store_as()` only works while the monitor or protocol is running at a step. Anywhere else, such as in the body of the factory, it raises `RuntimeError`.
 
 ## Closure Variables and the Global Store
 
-Don't keep per-sample state in a variable of the factory, updated with `nonlocal`. The factory runs once, when the task is created, and every sample uses the function it returned. A variable in the factory would count failures across all samples, including samples that run at the same time. Use factory parameters, such as `per_failure` above, only for settings that are the same for every sample.
+Don't keep per-sample state in a variable in the factory that you update with `nonlocal`. The factory runs once, when the task is created, and every sample uses the function it returned. A variable in the factory would count failures across all samples, including samples that run at the same time. Use factory parameters, such as `per_failure` above, only for settings that are the same for every sample.
 
 Don't use Inspect's global `store_as()` from `inspect_ai.util` either. It doesn't keep instances apart, so two configured instances of one monitor would share the same fields. A portable monitor can't call the global `store_as()`; see [Portability](monitors.qmd#portability).
 
-`Context` doesn't give access to the whole sample store. The sample store also holds the agent's own state, and a monitor or protocol reads and changes only its own part.
+`Context` doesn't give access to the whole sample store. The sample store also contains the agent's state, and a monitor or protocol can only read and change its own part.
 
 ## Instance Paths
 
@@ -109,7 +108,7 @@ sentinel=observe_only({
 })
 ```
 
-Renaming an instance, or placing it under another protocol, changes its instance path and so gives it new, empty state. Within one eval this makes no difference, since every sample starts from the defaults. It matters when you read state back from logs: two logs that give a monitor different instance paths store the same field under different keys. See [Protocols](protocols.qmd) for how instance names and paths are formed.
+If you rename an instance, or put it under another protocol, its instance path changes, so it starts with new, empty state. Within one eval this makes no difference, since every sample starts from the defaults. It matters when you read state back from logs: two logs that give a monitor different instance paths store the same field under different keys. See [Protocols](protocols.qmd) for how instance names and paths are formed.
 
 ## Monitor Groups
 

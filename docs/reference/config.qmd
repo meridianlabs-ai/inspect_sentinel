@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: A sentinel as the configuration an eval log records, and the stages it watches.
+llms-description: A sentinel as the configuration an eval log records, and the stages it watches.
 reference: inspect_sentinel.config
 ---
 
