@@ -1,10 +1,11 @@
 ---
-title: "Deployment"
+title: "Overview"
+pagetitle: "Deployment Overview"
 description: "The two places a sentinel can run, in the eval or on a sentinel server beside a model proxy, and when to use each."
 llms-description: "A sentinel runs either in the eval (Task(sentinel=...), eval(sentinel=...) or inspect eval --sentinel, in Inspect's process) or on a sentinel server (python -m inspect_sentinel.sidecar), a process of its own that a model proxy (Envoy or LiteLLM) calls with each model request and reply. The same monitors and protocols run in both. Use the eval to develop a sentinel and for evals you control; use a sentinel server for agents that run no eval (such as Claude Code), for evals you don't trust to run their own sentinel, and for one sentinel overseeing many evals and agents. Comparison of who chooses the sentinel, what it sees, where results are kept and the setup each needs, and a list of the pages in the Deployment section."
 ---
 
-## Overview {#overview}
+## Where a Sentinel Runs {#where-it-runs}
 
 A sentinel runs in one of two places. The same monitors and protocols run in both, and the same [configuration file](configuration.qmd#configuration-files) describes them.
 

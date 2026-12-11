@@ -40,7 +40,8 @@ inspect-docs:
         - href: state.qmd
     - text: Deployment
       contents:
-        - href: deployment.qmd
+        - text: Overview
+          href: deployment.qmd
         - href: configuration.qmd
         - href: server.qmd
         - href: proxies.qmd
