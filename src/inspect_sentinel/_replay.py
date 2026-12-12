@@ -6,6 +6,7 @@ from copy import copy
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias, cast
 
+import anyio
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.registry import (
     registry_info,
@@ -19,9 +20,9 @@ from inspect_ai.util import Store
 
 from ._context import Context, EvalContext
 from ._decorators import watched_stages
+from ._endpoints import Endpoints, HostEndpoints
 from ._host import (
     AnswersFromRecord,
-    FetchError,
     HostContext,
     HostResponse,
     HumanAnswer,
@@ -32,6 +33,7 @@ from ._report import Decision, Escalations, Failed, Report, Reported
 from ._resolve import resolve_sentinel
 from ._runner import run_sentinel
 from ._step import Step
+from ._times import Fetched, FunctionTimes
 from ._types import Protocol, Sentinels
 from ._unhandled import current_invocation
 from ._validate import named_children
@@ -88,6 +90,9 @@ class ReplayReport:
     human_paths: tuple[str, ...] = ()
     """The paths of the `human()` instances that asked at the step, in the order they asked."""
 
+    fetches: tuple[Fetched, ...] = ()
+    """Every call made through `Host.fetch` at the step, in the order made."""
+
     @property
     def report(self) -> Reported[Report] | None:
         """The replayed sentinel's own report at the step, at `path`: the root protocol's decision, or a lone monitor's observation (its last, if several of its functions watch the stage). `None` when it abstained or did not watch the stage."""
@@ -104,6 +109,7 @@ async def replay_monitor(
     context: EvalContext | None = None,
     select: Callable[[ReplayStep], bool] | None = None,
     human: HumanFallback = "reject",
+    endpoints: Endpoints | HostEndpoints | None = None,
 ) -> list[ReplayReport]:
     """Run a sentinel over steps rebuilt from a transcript, and return what it reported at each.
 
@@ -113,24 +119,46 @@ async def replay_monitor(
 
     A monitor that raises is recorded as failed, in `ReplayReport.failed`, as live; a protocol or monitor error that the runner lets through fails the replay.
 
+    `Host.fetch` calls only the endpoints given in `endpoints`, live, as a replay calls a model live; with none, every call raises `FetchError` for an unknown endpoint, so that a replay never writes to a service by accident. Give the endpoints a monitor reads from, and leave out any it writes to. `ReplayReport.fetches` holds each call made at a step.
+
     Args:
         sentinel: A protocol, or monitors and protocols as `Task(sentinel=)` takes them, which resolve to one root. Monitors alone run under `observe_only()`; a lone monitor, bare or the only entry of a list or mapping, is the replayed instance, at its name or mapping key.
         steps: The steps, in the order they ran live.
         context: The sample the steps are from, as `Context.eval` gives it. None outside an eval.
         select: Which steps to run the sentinel at; all when None. The others are skipped, not run, so a monitor's state does not see them, and have no report. Bind it to the transcript the steps are from.
         human: How to answer `human()` where no answer was recorded; see above.
+        endpoints: The endpoints `Host.fetch` may call: the path of a YAML or JSON file that holds a mapping of names to endpoints, or the mapping itself, as `HostEndpoints` takes them, from which the replay makes its own `HostEndpoints` and closes it when the replay ends; or a `HostEndpoints`, which the replay uses and leaves open. None for no endpoints.
 
     Returns:
         One report per step `select` chose, in the order given.
 
     Raises:
-        ValueError: If two steps of one stage and conversation share an id.
+        ValueError: If two steps of one stage and conversation share an id, or an endpoint can't be called, for example because an environment variable it names is not set.
     """
+    if isinstance(endpoints, HostEndpoints):
+        return await _replay(sentinel, steps, context, select, human, endpoints)
+    owned = HostEndpoints(endpoints)
+    try:
+        return await _replay(sentinel, steps, context, select, human, owned)
+    finally:
+        # closed also when the replay is cancelled
+        with anyio.CancelScope(shield=True):
+            await owned.aclose()
+
+
+async def _replay(
+    sentinel: Sentinels,
+    steps: Iterable[ReplayStep],
+    context: EvalContext | None,
+    select: Callable[[ReplayStep], bool] | None,
+    human: HumanFallback,
+    endpoints: HostEndpoints,
+) -> list[ReplayReport]:
     root, name, path = _root(sentinel)
     watched = watched_stages(root)
     store = Store()
     recorder = _Recorder()
-    host = _ReplayHost(context, human)
+    host = _ReplayHost(context, human, endpoints)
     seen: set[tuple[str, str, str]] = set()
     reports: list[ReplayReport] = []
     for replay_step in steps:
@@ -149,7 +177,7 @@ async def replay_monitor(
             HostContext(host=host, recorder=recorder, store=store),
             replay_step.step,
         )
-        recorded, failed, superseded = recorder.since(at)
+        recorded, failed, superseded, fetches = recorder.since(at)
         source, answer, asked = host.answered()
         reports.append(
             ReplayReport(
@@ -163,6 +191,7 @@ async def replay_monitor(
                 human=source,
                 human_answer=answer,
                 human_paths=asked,
+                fetches=fetches,
             )
         )
     return reports
@@ -195,46 +224,100 @@ def _check(replay_step: ReplayStep, seen: set[tuple[str, str, str]]) -> None:
 
 class _Recorder:
     # one for the whole transcript, as live; each step's records are the ones
-    # made since its mark
+    # made since its mark. It takes times for the fetch calls they carry: the
+    # runner hands a function's calls over once, with its first record
+    takes_times = True
+
     def __init__(self) -> None:
         self.reports: list[Reported[Report]] = []
         self.failures: list[Failed] = []
         self.supersessions: list[Reported[Decision]] = []
+        self.fetches: list[Fetched] = []
 
-    def mark(self) -> tuple[int, int, int]:
-        return len(self.reports), len(self.failures), len(self.supersessions)
+    def mark(self) -> tuple[int, int, int, int]:
+        return (
+            len(self.reports),
+            len(self.failures),
+            len(self.supersessions),
+            len(self.fetches),
+        )
 
     def since(
-        self, mark: tuple[int, int, int]
+        self, mark: tuple[int, int, int, int]
     ) -> tuple[
-        tuple[Reported[Report], ...], tuple[Failed, ...], tuple[Reported[Decision], ...]
+        tuple[Reported[Report], ...],
+        tuple[Failed, ...],
+        tuple[Reported[Decision], ...],
+        tuple[Fetched, ...],
     ]:
-        reports, failures, supersessions = mark
+        reports, failures, supersessions, fetches = mark
         return (
             tuple(self.reports[reports:]),
             tuple(self.failures[failures:]),
             tuple(self.supersessions[supersessions:]),
+            tuple(self.fetches[fetches:]),
         )
 
+    def _fetched(self, times: FunctionTimes | None) -> None:
+        if times is not None:
+            self.fetches.extend(times.fetches)
+
     def record(
-        self, context: Context, factory: str, step: Step, reported: Reported[Report]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
+        self._fetched(times)
         self.reports.append(reported)
 
     def failed(
-        self, context: Context, factory: str, step: Step, failed: Failed
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
+        self._fetched(times)
         self.failures.append(failed)
 
-    def cancelled(self, context: Context, factory: str, step: Step, name: str) -> None:
-        pass
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._fetched(times)
 
-    def bypassed(self, context: Context, factory: str, step: Step, name: str) -> None:
-        pass
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._fetched(times)
 
     def superseded(
-        self, context: Context, factory: str, step: Step, reported: Reported[Decision]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Decision],
+        *,
+        times: FunctionTimes | None = None,
     ) -> None:
+        self._fetched(times)
         self.supersessions.append(reported)
 
 
@@ -242,9 +325,12 @@ class _ReplayHost(AnswersFromRecord):
     # one per transcript, whose steps run one at a time, so the step being
     # replayed is the one begin() was last given; it answers human() even
     # where human() names a channel, since nobody can be asked in a replay
-    def __init__(self, eval: EvalContext | None, human: HumanFallback) -> None:
+    def __init__(
+        self, eval: EvalContext | None, human: HumanFallback, endpoints: HostEndpoints
+    ) -> None:
         self._eval = eval
         self._human = human
+        self._endpoints = endpoints
         self._step: ReplayStep | None = None
         self._sources: list[tuple[HumanSource, str]] = []
         self._asked: list[str] = []
@@ -315,8 +401,13 @@ class _ReplayHost(AnswersFromRecord):
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> HostResponse:
-        raise FetchError(
-            f"No endpoint named {endpoint!r} is configured.", kind="unknown_endpoint"
+        return await self._endpoints.fetch(
+            endpoint,
+            method=method,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
         )
 
     def _resolve(self, model: str | None, role: str | None) -> Model:
