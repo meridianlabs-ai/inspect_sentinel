@@ -1601,7 +1601,8 @@ def _error_message(ex: BaseException) -> str:
 
 def _is_json_object(body: bytes) -> bool:
     try:
-        return isinstance(json.loads(body), dict)
+        # decoded as UTF-8 first: json.loads guesses the encoding of bytes
+        return isinstance(json.loads(body.decode("utf-8")), dict)
     except ValueError:
         return False
 
@@ -1741,7 +1742,8 @@ def _replaced_whole(response: Any, body: bytes) -> Any:
     # LiteLLM goes on to read its own notes on the call from the reply it is
     # handed back, so the replacement is the same class and carries them
     try:
-        parsed: Any = json.loads(body)
+        # decoded as UTF-8 first: json.loads guesses the encoding of bytes
+        parsed: Any = json.loads(body.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError
         reply = cast("dict[str, Any]", parsed)
