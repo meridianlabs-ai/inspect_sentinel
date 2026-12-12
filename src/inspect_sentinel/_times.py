@@ -24,7 +24,7 @@ class Fetched:
     """The `FetchError`'s `kind` where `fetch` raised, or `cancelled` where the call was cancelled before it ended, as when a sibling decided `terminate`. None where a status was returned."""
 
     attempts: int
-    """How many times the request was sent. 0 for an unknown endpoint or a method not allowed."""
+    """How many times the request was sent. 0 for an unknown endpoint or a method not allowed, and 0 for a call that was cancelled, because `Host.fetch` cannot know how many times the host sent it."""
 
     time: float
     """How long the call took, in seconds, with its retries and waits."""
@@ -44,7 +44,7 @@ class FunctionTimes:
     """Seconds it took, less the time it, or a function it ran, waited for a person."""
 
     fetches: tuple[Fetched, ...] = ()
-    """The calls it made through `Host.fetch`, in the order made. A function's calls go with the first record made of its run; a later record of the same run, such as a `superseded` one, carries none."""
+    """The calls it made through `Host.fetch`, and the calls of each function it ran that returned None, which makes no record of its own. Each function's calls are in the order made; those of a function that returned None follow the calls this one had made when it returned. A function's calls go with the first record made of its run; a later record of the same run, such as a `superseded` one, carries none. Where every function up to the root returned None, no record is made that could carry them, and they are not recorded."""
 
 
 class Instant(NamedTuple):

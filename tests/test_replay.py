@@ -27,6 +27,7 @@ from inspect_sentinel import (
     MonitorGroup,
     Observation,
     ReplayStep,
+    Sentinels,
     concurrent,
     handle_escalation,
     human,
@@ -646,3 +647,41 @@ async def test_a_replay_given_no_endpoints_records_the_monitor_as_failed() -> No
         "unknown_endpoint",
         0,
     )
+
+
+@monitor
+def posted() -> MonitorGroup:
+    # sends the step to an endpoint, and reports nothing
+    async def before(context: Context, step: BeforeToolCall) -> Observation | None:
+        await context.host.fetch("audit", json={"text": "ls"})
+        return None
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.parametrize(
+    ("sentinel", "recorded"),
+    [
+        # threshold decides proceed, and its record carries the monitor's call
+        (threshold(posted(), terminate_at=0.5), 1),
+        # alone, under observe_only(), which also returns None: no record is
+        # made at the step, so the call is not recorded
+        (posted(), 0),
+    ],
+    ids=["under-a-protocol-that-decides", "alone"],
+)
+@pytest.mark.anyio
+async def test_a_replay_records_the_call_of_a_monitor_that_returns_none_with_the_record_that_ran_it(
+    http_server: Server, sentinel: Sentinels, recorded: int
+) -> None:
+    http_server.answers = [Answer(200, {}, b"")]
+    steps = [s for s in segmented([1]) if s.stage == "tool_call"]
+
+    [report] = await replay_monitor(
+        sentinel, steps, endpoints={"audit": http_server.url}
+    )
+
+    assert len(http_server.seen) == 1
+    assert [(f.endpoint, f.status) for f in report.fetches] == [
+        ("audit", 200)
+    ] * recorded

@@ -479,6 +479,7 @@ async def _run_member(
         )
     if report is None:
         _succeeded(node)
+        _hand_fetches_up(node)
         return None
     if isinstance(report, Decision):
         validate_shape(report, step, label)
@@ -499,6 +500,15 @@ async def _run_member(
 
 def _times_of(nodes: Sequence[Invocation]) -> FunctionTimes:
     return compute_times([node.run for node in nodes])
+
+
+def _hand_fetches_up(node: Invocation) -> None:
+    # a function that returned None makes no record, so its calls go to the
+    # function that ran it, after that function's calls so far, and with its
+    # record; the root's have no record to go with
+    if node.parent is not None and not node.run.handed_over:
+        node.parent.run.fetches.extend(node.run.fetches)
+        node.run.fetches.clear()
 
 
 def _succeeded(node: Invocation) -> None:

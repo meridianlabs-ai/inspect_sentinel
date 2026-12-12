@@ -271,3 +271,101 @@ async def test_a_call_is_recorded_once_with_the_function_that_made_it(
 async def test_a_fetch_outside_a_running_function_raises() -> None:
     with pytest.raises(RuntimeError, match=r"Host\.fetch\(\) works only while"):
         await Host(FakeHost()).fetch("x")
+
+
+@monitor
+def posts(endpoint: str) -> Monitor:
+    # sends the step on, and reports nothing
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        await context.host.fetch(endpoint)
+        return None
+
+    return check
+
+
+@monitor
+def reports_after_fetching(endpoint: str) -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        await context.host.fetch(endpoint)
+        return Observation.score(0.1)
+
+    return check
+
+
+@protocol
+def fetches_around(
+    before: str, children: Sentinels, after: str, decides: bool
+) -> Protocol:
+    # a call of its own on each side of its children's, then a decision or none
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        await context.host.fetch(before)
+        await run_children(children, context, step)
+        await context.host.fetch(after)
+        return Decision.proceed() if decides else None
+
+    return decide
+
+
+def carried(recorder: TimedListRecorder) -> list[tuple[str, str, list[str]]]:
+    # each record that carries calls, with the endpoints of the calls it carries
+    return [
+        (r.kind, r.path, [f.endpoint for f in r.times.fetches])
+        for r in recorder.timed
+        if r.times is not None and r.times.fetches
+    ]
+
+
+@pytest.mark.parametrize(
+    ("root", "expected"),
+    [
+        pytest.param(
+            fetches_around("p1", {"m": posts("m")}, "p2", decides=True),
+            [("record", "", ["p1", "m", "p2"])],
+            id="monitor-returns-none",
+        ),
+        pytest.param(
+            fetches_around(
+                "p1",
+                {"q": fetches_around("q1", {"m": posts("m")}, "q2", decides=False)},
+                "p2",
+                decides=True,
+            ),
+            [("record", "", ["p1", "q1", "m", "q2", "p2"])],
+            id="two-levels-return-none",
+        ),
+        pytest.param(
+            fetches_around(
+                "p1",
+                {"n": posts("n"), "r": reports_after_fetching("r")},
+                "p2",
+                decides=True,
+            ),
+            [("record", "r", ["r"]), ("record", "", ["p1", "n", "p2"])],
+            id="beside-one-that-reports",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_the_calls_of_a_function_that_returns_none_go_with_the_record_of_the_one_that_ran_it(
+    root: Protocol, expected: list[tuple[str, str, list[str]]]
+) -> None:
+    host = FakeHost(responses=[Response(200, {}, b"")] * 6)
+
+    recorder = await run(root, host)
+
+    assert carried(recorder) == expected
+
+
+@pytest.mark.anyio
+async def test_the_calls_of_a_root_that_returns_none_are_not_recorded() -> None:
+    # no record is made at the step that could carry them
+    host = FakeHost(responses=[Response(200, {}, b"")] * 3)
+
+    recorder = await run(
+        fetches_around("p1", {"m": posts("m")}, "p2", decides=False), host
+    )
+
+    assert len(host.fetched) == 3
+    assert carried(recorder) == []

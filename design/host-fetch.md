@@ -91,10 +91,14 @@ There is no retry argument.
 
 ``` python
 class HostResponse(Protocol):
-    status: int
-    headers: Mapping[str, str]
-    text: str
-    attempts: int
+    @property
+    def status(self) -> int: ...
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def attempts(self) -> int: ...
     def json(self) -> Any: ...
 ```
 
@@ -119,7 +123,7 @@ A `FetchError` never contains a credential. Its message is made only from the en
 
 `Host.fetch` finds the host's `fetch` by looking it up when called, so that a host without one gives `unsupported` and not an `AttributeError`.
 
-`fetch` raises `ValueError` for a call that is wrong however the endpoint is configured: a `timeout` that is not positive, a header that belongs to the host (`host`, `content-length`, `content-type`, `transfer-encoding`, `connection`), or a `params` name that the endpoint's URL already has.
+`fetch` raises `ValueError` for a call that is wrong however the endpoint is configured: a `timeout` that is not positive, a header that belongs to the host (`host`, `content-length`, `content-type`, `transfer-encoding`, `connection`), a header whose name cannot be sent or whose value is not ASCII or holds a line break or other control character (the error names the header and does not show its value), or a `params` name that the endpoint's URL already has.
 
 A monitor that lets any of these propagate is recorded as failed by the runner, under the existing failure policy ([sentinel.md](sentinel.md), "Failure semantics"). A protocol that lets one propagate fails its layer, as any raising protocol does. Nothing new is needed there.
 
@@ -150,7 +154,7 @@ Each endpoint is checked when the host starts, after `${NAME}` is replaced, and 
 
 - `url` must be `http` or `https` and name a host.
 - `url` must not hold a user and password (`https://user:pass@host/`), written out or brought in by a variable.
-- A header's value must be one that can be sent: no line break or other control character. A key read from a file often ends in a line break, and the HTTP client's own error for it would show the key. A header's value that only the HTTP client would refuse, such as one with a character outside ASCII, raises an error that does not show the value.
+- A header's name must be one that can be sent, and its value must be ASCII with no line break or other control character. A key read from a file often ends in a line break, and the HTTP client's own error for it would show the key, so the host checks the value itself, and the start fails naming the header but not showing its value. A header a monitor passes to a call is checked the same way when the call is made.
 - `url` must hold no control character once `${NAME}` is replaced, so a variable cannot bring one in.
 - `timeout` must be a positive, finite number.
 - `methods` must not be empty. They are upper-cased when the endpoint is resolved, and a call's method is compared upper-cased, so `post` and `POST` are the same.
@@ -300,18 +304,20 @@ These are the endpoints of the eval's own host. Where a sidecar judged the eval'
 | `attempts` | How many times the request was sent. 0 for an unknown endpoint or a method not allowed, and 0 for a call that was cancelled, because `Host.fetch` cannot know how many times the host sent it. |
 | `time` | How long the call took, in seconds, with its retries and waits. |
 
-A call is recorded with the monitor or protocol function that made it, as that function's times already are. `Host.fetch`, which is the same code for every host, notes each call against the function that is running. The runner hands a function's calls to the recorder with its times (`FunctionTimes`), so a recorder that takes times receives them without a new method. A function that fails or is cancelled still has its calls recorded. A call whose host raises anything but `FetchError`, or a cancellation, such as a `ValueError` for a header the client refuses, leaves no record.
+A call is recorded with the monitor or protocol function that made it, as that function's times already are. `Host.fetch`, which is the same code for every host, notes each call against the function that is running. The runner hands a function's calls to the recorder with its times (`FunctionTimes`), so a recorder that takes times receives them without a new method. A function that fails or is cancelled still has its calls recorded. A call whose host raises anything but `FetchError`, or a cancellation, such as a `ValueError` for a header that cannot be sent, leaves no record.
 
 - A call is noted against the innermost function running, and not against the protocols around it.
 - A function's calls go with the first record made of that function's run. A later record of the same run, such as a `superseded` one or a final decision recorded again at the root, carries none, so that no call is counted twice. The calls are handed over once, with the first times computed for that run.
 - A `cancelled` or `bypassed` record, which spans an instance's functions, carries the calls of all of them.
+- A function that returns None makes no record, so its calls go to the function that ran it, the protocol or layer above it, when it returns, after the calls that function had made by then, and are carried by that function's record. This holds through any number of levels: a monitor that returns None inside a protocol that returns None has its calls carried by the record of the function above both. A monitor that posts each step to a service and reports nothing still shows where it sent data.
+- Where every function up to the root returned None, no record is made at the step, and those calls are not recorded. The runner makes no recorder call when the root returns None, and the recorder has no method for calls alone, so this is a known gap. It is the case for monitors run under `observe_only()`, which always returns None: a monitor there that reports has its calls recorded with its observation, and one that returns None has none recorded.
 - A call that raised `ValueError` was never made, and is not recorded.
 - A `fetch` made when no function is running, as from a task that outlived its function, raises as `Host.score` does there.
 - The replay's recorder takes times, as the runner's recorders do.
 
 - **A sidecar** writes them as `fetches` in the function's `record` entry of the record log, and in the record that `request_result` returns to an eval. An older inspect_ai ignores the new key. Where the sidecar returns an eval only the step's decision (`eval_results` off), the eval gets no calls, and they are in the record log alone.
 - **An eval** writes them as `SentinelEvent.fetches`, whether the monitor ran in the eval or in a sidecar.
-- **A replay** returns them in `ReplayReport.fetches`, every call made at the step. One monitor's calls are in the order made. Where monitors run concurrently, each monitor's calls stay together, in the order the monitors report, and are not interleaved by start time.
+- **A replay** returns them in `ReplayReport.fetches`, every call made at the step that a record carries. They are grouped by the function that made them, each function's calls in the order made, and are not in the order made overall: where monitors run concurrently, each monitor's calls stay together, in the order the monitors report, and are not interleaved by when each call was made.
 
 ### The eval log's types
 
