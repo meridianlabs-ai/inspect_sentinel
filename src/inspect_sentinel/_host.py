@@ -213,7 +213,7 @@ class HostNative(TypingProtocol):
 class Host(HostNative):
     """What a monitor or protocol may do to the outside world. Author-facing.
 
-    Inference, asking a person and outbound HTTP through the endpoints the host's operator names (`fetch`) are its only effects. Meanwhile a monitor running in-process may call inspect_ai APIs directly, such as `sandbox()`, if it is declared `portable=False`.
+    Inference, asking a person and outbound HTTP through the endpoints the host's operator names (`fetch`) are its only effects through the host. A monitor running in-process may also call inspect_ai APIs directly, such as `sandbox()`, if it is declared `portable=False`.
 
     The host builds it around its `HostNative`; `score` is built on `generate`, so it is the same for every host.
     """
@@ -427,7 +427,10 @@ class Host(HostNative):
 
         def note(status: int | None, error: str | None, attempts: int) -> None:
             node.run.fetches.append(
-                Fetched(endpoint, method, status, error, attempts, clock() - start)
+                # as the host compares and sends it
+                Fetched(
+                    endpoint, method.upper(), status, error, attempts, clock() - start
+                )
             )
 
         try:

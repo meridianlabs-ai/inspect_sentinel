@@ -34,13 +34,35 @@ class Server:
         self.url = url
         self.answers: list[Answer] = [Answer()]
         self.seen: list[Seen] = []
+        self.closed = 0
+        """How many connections have closed, at either end."""
+        self._closing = threading.Condition()
+
+    def wait_closed(self, count: int, timeout: float = 5.0) -> bool:
+        """Wait until `count` connections have closed; False if they don't within `timeout` seconds."""
+        with self._closing:
+            return self._closing.wait_for(lambda: self.closed >= count, timeout)
+
+    def _close(self) -> None:
+        with self._closing:
+            self.closed += 1
+            self._closing.notify_all()
 
 
-def _serve() -> Iterator[Server]:
+def _serve(keep_alive: bool = False) -> Iterator[Server]:
     stopping = threading.Event()
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        # HTTP/1.1 keeps a connection open for the next request
+        protocol_version = "HTTP/1.1" if keep_alive else "HTTP/1.0"
+
+        def handle(self) -> None:
+            try:
+                super().handle()
+            finally:
+                server._close()
+
         def _answer(self) -> None:
             length = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(length) if length else b""
@@ -82,6 +104,10 @@ def _serve() -> Iterator[Server]:
             pass
 
     class Quiet(ThreadingHTTPServer):
+        # a connection kept alive must not hold up the server's close
+        daemon_threads = keep_alive
+        block_on_close = not keep_alive
+
         def handle_error(self, request: Any, client_address: Any) -> None:
             pass
 
@@ -106,6 +132,12 @@ def http_server() -> Iterator[Server]:
 @pytest.fixture
 def other_server() -> Iterator[Server]:
     yield from _serve()
+
+
+@pytest.fixture
+def keep_alive_server() -> Iterator[Server]:
+    """A server that keeps each connection open for the next request, as HTTP/1.1 does."""
+    yield from _serve(keep_alive=True)
 
 
 def closed_port() -> int:

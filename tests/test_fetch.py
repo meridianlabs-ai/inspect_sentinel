@@ -90,6 +90,26 @@ async def test_a_monitors_fetch_reaches_the_host_and_is_recorded_with_it() -> No
     assert fetched.time >= 0
 
 
+@monitor
+def fetches_with(method: str) -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        await context.host.fetch("classifier", method=method)
+        return Observation.score(0.0)
+
+    return check
+
+
+@pytest.mark.parametrize("method", ["get", "Post", "PUT"])
+@pytest.mark.anyio
+async def test_a_calls_method_is_recorded_as_the_host_sends_it(method: str) -> None:
+    host = FakeHost(responses=[Response(200, {}, b"{}")])
+
+    recorder = await run(runs({"m": fetches_with(method)}), host)
+
+    [fetched] = fetches_of(recorder)
+    assert fetched.method == method.upper()
+
+
 @pytest.mark.anyio
 async def test_a_fetch_that_raises_is_recorded_with_its_kind() -> None:
     host = FakeHost(responses=[FetchError("x", kind="timeout", attempts=1)])

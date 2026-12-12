@@ -91,7 +91,7 @@ class ReplayReport:
     """The paths of the `human()` instances that asked at the step, in the order they asked."""
 
     fetches: tuple[Fetched, ...] = ()
-    """Every call made through `Host.fetch` at the step that a record carries, grouped by the function that made them, each function's in the order made; where monitors run concurrently, the groups are in the order their records were made, not interleaved by when each call was made. The calls of a function that returned None are with the record of the function that ran it; they are not here where every function above it, up to the root, also returned None, as `observe_only()`, which runs monitors replayed alone, always does."""
+    """Every call made through `Host.fetch` at the step that a record carries, grouped by the record that carries them, each record's calls in the order made; where monitors run concurrently, the groups are in the order their records were made, not interleaved by when each call was made. The calls of a function that returned None are with the record of the function that ran it; they are not here where every function above it, up to the root, also returned None, as `observe_only()`, which runs monitors replayed alone, always does."""
 
     @property
     def report(self) -> Reported[Report] | None:
@@ -119,7 +119,7 @@ async def replay_monitor(
 
     A monitor that raises is recorded as failed, in `ReplayReport.failed`, as live; a protocol or monitor error that the runner lets through fails the replay.
 
-    `Host.fetch` calls only the endpoints given in `endpoints`, live, as a replay calls a model live; with none, every call raises `FetchError` for an unknown endpoint, so that a replay never writes to a service by accident. Give the endpoints a monitor reads from, and leave out any it writes to. `ReplayReport.fetches` holds each call made at a step.
+    `Host.fetch` calls only the endpoints given in `endpoints`, live, as a replay calls a model live; with none, every call raises `FetchError` for an unknown endpoint, so that a replay never writes to a service by accident. Give the endpoints a monitor reads from, and leave out any it writes to. `ReplayReport.fetches` holds each call made at a step that a record carries.
 
     Args:
         sentinel: A protocol, or monitors and protocols as `Task(sentinel=)` takes them, which resolve to one root. Monitors alone run under `observe_only()`; a lone monitor, bare or the only entry of a list or mapping, is the replayed instance, at its name or mapping key.

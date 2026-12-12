@@ -417,7 +417,9 @@ def test_the_start_entry_holds_the_endpoints_and_no_header_value(
     assert handler.flush_record_log(5)
     [start] = [json.loads(line) for line in out.getvalue().splitlines()]
 
-    assert start["endpoints"] == host.endpoints
+    [described] = start["endpoints"].values()
+    assert described["url"] == http_server.url + "/?k=${KEY}"
+    assert described["headers"] == ["authorization"]
     assert "the-key-itself" not in out.getvalue()
 
 

@@ -4,7 +4,7 @@ import re
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from os import environ as os_environ
 from typing import Any, TypeAlias, cast
@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import anyio
 import httpx
+from anyio.lowlevel import RunVar
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ._config import parse_config_file
@@ -131,8 +132,9 @@ def read_endpoints(path: str) -> dict[str, SentinelEndpoint]:
 @dataclass(frozen=True)
 class _Resolved:
     written: SentinelEndpoint
-    url: str
-    headers: dict[str, str]
+    # after `${NAME}` is replaced, so they may hold a credential
+    url: str = field(repr=False)
+    headers: dict[str, str] = field(repr=False)
     methods: list[str]
 
 
@@ -190,6 +192,19 @@ def _own_request() -> Generator[None]:
         _OWN_REQUEST.reset(token)
 
 
+# One object per run of an event loop. A pool's connections belong to the
+# event loop that opened them, so a pool is used only in the run that made it.
+_RUN: RunVar[object] = RunVar("inspect_sentinel_endpoints_run")
+
+
+def _this_run() -> object:
+    run = _RUN.get(None)
+    if run is None:
+        run = object()
+        _RUN.set(run)
+    return run
+
+
 def _retry_after(response: httpx.Response) -> float | None:
     value = response.headers.get("retry-after", "").strip()
     return float(value) if _RETRY_AFTER_SECONDS.fullmatch(value) else None
@@ -198,7 +213,7 @@ def _retry_after(response: httpx.Response) -> float | None:
 class HostEndpoints:
     """A host's named endpoints, which makes every `Host.fetch` call to them.
 
-    Each endpoint is checked when it is made, after `${NAME}` is replaced from the environment, and a `ValueError` names the endpoint and shows only what the operator wrote. One pool of connections, made at the first call, serves every endpoint until `aclose`.
+    Each endpoint is checked when it is made, after `${NAME}` is replaced from the environment, and a `ValueError` names the endpoint and shows only what the operator wrote. One pool of connections, made at the first call, serves every endpoint until `aclose`. A pool's connections belong to the event loop that made it, so a call in another event loop, as each `anyio.run` is, makes a new pool and drops the old one.
     """
 
     def __init__(
@@ -221,6 +236,7 @@ class HostEndpoints:
         self._environ = os_environ if environ is None else environ
         self._sleep = sleep
         self._client: httpx.AsyncClient | None = None
+        self._client_run: object | None = None
         if endpoints is None:
             endpoints = {}
         elif isinstance(endpoints, str):
@@ -428,20 +444,25 @@ class HostEndpoints:
         raise failed("timeout", f"the time limit of {limit:g} seconds passed") from None
 
     async def aclose(self) -> None:
-        """Close the pool of connections, if a call made one. A later call makes another."""
+        """Close the pool of connections, if a call made one. A pool made in another event loop is dropped, as its connections cannot be closed from this one. A later call makes another."""
         if self._client is not None:
             client, self._client = self._client, None
-            with _own_request():
-                await client.aclose()
+            if self._client_run is _this_run():
+                with _own_request():
+                    await client.aclose()
 
     def _pool(self) -> httpx.AsyncClient:
-        if self._client is None:
+        run = _this_run()
+        if self._client is None or self._client_run is not run:
+            # a pool from another event loop is dropped, not closed, as
+            # closing its connections needs the loop that opened them
             _add_log_filter()
             self._client = httpx.AsyncClient(
                 follow_redirects=False,
                 limits=httpx.Limits(keepalive_expiry=_IDLE_LIMIT),
                 cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
             )
+            self._client_run = run
         return self._client
 
     async def _read(self, streamed: httpx.Response, attempts: int) -> _Response | None:

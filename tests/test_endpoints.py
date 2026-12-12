@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from inspect_sentinel import FetchError, SentinelEndpoint
@@ -115,6 +116,7 @@ def test_described_gives_what_may_be_recorded() -> None:
             "headers": ["authorization"],
         }
     }
+    assert "s3cret" not in repr(endpoints._endpoints)
 
 
 def test_read_endpoints_reads_the_block_a_sidecar_takes(tmp_path: Path) -> None:
@@ -130,6 +132,30 @@ def test_read_endpoints_reads_the_block_a_sidecar_takes(tmp_path: Path) -> None:
     listed.write_text("- https://x/a\n")
     with pytest.raises(ValueError, match="list.yaml"):
         read_endpoints(str(listed))
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("asyncio", "asyncio"),
+        ("asyncio", "trio"),
+        ("trio", "asyncio"),
+        ("trio", "trio"),
+    ],
+)
+def test_one_hosts_endpoints_serve_one_event_loop_after_another(
+    keep_alive_server: Server, first: str, second: str
+) -> None:
+    # as a scanner's are, scan after scan, while a connection is kept alive
+    endpoints = HostEndpoints({"a": keep_alive_server.url})
+
+    async def call() -> int:
+        return (await endpoints.fetch("a")).status
+
+    assert anyio.run(call, backend=first) == 200
+    assert anyio.run(call, backend=second) == 200
+    anyio.run(endpoints.aclose, backend=first)
+    assert len(keep_alive_server.seen) == 2
 
 
 @pytest.mark.anyio

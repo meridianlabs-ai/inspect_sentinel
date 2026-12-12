@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from inspect_ai.model import (
     ChatMessageUser,
@@ -507,6 +508,19 @@ async def test_a_sidecars_host_fetches_from_its_endpoints(http_server: Server) -
     assert response.json() == {"suspicion": 0.5}
     [seen] = http_server.seen
     assert json.loads(seen.body) == {"t": 1}
+
+
+@pytest.mark.anyio
+async def test_leaving_serving_closes_the_hosts_connections(
+    keep_alive_server: Server,
+) -> None:
+    host = SidecarHost(endpoints={"classifier": keep_alive_server.url})
+    handler = Handler(human(stages=["tool_call"]), host=host)
+    async with handler.serving():
+        await RunHost(host, eval=None).fetch("classifier")
+        assert keep_alive_server.closed == 0
+
+    assert await anyio.to_thread.run_sync(keep_alive_server.wait_closed, 1)
 
 
 @pytest.mark.anyio
