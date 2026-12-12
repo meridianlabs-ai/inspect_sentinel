@@ -5,6 +5,7 @@ A *monitor* observes a step of an agent's execution and reports a suspicion scor
 
 from ._context import Context, EvalContext, InspectSample, ProxyContext
 from ._decorators import monitor, protocol
+from ._endpoints import SentinelEndpoint
 from ._final import decide_final
 from ._host import (
     FetchError,
@@ -121,6 +122,7 @@ __all__ = [
     "Reported",
     "Reports",
     "Sentinel",
+    "SentinelEndpoint",
     "Sentinels",
     "Step",
     "Suspicion",

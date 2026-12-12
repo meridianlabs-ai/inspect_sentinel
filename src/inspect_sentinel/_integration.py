@@ -8,6 +8,7 @@ The host implements `HostNative`, passes it with its `Recorder` and the sample s
 from ._config import config_relative_to, sentinel_config, sentinel_from_config
 from ._context import validate_instance_name
 from ._decorators import step_types, watched_stages
+from ._endpoints import Endpoints, HostEndpoints, read_endpoints
 from ._host import (
     HostContext,
     HostNative,
@@ -26,6 +27,9 @@ from ._types import Sentinels
 config_from_sentinel = sentinel_config
 
 __all__ = [
+    "Endpoints",
+    "HostEndpoints",
+    "read_endpoints",
     "Fetched",
     "FunctionTimes",
     "Recorder",
