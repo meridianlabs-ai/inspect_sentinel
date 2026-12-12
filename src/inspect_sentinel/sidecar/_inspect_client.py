@@ -345,6 +345,7 @@ def record_json(record: Record) -> dict[str, Any]:
         written["function"] = detail.function
         written["error"] = f"{type(detail.error).__name__}: {detail.error}"
     elif isinstance(detail, Abstained):
+        # not sent to an eval yet (`records_json`); written as it will be
         written["name"] = detail.name
         written["function"] = detail.function
     else:

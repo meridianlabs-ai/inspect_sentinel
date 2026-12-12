@@ -17,7 +17,7 @@ from inspect_sentinel._protocols import concurrent, observe_only
 from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._runner import run_children, run_sentinel
 from inspect_sentinel._step import BeforeToolCall, Step
-from inspect_sentinel._types import Monitor, Protocol, Sentinels
+from inspect_sentinel._types import Monitor, MonitorGroup, Protocol, Sentinels
 from tests._fakes import (
     FakeHost,
     ListRecorder,
@@ -410,6 +410,54 @@ async def test_the_calls_of_a_function_that_returns_none_are_recorded_with_it(
     assert sorted(e for _, _, endpoints in expected for e in endpoints) == sorted(
         call["endpoint"] for call in host.fetched
     )
+
+
+@pytest.mark.parametrize(
+    ("made", "expected"),
+    [
+        (TimedListRecorder, [("abstained", "g", ["a"])]),
+        (TimedOnlyListRecorder, []),
+    ],
+    ids=["abstained", "timed-only"],
+)
+@pytest.mark.anyio
+async def test_a_cancelled_group_does_not_carry_the_calls_of_a_member_that_returned_none(
+    made: type[TimedOnlyListRecorder], expected: list[tuple[str, str, list[str]]]
+) -> None:
+    started = anyio.Event()
+
+    @monitor
+    def posts_then_waits() -> MonitorGroup:
+        async def first(context: Context, step: BeforeToolCall) -> Observation | None:
+            await context.host.fetch("a")
+            return None
+
+        async def second(context: Context, step: BeforeToolCall) -> Observation | None:
+            started.set()
+            await anyio.sleep_forever()
+            return None
+
+        return MonitorGroup(first, second)
+
+    @protocol
+    def terminates() -> Protocol:
+        async def decide(
+            context: Context, step: Step, escalations: Escalations
+        ) -> Decision | None:
+            await started.wait()
+            return Decision.terminate()
+
+        return decide
+
+    recorder = made()
+    await run_with(
+        runs({"g": posts_then_waits(), "stop": terminates()}),
+        FakeHost(responses=[Response(200, {}, b"")]),
+        recorder,
+    )
+
+    assert "cancelled" in [r.kind for r in recorder.timed]
+    assert carried(recorder) == expected
 
 
 @pytest.mark.anyio

@@ -487,20 +487,20 @@ async def _run_member(
     if report is None:
         # no report, but the calls it made are recorded with it, by a
         # recorder that can take them
-        if (
-            node.run.fetches
-            and not node.run.handed_over
-            and isinstance(recorder, AbstainedRecorder)
-            and recorder.takes_times
-        ):
-            recorder.abstained(
-                child_context,
-                factory,
-                step,
-                child_name,
-                function.__name__,
-                times=_times_of([node]),
-            )
+        if node.run.fetches and not node.run.handed_over:
+            if isinstance(recorder, AbstainedRecorder) and recorder.takes_times:
+                recorder.abstained(
+                    child_context,
+                    factory,
+                    step,
+                    child_name,
+                    function.__name__,
+                    times=_times_of([node]),
+                )
+            else:
+                # another recorder records them nowhere: not with a later
+                # record of the instance either, such as a cancelled one
+                node.run.handed_over = True
         _succeeded(node)
         return None
     if isinstance(report, Decision):
