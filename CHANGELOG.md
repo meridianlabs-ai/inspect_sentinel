@@ -3,7 +3,7 @@
 ## [0.5.0](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.1...0.5.0) (2026-12-12)
 
 
-### ⚠ BREAKING CHANGES
+### Breaking Changes
 
 * **sidecar:** cope with heavy load ([#339](https://github.com/meridianlabs-ai/inspect_sentinel/issues/339))
 
