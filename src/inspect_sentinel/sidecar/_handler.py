@@ -739,12 +739,16 @@ class Handler:
                 if isinstance(self._host, SidecarHost)
                 else None,
             }
+            # what another host's endpoints are isn't known
+            endpoints = (
+                self._host.endpoints if isinstance(self._host, SidecarHost) else None
+            )
             # the first entry, written once the handler is whole; made by the
             # writer, so that one that can't be made is lost, as any entry is
             self._entries.write(
                 "start",
                 None,
-                lambda: start_fields(sentinel_config(sentinel), settings),
+                lambda: start_fields(sentinel_config(sentinel), settings, endpoints),
             )
 
     @property
@@ -841,16 +845,22 @@ class Handler:
     async def serving(self) -> AsyncGenerator[None]:
         """Run the judging that outlives its exchange, for as long as the handler serves.
 
-        A person may take days to answer a sentinel's question, so no connection waits for the answer. The sidecar answers the model call "pending review", and the judging continues here, in a task the handler owns, until it finishes. Leaving this context cancels any judging that is still waiting. A handler that isn't serving asks nobody through an eval.
+        A person may take days to answer a sentinel's question, so no connection waits for the answer. The sidecar answers the model call "pending review", and the judging continues here, in a task the handler owns, until it finishes. Leaving this context cancels any judging that is still waiting, and then closes a `SidecarHost`'s connections to its endpoints. A handler that isn't serving asks nobody through an eval.
         """
-        async with anyio.create_task_group() as group:
-            self._group = group
-            group.start_soon(self._sweeping)
-            try:
-                yield
-            finally:
-                self._group = None
-                group.cancel_scope.cancel()
+        try:
+            async with anyio.create_task_group() as group:
+                self._group = group
+                group.start_soon(self._sweeping)
+                try:
+                    yield
+                finally:
+                    self._group = None
+                    group.cancel_scope.cancel()
+        finally:
+            if isinstance(self._host, SidecarHost):
+                # once no judging is left to call an endpoint
+                with anyio.CancelScope(shield=True):
+                    await self._host.aclose()
 
     @property
     def reviews(self) -> Reviews:

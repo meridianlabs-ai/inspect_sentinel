@@ -3,6 +3,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
+from unittest.mock import ANY
 
 import anyio
 import httpx
@@ -11,6 +12,7 @@ import pytest
 from inspect_ai.util import StoreModel
 from starlette.applications import Starlette
 
+from inspect_sentinel import observe_only
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
@@ -55,8 +57,10 @@ from inspect_sentinel.sidecar._registration import (
 )
 from inspect_sentinel.sidecar._serve import apps
 from inspect_sentinel.sidecar._state import MemoryState
+from tests._http import Server
 from tests.sidecar._traffic import (
     TOKEN,
+    asks_classifier,
     eval_call,
     holding,
     inspect_headers,
@@ -489,6 +493,28 @@ async def test_a_record_s_times_lie_between_its_reply_s_hand_over_and_now() -> N
     # the call was judged at the one stage the rule watches
     assert result["stages"] == [
         {"stage": "tool_call", "call": record["call"], "judged": True}
+    ]
+
+
+@pytest.mark.anyio
+async def test_request_result_returns_a_records_fetches(http_server: Server) -> None:
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    handler = await holding(Handler(observe_only(asks_classifier()), host=host))
+    try:
+        await handler.request(_asked("x"))
+    finally:
+        await host.aclose()
+
+    result = await _request_result(handler)
+    [recorded] = [r for r in result["recorded"] if r["factory"] == "asks_classifier"]
+    assert recorded["fetches"] == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "status": 200,
+            "attempts": 1,
+            "time": ANY,
+        }
     ]
 
 

@@ -88,6 +88,7 @@ from inspect_sentinel import (
     Protocol,
     ProtocolGroup,
     ReplayStep,
+    SentinelEndpoint,
     Sentinels,
     StepPreprocessor,
     concurrent,
@@ -101,7 +102,7 @@ from inspect_sentinel import (
     threshold,
 )
 from inspect_sentinel._from_messages import steps_from_messages
-from inspect_sentinel._replay import replay_monitor
+from inspect_sentinel._replay import Endpoints, replay_monitor
 from inspect_sentinel.scout import (
     Stage,
     StepSelector,
@@ -115,6 +116,7 @@ from inspect_sentinel.scout._probe import _hash
 from inspect_sentinel.scout._select import selector_from, table_rows
 from inspect_sentinel.scout._steps import transcript_steps
 from tests._fakes import View
+from tests._http import Answer, Server
 
 Row = dict[str, Any]
 # pandas is untyped here; only the label table needs it
@@ -292,7 +294,13 @@ def test_the_scout_adapter_imports_only_the_private_names_it_is_allowed() -> Non
             "steps_from_events",
         },
         "inspect_ai._util.registry": {"registry_lookup"},
-        "inspect_sentinel._replay": {"HumanFallback", "ReplayReport", "replay_monitor"},
+        "inspect_sentinel._replay": {
+            "Endpoints",
+            "HostEndpoints",
+            "HumanFallback",
+            "ReplayReport",
+            "replay_monitor",
+        },
         "inspect_sentinel._from_messages": {"steps_from_messages"},
     }
 
@@ -4046,3 +4054,60 @@ def test_a_review_of_the_result_names_it_over_earlier_approvals_live_and_in_repl
     )
 
     assert review_lines(last["whole"]) == [f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"]
+
+
+@monitor
+def classified() -> MonitorGroup:
+    # suspicion from the score a classifier endpoint returns
+    async def before(context: Context, step: BeforeToolCall) -> Observation:
+        response = await context.host.fetch("classifier", json={"text": "ls"})
+        return Observation.score(response.json()["score"])
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.parametrize("form", ["file", "mapping"])
+def test_the_replay_scanner_takes_its_endpoints_as_a_file_or_a_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    http_server: Server,
+    form: str,
+) -> None:
+    http_server.answers = [Answer(200, {}, b'{"score": 0.9}')]
+    run(tmp_path / "logs", [[call(2)]], None)
+    endpoints: Endpoints
+    if form == "file":
+        (tmp_path / "endpoints.yaml").write_text(f"classifier: {http_server.url}\n")
+        monkeypatch.chdir(tmp_path)
+        endpoints = "endpoints.yaml"
+    else:
+        monkeypatch.setenv("KEY", "the-key-value")
+        endpoints = {
+            "classifier": SentinelEndpoint(
+                url=http_server.url, headers={"authorization": "Bearer ${KEY}"}
+            )
+        }
+
+    status = scan(
+        scanners={"s": as_scanner(classified(), endpoints=endpoints)},
+        transcripts=transcripts_from(str(tmp_path / "logs")),
+        scans=str(tmp_path / "scans"),
+        display="none",
+        max_processes=1,
+    )
+
+    [row] = rows(status.location)["s"]
+    assert row["value"] == 0.9
+    params = json.dumps(status.spec.scanners["s"].params)
+    if form == "file":
+        assert str(tmp_path / "endpoints.yaml") in params
+    else:
+        [seen] = http_server.seen
+        assert seen.headers["authorization"] == "Bearer the-key-value"
+        assert "Bearer ${KEY}" in params
+        assert "the-key-value" not in params
+
+
+def test_the_replay_scanner_refuses_an_endpoint_it_could_not_call() -> None:
+    with pytest.raises(ValueError, match="NOT_SET_ANYWHERE"):
+        as_scanner(classified(), endpoints={"c": "https://x/?k=${NOT_SET_ANYWHERE}"})

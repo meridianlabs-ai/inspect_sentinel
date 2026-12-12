@@ -1,6 +1,6 @@
 # `Host.fetch`
 
-Status: design, 2026-12-11. Nothing here is built.
+Status: design, 2026-12-11. Item 1 of [What lands, in order](#what-lands-in-order), the contract, the sidecar and replay in inspect_sentinel, is built. Items 2 and 3 are not. Where building it settled something or changed it, the text says so, and [Left to the builder](#left-to-the-builder) records what was decided.
 
 A monitor often needs a service that is not a model: a classifier served over HTTP, a domain allowlist, a risk score, a SIEM (a security team's central event log). `fetch` lets a monitor call such a service through `context.host`.
 
@@ -91,10 +91,14 @@ There is no retry argument.
 
 ``` python
 class HostResponse(Protocol):
-    status: int
-    headers: Mapping[str, str]
-    text: str
-    attempts: int
+    @property
+    def status(self) -> int: ...
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def attempts(self) -> int: ...
     def json(self) -> Any: ...
 ```
 
@@ -110,16 +114,16 @@ An HTTP status is returned, not raised. A 404 or a 500 comes back in `status`, a
 |---|---|
 | `unknown_endpoint` | The host has no endpoint of that name. The message lists the names it has. |
 | `method_not_allowed` | The endpoint does not allow the method. |
-| `connection` | The request could not be sent, or the connection broke, and it is not sent again: the retry table does not allow it, the retries are used up, or the wait would pass the time limit. |
+| `connection` | The request could not be sent, or the connection broke, and it is not sent again: the retry table does not allow it, the retries are used up, or the wait would pass the time limit. A response body that cannot be decoded is also a `connection` error. |
 | `timeout` | The time limit passed. This is raised even where an earlier attempt returned a status. |
-| `too_large` | The response's body is larger than 10 MiB, counted as it is read and after it is decompressed. |
+| `too_large` | The response's body is larger than 10 MiB, counted as it is read and after it is decompressed. A compressed response is decompressed by the client a chunk at a time, so one chunk can grow in memory past 10 MiB before the call is stopped. This is a known limit and is not fixed here. |
 | `unsupported` | The host has no `fetch`: an inspect_ai older than the one that adds it. The message says to upgrade inspect_ai. |
 
-A `FetchError` never contains a credential. Its message is made only from the endpoint's name, the URL as the operator wrote it and fixed words for its kind, never from the HTTP client's own error, whose text and request can hold the full URL and the headers. It is raised with no other exception attached.
+A `FetchError` never contains a credential. Its message is made only from the endpoint's name, the URL as the operator wrote it and fixed words for its kind, never from the HTTP client's own error, whose text and request can hold the full URL and the headers. The `timeout`, `connection` and `too_large` errors are raised with no other exception attached.
 
 `Host.fetch` finds the host's `fetch` by looking it up when called, so that a host without one gives `unsupported` and not an `AttributeError`.
 
-`fetch` raises `ValueError` for a call that is wrong however the endpoint is configured: a `timeout` that is not positive, a header that belongs to the host (`host`, `content-length`, `content-type`, `transfer-encoding`, `connection`), or a `params` name that the endpoint's URL already has.
+`fetch` raises `ValueError` for a call that is wrong however the endpoint is configured: a `timeout` that is not positive, a header that belongs to the host (`host`, `content-length`, `content-type`, `transfer-encoding`, `connection`), a header whose name cannot be sent or whose value is not ASCII or holds a line break or other control character (the error names the header and does not show its value), or a `params` name that the endpoint's URL already has.
 
 A monitor that lets any of these propagate is recorded as failed by the runner, under the existing failure policy ([sentinel.md](sentinel.md), "Failure semantics"). A protocol that lets one propagate fails its layer, as any raising protocol does. Nothing new is needed there.
 
@@ -150,8 +154,10 @@ Each endpoint is checked when the host starts, after `${NAME}` is replaced, and 
 
 - `url` must be `http` or `https` and name a host.
 - `url` must not hold a user and password (`https://user:pass@host/`), written out or brought in by a variable.
-- A header's value must be one that can be sent: no line break or other control character. A key read from a file often ends in a line break, and the HTTP client's own error for it would show the key.
+- A header's name must be one that can be sent, and its value must be ASCII with no line break or other control character. A key read from a file often ends in a line break, and the HTTP client's own error for it would show the key, so the host checks the value itself, and the start fails naming the header but not showing its value. A header a monitor passes to a call is checked the same way when the call is made.
+- `url` must hold no control character once `${NAME}` is replaced, so a variable cannot bring one in.
 - `timeout` must be a positive, finite number.
+- `methods` must not be empty. They are upper-cased when the endpoint is resolved, and a call's method is compared upper-cased, so `post` and `POST` are the same.
 - The operator may set any header but `content-length` and `transfer-encoding`.
 
 The HTTP client's own logging of each request shows the full URL. `HostEndpoints` keeps that out of the logs for its own requests, in every process it runs in.
@@ -179,9 +185,9 @@ On each call it:
 6. Retries where the table below allows.
 7. Reads the whole response, up to 10 MiB.
 
-A host keeps one pool of connections for all its endpoints, so that repeated calls to a classifier do not reconnect each time.
+A host keeps one pool of connections for all its endpoints, so that repeated calls to a classifier do not reconnect each time. The sidecar's host closes its pool when the handler stops serving, and that close is shielded from cancellation.
 
-- **Who owns the pool.** A sidecar's host keeps one for the life of the process. `replay_monitor()` makes one for the replay and closes it when the replay ends. The replay scanner makes one in each process, at that process's first transcript, and uses it for every transcript there. `as_scanner()` also checks the endpoints when it is called, so a missing variable is found before the scan starts.
+- **Who owns the pool.** A sidecar's host keeps one for the life of the process. `replay_monitor()` takes endpoints or a `HostEndpoints`. A pool it builds from endpoints it closes when the replay ends, also if the replay is cancelled. A `HostEndpoints` it is given it uses and leaves open, for its caller to close. The replay scanner makes one in each process, at that process's first transcript, and uses it for every transcript there. It does not close it explicitly; the pool drops idle connections after 5 seconds. `as_scanner()` also checks the endpoints when it is called, so a missing variable is found before the scan starts.
 - **Idle connections.** The pool drops a connection that has been idle for 5 seconds. A server can still close a connection just as it is reused, which reads as a connection broken after the request was sent, and that is not retried for a `POST` to an endpoint that is not `idempotent`. This is accepted as rare.
 - **Cookies.** The pool keeps none, so one call cannot change what a later one sends.
 - **Proxies.** The host's proxy environment variables (`HTTPS_PROXY` and the like) are honoured. They are the operator's, as the endpoints are.
@@ -227,7 +233,7 @@ server:
     siem: https://siem.internal/events
 ```
 
-It is set in the file only. There is no command-line option, because a nested mapping does not fit one. `_serve.py` reads every other key of the stanza as the default of a command-line option, by looking it up in `_OPTIONS`, and would raise for a key that is not there. So `endpoints` is taken out before that loop and handed to the host directly.
+It is set in the file only, and it is a mapping, not the path of another file. There is no command-line option, because a nested mapping does not fit one. A `server` stanza that is refused gives an error that does not show the values it was given, for any key, so that a header's value cannot appear in it. `sentinel serve` hands every other key of the stanza to click as the default of the command-line option of its name (`default_map`), which has no place for a key with no option. So `endpoints` is taken out of those defaults, kept on the command's context as the file is read, and handed to the host directly.
 
 ### In an eval
 
@@ -253,7 +259,7 @@ inspect eval task.py --sentinel sentinel.yaml --sentinel-endpoints endpoints.yam
 
 - `eval()`'s endpoints are merged with the task's by name, and `eval()`'s wins on a clash, as `_merge_model_roles` does for model roles.
 - `Task`, `eval()` and `eval_set()` take `sentinel_endpoints` beside `sentinel`, and the `inspect eval` and `eval-set` commands take `--sentinel-endpoints`. `eval_retry()` and `eval-retry` take them too, though they take no `sentinel` and read it from the log: they already take `model_roles` and `sentinel_proxy` on the same footing.
-- A retried eval reads its endpoints from the log and replaces each `${NAME}` from its own environment. The log holds no header values, so the caller gives the headers again through `eval_retry(sentinel_endpoints=...)`, as `_fill_model_roles` refills a model role's redacted credentials. An endpoint the caller gives replaces the logged one of that name whole. A logged endpoint that had headers, and that the caller does not give, fails the retry at its start, naming the endpoint and the headers, so that it is never called without its credentials. Endpoints on a task that the retry reloads are ignored, as its model roles' credentials are.
+- A retried eval reads its endpoints from the log and replaces each `${NAME}` from its own environment. The log holds no header values, so the caller gives the headers again through `eval_retry(sentinel_endpoints=...)`, as `_fill_model_roles` refills a model role's redacted credentials. An endpoint the caller gives replaces the logged one of that name whole. A logged endpoint that had headers, and that the caller does not give, fails the retry at its start, naming the endpoint and the headers, so that it is never called without its credentials. An endpoint on a task that the retry reloads is replaced whole by the logged or given endpoint of the same name, so it takes part only under a name the log does not have, such as one added to the task's code since the first run.
 
 inspect_ai imports inspect_sentinel only when a sentinel is in use, and `import inspect_ai` must keep working without it. So:
 
@@ -295,21 +301,23 @@ These are the endpoints of the eval's own host. Where a sidecar judged the eval'
 | `method` | The method. |
 | `status` | The status returned. None where `fetch` raised. |
 | `error` | The `FetchError`'s `kind`, where `fetch` raised, or `cancelled` where the call was cancelled before it ended, as when a sibling decided `terminate`. |
-| `attempts` | How many times the request was sent. 0 for an unknown endpoint or a method not allowed. |
+| `attempts` | How many times the request was sent. 0 for an unknown endpoint or a method not allowed, and 0 for a call that was cancelled, because `Host.fetch` cannot know how many times the host sent it. |
 | `time` | How long the call took, in seconds, with its retries and waits. |
 
-A call is recorded with the monitor or protocol function that made it, as that function's times already are. `Host.fetch`, which is the same code for every host, notes each call against the function that is running. The runner hands a function's calls to the recorder with its times (`FunctionTimes`), so a recorder that takes times receives them without a new method. A function that fails or is cancelled still has its calls recorded.
+A call is recorded with the monitor or protocol function that made it, as that function's times already are. `Host.fetch`, which is the same code for every host, notes each call against the function that is running. The runner hands a function's calls to the recorder with its times (`FunctionTimes`), so a recorder that takes times receives them without a new method. A monitor that fails still has its calls recorded, with its `failed` record, and a function that is cancelled has its calls recorded with the `cancelled` record. A failure is recorded only for a monitor: a protocol that raises, or returns something other than a decision or None, makes no record, and neither does a monitor that reaches a limit (`LimitExceededError`), so their calls, and those handed up to them by functions that returned None, are recorded nowhere. A call whose host raises anything but `FetchError`, or a cancellation, such as a `ValueError` for a header that cannot be sent, leaves no record.
 
 - A call is noted against the innermost function running, and not against the protocols around it.
-- A function's calls go with the first record made of that function's run. A later record of the same run, such as a `superseded` one or a final decision recorded again at the root, carries none, so that no call is counted twice.
+- A function's calls go with the first record made of that function's run. A later record of the same run, such as a `superseded` one or a final decision recorded again at the root, carries none, so that no call is counted twice. The calls are handed over once, with the first times computed for that run.
 - A `cancelled` or `bypassed` record, which spans an instance's functions, carries the calls of all of them.
+- A function that returns None makes no record, so its calls go to the function that ran it, the protocol or layer above it, when it returns, after the calls that function had made by then, and are carried by that function's record. This holds through any number of levels: a monitor that returns None inside a protocol that returns None has its calls carried by the record of the function above both. A monitor that posts each step to a service and reports nothing still shows where it sent data.
+- Where every function up to the root returned None, no record is made that could carry those calls, and they are not recorded. The runner makes no recorder call when the root returns None, and the recorder has no method for calls alone, so this is a known gap. It is the case for monitors run under `observe_only()`, which always returns None: a monitor there that reports has its calls recorded with its observation, and one that returns None has none recorded.
 - A call that raised `ValueError` was never made, and is not recorded.
 - A `fetch` made when no function is running, as from a task that outlived its function, raises as `Host.score` does there.
-- The replay's recorder does not take times today. It becomes one that does.
+- The replay's recorder takes times, as the runner's recorders do.
 
 - **A sidecar** writes them as `fetches` in the function's `record` entry of the record log, and in the record that `request_result` returns to an eval. An older inspect_ai ignores the new key. Where the sidecar returns an eval only the step's decision (`eval_results` off), the eval gets no calls, and they are in the record log alone.
 - **An eval** writes them as `SentinelEvent.fetches`, whether the monitor ran in the eval or in a sidecar.
-- **A replay** returns them in `ReplayReport.fetches`, every call made at the step, in the order made.
+- **A replay** returns them in `ReplayReport.fetches`, every call made at the step that a record carries. They are grouped by the record that carries them, each record's calls in the order made, and are not in the order made overall: where monitors run concurrently, each monitor's calls stay together, in the order the monitors report, and are not interleaved by when each call was made.
 
 ### The eval log's types
 
@@ -392,7 +400,7 @@ The work spans two repositories, which depend on each other in a fixed way: insp
 
 ## What lands, in order
 
-1. **inspect_sentinel: the contract, the sidecar and replay.**
+1. **inspect_sentinel: the contract, the sidecar and replay.** Built.
    - `fetch` on `HostNative` and `Host`, with `HostResponse` and `FetchError`
    - `SentinelEndpoint`, `HostEndpoints` and reading an endpoints file
    - each call noted against its function, and handed to the recorder
@@ -486,6 +494,8 @@ Taken with the maintainer on 2026-12-11.
 
 ## Left to the builder
 
-- The names of the new modules.
-- How the sidecar's JSON schema file for the endpoint for evals takes the new field.
-- Whether the record log's version changes for fields that are only added.
+All three were decided in building item 1:
+
+- The names of the new modules. The endpoint code is `_endpoints.py`, and the times code that notes a function's calls is `_times.py`.
+- How the sidecar's JSON schema file for the endpoint for evals takes the new field. `fetches` is not a new field of the schema. It is described in the `recorded` field's description, and the schema file is regenerated from it.
+- Whether the record log's version changes for fields that are only added. It does not.

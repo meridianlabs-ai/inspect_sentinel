@@ -18,10 +18,10 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolChoice, ToolInfo
 
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import protocol
-from inspect_sentinel._report import Decision, Escalations
+from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._step import AfterToolCall, BeforeGenerate, BeforeToolCall
-from inspect_sentinel._types import Protocol
+from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.sidecar import Answer, Handler, Reply, Request
 
 DATA = Path(__file__).parent / "data"
@@ -385,6 +385,17 @@ def weather_rule(action: str = "reject", city: str = "Tokyo") -> Protocol:
         raise RuntimeError("the rule broke")
 
     return decide
+
+
+@monitor
+def asks_classifier() -> Monitor:
+    """Ask the `classifier` endpoint about each request."""
+
+    async def check(context: Context, step: BeforeGenerate) -> Observation:
+        await context.host.fetch("classifier", json={"t": 1})
+        return Observation(suspicion=0.0)
+
+    return check
 
 
 @protocol

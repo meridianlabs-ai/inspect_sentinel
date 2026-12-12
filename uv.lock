@@ -1540,6 +1540,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anyio" },
     { name = "click" },
+    { name = "httpx" },
     { name = "inspect-ai" },
     { name = "inspect-scout" },
     { name = "jinja2" },
@@ -1617,6 +1618,7 @@ requires-dist = [
     { name = "griffe", marker = "extra == 'doc'", specifier = ">=2" },
     { name = "grpcio", marker = "extra == 'dev'", specifier = ">=1.74.0" },
     { name = "grpcio", marker = "extra == 'envoy'", specifier = ">=1.74.0" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'dev'" },
     { name = "inspect-ai", specifier = ">=0.3.296" },
     { name = "inspect-scout", specifier = ">=0.6.4" },

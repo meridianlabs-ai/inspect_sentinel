@@ -1,9 +1,11 @@
+import json
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from inspect_ai.model import (
     ChatMessageUser,
@@ -14,7 +16,7 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCall, ToolCallView
 from inspect_ai.util import AdaptiveConcurrency
 
-from inspect_sentinel import HumanAnswer, human, sequential
+from inspect_sentinel import FetchError, HumanAnswer, human, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations, Failed, Reported
@@ -30,6 +32,7 @@ from inspect_sentinel.sidecar._host import (
     noting_models,
 )
 from tests._fakes import before_step, host_context
+from tests._http import Answer, Server
 from tests.sidecar._traffic import message, reply, request, settings_of, weather
 
 
@@ -488,3 +491,41 @@ def test_each_record_has_the_times_the_runner_passes_with_it(
         (kind, *expected)
         for kind in ("record", "failed", "cancelled", "bypassed", "superseded")
     ]
+
+
+# --- fetch, through the endpoints in the server stanza ---
+
+
+@pytest.mark.anyio
+async def test_a_sidecars_host_fetches_from_its_endpoints(http_server: Server) -> None:
+    http_server.answers = [Answer(body=b'{"suspicion": 0.5}')]
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    try:
+        response = await RunHost(host, eval=None).fetch("classifier", json={"t": 1})
+    finally:
+        await host.aclose()
+
+    assert response.json() == {"suspicion": 0.5}
+    [seen] = http_server.seen
+    assert json.loads(seen.body) == {"t": 1}
+
+
+@pytest.mark.anyio
+async def test_leaving_serving_closes_the_hosts_connections(
+    keep_alive_server: Server,
+) -> None:
+    host = SidecarHost(endpoints={"classifier": keep_alive_server.url})
+    handler = Handler(human(stages=["tool_call"]), host=host)
+    async with handler.serving():
+        await RunHost(host, eval=None).fetch("classifier")
+        assert keep_alive_server.closed == 0
+
+    assert await anyio.to_thread.run_sync(keep_alive_server.wait_closed, 1)
+
+
+@pytest.mark.anyio
+async def test_a_sidecar_with_no_endpoints_names_the_one_asked_for() -> None:
+    with pytest.raises(FetchError, match="classifier") as raised:
+        await RunHost(SidecarHost(), eval=None).fetch("classifier")
+
+    assert raised.value.kind == "unknown_endpoint"

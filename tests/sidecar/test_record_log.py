@@ -16,6 +16,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
+from unittest.mock import ANY
 
 import anyio
 import httpx
@@ -24,7 +25,7 @@ import pytest
 from starlette.applications import Starlette
 
 import inspect_sentinel
-from inspect_sentinel import human
+from inspect_sentinel import SentinelEndpoint, human, observe_only
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
@@ -71,11 +72,13 @@ from inspect_sentinel.sidecar._serve import (
 from inspect_sentinel.sidecar._sign import TIMESTAMP_WINDOW
 from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._wire import UnreadableError
+from tests._http import Server
 from tests.sidecar._cli import exit_status, serve_handler, serve_options
 from tests.sidecar._traffic import (
     STREAM,
     Gate,
     anthropic_recorded,
+    asks_classifier,
     eval_call,
     holding,
     inspect_headers,
@@ -394,6 +397,58 @@ def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
         "max_registration_bytes": MAX_BODY_BYTES,
         "model_roles": {"monitor": "mockllm/monitor"},
     }
+
+
+def test_the_start_entry_holds_the_endpoints_and_no_header_value(
+    http_server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KEY", "the-key-itself")
+    out = io.StringIO()
+    host = SidecarHost(
+        endpoints={
+            "classifier": SentinelEndpoint(
+                url=http_server.url + "/?k=${KEY}",
+                headers={"authorization": "Bearer ${KEY}"},
+            )
+        }
+    )
+    handler = _logged(weather_rule(), out=out, host=host)
+
+    assert handler.flush_record_log(5)
+    [start] = [json.loads(line) for line in out.getvalue().splitlines()]
+
+    [described] = start["endpoints"].values()
+    assert described["url"] == http_server.url + "/?k=${KEY}"
+    assert described["headers"] == ["authorization"]
+    assert "the-key-itself" not in out.getvalue()
+
+
+@pytest.mark.anyio
+async def test_a_monitors_record_holds_its_fetches(http_server: Server) -> None:
+    out = io.StringIO()
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    handler = _logged(observe_only(asks_classifier()), out=out, host=host)
+    try:
+        await handler.request(request())
+    finally:
+        await host.aclose()
+
+    entries = _entries(handler, out)
+    [recorded] = [
+        e
+        for e in entries
+        if e["type"] == "record" and e["factory"] == "asks_classifier"
+    ]
+    assert recorded["fetches"] == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "status": 200,
+            "attempts": 1,
+            "time": ANY,
+        }
+    ]
+    assert [e for e in entries if "fetches" in e] == [recorded]
 
 
 @pytest.mark.parametrize(

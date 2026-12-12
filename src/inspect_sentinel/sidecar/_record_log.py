@@ -26,7 +26,7 @@ from .._report import Decision, Failed, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
 from ._host import ListRecorder, ModelUsed, Record, Stage
-from ._inspect_client import judging_usage, report_json
+from ._inspect_client import fetches_json, judging_usage, report_json
 from ._review import Review
 
 if TYPE_CHECKING:
@@ -543,7 +543,9 @@ def _where(where: Where) -> dict[str, Any]:
 
 
 def start_fields(
-    sentinel: SentinelConfig, settings: Mapping[str, Any]
+    sentinel: SentinelConfig,
+    settings: Mapping[str, Any],
+    endpoints: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The first entry of a record log: what the sidecar runs and how, so that a reader knows what made the entries after it.
 
@@ -552,8 +554,9 @@ def start_fields(
     Args:
         sentinel: The sentinel, as `sentinel_config()` records it.
         settings: The handler's settings. One that isn't a finite number, as a timeout of infinity, is written as null, which is no limit too.
+        endpoints: The endpoints of the sidecar's host, as `SidecarHost.endpoints` describes them, with no header's value. Written where there are any.
     """
-    return {
+    fields: dict[str, Any] = {
         "versions": {
             "inspect_sentinel": __version__,
             "inspect_ai": inspect_ai_version,
@@ -569,6 +572,9 @@ def start_fields(
             for name, value in settings.items()
         },
     }
+    if endpoints:
+        fields["endpoints"] = dict(endpoints)
+    return fields
 
 
 def record_fields(record: Record, step_id: str) -> dict[str, Any]:
@@ -614,6 +620,8 @@ def record_fields(record: Record, step_id: str) -> dict[str, Any]:
             "completed": record.completed,
             "working_time": record.working_time,
         }
+    if record.fetches:
+        fields["fetches"] = fetches_json(record.fetches)
     return fields
 
 
