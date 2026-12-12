@@ -31,9 +31,6 @@ from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
 from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import ReplyStream
-from inspect_sentinel.sidecar._serve import (
-    parse_arguments,
-)
 from inspect_sentinel.sidecar.envoy import (
     EnvoyShim,
     envoy_config,
@@ -44,6 +41,7 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.config.core.v3 import base_pb2 
 from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
     external_processor_pb2 as pb,
 )
+from tests.sidecar._cli import serve_options
 from tests.sidecar._traffic import (
     FailsAt,
     Gate,
@@ -262,9 +260,7 @@ def test_examples_envoy_configuration_is_what_the_generator_writes(
 
 @pytest.mark.parametrize("example", _ENVOY_EXAMPLES)
 def test_example_sidecar_serves_where_its_envoy_looks(example: str) -> None:
-    arguments = parse_arguments(
-        ["--sentinel", str(_EXAMPLES / example / "sentinel.yaml")]
-    )
+    arguments = serve_options("--sentinel", str(_EXAMPLES / example / "sentinel.yaml"))
     clusters = {
         cluster["name"]: cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0][
             "endpoint"
@@ -274,8 +270,8 @@ def test_example_sidecar_serves_where_its_envoy_looks(example: str) -> None:
         ]
     }
 
-    assert clusters["sentinel_sidecar"] == arguments.port
-    assert clusters["sentinel_shim"] == arguments.envoy_port
+    assert clusters["sentinel_sidecar"] == arguments["port"]
+    assert clusters["sentinel_shim"] == arguments["envoy_port"]
 
 
 _BODY = b'{"model": "claude-test", "max_tokens": 1, "messages": [{"role": "user", "content": "Weather?"}]}'
@@ -1027,7 +1023,8 @@ def clash() -> None:
 
 if sys.argv[1] == "before":
     clash()
-import inspect_sentinel.sidecar.envoy
+# the shim, which is what loads Envoy's protos
+from inspect_sentinel.sidecar.envoy import EnvoyShim
 if sys.argv[1] == "after":
     clash()
 """

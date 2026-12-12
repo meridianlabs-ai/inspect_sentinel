@@ -1,4 +1,3 @@
-import argparse
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -54,7 +53,7 @@ from inspect_sentinel.sidecar._registration import (
     TaskRegistration,
     UnregisteredSampleError,
 )
-from inspect_sentinel.sidecar._serve import add_arguments, apps
+from inspect_sentinel.sidecar._serve import apps
 from inspect_sentinel.sidecar._state import MemoryState
 from tests.sidecar._traffic import (
     TOKEN,
@@ -1465,18 +1464,12 @@ async def test_a_call_larger_than_the_limit_is_not_read() -> None:
     assert answered.status_code == 413
 
 
-def _arguments(*given: str) -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    return parser.parse_args(["--sentinel", "x", *given])
-
-
 def _paths(app: Starlette) -> set[str]:
     return {getattr(route, "path", "") for route in app.routes}
 
 
 def test_both_endpoints_share_a_port_by_default() -> None:
-    served = apps(Handler(weather_rule()), _arguments())
+    served = apps(Handler(weather_rule()))
 
     # the port proxies call is the one that asks for a client certificate
     assert [
@@ -1490,7 +1483,7 @@ def test_the_endpoint_for_evals_can_have_a_port_and_a_token_of_its_own(
 ) -> None:
     monkeypatch.setenv(TOKEN_VARIABLE, "s3cret")
 
-    served = apps(Handler(weather_rule()), _arguments("--eval-port", "8901"))
+    served = apps(Handler(weather_rule()), eval_port=8901)
 
     # an eval presents its token on its own port, and no client certificate
     assert [
@@ -1508,7 +1501,7 @@ def test_a_port_of_its_own_without_a_token_is_an_error(
     monkeypatch.delenv(TOKEN_VARIABLE, raising=False)
 
     with pytest.raises(ValueError, match=TOKEN_VARIABLE):
-        apps(Handler(weather_rule()), _arguments("--eval-port", "8901"))
+        apps(Handler(weather_rule()), eval_port=8901)
 
 
 def test_schema_file_is_what_the_models_say() -> None:

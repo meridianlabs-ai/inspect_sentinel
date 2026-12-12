@@ -34,3 +34,14 @@ def test_sidecar_loads_nothing_the_core_does_not() -> None:
     # needs
     assert "inspect_sentinel.sidecar._proxy_endpoint" not in added
     assert "inspect_sentinel.sidecar._serve" not in added
+
+
+def test_the_envoy_shim_is_loaded_when_it_is_first_asked_for() -> None:
+    listing = "import inspect_sentinel.sidecar.envoy as envoy\nnames = dir(envoy)"
+    listed = _modules_after(
+        f"{listing}\nassert {{'EnvoyShim', 'envoy_server'}} <= set(names), names"
+    )
+    asked = _modules_after(f"{listing}\nenvoy.EnvoyShim")
+
+    assert not {"grpc", "inspect_sentinel.sidecar.envoy._shim"} & listed
+    assert {"grpc", "inspect_sentinel.sidecar.envoy._shim"} <= asked
