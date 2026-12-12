@@ -422,9 +422,10 @@ class HostEndpoints:
                         raise failed("connection", _WORDS["connection"]) from None
                     return response
         except TimeoutError:
-            raise failed(
-                "timeout", f"the time limit of {limit:g} seconds passed"
-            ) from None
+            # raised below, outside the handler, so no exception is attached
+            pass
+        # the attempts only end by returning or raising, so the limit passed
+        raise failed("timeout", f"the time limit of {limit:g} seconds passed") from None
 
     async def aclose(self) -> None:
         """Close the pool of connections, if a call made one. A later call makes another."""

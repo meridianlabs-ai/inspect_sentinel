@@ -1,7 +1,8 @@
 import socket
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import pytest
@@ -9,10 +10,12 @@ import pytest
 
 class Answer(NamedTuple):
     status: int = 200
-    headers: dict[str, str] = {}
+    headers: Mapping[str, str] = MappingProxyType({})
     body: bytes = b"{}"
     delay: float = 0.0
     """Seconds to wait before answering."""
+    drop: bool = False
+    """Close the connection without answering, after reading the request."""
 
 
 class Seen(NamedTuple):
@@ -59,6 +62,9 @@ def _serve() -> Iterator[Server]:
                 )
             if answer.delay:
                 stopping.wait(answer.delay)
+            if answer.drop:
+                self.close_connection = True
+                return
             try:
                 self.send_response(answer.status)
                 for key, value in answer.headers.items():

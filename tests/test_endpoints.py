@@ -274,6 +274,7 @@ async def test_a_header_that_cannot_be_sent_is_refused_without_its_value(
         with pytest.raises(ValueError) as raised:
             await endpoints.fetch("e", headers=headers)
     assert "s3cret" not in str(raised.value)
+    assert next(iter(headers)) in str(raised.value)
     assert http_server.seen == []
 
 
@@ -338,6 +339,32 @@ async def test_a_retry_whose_wait_would_pass_the_time_limit_is_not_made(
     assert len(http_server.seen) == 1
     assert response.status == 429
     assert waits == []
+
+
+@pytest.mark.parametrize(
+    ("method", "idempotent", "attempts"),
+    [("POST", False, 1), ("GET", False, 3), ("POST", True, 3)],
+)
+@pytest.mark.anyio
+async def test_a_connection_that_breaks_after_the_request_is_sent_again_only_where_safe(
+    http_server: Server, method: str, idempotent: bool, attempts: int
+) -> None:
+    http_server.answers = [Answer(drop=True)]
+    async with opened(
+        {
+            "e": SentinelEndpoint(
+                url=http_server.url,
+                methods=["GET", "POST"],
+                idempotent=idempotent,
+                max_retries=2,
+            )
+        },
+        [],
+    ) as endpoints:
+        with pytest.raises(FetchError) as raised:
+            await endpoints.fetch("e", method=method)
+    assert raised.value.kind == "connection"
+    assert len(http_server.seen) == attempts == raised.value.attempts
 
 
 @pytest.mark.anyio
@@ -437,8 +464,9 @@ async def test_a_body_that_is_not_json_has_text_and_a_json_that_raises(
 
 @pytest.mark.anyio
 async def test_an_error_and_the_logs_never_show_a_secret(
-    http_server: Server, caplog: pytest.LogCaptureFixture
+    http_server: Server, other_server: Server, caplog: pytest.LogCaptureFixture
 ) -> None:
+    other_server.answers = [Answer(delay=2.0)]
     with caplog.at_level(logging.DEBUG):
         async with opened(
             {
@@ -446,16 +474,23 @@ async def test_an_error_and_the_logs_never_show_a_secret(
                     url=f"http://127.0.0.1:{closed_port()}/?key=${{KEY}}",
                     max_retries=0,
                 ),
+                "slow": SentinelEndpoint(
+                    url=f"{other_server.url}/?key=${{KEY}}", timeout=0.2
+                ),
                 "up": f"{http_server.url}/?key=${{KEY}}",
             },
             [],
             environ={"KEY": "s3cret"},
         ) as endpoints:
-            with pytest.raises(FetchError) as raised:
+            with pytest.raises(FetchError) as down:
                 await endpoints.fetch("down")
+            with pytest.raises(FetchError) as slow:
+                await endpoints.fetch("slow")
             response = await endpoints.fetch("up")
-    error = raised.value
-    assert "${KEY}" in str(error) and "s3cret" not in str(error)
-    assert error.__cause__ is None and error.__suppress_context__
+    assert (down.value.kind, slow.value.kind) == ("connection", "timeout")
+    for error in (down.value, slow.value):
+        assert "${KEY}" in str(error) and "s3cret" not in str(error)
+        assert error.__cause__ is None and error.__context__ is None
+        assert error.__suppress_context__
     assert response.status == 200 and http_server.seen[0].path == "/?key=s3cret"
     assert "s3cret" not in caplog.text
