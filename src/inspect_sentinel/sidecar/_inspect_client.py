@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from inspect_ai._util.registry import registry_lookup
 from inspect_ai.model import ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolCall
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -180,7 +181,7 @@ class SentinelStep(BaseModel):
     )
     recorded: list[dict[str, Any]] | None = Field(
         default=None,
-        description="What each monitor and protocol recorded for the step. A function that returned None after calling endpoints with `Host.fetch` has an `abstained` record in the record log, which is not sent here. Left out of a trimmed field.",
+        description="What each monitor and protocol recorded for the step. A function that returned None after calling endpoints with `Host.fetch` has an `abstained` record, which holds its calls and no report. Left out of a trimmed field.",
     )
     models: list[SentinelModel] | None = Field(
         default=None,
@@ -345,9 +346,14 @@ def record_json(record: Record) -> dict[str, Any]:
         written["function"] = detail.function
         written["error"] = f"{type(detail.error).__name__}: {detail.error}"
     elif isinstance(detail, Abstained):
-        # not sent to an eval yet (`records_json`); written as it will be
+        # no report, so its family is its factory's, as the record log gives it
         written["name"] = detail.name
         written["function"] = detail.function
+        written["family"] = (
+            "decision"
+            if registry_lookup("protocol", record.factory) is not None
+            else "observation"
+        )
     else:
         written["name"] = detail
     if record.call is not None:
@@ -362,8 +368,8 @@ def record_json(record: Record) -> dict[str, Any]:
 
 
 def records_json(records: Sequence[Record]) -> list[dict[str, Any]]:
-    """The records an eval is sent, as the endpoint for evals writes them. An `abstained` record is left out: an Inspect that doesn't know the kind reads it as an observation with no suspicion, which fails its log's validation, and an eval has no way to say it takes them. It is in the record log alone."""
-    return [record_json(record) for record in records if record.kind != "abstained"]
+    """The records an eval is sent, as the endpoint for evals writes them."""
+    return [record_json(record) for record in records]
 
 
 def fetches_json(fetches: Sequence[Fetched]) -> list[dict[str, Any]]:

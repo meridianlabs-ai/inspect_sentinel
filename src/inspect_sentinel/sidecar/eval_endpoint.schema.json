@@ -2759,7 +2759,7 @@
             }
           ],
           "default": null,
-          "description": "What each monitor and protocol recorded for the step. A function that returned None after calling endpoints with `Host.fetch` has an `abstained` record in the record log, which is not sent here. Left out of a trimmed field.",
+          "description": "What each monitor and protocol recorded for the step. A function that returned None after calling endpoints with `Host.fetch` has an `abstained` record, which holds its calls and no report. Left out of a trimmed field.",
           "title": "Recorded"
         },
         "models": {

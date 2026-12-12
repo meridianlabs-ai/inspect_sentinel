@@ -520,11 +520,9 @@ async def test_request_result_returns_a_records_fetches(http_server: Server) -> 
 
 
 @pytest.mark.anyio
-async def test_request_result_leaves_out_an_abstained_record(
+async def test_request_result_holds_an_abstained_record(
     http_server: Server,
 ) -> None:
-    # an Inspect that doesn't know the kind would fail to log it; the record
-    # log has it
     host = SidecarHost(endpoints={"classifier": http_server.url})
     handler = await holding(
         Handler([observe_only(posts_to_classifier()), asks_classifier()], host=host)
@@ -537,10 +535,29 @@ async def test_request_result_leaves_out_an_abstained_record(
 
     result = await _request_result(handler)
     assert len(http_server.seen) == 2
-    assert [r.kind for r in await handler.records("x") or []].count("abstained") == 1
-    assert [r["factory"] for r in result["recorded"]] == ["asks_classifier"]
     [step] = result["judgment"]["steps"]
-    assert [r["factory"] for r in step["recorded"]] == ["asks_classifier"]
+    for recorded in (result["recorded"], step["recorded"]):
+        [abstained] = [r for r in recorded if r["kind"] == "abstained"]
+        assert abstained == {
+            "kind": "abstained",
+            "path": ANY,
+            "factory": "posts_to_classifier",
+            "name": ANY,
+            "function": ANY,
+            "family": "observation",
+            "timestamp": ANY,
+            "completed": ANY,
+            "working_time": ANY,
+            "fetches": [
+                {
+                    "endpoint": "classifier",
+                    "method": "POST",
+                    "status": 200,
+                    "attempts": 1,
+                    "time": ANY,
+                }
+            ],
+        }
 
 
 @protocol
