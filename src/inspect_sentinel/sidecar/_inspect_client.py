@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .._context import InspectSample
 from .._report import Decision, Failed, Report, Reported
+from .._times import Fetched
 from ._host import ModelUsed, Record, Stage
 from ._wire import UnreadableError
 
@@ -351,4 +352,21 @@ def record_json(record: Record) -> dict[str, Any]:
         written["timestamp"] = record.timestamp
         written["completed"] = record.completed
         written["working_time"] = record.working_time
+    if record.fetches:
+        written["fetches"] = fetches_json(record.fetches)
     return written
+
+
+def fetches_json(fetches: Sequence[Fetched]) -> list[dict[str, Any]]:
+    """The calls a record's function made through `Host.fetch`, as the endpoint for evals and the record log write them: a status or an error only where it is set."""
+    return [
+        {
+            "endpoint": fetched.endpoint,
+            "method": fetched.method,
+            **({"status": fetched.status} if fetched.status is not None else {}),
+            **({"error": fetched.error} if fetched.error is not None else {}),
+            "attempts": fetched.attempts,
+            "time": fetched.time,
+        }
+        for fetched in fetches
+    ]

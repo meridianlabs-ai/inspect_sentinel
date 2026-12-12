@@ -736,6 +736,80 @@ def test_a_configuration_that_cant_be_read(
         serve_options("--sentinel", str(config))
 
 
+_ENDPOINTS = """
+sentinel:
+  name: no_tokyo
+server:
+  endpoints:
+    classifier:
+      url: https://classifier.internal/v1/score
+      headers:
+        authorization: "Bearer ${CLASSIFIER_KEY}"
+      timeout: 5
+      idempotent: true
+    siem: https://siem.internal/events
+"""
+
+
+def test_the_server_stanza_gives_the_host_its_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLASSIFIER_KEY", "the-key-itself")
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(_ENDPOINTS)
+    out = io.StringIO()
+
+    handler = serve_handler(
+        "--sentinel", str(config), "--record-log", "stdout", record_log_stream=out
+    )
+
+    assert handler.flush_record_log(5)
+    [start] = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert start["endpoints"] == {
+        "classifier": {
+            "url": "https://classifier.internal/v1/score",
+            "methods": ["POST"],
+            "timeout": 5,
+            "max_retries": 2,
+            "idempotent": True,
+            "headers": ["authorization"],
+        },
+        "siem": {
+            "url": "https://siem.internal/events",
+            "methods": ["POST"],
+            "timeout": 30,
+            "max_retries": 2,
+            "idempotent": False,
+            "headers": [],
+        },
+    }
+
+
+def test_an_endpoint_whose_variable_is_not_set_fails_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLASSIFIER_KEY", raising=False)
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(_ENDPOINTS)
+
+    with pytest.raises(ValueError, match="CLASSIFIER_KEY"):
+        serve_handler("--sentinel", str(config))
+
+
+def test_an_unknown_field_of_an_endpoint_is_refused(tmp_path: Path) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        "sentinel:\n  name: no_tokyo\nserver:\n  endpoints:\n    classifier:\n      url: https://classifier.internal/\n      headers:\n        authorization: Bearer typed-out\n      colour: blue\n"
+    )
+
+    with pytest.raises(ValueError, match="doesn't fit") as refused:
+        serve_options("--sentinel", str(config))
+
+    assert "colour" in str(refused.value)
+    # a header's value is never shown
+    assert "typed-out" not in str(refused.value)
+
+
 def test_a_configuration_in_json_indented_with_tabs_is_read(tmp_path: Path) -> None:
     config = tmp_path / "sentinel.json"
     config.write_text(

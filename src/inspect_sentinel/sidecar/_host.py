@@ -21,10 +21,11 @@ from inspect_ai.util import AdaptiveConcurrency
 from pydantic import ValidationError
 
 from .._context import Context, EvalContext
-from .._host import FetchError, HostNative, HostResponse, HumanAnswer
+from .._endpoints import Endpoints, HostEndpoints
+from .._host import HostNative, HostResponse, HumanAnswer
 from .._report import Decision, Escalations, Failed, Report, Reported
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall, Step
-from .._times import FunctionTimes
+from .._times import Fetched, FunctionTimes
 from .._unhandled import current_invocation
 from ._inspect_ai import (
     Billed,
@@ -236,6 +237,8 @@ class SidecarHost:
 
     A proxy's requests are not an eval's samples, so the sentinel is told of no eval. Models are called by the sidecar itself, never through the proxy it sits beside. This host asks no person itself. A run that an Inspect eval names asks through `RunHost`, and the eval shows the question in its approval UI. For any other run, this host answers with the most cautious choice offered, so the step fails closed: `reject` for a tool call that hasn't run, `terminate` for a tool's result, a model's request or a model's turn.
 
+    The operator names the endpoints a monitor may send HTTP requests to with `fetch`, and the host keeps one pool of connections to them for as long as it serves.
+
     The operator sets how the models its monitors call are reached: `generate_config` for every judge model, and a role's own `config`. A judge model's connection pool has its settings from when the host is created: its role's, or `generate_config`'s where the role sets none, or `ADAPTIVE_CONNECTIONS` where neither does. Every call to the model uses that pool, a call that names the model with `model=` included, and a model first named at runtime has `generate_config`'s. So a monitor's own `max_connections` or `adaptive_connections` never applies: the host drops it, with a warning, since inspect_ai would otherwise resize the pool for every run. For the other settings the most specific wins: a monitor's own `config`, then its role's, then `generate_config`.
     """
 
@@ -244,15 +247,17 @@ class SidecarHost:
         roles: Mapping[str, str | ModelConfig] | None = None,
         *,
         generate_config: GenerateConfig | None = None,
+        endpoints: Endpoints | None = None,
     ) -> None:
-        """Create the host, and each role's model.
+        """Create the host, each role's model and its endpoints.
 
         Args:
             roles: The model each role generates with, e.g. `{"monitor": "anthropic/claude-haiku-4-5"}`, or the model with the operator's settings for it, as a `ModelConfig`.
             generate_config: The operator's settings for every judge model.
+            endpoints: The endpoints a monitor may call with `fetch`, by name, or the path of a YAML or JSON file of them. Each `${NAME}` in them is replaced from the process's environment.
 
         Raises:
-            ValueError: If a setting is not one of `JUDGE_MODEL_SETTINGS`, or two roles whose models share a connection pool give the pool different settings.
+            ValueError: If a setting is not one of `JUDGE_MODEL_SETTINGS`, two roles whose models share a connection pool give the pool different settings, or an endpoint can't be called, for example because an environment variable it names is not set.
         """
         everywhere = judge_model_settings(
             generate_config or GenerateConfig(), "generate_config"
@@ -284,11 +289,17 @@ class SidecarHost:
                     f"The model roles {pool[1]!r} and {name!r} share a connection pool, as their provider has it, and set its connections differently. A pool has one setting: give both roles the same adaptive_connections or max_connections, or set it once in generate_config."
                 )
             self._roles[name] = _Role(model, _call_settings(own))
+        self._endpoints = HostEndpoints(endpoints)
 
     @property
     def roles(self) -> dict[str, str]:
         """The model each role generates with."""
         return {name: str(role.model) for name, role in self._roles.items()}
+
+    @property
+    def endpoints(self) -> dict[str, dict[str, Any]]:
+        """The endpoints as they may be shown and recorded: each URL as written, before `${NAME}` is replaced, and the names of its headers but not their values."""
+        return self._endpoints.described()
 
     @property
     def eval(self) -> EvalContext | None:
@@ -447,10 +458,28 @@ class SidecarHost:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> HostResponse:
-        """Raise `FetchError`: the sidecar names no endpoints yet."""
-        raise FetchError(
-            f"No endpoint named {endpoint!r} is configured.", kind="unknown_endpoint"
+        """Send an HTTP request to one of the host's endpoints, as `Host.fetch` describes.
+
+        Args:
+            endpoint: The endpoint's name.
+            method: The HTTP method, which the endpoint must allow.
+            json: Sent as the request's body, as JSON. `None` sends no body.
+            params: Added to the endpoint's URL as query parameters.
+            headers: Added to the request; where a name clashes with one the operator set, the operator's wins.
+            timeout: A time limit for this call, in seconds, which can shorten the endpoint's limit and cannot extend it.
+        """
+        return await self._endpoints.fetch(
+            endpoint,
+            method=method,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
         )
+
+    async def aclose(self) -> None:
+        """Close the pool of connections to the endpoints, if a call made one. A later call makes another."""
+        await self._endpoints.aclose()
 
 
 def _asked(model: str | None, role: str | None) -> str | None:
@@ -552,9 +581,14 @@ class RunHost:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> HostResponse:
-        """Raise `FetchError`: the sidecar names no endpoints yet."""
-        raise FetchError(
-            f"No endpoint named {endpoint!r} is configured.", kind="unknown_endpoint"
+        """As the sidecar's host fetches."""
+        return await self._host.fetch(
+            endpoint,
+            method=method,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
         )
 
 
@@ -612,6 +646,9 @@ class Record:
 
     working_time: float | None = None
     """How many seconds it took, less the time it waited for a person in `human()`."""
+
+    fetches: tuple[Fetched, ...] = ()
+    """The calls its function made through `Host.fetch`, in the order made, as the runner hands them over with the first record of the function's run."""
 
 
 class ListRecorder:
@@ -700,5 +737,6 @@ class ListRecorder:
                 timestamp=times.timestamp.timestamp() if times is not None else None,
                 completed=times.completed.timestamp() if times is not None else None,
                 working_time=times.working_time if times is not None else None,
+                fetches=times.fetches if times is not None else (),
             )
         )

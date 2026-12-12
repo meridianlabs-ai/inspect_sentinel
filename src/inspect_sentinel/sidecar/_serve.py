@@ -7,7 +7,7 @@ import logging
 import os
 import ssl
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, cast
@@ -24,6 +24,7 @@ from uvicorn.config import LOGGING_CONFIG
 from .._cli.util import refuse_swallowed_options
 from .._config import parse_config_file
 from .._decorators import eval_only_names
+from .._endpoints import SentinelEndpoint
 from ..config import sentinel_from_config
 from ._eval_endpoint import TOKEN_VARIABLE, eval_routes
 from ._exchange import MAX_BODY_BYTES
@@ -54,8 +55,14 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
         defaults["tasks_folder"] = str(base / tasks_folder)
     if settings is not None:
         defaults |= _option_defaults(settings, base)
+        # set in the file only, with no option to be the default of
+        ctx.meta[_ENDPOINTS] = settings.endpoints
     ctx.default_map = {**(ctx.default_map or {}), **defaults}
     return sentinel
+
+
+# where `_configuration` leaves the stanza's endpoints for the command
+_ENDPOINTS = "inspect_sentinel.endpoints"
 
 
 @click.command("serve", context_settings={"show_default": True})
@@ -332,6 +339,7 @@ def serve_command(
         record_log=record_log,
         record_log_fallback=record_log_fallback,
         record_log_stream=entries,
+        endpoints=ctx.meta.get(_ENDPOINTS),
     )
     serve(
         handler,
@@ -396,12 +404,13 @@ class RoleSettings(BaseModel):
 class ServerSettings(BaseModel):
     """The `server` stanza of a configuration file: the server's own settings, beside the sentinel.
 
-    Each key is one of the command-line options, with underscores, and is that option's default. Model roles are `model_roles`, as inspect_ai names them, each a model's name or a model with a `config`. `generate_config` holds the settings for every judge model themselves, where `--generate-config` names a file of them. The Envoy shim's settings are in a stanza of their own, `envoy`, and the certificates in another, `tls`.
+    Each key but `endpoints` is one of the command-line options, with underscores, and is that option's default. Model roles are `model_roles`, as inspect_ai names them, each a model's name or a model with a `config`. `generate_config` holds the settings for every judge model themselves, where `--generate-config` names a file of them. `endpoints` names the endpoints a monitor may call with `Host.fetch`, each a URL or a `SentinelEndpoint`'s fields; it has no command-line option, since a nested mapping does not fit one. The Envoy shim's settings are in a stanza of their own, `envoy`, and the certificates in another, `tls`.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     model_roles: dict[str, str | RoleSettings] | None = None
+    endpoints: dict[str, str | SentinelEndpoint] | None = None
     generate_config: dict[str, Any] | None = None
     host: str | None = None
     port: int | None = None
@@ -431,7 +440,7 @@ class ServerSettings(BaseModel):
 def _option_defaults(settings: ServerSettings, base: Path) -> dict[str, Any]:
     # the stanza's settings by the options they are the defaults of: most by
     # the same name, and these by another, or in another form
-    given = settings.model_dump(exclude_none=True)
+    given = settings.model_dump(exclude_none=True, exclude={"endpoints"})
     roles = given.pop("model_roles", None)
     envoy = given.pop("envoy", {})
     tls = given.pop("tls", {})
@@ -493,7 +502,15 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     try:
         settings = ServerSettings.model_validate(content.get("server") or {})
     except ValidationError as ex:
-        raise ValueError(f"{config}: the server stanza doesn't fit: {ex}") from None
+        # where and why, without the values, which would show an endpoint's
+        # headers
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc']) or 'server'}: {error['msg']}"
+            for error in ex.errors(include_input=False, include_url=False)
+        )
+        raise ValueError(
+            f"{config}: the server stanza doesn't fit: {problems}"
+        ) from None
     folder = content.get("tasks_folder")
     if folder is not None and not isinstance(folder, str):
         raise ValueError(f"{config}: `tasks_folder` is a folder's path.")
@@ -527,6 +544,7 @@ def handler_from_options(
     record_log: Literal["stdout"] | None = None,
     record_log_fallback: Literal["fail_open", "fail_closed"] = "fail_open",
     record_log_stream: TextIO | None = None,
+    endpoints: Mapping[str, str | SentinelEndpoint] | None = None,
 ) -> Handler:
     """Build the handler `sentinel serve` serves, from its options.
 
@@ -553,9 +571,10 @@ def handler_from_options(
         record_log: Where the record log is written, or None for none.
         record_log_fallback: What happens once an entry can't be written.
         record_log_stream: Where a record log on standard output is written, as `reserve_standard_output` gives it. The process's standard output, as it is at each write, if None.
+        endpoints: The endpoints a monitor may call with `Host.fetch`, by name, as the `server` stanza's `endpoints` gives them, or None for none.
 
     Raises:
-        ValueError: If a `--model-role` is not `ROLE=MODEL` or `ROLE={model: MODEL, ...}`, a setting for a judge model is not one the sidecar takes, two roles give one connection pool different settings, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
+        ValueError: If a `--model-role` is not `ROLE=MODEL` or `ROLE={model: MODEL, ...}`, a setting for a judge model is not one the sidecar takes, two roles give one connection pool different settings, an endpoint can't be called, as when an environment variable it names is not set, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
     """
     roles: dict[str, str | ModelConfig] = {}
     for role in model_role:
@@ -584,6 +603,7 @@ def handler_from_options(
             generate_config=judge_model_settings(generate_config, "generate_config")
             if generate_config is not None
             else None,
+            endpoints=endpoints,
         ),
         state=MemoryState(expiry=run_expiry),
         reject_status=reject_status,

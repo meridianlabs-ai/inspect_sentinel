@@ -301,7 +301,7 @@ class RequestResultResult(BaseModel):
     )
     recorded: list[dict[str, Any]] | None = Field(
         default=None,
-        description="What each monitor and protocol recorded, every attempt's in order. Left out where the sidecar doesn't send results.",
+        description="What each monitor and protocol recorded, every attempt's in order. A record whose function called endpoints with `Host.fetch` holds the calls as `fetches`, in the order made: each with its `endpoint`, `method`, `attempts` and `time` in seconds, and its `status`, or its `error` where the call raised. Left out where the sidecar doesn't send results.",
     )
     judgment: Judgment | None = Field(
         default=None,
