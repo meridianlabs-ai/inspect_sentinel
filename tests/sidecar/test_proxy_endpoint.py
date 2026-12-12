@@ -277,6 +277,11 @@ async def test_health_check_is_answered() -> None:
     ("sent", "code"),
     [
         pytest.param(b"nope", PARSE_ERROR, id="not JSON"),
+        pytest.param(
+            '{"method": "judge_request"}'.encode("utf-16"),
+            PARSE_ERROR,
+            id="JSON that is not UTF-8",
+        ),
         pytest.param(b"[" * 1000 + b"]" * 1000, PARSE_ERROR, id="nested too deeply"),
         pytest.param(b'{"method": "judge_request"}', INVALID_REQUEST, id="not a call"),
         pytest.param(

@@ -4657,3 +4657,18 @@ def test_a_call_litellm_cancelled_for_a_caller_that_disconnected_is_reported_as_
     # a provider's error.
     assert _methods(provider_calls) == ["judge_request", "judge_reply"]
     assert provider_calls[1]["params"]["status"] == 499
+
+
+@pytest.mark.parametrize(
+    ("body", "is_object"),
+    [
+        pytest.param(b'{"error": "x"}', True, id="UTF-8"),
+        pytest.param('{"error": "x"}'.encode("utf-16"), False, id="UTF-16"),
+        pytest.param('{"error": "x"}'.encode("utf-8-sig"), False, id="byte order mark"),
+    ],
+)
+def test_a_body_is_a_json_object_only_in_utf8(body: bytes, is_object: bool) -> None:
+    # json.loads guesses the encoding of bytes, which the guardrail must not
+    from inspect_sentinel_litellm import _guardrail
+
+    assert _guardrail._is_json_object(body) is is_object
