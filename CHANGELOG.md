@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.5.0](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.1...0.5.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sidecar:** cope with heavy load ([#339](https://github.com/meridianlabs-ai/inspect_sentinel/issues/339))
+
+### Features
+
+* a `sentinel` command, in place of `python -m inspect_sentinel.sidecar` ([#358](https://github.com/meridianlabs-ai/inspect_sentinel/issues/358)) ([6b198f9](https://github.com/meridianlabs-ai/inspect_sentinel/commit/6b198f97c2fff79f4078f4e364dfcde7bee7c794))
+* a record log of what each sentinel did, written as it happens ([#308](https://github.com/meridianlabs-ai/inspect_sentinel/issues/308)) ([1bc8466](https://github.com/meridianlabs-ai/inspect_sentinel/commit/1bc84660ccf81a23975691c2106fbacf2e783f98))
+* mark tool results a person's decisions cover in a monitor's prompt ([#325](https://github.com/meridianlabs-ai/inspect_sentinel/issues/325)) ([89952c6](https://github.com/meridianlabs-ai/inspect_sentinel/commit/89952c648524dc40088192fe402d0b25e9dd11e4))
+* measure what sentinels did from eval logs ([#303](https://github.com/meridianlabs-ai/inspect_sentinel/issues/303)) ([4ba1624](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4ba1624bc535057f265c2d922300ace33b786ac8))
+* **sidecar:** cope with heavy load ([#339](https://github.com/meridianlabs-ai/inspect_sentinel/issues/339)) ([913e256](https://github.com/meridianlabs-ai/inspect_sentinel/commit/913e256539d0181bd73dc255e6fdda0c3b4a59ba))
+* **sidecar:** TLS on every port the sidecar listens on ([#316](https://github.com/meridianlabs-ai/inspect_sentinel/issues/316)) ([4922d2e](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4922d2e966a2fcfa56c2e3f813ca061ac575a08b))
+
+
+### Bug Fixes
+
+* refuse an exchange the Envoy shim fails on, instead of letting it through unjudged ([#312](https://github.com/meridianlabs-ai/inspect_sentinel/issues/312)) ([5c9573c](https://github.com/meridianlabs-ai/inspect_sentinel/commit/5c9573ca6162005cc8815f9d0762592343ca1b8d))
+* **sidecar:** keep each tool call's request as refs into a message pool, not as a copy ([#336](https://github.com/meridianlabs-ai/inspect_sentinel/issues/336)) ([5cc1481](https://github.com/meridianlabs-ai/inspect_sentinel/commit/5cc1481e90e734eb93ced485f81fa69db292e259))
+* **sidecar:** OpenAI's native compaction works behind a sentinel ([#344](https://github.com/meridianlabs-ai/inspect_sentinel/issues/344)) ([a8d5c0e](https://github.com/meridianlabs-ai/inspect_sentinel/commit/a8d5c0ee31da267d4e4aa26041fdce207c085ef1))
+* **sidecar:** read a streamed Anthropic compaction with its summary ([#340](https://github.com/meridianlabs-ai/inspect_sentinel/issues/340)) ([182832d](https://github.com/meridianlabs-ai/inspect_sentinel/commit/182832dd0c61532a50306c3c76b713d66da7a502))
+* **sidecar:** read Claude's advisor tool blocks ([#313](https://github.com/meridianlabs-ai/inspect_sentinel/issues/313)) ([2a6e9fa](https://github.com/meridianlabs-ai/inspect_sentinel/commit/2a6e9fac9bb930540c2fa6eb51c6e96e66c6f159))
+* **sidecar:** read JSON bodies as UTF-8 only ([#360](https://github.com/meridianlabs-ai/inspect_sentinel/issues/360)) ([4578b9c](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4578b9cc95e5d642861ae5d8c32589bf91b92242))
+* **sidecar:** sample_result says which attempt its state belongs to ([#350](https://github.com/meridianlabs-ai/inspect_sentinel/issues/350)) ([2a66ef6](https://github.com/meridianlabs-ai/inspect_sentinel/commit/2a66ef6390d727d1e6079dbb36c79f2c14793de9))
+
 ## [0.4.1](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.0...0.4.1) (2026-12-01)
 
 
