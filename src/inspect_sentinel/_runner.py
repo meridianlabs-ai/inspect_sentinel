@@ -316,14 +316,15 @@ async def _run_named(
             for index, (name, child) in enumerate(named):
                 tg.start_soon(run_one, index, name, child, tg.cancel_scope.cancel)
     except Final:
-        # a decide_final() outran a terminate already recorded as a decision
+        # a decide_final() outran a terminate already recorded as a decision;
+        # its calls went with that record
         for factory, (reported, times) in terminated:
             timed(recorder).superseded(
                 _child_context(context, reported.name),
                 factory,
                 step,
                 reported,
-                times=times,
+                times=replace(times, fetches=()),
             )
         raise
 

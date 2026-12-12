@@ -23,6 +23,7 @@ from typing import (
 )
 from typing import Protocol as TypingProtocol
 
+import anyio
 from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo
 from inspect_ai.util import Store
@@ -30,8 +31,8 @@ from inspect_ai.util import Store
 from ._report import Decision, Escalations, Failed, Observation, Report, Reported
 from ._score import score_step
 from ._step import Step
-from ._times import FunctionTimes
-from ._unhandled import recording_wait
+from ._times import Fetched, FunctionTimes, clock
+from ._unhandled import current_invocation, recording_wait
 
 S = TypeVar("S", bound=Step)
 
@@ -79,6 +80,72 @@ class HumanQuestion:
 
 HumanChannel: TypeAlias = Callable[[HumanQuestion], Awaitable[HumanAnswer]]
 """Where `human(channel=)` asks a person instead of the host: an `async` function that hands the question to a team's own review tool and returns the person's answer. It answers one of the question's `choices`, or `terminate` when it cannot reach anyone."""
+
+
+FetchErrorKind: TypeAlias = Literal[
+    "unknown_endpoint",
+    "method_not_allowed",
+    "connection",
+    "timeout",
+    "too_large",
+    "unsupported",
+]
+"""Why `Host.fetch` raised a `FetchError`: `unknown_endpoint`, `method_not_allowed`, `connection`, `timeout`, `too_large` or `unsupported`."""
+
+
+class FetchError(Exception):
+    """Raised by `Host.fetch` when a call returns no HTTP status. An HTTP status, even a 404 or a 500, is returned and not raised.
+
+    Its message is made only from the endpoint's name, the URL as the operator wrote it and fixed words for its kind, so it never contains a credential.
+    """
+
+    kind: FetchErrorKind
+    """Why the call raised: `unknown_endpoint` (the host has no endpoint of that name), `method_not_allowed` (the endpoint does not allow the method), `connection` (the request could not be sent, or the connection broke, and it is not sent again), `timeout` (the time limit passed), `too_large` (the response's body is larger than 10 MiB) or `unsupported` (the host has no `fetch`)."""
+
+    attempts: int
+    """How many times the request was sent. 0 for an unknown endpoint or a method not allowed."""
+
+    def __init__(
+        self, message: str, *, kind: FetchErrorKind, attempts: int = 0
+    ) -> None:
+        """Create the error.
+
+        Args:
+            message: What went wrong, naming the endpoint.
+            kind: Why the call raised.
+            attempts: How many times the request was sent before it raised.
+        """
+        super().__init__(message)
+        self.kind = kind
+        self.attempts = attempts
+
+
+class HostResponse(TypingProtocol):
+    """What `Host.fetch` returns: the endpoint's HTTP response, whatever its status."""
+
+    @property
+    def status(self) -> int:
+        """The HTTP status, from the last attempt where the request was retried."""
+        ...
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """The response's headers."""
+        ...
+
+    @property
+    def text(self) -> str:
+        """The response's body as text, always available."""
+        ...
+
+    @property
+    def attempts(self) -> int:
+        """How many times the request was sent."""
+        ...
+
+    def json(self) -> Any:
+        """The response's body parsed as JSON; raises if it is not JSON."""
+        ...
 
 
 class HostNative(TypingProtocol):
@@ -129,11 +196,24 @@ class HostNative(TypingProtocol):
         """As `Host.ask_human`."""
         ...
 
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        """As `Host.fetch`."""
+        ...
+
 
 class Host(HostNative):
     """What a monitor or protocol may do to the outside world. Author-facing.
 
-    Inference and asking a person are the only effects for now. Outbound HTTP through named endpoints (`fetch`) is planned. Meanwhile a monitor running in-process may call inspect_ai APIs directly, such as `sandbox()`, if it is declared `portable=False`.
+    Inference, asking a person and outbound HTTP through the endpoints the host's operator names (`fetch`) are its only effects. Meanwhile a monitor running in-process may call inspect_ai APIs directly, such as `sandbox()`, if it is declared `portable=False`.
 
     The host builds it around its `HostNative`; `score` is built on `generate`, so it is the same for every host.
     """
@@ -306,6 +386,76 @@ class Host(HostNative):
         """
         with recording_wait():
             return await self._native.ask_human(step, escalations, choices)
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        """Send an HTTP request through an endpoint the host's operator named, and return the response.
+
+        The endpoint's name resolves, in the host's configuration, to a URL, its credentials and its limits, so a monitor names a service without holding its address or key. There is no retry argument: the endpoint says whether and how often a request is sent again.
+
+        An HTTP status is returned, not raised. A 404 or a 500 comes back in `status`, and the monitor decides what it means. This holds after retries too: if a service answers 503 until the retries are used up, `fetch` returns the last 503.
+
+        `fetch` raises `FetchError` in six cases, which its `kind` names: `unknown_endpoint`, where the host has no endpoint of that name, and the message lists the names it has; `method_not_allowed`, where the endpoint does not allow the method; `connection`, where the request could not be sent, or the connection broke, and it is not sent again, because the retry table does not allow it, the retries are used up, or the wait would pass the time limit; `timeout`, where the time limit passed, even where an earlier attempt returned a status; `too_large`, where the response's body is larger than 10 MiB, counted as it is read and after it is decompressed; and `unsupported`, where the host has no `fetch`, from an inspect_ai older than the one that adds it, and the message says to upgrade inspect_ai. A `FetchError` never contains a credential: its message is made only from the endpoint's name, the URL as the operator wrote it and fixed words for its kind, and it is raised with no other exception attached.
+
+        `fetch` raises `ValueError` for a call that is wrong however the endpoint is configured: a `timeout` that is not positive, a header that belongs to the host (`host`, `content-length`, `content-type`, `transfer-encoding`, `connection`), or a `params` name that the endpoint's URL already has.
+
+        A monitor that lets any of these propagate is recorded as failed by the runner; a protocol that lets one propagate fails its layer. Each call is recorded with the monitor or protocol function that made it, with its endpoint, method, status or error, attempts and time, but never its body, headers or query parameters; a call that raised `ValueError` was never made and is not recorded. Call it while the monitor or protocol runs; outside a step it raises `RuntimeError`.
+
+        Args:
+            endpoint: A name from the host's configuration.
+            method: The HTTP method. The endpoint lists the methods it allows.
+            json: Sent as the request's body, as JSON. `None` sends no body.
+            params: Added to the endpoint's URL as query parameters, beside any the URL already has. They cannot change its path, or repeat a parameter the URL already has.
+            headers: Added to the request. Where a name clashes with one the operator set, the operator's wins. The names come from the monitor's code, so text the agent wrote can reach a header's value but cannot choose a header.
+            timeout: A time limit for this call, in seconds. It can shorten the endpoint's limit and cannot extend it.
+        """
+        active_step("Host.fetch()")
+        node = current_invocation()
+        if node is None:
+            raise RuntimeError(
+                "Host.fetch() works only while a monitor or protocol function is running."
+            )
+        start = clock()
+
+        def note(status: int | None, error: str | None, attempts: int) -> None:
+            node.run.fetches.append(
+                Fetched(endpoint, method, status, error, attempts, clock() - start)
+            )
+
+        try:
+            # looked up when called, so a host without fetch gives a FetchError
+            # and not an AttributeError; this lasts while inspect_sentinel's
+            # floor allows an inspect_ai without fetch
+            native = getattr(self._native, "fetch", None)
+            if native is None:
+                raise FetchError(
+                    f"Host.fetch() could not call endpoint {endpoint!r}: this host has no fetch. Upgrade inspect_ai to a version that supports Host.fetch().",
+                    kind="unsupported",
+                )
+            response: HostResponse = await native(
+                endpoint,
+                method=method,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+        except FetchError as ex:
+            note(None, ex.kind, ex.attempts)
+            raise
+        except anyio.get_cancelled_exc_class():
+            note(None, "cancelled", 0)
+            raise
+        note(response.status, None, response.attempts)
+        return response
 
 
 class AnswersFromRecord:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias, cast
@@ -19,7 +19,13 @@ from inspect_ai.util import Store
 
 from ._context import Context, EvalContext
 from ._decorators import watched_stages
-from ._host import AnswersFromRecord, HostContext, HumanAnswer
+from ._host import (
+    AnswersFromRecord,
+    FetchError,
+    HostContext,
+    HostResponse,
+    HumanAnswer,
+)
 from ._protocols import observe_only
 from ._replay_step import ReplayStep
 from ._report import Decision, Escalations, Failed, Report, Reported
@@ -298,6 +304,20 @@ class _ReplayHost(AnswersFromRecord):
         config: GenerateConfig | None = None,
     ) -> int:
         return await self._resolve(model, role).count_tokens(input, config)
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        raise FetchError(
+            f"No endpoint named {endpoint!r} is configured.", kind="unknown_endpoint"
+        )
 
     def _resolve(self, model: str | None, role: str | None) -> Model:
         # models resolve as inspect_ai's host resolves them live, from the

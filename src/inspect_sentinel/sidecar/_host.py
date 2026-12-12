@@ -21,7 +21,7 @@ from inspect_ai.util import AdaptiveConcurrency
 from pydantic import ValidationError
 
 from .._context import Context, EvalContext
-from .._host import HostNative, HumanAnswer
+from .._host import FetchError, HostNative, HostResponse, HumanAnswer
 from .._report import Decision, Escalations, Failed, Report, Reported
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall, Step
 from .._times import FunctionTimes
@@ -437,6 +437,21 @@ class SidecarHost:
             decision=decision, reason="No person can be asked from the sidecar yet."
         )
 
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        """Raise `FetchError`: the sidecar names no endpoints yet."""
+        raise FetchError(
+            f"No endpoint named {endpoint!r} is configured.", kind="unknown_endpoint"
+        )
+
 
 def _asked(model: str | None, role: str | None) -> str | None:
     # the role a host call asks for: `monitor` when it names neither
@@ -526,6 +541,21 @@ class RunHost:
             return await self._host.ask_human(step, escalations, choices)
         with self._waiting():
             return await self._host.ask_human(step, escalations, choices)
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        """Raise `FetchError`: the sidecar names no endpoints yet."""
+        raise FetchError(
+            f"No endpoint named {endpoint!r} is configured.", kind="unknown_endpoint"
+        )
 
 
 def check_choices(step: Step, choices: Sequence[str]) -> None:

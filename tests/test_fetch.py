@@ -1,0 +1,273 @@
+from collections.abc import Mapping, Sequence
+from typing import Any, cast
+
+import anyio
+import pytest
+from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput
+from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_ai.util import Store
+
+from inspect_sentinel import FetchError, HostResponse
+from inspect_sentinel._context import Context, EvalContext
+from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._final import decide_final
+from inspect_sentinel._host import Host, HostContext, HostNative, HumanAnswer
+from inspect_sentinel._integration import Fetched
+from inspect_sentinel._protocols import concurrent
+from inspect_sentinel._report import Decision, Escalations, Observation
+from inspect_sentinel._runner import run_children, run_sentinel
+from inspect_sentinel._step import BeforeToolCall, Step
+from inspect_sentinel._types import Monitor, Protocol, Sentinels
+from tests._fakes import FakeHost, Response, TimedListRecorder, before_step
+
+
+async def run(root: Protocol, host: HostNative) -> TimedListRecorder:
+    recorder = TimedListRecorder()
+    with anyio.fail_after(5):
+        await run_sentinel(
+            root,
+            HostContext(host=host, recorder=recorder, store=Store()),
+            before_step(),
+        )
+    return recorder
+
+
+def fetches_of(recorder: TimedListRecorder) -> list[Fetched]:
+    return [
+        fetched
+        for record in recorder.timed
+        if record.times is not None
+        for fetched in record.times.fetches
+    ]
+
+
+@monitor
+def scores_a_fetch() -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        response = await context.host.fetch("classifier", json={"t": 1}, timeout=2.0)
+        return Observation.score(response.json()["score"])
+
+    return check
+
+
+@protocol
+def runs(children: Sentinels) -> Protocol:
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        await run_children(children, context, step)
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_monitors_fetch_reaches_the_host_and_is_recorded_with_it() -> None:
+    host = FakeHost(responses=[Response(200, {}, b'{"score": 0.9}', attempts=2)])
+
+    recorder = await run(runs({"m": scores_a_fetch()}), host)
+
+    assert host.fetched == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "json": {"t": 1},
+            "params": None,
+            "headers": None,
+            "timeout": 2.0,
+        }
+    ]
+    [observation] = [r.reported.report for r in recorder.records if r.context.path]
+    assert observation == Observation.score(0.9)
+    [fetched] = fetches_of(recorder)
+    assert (
+        fetched.endpoint,
+        fetched.method,
+        fetched.status,
+        fetched.error,
+        fetched.attempts,
+    ) == ("classifier", "POST", 200, None, 2)
+    assert fetched.time >= 0
+
+
+@pytest.mark.anyio
+async def test_a_fetch_that_raises_is_recorded_with_its_kind() -> None:
+    host = FakeHost(responses=[FetchError("x", kind="timeout", attempts=1)])
+
+    recorder = await run(runs({"m": scores_a_fetch()}), host)
+
+    [failed] = [r for r in recorder.timed if r.kind == "failed"]
+    assert failed.path == "m"
+    assert failed.times is not None
+    [fetched] = failed.times.fetches
+    assert (fetched.status, fetched.error, fetched.attempts) == (None, "timeout", 1)
+
+
+class WithoutFetch:
+    # a host from an inspect_ai older than the one that adds `fetch`
+    eval: EvalContext | None = None
+
+    async def generate(
+        self,
+        input: str | list[ChatMessage],
+        *,
+        model: str | None = None,
+        role: str | None = None,
+        tools: list[ToolInfo] | None = None,
+        tool_choice: ToolChoice | None = None,
+        config: GenerateConfig | None = None,
+    ) -> ModelOutput:
+        raise AssertionError("not called")
+
+    async def input_budget(
+        self,
+        *,
+        model: str | None = None,
+        role: str | None = None,
+        config: GenerateConfig | None = None,
+    ) -> int:
+        raise AssertionError("not called")
+
+    async def count_tokens(
+        self,
+        input: str | list[ChatMessage],
+        *,
+        model: str | None = None,
+        role: str | None = None,
+        config: GenerateConfig | None = None,
+    ) -> int:
+        raise AssertionError("not called")
+
+    async def ask_human(
+        self, step: Step, escalations: Escalations, choices: Sequence[str]
+    ) -> HumanAnswer:
+        raise AssertionError("not called")
+
+
+@pytest.mark.anyio
+async def test_a_host_without_fetch_says_to_upgrade_inspect_ai() -> None:
+    recorder = await run(
+        runs({"m": scores_a_fetch()}), cast(HostNative, WithoutFetch())
+    )
+
+    [failure] = recorder.failures
+    assert isinstance(failure.error, FetchError)
+    assert failure.error.kind == "unsupported"
+    assert "inspect_ai" in str(failure.error)
+
+
+class WaitsForever(FakeHost):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = anyio.Event()
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        self.started.set()
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+
+@protocol
+def terminates_once(started: anyio.Event) -> Protocol:
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        await started.wait()
+        return Decision.terminate()
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_fetch_cancelled_with_its_monitor_is_recorded_as_cancelled() -> None:
+    host = WaitsForever()
+    root = concurrent({"m": scores_a_fetch(), "t": terminates_once(host.started)})
+
+    recorder = await run(root, host)
+
+    [cancelled] = [r for r in recorder.timed if r.kind == "cancelled"]
+    assert cancelled.path == "m"
+    assert cancelled.times is not None
+    [fetched] = cancelled.times.fetches
+    assert (fetched.endpoint, fetched.status, fetched.error) == (
+        "classifier",
+        None,
+        "cancelled",
+    )
+
+
+@monitor
+def fetches() -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        await context.host.fetch("classifier")
+        return Observation.score(0.1)
+
+    return check
+
+
+@protocol
+def terminates_after_fetching(by: str, done: anyio.Event) -> Protocol:
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        if by == "monitor":
+            await run_children({"m": fetches()}, context, step)
+        else:
+            await context.host.fetch("classifier")
+        done.set()
+        return Decision.terminate()
+
+    return decide
+
+
+@protocol
+def finalizes_once(done: anyio.Event) -> Protocol:
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        # shielded, it decides although the terminate cancelled it
+        with anyio.CancelScope(shield=True):
+            await done.wait()
+        decide_final(Decision.reject("final"))
+
+    return decide
+
+
+@pytest.mark.parametrize(("by", "path"), [("monitor", "t/m"), ("protocol", "t")])
+@pytest.mark.anyio
+async def test_a_call_is_recorded_once_with_the_function_that_made_it(
+    by: str, path: str
+) -> None:
+    # the terminate is recorded, then recorded again as superseded by the
+    # final decision, which is recorded at the root
+    done = anyio.Event()
+    host = FakeHost(responses=[Response(200, {}, b"")])
+    root = runs({"t": terminates_after_fetching(by, done), "f": finalizes_once(done)})
+
+    recorder = await run(root, host)
+
+    assert [(r.kind, r.path) for r in recorder.timed if r.path.startswith("t")] == [
+        *([("record", "t/m")] if by == "monitor" else []),
+        ("record", "t"),
+        ("superseded", "t"),
+    ]
+    assert [
+        (r.kind, r.path, len(r.times.fetches))
+        for r in recorder.timed
+        if r.times is not None and r.times.fetches
+    ] == [("record", path, 1)]
+
+
+@pytest.mark.anyio
+async def test_a_fetch_outside_a_running_function_raises() -> None:
+    with pytest.raises(RuntimeError, match=r"Host\.fetch\(\) works only while"):
+        await Host(FakeHost()).fetch("x")

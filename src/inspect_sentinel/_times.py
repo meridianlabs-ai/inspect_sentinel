@@ -8,6 +8,29 @@ from typing import NamedTuple
 
 
 @dataclass(frozen=True)
+class Fetched:
+    """One call a monitor or protocol function made through `Host.fetch`."""
+
+    endpoint: str
+    """The name the function asked for."""
+
+    method: str
+    """The HTTP method."""
+
+    status: int | None
+    """The HTTP status returned. None where `fetch` raised."""
+
+    error: str | None
+    """The `FetchError`'s `kind` where `fetch` raised, or `cancelled` where the call was cancelled before it ended, as when a sibling decided `terminate`. None where a status was returned."""
+
+    attempts: int
+    """How many times the request was sent. 0 for an unknown endpoint or a method not allowed."""
+
+    time: float
+    """How long the call took, in seconds, with its retries and waits."""
+
+
+@dataclass(frozen=True)
 class FunctionTimes:
     """When the function a record is about ran on the step, under the names a `SentinelEvent` uses. For a `cancelled` or `bypassed` record, which names an instance, it spans the functions of the instance that ran in that invocation."""
 
@@ -19,6 +42,9 @@ class FunctionTimes:
 
     working_time: float
     """Seconds it took, less the time it, or a function it ran, waited for a person."""
+
+    fetches: tuple[Fetched, ...] = ()
+    """The calls it made through `Host.fetch`, in the order made. A function's calls go with the first record made of its run; a later record of the same run, such as a `superseded` one, carries none."""
 
 
 class Instant(NamedTuple):
@@ -46,6 +72,10 @@ class FunctionRun:
         self.ended: Instant | None = None
         # when it, or a function it ran, waited for a person
         self.waits: list[Wait] = []
+        # the calls it made through Host.fetch, and whether a FunctionTimes
+        # has carried them yet
+        self.fetches: list[Fetched] = []
+        self.handed_over = False
 
     def end(self) -> None:
         self.ended = now()
@@ -56,6 +86,13 @@ def compute_times(runs: Sequence[FunctionRun]) -> FunctionTimes:
     started = runs[0].started
     ended = runs[-1].ended or now()
     waits = [wait for run in runs for wait in run.waits]
+    # a run's calls go with the first times computed for it, so that a later
+    # record of the same run does not count them again
+    fetches = tuple(
+        fetched for run in runs if not run.handed_over for fetched in run.fetches
+    )
+    for run in runs:
+        run.handed_over = True
     return FunctionTimes(
         timestamp=started.wall,
         completed=ended.wall,
@@ -63,6 +100,7 @@ def compute_times(runs: Sequence[FunctionRun]) -> FunctionTimes:
             0.0,
             ended.clock - started.clock - _waited(waits, started.clock, ended.clock),
         ),
+        fetches=fetches,
     )
 
 
