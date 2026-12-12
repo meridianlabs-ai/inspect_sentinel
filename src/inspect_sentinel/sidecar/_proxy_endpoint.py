@@ -399,7 +399,10 @@ def _request_result(answer: Answer, release: Literal["whole", "early"]) -> BaseM
         )
     if isinstance(answer, Pass):
         return PassRequestResult(release=release)
-    return ReplaceRequestResult(body=json.loads(answer.body), release=release)
+    # decoded as UTF-8 first: json.loads guesses the encoding of bytes
+    return ReplaceRequestResult(
+        body=json.loads(answer.body.decode("utf-8")), release=release
+    )
 
 
 def _reply_result(answer: Answer) -> BaseModel:
