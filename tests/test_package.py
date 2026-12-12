@@ -122,6 +122,7 @@ def test_integration_module_exports_the_host_surface() -> None:
         "Fetched",
         "FunctionTimes",
         "TimedRecorder",
+        "AbstainedRecorder",
         "HostContext",
         "Sentinels",
         "sentinel_from_config",

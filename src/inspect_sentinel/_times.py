@@ -44,7 +44,7 @@ class FunctionTimes:
     """Seconds it took, less the time it, or a function it ran, waited for a person."""
 
     fetches: tuple[Fetched, ...] = ()
-    """The calls it made through `Host.fetch`, and the calls of each function it ran that returned None, which makes no record of its own. Each function's calls are in the order made; those of a function that returned None follow the calls this one had made when it returned. A function's calls go with the first record made of its run; a later record of the same run, such as a `superseded` one, carries none. Where every function up to the root returned None, no record is made that could carry them, and they are not recorded."""
+    """The calls it made through `Host.fetch`, in the order made, and not those of the functions it ran, which go with their own records. A function's calls go with the first record made of its run; a later record of the same run, such as a `superseded` one, carries none. A function that returned None after making calls has an `abstained` record that carries them, with a recorder that is an `AbstainedRecorder`; with another recorder they are not recorded."""
 
 
 class Instant(NamedTuple):

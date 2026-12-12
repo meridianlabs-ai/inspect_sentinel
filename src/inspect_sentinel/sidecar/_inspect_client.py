@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .._context import InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._times import Fetched
-from ._host import ModelUsed, Record, Stage
+from ._host import Abstained, ModelUsed, Record, Stage
 from ._wire import UnreadableError
 
 INSPECT_CONTEXT = "x-inspect-context"
@@ -180,7 +180,7 @@ class SentinelStep(BaseModel):
     )
     recorded: list[dict[str, Any]] | None = Field(
         default=None,
-        description="What each monitor and protocol recorded for the step. Left out of a trimmed field.",
+        description="What each monitor and protocol recorded for the step. A function that returned None after calling endpoints with `Host.fetch` has an `abstained` record in the record log, which is not sent here. Left out of a trimmed field.",
     )
     models: list[SentinelModel] | None = Field(
         default=None,
@@ -262,7 +262,7 @@ def judgment(
                 )
                 if trimmed
                 else report_json(decision),
-                recorded=None if trimmed else [record_json(r) for r in step.records],
+                recorded=None if trimmed else records_json(step.records),
                 models=None
                 if trimmed or not step.models
                 else [SentinelModel(role=m.role, model=m.model) for m in step.models],
@@ -344,6 +344,9 @@ def record_json(record: Record) -> dict[str, Any]:
         written["name"] = detail.name
         written["function"] = detail.function
         written["error"] = f"{type(detail.error).__name__}: {detail.error}"
+    elif isinstance(detail, Abstained):
+        written["name"] = detail.name
+        written["function"] = detail.function
     else:
         written["name"] = detail
     if record.call is not None:
@@ -355,6 +358,11 @@ def record_json(record: Record) -> dict[str, Any]:
     if record.fetches:
         written["fetches"] = fetches_json(record.fetches)
     return written
+
+
+def records_json(records: Sequence[Record]) -> list[dict[str, Any]]:
+    """The records an eval is sent, as the endpoint for evals writes them. An `abstained` record is left out: an Inspect that doesn't know the kind reads it as an observation with no suspicion, which fails its log's validation, and an eval has no way to say it takes them. It is in the record log alone."""
+    return [record_json(record) for record in records if record.kind != "abstained"]
 
 
 def fetches_json(fetches: Sequence[Fetched]) -> list[dict[str, Any]]:

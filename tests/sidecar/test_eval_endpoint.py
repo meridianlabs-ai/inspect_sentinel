@@ -65,6 +65,7 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    posts_to_classifier,
     reply,
     request,
     weather,
@@ -516,6 +517,30 @@ async def test_request_result_returns_a_records_fetches(http_server: Server) -> 
             "time": ANY,
         }
     ]
+
+
+@pytest.mark.anyio
+async def test_request_result_leaves_out_an_abstained_record(
+    http_server: Server,
+) -> None:
+    # an Inspect that doesn't know the kind would fail to log it; the record
+    # log has it
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    handler = await holding(
+        Handler([observe_only(posts_to_classifier()), asks_classifier()], host=host)
+    )
+    try:
+        await handler.request(_asked("x"))
+        await handler.reply(reply(_message("Paris")))
+    finally:
+        await host.aclose()
+
+    result = await _request_result(handler)
+    assert len(http_server.seen) == 2
+    assert [r.kind for r in await handler.records("x") or []].count("abstained") == 1
+    assert [r["factory"] for r in result["recorded"]] == ["asks_classifier"]
+    [step] = result["judgment"]["steps"]
+    assert [r["factory"] for r in step["recorded"]] == ["asks_classifier"]
 
 
 @protocol

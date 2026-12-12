@@ -91,7 +91,7 @@ class ReplayReport:
     """The paths of the `human()` instances that asked at the step, in the order they asked."""
 
     fetches: tuple[Fetched, ...] = ()
-    """Every call made through `Host.fetch` at the step that a record carries, grouped by the record that carries them, each record's calls in the order made; where monitors run concurrently, the groups are in the order their records were made, not interleaved by when each call was made. The calls of a function that returned None are with the record of the function that ran it; they are not here where every function above it, up to the root, also returned None, as `observe_only()`, which runs monitors replayed alone, always does."""
+    """Every call made through `Host.fetch` at the step that a record carries, grouped by the function that made them, each function's calls in the order made; where monitors run concurrently, the groups are in the order their records were made, not interleaved by when each call was made. The calls of a function that returned None are here too, recorded with that function, as are those of a lone monitor that returns None under `observe_only()`."""
 
     @property
     def report(self) -> Reported[Report] | None:
@@ -319,6 +319,18 @@ class _Recorder:
     ) -> None:
         self._fetched(times)
         self.supersessions.append(reported)
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._fetched(times)
 
 
 class _ReplayHost(AnswersFromRecord):

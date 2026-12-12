@@ -398,6 +398,30 @@ def asks_classifier() -> Monitor:
     return check
 
 
+@monitor
+def posts_to_classifier() -> Monitor:
+    """Send each request to the `classifier` endpoint, and report nothing."""
+
+    async def check(context: Context, step: BeforeGenerate) -> Observation | None:
+        await context.host.fetch("classifier", json={"t": 1})
+        return None
+
+    return check
+
+
+@protocol
+def posts_and_abstains() -> Protocol:
+    """Send each request to the `classifier` endpoint, and decide nothing."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await context.host.fetch("classifier", json={"t": 1})
+        return None
+
+    return decide
+
+
 @protocol
 def every_call_rule() -> Protocol:
     """Reject every weather lookup, each with a reason naming its city, so that a turn is refused whole."""

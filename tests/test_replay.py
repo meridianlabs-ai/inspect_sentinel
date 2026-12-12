@@ -660,19 +660,13 @@ def posted() -> MonitorGroup:
 
 
 @pytest.mark.parametrize(
-    ("sentinel", "recorded"),
-    [
-        # threshold decides proceed, and its record carries the monitor's call
-        (threshold(posted(), terminate_at=0.5), 1),
-        # alone, under observe_only(), which also returns None: no record is
-        # made at the step, so the call is not recorded
-        (posted(), 0),
-    ],
-    ids=["under-a-protocol-that-decides", "alone"],
+    "sentinel",
+    [threshold(posted(), terminate_at=0.5), posted()],
+    ids=["under-a-protocol-that-decides", "alone-under-observe-only"],
 )
 @pytest.mark.anyio
-async def test_a_replay_records_the_call_of_a_monitor_that_returns_none_with_the_record_that_ran_it(
-    http_server: Server, sentinel: Sentinels, recorded: int
+async def test_a_replay_records_the_call_of_a_monitor_that_returns_none(
+    http_server: Server, sentinel: Sentinels
 ) -> None:
     http_server.answers = [Answer(200, {}, b"")]
     steps = [s for s in segmented([1]) if s.stage == "tool_call"]
@@ -682,6 +676,4 @@ async def test_a_replay_records_the_call_of_a_monitor_that_returns_none_with_the
     )
 
     assert len(http_server.seen) == 1
-    assert [(f.endpoint, f.status) for f in report.fetches] == [
-        ("audit", 200)
-    ] * recorded
+    assert [(f.endpoint, f.status) for f in report.fetches] == [("audit", 200)]

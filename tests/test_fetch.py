@@ -13,22 +13,33 @@ from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._final import decide_final
 from inspect_sentinel._host import Host, HostContext, HostNative, HumanAnswer
 from inspect_sentinel._integration import Fetched
-from inspect_sentinel._protocols import concurrent
+from inspect_sentinel._protocols import concurrent, observe_only
 from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._runner import run_children, run_sentinel
 from inspect_sentinel._step import BeforeToolCall, Step
 from inspect_sentinel._types import Monitor, Protocol, Sentinels
-from tests._fakes import FakeHost, Response, TimedListRecorder, before_step
+from tests._fakes import (
+    FakeHost,
+    ListRecorder,
+    Response,
+    TimedListRecorder,
+    TimedOnlyListRecorder,
+    before_step,
+)
 
 
-async def run(root: Protocol, host: HostNative) -> TimedListRecorder:
-    recorder = TimedListRecorder()
+async def run_with(root: Protocol, host: HostNative, recorder: ListRecorder) -> None:
     with anyio.fail_after(5):
         await run_sentinel(
             root,
             HostContext(host=host, recorder=recorder, store=Store()),
             before_step(),
         )
+
+
+async def run(root: Protocol, host: HostNative) -> TimedListRecorder:
+    recorder = TimedListRecorder()
+    await run_with(root, host, recorder)
     return recorder
 
 
@@ -304,6 +315,14 @@ def posts(endpoint: str) -> Monitor:
 
 
 @monitor
+def abstains() -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        return None
+
+    return check
+
+
+@monitor
 def reports_after_fetching(endpoint: str) -> Monitor:
     async def check(context: Context, step: BeforeToolCall) -> Observation | None:
         await context.host.fetch(endpoint)
@@ -328,8 +347,10 @@ def fetches_around(
     return decide
 
 
-def carried(recorder: TimedListRecorder) -> list[tuple[str, str, list[str]]]:
-    # each record that carries calls, with the endpoints of the calls it carries
+def carried(recorder: TimedOnlyListRecorder) -> list[tuple[str, str, list[str]]]:
+    # each record that carries calls, with the endpoints of the calls it
+    # carries, in the order the records were made where monitors ran one at a
+    # time
     return [
         (r.kind, r.path, [f.endpoint for f in r.times.fetches])
         for r in recorder.timed
@@ -341,9 +362,14 @@ def carried(recorder: TimedListRecorder) -> list[tuple[str, str, list[str]]]:
     ("root", "expected"),
     [
         pytest.param(
+            observe_only({"m": posts("m")}),
+            [("abstained", "m", ["m"])],
+            id="monitor-under-observe-only",
+        ),
+        pytest.param(
             fetches_around("p1", {"m": posts("m")}, "p2", decides=True),
-            [("record", "", ["p1", "m", "p2"])],
-            id="monitor-returns-none",
+            [("abstained", "m", ["m"]), ("record", "", ["p1", "p2"])],
+            id="monitor-under-a-protocol-that-decides",
         ),
         pytest.param(
             fetches_around(
@@ -352,40 +378,61 @@ def carried(recorder: TimedListRecorder) -> list[tuple[str, str, list[str]]]:
                 "p2",
                 decides=True,
             ),
-            [("record", "", ["p1", "q1", "m", "q2", "p2"])],
-            id="two-levels-return-none",
+            [
+                ("abstained", "q/m", ["m"]),
+                ("abstained", "q", ["q1", "q2"]),
+                ("record", "", ["p1", "p2"]),
+            ],
+            id="protocol-and-monitor-both-return-none",
         ),
         pytest.param(
-            fetches_around(
-                "p1",
-                {"n": posts("n"), "r": reports_after_fetching("r")},
-                "p2",
-                decides=True,
-            ),
-            [("record", "r", ["r"]), ("record", "", ["p1", "n", "p2"])],
-            id="beside-one-that-reports",
+            fetches_around("p1", {"m": posts("m")}, "p2", decides=False),
+            [("abstained", "m", ["m"]), ("abstained", "", ["p1", "p2"])],
+            id="every-function-returns-none",
+        ),
+        pytest.param(
+            runs({"n": abstains(), "r": reports_after_fetching("r")}),
+            [("record", "r", ["r"])],
+            id="one-returns-none-without-calls",
         ),
     ],
 )
 @pytest.mark.anyio
-async def test_the_calls_of_a_function_that_returns_none_go_with_the_record_of_the_one_that_ran_it(
+async def test_the_calls_of_a_function_that_returns_none_are_recorded_with_it(
     root: Protocol, expected: list[tuple[str, str, list[str]]]
 ) -> None:
-    host = FakeHost(responses=[Response(200, {}, b"")] * 6)
+    host = FakeHost(responses=[Response(200, {}, b"")] * 5)
 
     recorder = await run(root, host)
 
     assert carried(recorder) == expected
+    # each call made is carried by one record
+    assert sorted(e for _, _, endpoints in expected for e in endpoints) == sorted(
+        call["endpoint"] for call in host.fetched
+    )
 
 
 @pytest.mark.anyio
-async def test_the_calls_of_a_root_that_returns_none_are_not_recorded() -> None:
-    # no record is made at the step that could carry them
-    host = FakeHost(responses=[Response(200, {}, b"")] * 3)
+async def test_a_function_that_returns_none_without_calls_makes_no_record() -> None:
+    host = FakeHost()
 
-    recorder = await run(
-        fetches_around("p1", {"m": posts("m")}, "p2", decides=False), host
-    )
+    recorder = await run(runs({"m": abstains()}), host)
 
-    assert len(host.fetched) == 3
-    assert carried(recorder) == []
+    assert [(r.kind, r.path) for r in recorder.timed] == [("record", "")]
+
+
+@pytest.mark.parametrize(
+    "made", [TimedOnlyListRecorder, ListRecorder], ids=["timed", "untimed"]
+)
+@pytest.mark.anyio
+async def test_a_recorder_without_abstained_does_not_record_the_calls_of_a_function_that_returns_none(
+    made: type[ListRecorder],
+) -> None:
+    host = FakeHost(responses=[Response(200, {}, b"")])
+    recorder = made()
+
+    await run_with(observe_only({"m": posts("m")}), host, recorder)
+
+    assert len(host.fetched) == 1
+    assert recorder.records == []
+    assert getattr(recorder, "timed", []) == []
