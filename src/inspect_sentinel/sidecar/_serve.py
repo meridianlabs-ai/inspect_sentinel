@@ -172,7 +172,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     "--strictness",
     type=click.Choice(["open", "known_tasks", "registered_only"]),
     default="open",
-    help="Which requests are refused when the sidecar can't place them.",
+    help="Refuse requests that are not from a registered sample: never (open), when they name an unknown task (known_tasks), or always (registered_only).",
 )
 @click.option(
     "--withhold-results/--no-withhold-results",
@@ -183,7 +183,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
 @click.option(
     "--runtime-task-registration/--no-runtime-task-registration",
     default=True,
-    help="Take the tasks an eval registers at task init.",
+    help="Let evals register their tasks as they start. When this is off, only the tasks in the tasks folder are run.",
 )
 @click.option(
     "--agent-session-header",
