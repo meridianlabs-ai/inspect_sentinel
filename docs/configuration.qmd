@@ -20,14 +20,15 @@ There are three ways to define a sentinel:
     inspect eval task.py --model openai/gpt-5-mini --sentinel sentinel.yaml
     ```
 
-3.  **Pass [the name](#registered-names) of a single protocol.** That can be a built-in one, such as `human`, or one of your own: the `@protocol` decorator registers each of yours under its function name, such as `no_network`. A name alone is enough only for a protocol that takes no monitors or other protocols. This also works both in Python and on the command line.
+3.  **Pass [the name](#registered-names) of a single protocol of your own.** The `@protocol` decorator registers each of yours under its function name, such as `no_network`. A name alone works only for a protocol that needs no arguments, which no built-in protocol does. This also works both in Python and on the command line.
 
 A configuration file lets you change thresholds and swap monitors without editing code. The eval log records the sentinel in the same configuration format, and `eval_retry()` uses that record to rebuild the same sentinel.
 
-A [sentinel server](server.qmd#configuration-file) reads configuration files in the same format, with two differences:
+A [sentinel server](server.qmd#configuration-file) reads configuration files in the same format, with three differences:
 
 1.  Its file can have two more top-level keys, `server` and `tasks_folder` ([Configuration Files](#configuration-files)).
 2.  It finds your own monitors and protocols only in installed Python packages, so each one's name takes the form `package/name` ([How Names Are Found](#how-names-are-found)).
+3.  It refuses to start with a monitor or protocol declared `portable=False`, which can only run inside an eval ([The Configuration File](server.qmd#configuration-file)).
 
 The examples on this page use monitors and protocols from the repository's `examples/` directory: the `no_network()` and `triage()` rules from the [Tutorial](tutorial.qmd), `protected()` from [Final Decisions](protocols.qmd#final-decisions), and the `suspicion()` monitor from [LLM Monitors](llm-monitors.qmd#basic-example).
 
@@ -79,7 +80,7 @@ A configuration file is a YAML or JSON file. What it can contain depends on wher
 1.  **In the eval**, when you pass the file to `inspect eval --sentinel`, or to `sentinel=` in Python. The file has one top-level key, `sentinel`, and Inspect refuses a file with any other key.
 2.  **On a [sentinel server](server.qmd#configuration-file).** The file has the same `sentinel` key, and can also have two more: `server`, for the server's own settings, and `tasks_folder`, for [registering tasks yourself](server.qmd#tasks-folder).
 
-A file that holds only `sentinel` works in both places.
+A file that holds only `sentinel` is accepted in both places, as long as the server can find and run every monitor and protocol in it.
 
 Each monitor or protocol in the file is an *entry*: a mapping whose `name` says which monitor or protocol to use, and whose `params` holds its arguments. For example, here is the sentinel `threshold(suspicion(), reject_at=0.8)` from `examples/llm_suspicion.py`, written as a file:
 
@@ -222,7 +223,10 @@ inspect eval examples/llm_suspicion.py --model openai/gpt-5-mini \
 
 In Python, pass `model_roles={"monitor": "anthropic/claude-haiku-4-5"}` to `eval()` or `Task()`. Because the model is set outside the configuration, one configuration file works with any monitor model. See [LLM Monitors](llm-monitors.qmd) for choosing the monitor model.
 
-If you don't set the role, the monitor uses the agent's own model, so the agent's model judges its own steps. Inspect warns about this once, at the first monitor call.
+If you don't set the role and the monitor isn't given its own `model` ([LLM Monitors](llm-monitors.qmd)), what happens depends on where the sentinel runs:
+
+-   In an eval, the monitor uses the agent's own model, so the agent's model judges its own steps. Inspect warns about this once, at the first monitor call.
+-   On a sentinel server, the monitor call fails, because the server has no agent's model to use. Set the role with the server's `--model-role` option, or `model_roles` in its configuration file.
 
 ::: {.callout-note appearance="simple"}
 If the sentinel runs on a sentinel server, `--model-role` on `inspect eval` has no effect on it. Whoever runs the server chooses the models that its monitors call ([Connecting an Inspect Eval](server.qmd#inspect-eval)).
@@ -240,4 +244,4 @@ print(log.eval.config.sentinel.model_dump_json(indent=2))
 
 `eval_retry()` and `inspect eval-retry` rebuild the sentinel from this record, so a retried eval runs the same monitors and protocols with the same instance names. Each name in the record must still be registered when you retry ([How Names Are Found](#how-names-are-found)). Running the task file again registers the monitors and protocols that it defines or imports.
 
-If a monitor or protocol declares a version with `@monitor(version=...)` or `@protocol(version=...)`, the record includes it as the entry's `version`. If the recorded version differs from the installed one, Inspect still rebuilds the entry, and logs a warning that shows both versions.
+If a monitor or protocol declares a version above 0, the default, with `@monitor(version=...)` or `@protocol(version=...)`, the record includes it as the entry's `version`. If the recorded version differs from the installed one, Inspect still rebuilds the entry, and logs a warning that shows both versions. An entry recorded without a version gets no such check, so a monitor that has since moved from version 0 to 1 is rebuilt without a warning.
