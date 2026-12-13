@@ -224,7 +224,7 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
     (["--task-expiry", "60"], "task_expiry", 60.0),
     (["--max-task-registrations", "5"], "max_task_registrations", 5),
     (["--timestamp-window", "45"], "timestamp_window", 45.0),
-    (["--run-header", "x-session"], "run_header", "x-session"),
+    (["--agent-session-header", "x-session"], "run_header", "x-session"),
     (["--run-expiry", "600"], "run_expiry", 600.0),
     (["--record-log", "stdout"], "record_log", "stdout"),
     (["--record-log-fallback", "fail_closed"], "record_log_fallback", "fail_closed"),
@@ -733,6 +733,10 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
         ),
         ("server:\n  port: 9000\n", "and nothing else"),
         ("sentinel:\n  name: no_tokyo\ntasks: [a]\n", "a folder's path"),
+        (
+            "sentinel:\n  name: no_tokyo\nserver:\n  run_header: a\n  agent_session_header:\n",
+            "give only `agent_session_header`",
+        ),
         ("sentinel:\n  name: no_tokyo\ntasks:\n", "a folder's path"),
         (
             "sentinel:\n  name: no_tokyo\ntasks: a\ntasks_folder: b\n",
@@ -751,6 +755,7 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
         "another key",
         "no sentinel",
         "a tasks folder that isn't a path",
+        "the agent session header under its old name too",
         "a tasks folder with no value",
         "the tasks folder under its old name too",
         "not YAML",
@@ -1008,17 +1013,81 @@ def test_the_handler_names_runs_by_the_header_it_is_given(
 ) -> None:
     config = tmp_path / "sentinel.yaml"
     config.write_text(
-        "sentinel:\n  name: no_tokyo\nserver:\n  run_header: X-Claude-Code-Session-Id\n"
+        "sentinel:\n  name: no_tokyo\nserver:\n  agent_session_header: X-Claude-Code-Session-Id\n"
     )
     handler = (
         serve_handler(
-            "--sentinel", "no_tokyo", "--run-header", "X-Claude-Code-Session-Id"
+            "--sentinel",
+            "no_tokyo",
+            "--agent-session-header",
+            "X-Claude-Code-Session-Id",
         )
         if given == "option"
         else serve_handler("--sentinel", str(config))
     )
 
     assert handler.run_header == "x-claude-code-session-id"
+
+
+@pytest.mark.parametrize("given", ["option", "stanza"])
+def test_the_agent_session_headers_old_name_still_names_it_with_a_warning(
+    given: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  run_header: x-session\n")
+    # the server's own log, where its other warnings go, read there alone
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            handler = (
+                serve_handler("--sentinel", "no_tokyo", "--run-header", "x-session")
+                if given == "option"
+                else serve_handler("--sentinel", str(config))
+            )
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert handler.run_header == "x-session"
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "are deprecated" in warning
+    assert "--agent-session-header" in warning
+
+
+@pytest.mark.parametrize(
+    ("stanza", "given", "header"),
+    [
+        ("run_header: from-file", ["--run-header", "given"], "given"),
+        ("run_header: from-file", ["--agent-session-header", "given"], "given"),
+        ("agent_session_header: from-file", ["--run-header", "given"], "from-file"),
+        ("", ["--run-header", "old", "--agent-session-header", "new"], "new"),
+    ],
+    ids=[
+        "the old option over the old key, as before",
+        "the new option over the old key",
+        "the new key over the old option",
+        "the new option over the old one",
+    ],
+)
+def test_the_agent_session_headers_new_name_wins_over_its_old_one(
+    stanza: str, given: list[str], header: str, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"sentinel:\n  name: no_tokyo\nserver:\n  {stanza or 'port: 8900'}\n"
+    )
+
+    handler = serve_handler("--sentinel", str(config), *given)
+
+    assert handler.run_header == header
 
 
 def test_no_header_names_a_run_by_default() -> None:

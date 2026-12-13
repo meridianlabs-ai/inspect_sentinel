@@ -184,11 +184,12 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="Take the tasks an eval registers at task init.",
 )
 @click.option(
-    "--run-header",
+    "--agent-session-header",
     default=None,
     metavar="NAME",
-    help="A request header whose value names the run, e.g. x-claude-code-session-id.",
+    help="A request header whose value names an agent's session, e.g. x-claude-code-session-id.",
 )
+@click.option("--run-header", default=None, hidden=True)
 @click.option(
     "--review-timeout",
     type=float,
@@ -283,6 +284,7 @@ def serve_command(
     strictness: Literal["open", "known_tasks", "registered_only"],
     eval_results: bool,
     runtime_task_registration: bool,
+    agent_session_header: str | None,
     run_header: str | None,
     review_timeout: float | None,
     generate_config: str | dict[str, Any] | None,
@@ -307,6 +309,16 @@ def serve_command(
             "--record-log-fallback fail_closed needs --release whole: text released early has gone out before its entries are written.",
             ctx,
         )
+    if run_header is not None:
+        # the old name of --agent-session-header, and of `agent_session_header`
+        # in the stanza, for one release: the stanza's is this option's
+        # default, so a command line still wins over a file, and the new name
+        # wins wherever it is given
+        logging.getLogger("uvicorn.error").warning(
+            "--run-header, and `run_header` in the server stanza, are deprecated, and will be removed in a later release: use --agent-session-header, or `agent_session_header`."
+        )
+        if agent_session_header is None:
+            agent_session_header = run_header
     # before the sentinel, and any code of its, is loaded
     entries = reserve_standard_output() if record_log == "stdout" else None
     handler = handler_from_options(
@@ -327,7 +339,7 @@ def serve_command(
         task_expiry=task_expiry,
         max_task_registrations=max_task_registrations,
         timestamp_window=timestamp_window,
-        run_header=run_header,
+        run_header=agent_session_header,
         run_expiry=run_expiry,
         record_log=record_log,
         record_log_fallback=record_log_fallback,
@@ -421,6 +433,8 @@ class ServerSettings(BaseModel):
     run_expiry: float | None = None
     timestamp_window: float | None = None
     review_timeout: float | None = None
+    agent_session_header: str | None = None
+    # the old name of `agent_session_header`, for one release
     run_header: str | None = None
     release: Literal["whole", "early"] | None = None
     keepalive: float | None = None
@@ -471,7 +485,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
         What to build the sentinel from, which is `config` itself unless the file holds more than a sentinel; the `server` stanza's settings, or None; and the tasks folder as the file names it, or None.
 
     Raises:
-        ValueError: If the file has keys other than `sentinel`, `server` and `tasks`, names its tasks folder both as `tasks` and by the deprecated `tasks_folder`, or its stanza holds a setting the server doesn't have.
+        ValueError: If the file has keys other than `sentinel`, `server` and `tasks`, gives a setting both by its name and by its deprecated one, or its stanza holds a setting the server doesn't have.
     """
     path = Path(config)
     if not path.is_file():
@@ -494,6 +508,10 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
         settings = ServerSettings.model_validate(content.get("server") or {})
     except ValidationError as ex:
         raise ValueError(f"{config}: the server stanza doesn't fit: {ex}") from None
+    if {"run_header", "agent_session_header"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `run_header` is the deprecated name of `agent_session_header`: give only `agent_session_header`."
+        )
     key = "tasks"
     if "tasks_folder" in content:
         # the old name of `tasks`, for one release

@@ -81,14 +81,14 @@ def test_a_subcommand_and_its_module_run_the_same_command(
         # the flag after it would be the header's name, and never set
         (
             serve_command,
-            ["--sentinel", "x", "--run-header", "--no-eval-results"],
-            "--run-header",
+            ["--sentinel", "x", "--agent-session-header", "--no-eval-results"],
+            "--agent-session-header",
         ),
         # nor is a misspelled option taken as a value
         (
             serve_command,
-            ["--sentinel", "x", "--run-header", "--no-eval-result"],
-            "--run-header",
+            ["--sentinel", "x", "--agent-session-header", "--no-eval-result"],
+            "--agent-session-header",
         ),
         (envoy_config_command, ["--ca-file", "--no-eval-endpoint"], "--ca-file"),
         (envoy_certs_command, ["made", "--name", "--days"], "--name"),
