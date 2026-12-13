@@ -163,13 +163,14 @@ def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
     assert arguments["run_expiry"] == 24 * 60 * 60
     assert arguments["timestamp_window"] == 300
     assert arguments["review_timeout"] is None
-    assert arguments["eval_results"] is True
     assert arguments["tasks_folder"] is None
     assert arguments["runtime_task_registration"] is True
     assert arguments["strictness"] == "open"
     assert arguments["task_expiry"] == 30 * 24 * 60 * 60
     assert arguments["max_task_registrations"] == 1000
     assert (arguments["envoy_port"], arguments["envoy_header"]) == (None, ())
+    # results are sent unless they are withheld
+    assert passed_on("--sentinel", "no_tokyo").building["eval_results"] is True
 
 
 def test_the_command_passes_on_every_option_its_functions_take() -> None:
@@ -218,7 +219,7 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
     (["--max-agent-calls", "12"], "max_agent_calls", 12),
     (["--review-timeout", "120"], "review_timeout", 120.0),
     (["--max-body-bytes", "1024"], "max_body_bytes", 1024),
-    (["--no-eval-results"], "eval_results", False),
+    (["--withhold-results"], "eval_results", False),
     (["--no-runtime-task-registration"], "runtime_task_registration", False),
     (["--strictness", "known_tasks"], "strictness", "known_tasks"),
     (["--task-expiry", "60"], "task_expiry", 60.0),
@@ -270,7 +271,7 @@ async def test_handler_is_built_from_the_arguments() -> None:
 
 @pytest.mark.anyio
 async def test_an_inspect_client_can_be_sent_only_what_it_acts_on() -> None:
-    handler = serve_handler("--sentinel", "no_tokyo", "--no-eval-results")
+    handler = serve_handler("--sentinel", "no_tokyo", "--withhold-results")
     await holding(handler)
     headers = inspect_headers(irid="irid-1", epoch=1)
     await handler.request(replace(request(), headers=headers))
@@ -561,7 +562,7 @@ server:
   max_agent_calls: 12
   release: early
   keepalive: 5
-  eval_results: false
+  withhold_results: true
   runtime_task_registration: false
   strictness: known_tasks
   task_expiry: 60
@@ -586,8 +587,8 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
     assert (arguments["judging_timeout"], arguments["max_agent_calls"]) == (30, 12)
     assert arguments["release"] == "early"
     assert arguments["keepalive"] == 5
-    assert (arguments["eval_results"], arguments["runtime_task_registration"]) == (
-        False,
+    assert (arguments["withhold_results"], arguments["runtime_task_registration"]) == (
+        True,
         False,
     )
     assert arguments["strictness"] == "known_tasks"
@@ -654,17 +655,17 @@ def test_an_option_turns_back_on_what_the_stanza_turned_off(
     config = tmp_path / "sentinel.yaml"
     config.write_text(
         "sentinel:\n  name: no_tokyo\n"
-        "server:\n  eval_results: false\n  runtime_task_registration: false\n"
+        "server:\n  withhold_results: true\n  runtime_task_registration: false\n"
     )
     file = ["--sentinel", str(config)]
-    on = ["--eval-results", "--runtime-task-registration"]
+    on = ["--no-withhold-results", "--runtime-task-registration"]
 
     off = serve_options(*file)
     arguments = serve_options(*(file + on if first == "the file" else on + file))
 
-    assert (off["eval_results"], off["runtime_task_registration"]) == (False, False)
-    assert (arguments["eval_results"], arguments["runtime_task_registration"]) == (
-        True,
+    assert (off["withhold_results"], off["runtime_task_registration"]) == (True, False)
+    assert (arguments["withhold_results"], arguments["runtime_task_registration"]) == (
+        False,
         True,
     )
 
@@ -737,6 +738,10 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
             "sentinel:\n  name: no_tokyo\nserver:\n  run_header: a\n  agent_session_header:\n",
             "give only `agent_session_header`",
         ),
+        (
+            "sentinel:\n  name: no_tokyo\nserver:\n  eval_results: true\n  withhold_results:\n",
+            "give only `withhold_results`",
+        ),
         ("sentinel:\n  name: no_tokyo\ntasks:\n", "a folder's path"),
         (
             "sentinel:\n  name: no_tokyo\ntasks: a\ntasks_folder: b\n",
@@ -756,6 +761,7 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
         "no sentinel",
         "a tasks folder that isn't a path",
         "the agent session header under its old name too",
+        "withholding results under its old name too",
         "a tasks folder with no value",
         "the tasks folder under its old name too",
         "not YAML",
@@ -1088,6 +1094,68 @@ def test_the_agent_session_headers_new_name_wins_over_its_old_one(
     handler = serve_handler("--sentinel", str(config), *given)
 
     assert handler.run_header == header
+
+
+@pytest.mark.parametrize("given", ["option", "stanza"])
+def test_withholding_results_by_its_old_name_still_withholds_them_with_a_warning(
+    given: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  eval_results: false\n")
+    # the server's own log, where its other warnings go, read there alone
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            handler = (
+                serve_handler("--sentinel", "no_tokyo", "--no-eval-results")
+                if given == "option"
+                else serve_handler("--sentinel", str(config))
+            )
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert handler.eval_results is False
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "are deprecated" in warning
+    assert "--withhold-results" in warning
+
+
+@pytest.mark.parametrize(
+    ("stanza", "given", "sent"),
+    [
+        ("eval_results: false", ["--eval-results"], True),
+        ("eval_results: false", ["--no-withhold-results"], True),
+        ("withhold_results: true", ["--eval-results"], False),
+        ("", ["--no-eval-results", "--no-withhold-results"], True),
+    ],
+    ids=[
+        "the old option over the old key, as before",
+        "the new option over the old key",
+        "the new key over the old option",
+        "the new option over the old one",
+    ],
+)
+def test_withholding_results_by_its_new_name_wins_over_its_old_one(
+    stanza: str, given: list[str], sent: bool, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"sentinel:\n  name: no_tokyo\nserver:\n  {stanza or 'port: 8900'}\n"
+    )
+
+    passed = passed_on("--sentinel", str(config), *given)
+
+    assert passed.building["eval_results"] is sent
+    assert passed.serving["eval_results"] is sent
 
 
 def test_no_header_names_a_run_by_default() -> None:

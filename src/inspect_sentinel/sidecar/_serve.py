@@ -174,10 +174,11 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="Which requests are refused when the sidecar can't place them.",
 )
 @click.option(
-    "--eval-results/--no-eval-results",
-    default=True,
-    help="Send an Inspect eval each step's explanations, metadata and records, or only the decisions.",
+    "--withhold-results/--no-withhold-results",
+    default=None,
+    help="Send an Inspect eval only each step's decision, withholding its explanations, metadata and records, which are sent by default.",
 )
+@click.option("--eval-results/--no-eval-results", default=None, hidden=True)
 @click.option(
     "--runtime-task-registration/--no-runtime-task-registration",
     default=True,
@@ -282,7 +283,8 @@ def serve_command(
     tls_post_quantum: Literal["preferred", "required"],
     release: Literal["whole", "early"],
     strictness: Literal["open", "known_tasks", "registered_only"],
-    eval_results: bool,
+    withhold_results: bool | None,
+    eval_results: bool | None,
     runtime_task_registration: bool,
     agent_session_header: str | None,
     run_header: str | None,
@@ -319,6 +321,15 @@ def serve_command(
         )
         if agent_session_header is None:
             agent_session_header = run_header
+    if eval_results is not None:
+        # the old name of --withhold-results, the other way round, and of
+        # `withhold_results` in the stanza, for one release, as --run-header is
+        logging.getLogger("uvicorn.error").warning(
+            "--eval-results and --no-eval-results, and `eval_results` in the server stanza, are deprecated, and will be removed in a later release: use --withhold-results, or `withhold_results`, which say the opposite: --no-eval-results is --withhold-results, and `eval_results: false` is `withhold_results: true`."
+        )
+        if withhold_results is None:
+            withhold_results = not eval_results
+    eval_results = not withhold_results
     # before the sentinel, and any code of its, is loaded
     entries = reserve_standard_output() if record_log == "stdout" else None
     handler = handler_from_options(
@@ -424,6 +435,8 @@ class ServerSettings(BaseModel):
     reject_status: int | None = None
     judging_timeout: float | None = None
     max_agent_calls: int | None = None
+    withhold_results: bool | None = None
+    # the old name of `withhold_results`, the other way round, for one release
     eval_results: bool | None = None
     runtime_task_registration: bool | None = None
     strictness: Literal["open", "known_tasks", "registered_only"] | None = None
@@ -511,6 +524,10 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     if {"run_header", "agent_session_header"} <= settings.model_fields_set:
         raise ValueError(
             f"{config}: `run_header` is the deprecated name of `agent_session_header`: give only `agent_session_header`."
+        )
+    if {"eval_results", "withhold_results"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `eval_results` is the deprecated name of `withhold_results`, the other way round: give only `withhold_results`."
         )
     key = "tasks"
     if "tasks_folder" in content:
