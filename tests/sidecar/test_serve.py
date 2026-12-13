@@ -571,7 +571,7 @@ server:
   envoy:
     port: 9001
     headers: [x-team]
-tasks_folder: tasks
+tasks: tasks
 """
 
 
@@ -600,6 +600,31 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
     assert arguments["tasks_folder"] == str(tmp_path.resolve() / "tasks")
     # the sentinel is built from the file's sentinel, which the core reads
     assert arguments["sentinel"] == {"name": "no_tokyo"}
+
+
+def test_the_tasks_folders_old_name_still_names_it_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\ntasks_folder: tasks\n")
+    # the server's own log, where its other warnings go, read there alone:
+    # whether it reaches the root depends on whether uvicorn configured it
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            arguments = serve_options("--sentinel", str(config))
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert arguments["tasks_folder"] == str(tmp_path.resolve() / "tasks")
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "`tasks_folder` is deprecated" in warning
 
 
 @pytest.mark.parametrize(
@@ -707,7 +732,12 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
             "and nothing else",
         ),
         ("server:\n  port: 9000\n", "and nothing else"),
-        ("sentinel:\n  name: no_tokyo\ntasks_folder: [a]\n", "a folder's path"),
+        ("sentinel:\n  name: no_tokyo\ntasks: [a]\n", "a folder's path"),
+        ("sentinel:\n  name: no_tokyo\ntasks:\n", "a folder's path"),
+        (
+            "sentinel:\n  name: no_tokyo\ntasks: a\ntasks_folder: b\n",
+            "give only `tasks`",
+        ),
         ("sentinel: [oops\n", "could not parse"),
         (
             "sentinel:\n  name: no_tokyo\n  name: no_paris\nserver:\n  port: 9000\n",
@@ -721,6 +751,8 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
         "another key",
         "no sentinel",
         "a tasks folder that isn't a path",
+        "a tasks folder with no value",
+        "the tasks folder under its old name too",
         "not YAML",
         # read as the core reads a sentinel file, not with the last one winning
         "a key twice",

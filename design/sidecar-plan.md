@@ -146,9 +146,9 @@ Repository: `inspect_sentinel`. Depends on: step 5.
 
 - `GET /sentinel/info`, and JSON-RPC 2.0 at `POST /sentinel/v1`: `register_task`, `request_result`, `sample_result` and `end_sample` (section 9).
 - Task registration: on unless `--no-runtime-task-registration`, replacing the last unless the task is in the tasks folder, where it is answered as already registered, with `fixed` true, and nothing is stored, `expiry` capped by `--task-expiry`, a run taking its sample's facts at its first request, and `context.eval` from them.
-- The tasks folder, of tasks files each with a `tasks` list, named by `tasks_folder` or `--tasks-folder` (section 9). Producing the files is asked of the workstream that builds Inspect's sidecar client.
+- The tasks folder, of tasks files each with a `tasks` list, named by `tasks` or `--tasks-folder` (section 9). Producing the files is asked of the workstream that builds Inspect's sidecar client.
 - `--run-expiry`, dropping registrations Inspect made once their `expiry` passes, and `request_result` answering `dropped` for a while after a request's records go.
-- The configuration file: the `sentinel` stanza, a `server` stanza of the sidecar's settings, and `tasks_folder` (section 10).
+- The configuration file: the `sentinel` stanza, a `server` stanza of the sidecar's settings, and `tasks` (section 10).
 - Tool views from a task's registration: inspect_ai's own viewers, the default view, and a task's own viewers where its package is installed (section 9).
 - The second port and its own token, as an option.
 - The schema file `eval_endpoint.schema.json`.

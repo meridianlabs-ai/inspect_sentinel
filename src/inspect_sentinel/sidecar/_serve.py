@@ -41,7 +41,7 @@ from ._tls import ServerTls, read_tls
 
 
 def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
-    # The file's `server` stanza and `tasks_folder` are the defaults of the
+    # The file's `server` stanza and `tasks` are the defaults of the
     # options they name, which click puts under the command line. The option's
     # own value is then what to build the sentinel from: `config` itself, or
     # the `sentinel` of a file that holds more than a sentinel.
@@ -462,7 +462,7 @@ def _role_option(role: str, model: str | dict[str, Any]) -> str:
 
 
 def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | None]:
-    """Read a configuration file: the sentinel, the `server` stanza and the `tasks_folder`.
+    """Read a configuration file: the sentinel, the `server` stanza and the tasks folder, `tasks`.
 
     Args:
         config: A YAML or JSON configuration file, or the registered name of a monitor or protocol.
@@ -471,7 +471,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
         What to build the sentinel from, which is `config` itself unless the file holds more than a sentinel; the `server` stanza's settings, or None; and the tasks folder as the file names it, or None.
 
     Raises:
-        ValueError: If the file has keys other than `sentinel`, `server` and `tasks_folder`, or its stanza holds a setting the server doesn't have.
+        ValueError: If the file has keys other than `sentinel`, `server` and `tasks`, names its tasks folder both as `tasks` and by the deprecated `tasks_folder`, or its stanza holds a setting the server doesn't have.
     """
     path = Path(config)
     if not path.is_file():
@@ -488,19 +488,33 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     content = cast("dict[str, Any]", content)
     if "sentinel" not in content or not set(content) <= _KEYS:
         raise ValueError(
-            f"{config}: a configuration file holds `sentinel`, and may hold `server` and `tasks_folder`, and nothing else."
+            f"{config}: a configuration file holds `sentinel`, and may hold `server` and `tasks`, and nothing else."
         )
     try:
         settings = ServerSettings.model_validate(content.get("server") or {})
     except ValidationError as ex:
         raise ValueError(f"{config}: the server stanza doesn't fit: {ex}") from None
-    folder = content.get("tasks_folder")
-    if folder is not None and not isinstance(folder, str):
-        raise ValueError(f"{config}: `tasks_folder` is a folder's path.")
+    key = "tasks"
+    if "tasks_folder" in content:
+        # the old name of `tasks`, for one release
+        if "tasks" in content:
+            raise ValueError(
+                f"{config}: `tasks_folder` is the deprecated name of `tasks`: give only `tasks`."
+            )
+        key = "tasks_folder"
+        logging.getLogger("uvicorn.error").warning(
+            "%s: `tasks_folder` is deprecated, and will be removed in a later release: name the tasks folder with `tasks`.",
+            config,
+        )
+    folder = content.get(key)
+    # a key given with no value, as `tasks:` alone, is refused too, rather than
+    # read as no folder
+    if key in content and not isinstance(folder, str):
+        raise ValueError(f"{config}: `{key}` is a folder's path.")
     return content["sentinel"], settings, folder
 
 
-_KEYS = frozenset({"sentinel", "server", "tasks_folder"})
+_KEYS = frozenset({"sentinel", "server", "tasks", "tasks_folder"})
 
 
 def handler_from_options(
