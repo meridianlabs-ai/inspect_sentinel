@@ -366,7 +366,7 @@ def _sidecar(
             "weather_rule",
             "--port",
             "0",
-            "--release",
+            "--stream-release",
             release,
             *(
                 ["--max-body-bytes", str(max_body_bytes)]

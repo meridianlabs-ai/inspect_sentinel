@@ -162,11 +162,12 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="Whether post-quantum TLS key exchange is preferred or required.",
 )
 @click.option(
-    "--release",
+    "--stream-release",
     type=click.Choice(["whole", "early"]),
-    default="whole",
-    help="Hold a streamed reply until it is judged (whole), or pass on the text before its first tool call (early).",
+    default=None,
+    help="Hold a streamed reply until it is judged (whole, the default), or pass on the text before its first tool call (early).",
 )
+@click.option("--release", type=click.Choice(["whole", "early"]), hidden=True)
 @click.option(
     "--strictness",
     type=click.Choice(["open", "known_tasks", "registered_only"]),
@@ -211,7 +212,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     type=float,
     default=KEEPALIVE_SECONDS,
     metavar="SECONDS",
-    help="Under --release early, how long a held stream is quiet before a keepalive is sent. 0 for none.",
+    help="Under --stream-release early, how long a held stream is quiet before a keepalive is sent. 0 for none.",
 )
 @click.option(
     "--judging-timeout",
@@ -281,7 +282,8 @@ def serve_command(
     tls_key: str | None,
     tls_client_ca: str | None,
     tls_post_quantum: Literal["preferred", "required"],
-    release: Literal["whole", "early"],
+    stream_release: Literal["whole", "early"] | None,
+    release: Literal["whole", "early"] | None,
     strictness: Literal["open", "known_tasks", "registered_only"],
     withhold_results: bool | None,
     eval_results: bool | None,
@@ -301,14 +303,23 @@ def serve_command(
 ) -> None:
     """Run a sentinel in a sidecar, beside a model proxy."""
     refuse_swallowed_options(ctx)
+    if release is not None:
+        # the old name of --stream-release, and of `stream_release` in the
+        # stanza, for one release, as --run-header is
+        logging.getLogger("uvicorn.error").warning(
+            "--release, and `release` in the server stanza, are deprecated, and will be removed in a later release: use --stream-release, or `stream_release`."
+        )
+        if stream_release is None:
+            stream_release = release
+    stream_release = stream_release or "whole"
     if (
         record_log is not None
         and record_log_fallback == "fail_closed"
-        and release == "early"
+        and stream_release == "early"
     ):
         # as the handler would refuse, said before anything is loaded
         raise click.UsageError(
-            "--record-log-fallback fail_closed needs --release whole: text released early has gone out before its entries are written.",
+            "--record-log-fallback fail_closed needs --stream-release whole: text released early has gone out before its entries are written.",
             ctx,
         )
     if run_header is not None:
@@ -337,7 +348,7 @@ def serve_command(
         model_role=model_role,
         generate_config=generate_config,
         tasks_folder=tasks_folder,
-        release=release,
+        release=stream_release,
         keepalive=keepalive,
         reject_status=reject_status,
         judging_timeout=judging_timeout,
@@ -449,6 +460,8 @@ class ServerSettings(BaseModel):
     agent_session_header: str | None = None
     # the old name of `agent_session_header`, for one release
     run_header: str | None = None
+    stream_release: Literal["whole", "early"] | None = None
+    # the old name of `stream_release`, for one release
     release: Literal["whole", "early"] | None = None
     keepalive: float | None = None
     record_log: Literal["stdout"] | None = None
@@ -524,6 +537,10 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     if {"run_header", "agent_session_header"} <= settings.model_fields_set:
         raise ValueError(
             f"{config}: `run_header` is the deprecated name of `agent_session_header`: give only `agent_session_header`."
+        )
+    if {"release", "stream_release"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `release` is the deprecated name of `stream_release`: give only `stream_release`."
         )
     if {"eval_results", "withhold_results"} <= settings.model_fields_set:
         raise ValueError(
