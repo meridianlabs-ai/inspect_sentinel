@@ -35,7 +35,7 @@ If the sentinel is still judging when either clock runs out, the server cancels 
 
 Anthropic's and OpenAI's SDKs send their timeout in `x-stainless-timeout`, `x-stainless-read-timeout` or both, depending on the SDK and its version. The timeout is 600 seconds unless the client sets a different one, and Inspect sets 1,800 seconds for most of its calls to Anthropic models. If a request has both headers, the server uses the shorter timeout. Every proxy passes both headers to the server.
 
-Both are read timeouts: they set how long the client waits for the next byte. While the server holds a reply for judging, it sends the client nothing, so the server treats the read timeout as the deadline for the whole send. It never lengthens or shortens that deadline. Once a send passes its deadline, the client has stopped waiting, so the server refuses the call rather than letting it through. This way, neither a slow provider nor a short timeout can get a reply through without it being judged. A client that sends no timeout has no deadline.
+The timeout is how long the client waits for the next byte. While the server holds a reply for judging, the client receives nothing, so the server treats the timeout as the deadline for the whole call. Once the deadline passes, the client has stopped waiting, so the server refuses the call rather than let an unjudged reply through. A client that sends no timeout has no deadline.
 
 ::: {.callout-note appearance="simple"}
 The server passes a provider's error (a status outside 2xx) on to the client, however late it comes.
@@ -78,7 +78,7 @@ This table shows which calls count towards the limit:
 |-----------------------------------------------|-------------------------|
 | Its request or its reply is being judged | Yes, even after its client has disconnected |
 | It is with the provider, or waiting for a person | No |
-| It is a retry of a call already being judged | No, for up to three sends of the call at once (the SDKs' default: the first send and two retries). Any more sends count separately. |
+| It is a retry of a call already being judged | No. An SDK's retries share the call's place, up to its default of two retries |
 
 Behind LiteLLM, a 429 on `/v1/messages` reaches the client without its `Retry-After` header ([Limits Behind LiteLLM](proxies.qmd#litellm-routes)).
 
@@ -114,7 +114,7 @@ You can use these settings:
 If you set any other field, the server stops at startup. A field such as `temperature` changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged.
 
 -   **For each call, the most specific setting wins:** a monitor's own `config`, then its role's, then `generate_config`.
--   **Connection settings are fixed at startup** for each model, from its role's `config` or from `generate_config`. The server ignores connection settings in a monitor's own `config`, and logs a warning. If several roles' models share a provider's connection pool, the roles must use the same connection settings, or the server won't start.
+-   **Connection settings** (`adaptive_connections`, `max_connections`) come only from a role's `config` or from `generate_config`, never from a monitor's own. Roles whose models share a provider's connection pool must use the same connection settings, or the server won't start.
 -   **The server creates each role's model at startup**, so a model it can't create, for example because its API key is missing, stops the server before it starts listening.
 
 ## Sizing {#sizing}
