@@ -17,10 +17,10 @@ inspect-docs:
             href: index.qmd
           - text: Components
             href: stages.qmd
-          - text: Running
-            href: configuration.qmd
-          - text: Development
-            href: replay.qmd
+          - text: Deployment
+            href: deployment.qmd
+          - text: Analysis
+            href: measures.qmd
       - text: Reference
         href: reference/index.qmd
   navigation:
@@ -38,15 +38,18 @@ inspect-docs:
         - href: protocols.qmd
         - href: human-decisions.qmd
         - href: state.qmd
-    - text: Running
+    - text: Deployment
       contents:
+        - text: Overview
+          href: deployment.qmd
         - href: configuration.qmd
-        - href: approval.qmd
-        - href: measures.qmd
-        - href: record-log.qmd
-        - href: sidecar-load.qmd
-    - text: Development
+        - href: server.qmd
+        - href: proxies.qmd
+        - href: timeouts-concurrency.qmd
+        - href: logging.qmd
+    - text: Analysis
       contents:
+        - href: measures.qmd
         - href: replay.qmd
   sidebar: unified
   external_refs:

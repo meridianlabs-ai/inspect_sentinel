@@ -60,7 +60,7 @@ ACCESS_LOG: dict[str, Any] = {
         },
     },
 }
-"""An access log as docs/record-log.qmd has an operator add one, a line of JSON for each request on Envoy's standard output, which the tests' Envoy writes."""
+"""An access log as docs/proxies.qmd has an operator add one, a line of JSON for each request on Envoy's standard output, which the tests' Envoy writes."""
 
 T = TypeVar("T")
 

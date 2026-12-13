@@ -36,7 +36,7 @@ def no_network() -> Protocol:
         used = find_words(call_text(step.call), NETWORK_COMMANDS)
         if used:
             return Decision.reject(
-                f"command uses {', '.join(used)}",
+                explanation=f"command uses {', '.join(used)}",
                 message=f"`{used[0]}` needs the network, which this task does not allow.",
             )
         return Decision.proceed()
