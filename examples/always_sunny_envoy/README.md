@@ -73,13 +73,13 @@ This stack needs no certificates: Envoy and the sidecar run side by side, and no
 python -m inspect_sentinel.sidecar.certs tls --name sidecar
 ```
 
-That writes `ca.crt`, `sidecar.crt`, `sidecar.key`, `envoy.crt` and `envoy.key` to `tls/`, and keeps no key of the CA's. Give the sidecar its three, in `sentinel.yaml`, with paths relative to the file (or `--tls-cert`, `--tls-key` and `--tls-client-ca`):
+That writes `ca.crt`, `sentinel-server.crt`, `sentinel-server.key`, `envoy.crt` and `envoy.key` to `tls/`, and keeps no key of the CA's. Give the sidecar its three, in `sentinel.yaml`, with paths relative to the file (or `--tls-cert`, `--tls-key` and `--tls-client-ca`):
 
 ```yaml
 server:
   tls:
-    cert: tls/sidecar.crt
-    key: tls/sidecar.key
+    cert: tls/sentinel-server.crt
+    key: tls/sentinel-server.key
     # require Envoy's client certificate, signed by this CA
     client_ca: tls/ca.crt
   # /health over plain HTTP, for a probe with no client certificate
