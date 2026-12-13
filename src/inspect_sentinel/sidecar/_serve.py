@@ -224,7 +224,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     type=int,
     default=MAX_AGENT_CALLS,
     metavar="COUNT",
-    help="How many agent model calls are judged at once. More are refused with a 429.",
+    help="How many agent model calls are judged in parallel. More are refused with a 429.",
 )
 @click.option(
     "--max-body-bytes",
