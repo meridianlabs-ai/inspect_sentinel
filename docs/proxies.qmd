@@ -11,7 +11,7 @@ A sentinel server only sees an agent's model calls if a proxy (Envoy or LiteLLM)
 |---------------|----------------------------|----------------------------|
 | How the proxy reaches the server | Envoy calls a port on the server that speaks Envoy's own protocol, which you open with `--envoy-port` | A guardrail, a package you install into LiteLLM, calls the server |
 | Calls judged | Anthropic's Messages API, and OpenAI's Chat Completions and Responses APIs | The same |
-| Other calls | Token counting goes to the provider without being judged. Any other path is answered with a 404 | Passed on without being judged |
+| Other calls | Token counting goes to the provider without being judged, and `/sentinel/` goes to the server, for Inspect evals. Any other path is answered with a 404 | Passed on without being judged |
 | When the server gives no usable answer | The call is refused | The call is refused, or let through if `unreachable_fallback` is `fail_open` |
 
 With either proxy, requests on the path `/sentinel/` also go to the server. That is how a connected [Inspect eval](server.qmd#inspect-eval) reaches the server.
@@ -34,7 +34,7 @@ python -m inspect_sentinel.sidecar.envoy > envoy.yaml
 
 If you write your own configuration, or add the sentinel to an existing one, it needs three kinds of route:
 
-1.  **Model calls, which the sentinel judges.** Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`. Each goes through Envoy's [external processing filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) (`ext_proc`), which calls the server's `--envoy-port`, then on to the provider. Each route also sets two values in the filter's `grpc_initial_metadata`: `sentinel-format`, the API the request is written in (`anthropic-messages`, `openai-chat`, `openai-responses` or `openai-responses-compact`), and `sentinel-provider`, the provider (`anthropic` or `openai`). Without them, the server refuses the request with a 500.
+1.  **Model calls, which the sentinel judges.** Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`. Each goes through Envoy's [external processing filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) (`ext_proc`), which calls the server's `--envoy-port`, then on to the provider. Each route also sets two values in the filter's `grpc_initial_metadata`: `sentinel-format`, the API the request is written in (`anthropic-messages`, `openai-chat`, `openai-responses` or `openai-responses-compact`), and `sentinel-provider`, the provider (`anthropic` or `openai`). Without a known `sentinel-format`, the server refuses the request with a 500.
 2.  **Token counting, which isn't judged.** Anthropic's `/v1/messages/count_tokens` and OpenAI's `/v1/responses/input_tokens` go straight to the provider, because they don't generate anything.
 3.  **The sentinel's own endpoint.** `/sentinel/` goes to the server's `--port`, for [Inspect evals](server.qmd#inspect-eval).
 
@@ -91,10 +91,10 @@ If the sentinel server takes longer than `--message-timeout` to judge a request,
 ::: {.callout-note appearance="simple"}
 Whether a connection waits for a person's answer depends on where the question is answered:
 
--   **In an Inspect eval's own approval prompt,** no connection waits. The server answers the model call "pending review" straight away, and the eval sends the call again once the person has answered. Envoy's limit doesn't apply.
--   **Through a team's own channel (`human(channel=...)`), or for an agent that isn't an Inspect eval,** the connection stays open until the person answers. Behind Envoy, that wait lasts at most an hour (`--message-timeout`), after which Envoy answers 504. The agent's own timeout may end it sooner: Anthropic's and OpenAI's SDKs stop waiting after 10 minutes unless the agent sets a longer timeout.
+-   **In an Inspect eval's own approval prompt,** no connection waits. The server answers the model call "pending review" straight away, and the eval carries on once the person has answered. Envoy's limit doesn't apply.
+-   **Through a team's own channel (`human(channel=...)`),** the connection stays open until the person answers. Behind Envoy, a question asked while the sentinel judges a request waits at most an hour (`--message-timeout`), after which Envoy answers 504. That includes questions about a tool result or a model input, which the sentinel judges as part of the next request. A question about the model's reply, or a tool call in it, has no such limit. The agent's own timeout may end the wait sooner: Anthropic's and OpenAI's SDKs stop waiting after 10 minutes unless the agent sets a longer timeout.
 
-Questions about a tool result or a model input are answered as part of the next request the agent sends, so the same limits apply to them.
+An agent that isn't an Inspect eval has no approval prompt. Without a channel, `human()` is answered at once: rejected if that was offered, otherwise the run is ended.
 :::
 
 ## LiteLLM {#litellm}
@@ -162,7 +162,7 @@ LiteLLM can serve any provider's model on any of its routes, in that route's for
 
 ## Headers the Sentinel Sees {#headers}
 
-A sentinel on a server is shown two headers that an Inspect eval sends with each of its agent's model calls: `x-inspect-context`, which identifies the sample, and `x-irid`, which identifies the call. Other model calls in the eval, such as a scorer's, don't have them. It's shown any other request header only if you list it. Where you list it depends on the proxy:
+A sentinel on a server is shown two headers from an Inspect eval: `x-inspect-context`, which identifies the sample, and `x-irid`, which identifies the model call. Inspect sends `x-irid` with every model call, but `x-inspect-context` only with the agent's own calls, not with a scorer's, for example. It's shown any other request header only if you list it. Where you list it depends on the proxy:
 
 -   Behind Envoy, give the server an `--envoy-header` option for each header.
 -   Behind LiteLLM, list the headers in the guardrail's `sidecar_headers` setting, in `litellm.yaml`.
@@ -172,7 +172,7 @@ Don't list a header that carries a credential. As a safeguard, some credential h
 -   Behind Envoy, the server leaves out `authorization`, `proxy-authorization`, `cookie`, `x-api-key` and `api-key`, even if you list them.
 -   Behind LiteLLM, the guardrail refuses a `sidecar_headers` list that names one of those, `x-goog-api-key` or `x-litellm-api-key`.
 
-Both proxies always pass the client's timeout to the server. Anthropic's SDKs and OpenAI's Node SDK send it as `x-stainless-timeout`, and OpenAI's Python SDK as `x-stainless-read-timeout`. If the timeout runs out before the call has been judged, the server refuses the call ([The Client's Timeout](timeouts-concurrency.qmd#the-clients-timeout)). A sentinel is shown these headers only if you list them.
+Both proxies always pass the client's timeout to the server. Anthropic's and OpenAI's SDKs send it in `x-stainless-timeout`, `x-stainless-read-timeout` or both, depending on the SDK and its version, and the server uses the shorter. If the timeout runs out before the call has been judged, the server refuses the call ([The Client's Timeout](timeouts-concurrency.qmd#the-clients-timeout)). A sentinel is shown these headers only if you list them.
 
 ## What the Caller Sees {#what-the-caller-sees}
 
@@ -191,12 +191,12 @@ A refused call gets one of these statuses:
 -   429 when the server is [busy](timeouts-concurrency.qmd#how-many-calls-at-once).
 -   503 when the request holds a tool result that a person is reviewing for another model call.
 
-Behind LiteLLM, a refused streamed `/responses` reply has status 200 instead, and ends with a `response.failed` event that the OpenAI SDK raises as an error.
-
 When the server can't judge a call, what the caller gets depends on the proxy:
 
--   Behind Envoy, 500 when the sentinel itself fails, 502 when the request or the reply is too large for the server to hold or the provider's reply can't be read, and 400 when the request can't be read. Envoy itself answers 413 to a request larger than the helper's `--max-body-bytes`.
+-   Behind Envoy, 500 when the sentinel itself fails, 502 when the reply is too large for the server to hold or can't be read, and 400 when the request can't be read. Envoy itself answers 413 to a request larger than the helper's `--max-body-bytes`.
 -   Behind LiteLLM, 503, or the call goes through if `unreachable_fallback` is `fail_open`.
+
+Behind LiteLLM, a streamed `/responses` reply is the exception to all of these statuses. It has status 200, and ends with a `response.failed` event that the OpenAI SDK raises as an error.
 
 Rejecting one tool call doesn't refuse the whole model call: the server takes that tool call out of the reply, and the model is told the reason on the next request.
 
@@ -308,5 +308,5 @@ An access log line has no `exchange` when the external processor never answered 
 Under `record_log_fallback: fail_closed`, once the server fails to write the record log ([Failing Closed](logging.qmd#failing-closed)), it lets no call through until it restarts. A call that the sentinel refuses still gets its refusal. For any other call, what the caller gets depends on the proxy:
 
 -   Behind Envoy, a 500 from Envoy.
--   Behind LiteLLM, a 503. If the guardrail's `unreachable_fallback` is `fail_open`, LiteLLM lets the call through instead, unchanged, even where the sentinel had changed it. Keep the default, `fail_closed`, when you use this setting.
+-   Behind LiteLLM, a 503, or a `response.failed` event on a streamed `/responses` reply. A call that the provider failed gets the provider's error instead. If the guardrail's `unreachable_fallback` is `fail_open`, LiteLLM lets the call through instead, unchanged, even where the sentinel had changed it. Keep the default, `fail_closed`, when you use this setting.
 

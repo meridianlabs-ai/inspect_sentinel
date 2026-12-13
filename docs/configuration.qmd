@@ -28,7 +28,7 @@ A [sentinel server](server.qmd#configuration-file) reads configuration files in 
 
 1.  Its file can have two more top-level keys, `server` and `tasks_folder` ([Configuration Files](#configuration-files)).
 2.  It finds your own monitors and protocols only in installed Python packages, so each one's name takes the form `package/name` ([How Names Are Found](#how-names-are-found)).
-3.  It refuses to start with a monitor or protocol declared `portable=False`, which can only run inside an eval ([The Configuration File](server.qmd#configuration-file)).
+3.  It refuses to start with a monitor or protocol declared `portable=False`, which can't run on a server ([The Configuration File](server.qmd#configuration-file)).
 
 The examples on this page use monitors and protocols from the repository's `examples/` directory: the `no_network()` and `triage()` rules from the [Tutorial](tutorial.qmd), `protected()` from [Final Decisions](protocols.qmd#final-decisions), and the `suspicion()` monitor from [LLM Monitors](llm-monitors.qmd#basic-example).
 
