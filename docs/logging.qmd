@@ -17,7 +17,7 @@ You need the record log when no eval log shows what the sentinel did. Only the r
 -   **Every retry of a call and every attempt at a sample.** An eval's log leaves out the records of an attempt that Inspect replaced with a new one, and of a call that ended without being judged.
 -   **Steps judged on a call that then failed**, for example when the sentinel judged the request and then the provider failed.
 
-The record log never contains the requests and replies themselves, or the prompts sent to the sentinel's judge models. The conversation and the scores are in the eval's log. To keep the traffic, and to match entries to the proxy's own log, see [The Record Log and the Proxy's Logs](proxies.qmd#record-log).
+The record log doesn't contain the requests and replies themselves, or the prompts sent to the sentinel's judge models. A monitor's or protocol's record can still quote them, though: its `explanation`, `message` and `metadata` hold whatever the sentinel's code writes. Secure the record log as you would the agent's data. The conversation and the scores are in the eval's log. To keep the traffic, and to match entries to the proxy's own log, see [The Record Log and the Proxy's Logs](proxies.qmd#record-log).
 
 ## Quick Start {#quick-start}
 
@@ -151,7 +151,7 @@ Set it next to `record_log` in the `server` stanza, or pass `--record-log-fallba
 
 Under `fail_closed`, before the server lets a request or reply go on, it waits up to 10 seconds for every entry made so far to be written. If an entry is lost, or isn't written in time, the record log fails, and it stays failed until the server restarts. From then on:
 
--   **The proxy** is told that the call was not judged, with the error `unlogged`. What it does then depends on the proxy and its settings (see [Under `fail_closed`](proxies.qmd#under-fail-closed)).
+-   **The proxy** gets no answer that lets a call go on, so it refuses the call, unless LiteLLM's `unreachable_fallback` is `fail_open` (see [Under `fail_closed`](proxies.qmd#under-fail-closed)).
 -   **An eval** gets the error `unlogged` whenever it asks the server about its calls, and its samples fail as they would if the server had gone away.
 -   **The server still sends refusals**: a rejection, the end of a run, or the refusal of a request whose signature can't be checked. A refusal lets nothing through, so it doesn't need to wait for the log.
 -   **The health check answers 503**, so that whatever manages the server restarts it. Restarting is the only way to recover. The restarted server begins a new log, and its state starts afresh.

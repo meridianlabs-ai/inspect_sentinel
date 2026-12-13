@@ -26,14 +26,14 @@ Each time a client sends an agent's model call, the server times that send on tw
 
 | Clock | Set by | What it counts | When it runs out |
 |-----------------|-----------------|----------------------|-----------------|
-| **The sentinel's time** | You, with `--judging-timeout` | Checking the request and the reply, added together. Not the provider's time. | The call is not judged (`judging_timeout`): the proxy refuses it, or lets it through if the proxy is set to |
+| **The sentinel's time** | You, with `--judging-timeout` | Checking the request and the reply, added together. Not the provider's time. | The call is not judged (`judging_timeout`): the proxy refuses it, or LiteLLM lets it through if its `unreachable_fallback` is `fail_open` |
 | **The client's timeout** | The client's SDK, in a header | The whole send, including the provider's time | The server refuses the call with a 504 (`client_timeout`), whatever the proxy is set to |
 
 If the sentinel is still judging when either clock runs out, the server cancels it, along with its judge model calls. `--judging-timeout inf` sets no limit. [What the Caller Sees](proxies.qmd#what-the-caller-sees) shows how each proxy delivers the result.
 
 ### The Client's Timeout {#the-clients-timeout}
 
-The Anthropic SDKs send their timeout as `x-stainless-timeout`, and OpenAI's Python SDK sends it as `x-stainless-read-timeout`. The timeout is 600 seconds unless the client sets a different one, and Inspect sets 1,800 seconds for most of its calls to Anthropic models. If a request has both headers, the server uses the shorter timeout. Every proxy passes both headers to the server.
+Anthropic's and OpenAI's SDKs send their timeout in `x-stainless-timeout`, `x-stainless-read-timeout` or both, depending on the SDK and its version. The timeout is 600 seconds unless the client sets a different one, and Inspect sets 1,800 seconds for most of its calls to Anthropic models. If a request has both headers, the server uses the shorter timeout. Every proxy passes both headers to the server.
 
 Both are read timeouts: they set how long the client waits for the next byte. While the server holds a reply for judging, it sends the client nothing, so the server treats the read timeout as the deadline for the whole send. It never lengthens or shortens that deadline. Once a send passes its deadline, the client has stopped waiting, so the server refuses the call rather than letting it through. This way, neither a slow provider nor a short timeout can get a reply through without it being judged. A client that sends no timeout has no deadline.
 
