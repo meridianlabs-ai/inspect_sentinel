@@ -197,7 +197,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     type=float,
     default=None,
     metavar="SECONDS",
-    help="How long a question waits for a person's answer before it expires. No expiry by default.",
+    help="How long a question waits for a person's answer. If it is not answered in that time, the sentinel acts as if the person had answered reject, or terminate if reject was not offered. There is no limit by default.",
 )
 @click.option(
     "--generate-config",
