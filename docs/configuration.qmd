@@ -223,10 +223,7 @@ inspect eval examples/llm_suspicion.py --model openai/gpt-5-mini \
 
 In Python, pass `model_roles={"monitor": "anthropic/claude-haiku-4-5"}` to `eval()` or `Task()`. Because the model is set outside the configuration, one configuration file works with any monitor model. See [LLM Monitors](llm-monitors.qmd) for choosing the monitor model.
 
-If you don't set the role and the monitor isn't given its own `model` ([LLM Monitors](llm-monitors.qmd)), what happens depends on where the sentinel runs:
-
--   In an eval, the monitor uses the agent's own model, so the agent's model judges its own steps. Inspect warns about this once, at the first monitor call.
--   On a sentinel server, the monitor call fails, because the server has no agent's model to use. Set the role with the server's `--model-role` option, or `model_roles` in its configuration file.
+If you don't set the role, a monitor in an eval uses the agent's own model, so the agent judges its own steps, and Inspect warns about it once. A sentinel server has no agent's model to fall back on, so there the monitor fails: set the role with the server's `--model-role` option, or `model_roles` in its configuration file.
 
 ::: {.callout-note appearance="simple"}
 If the sentinel runs on a sentinel server, `--model-role` on `inspect eval` has no effect on it. Whoever runs the server chooses the models that its monitors call ([Connecting an Inspect Eval](server.qmd#inspect-eval)).
@@ -244,4 +241,4 @@ print(log.eval.config.sentinel.model_dump_json(indent=2))
 
 `eval_retry()` and `inspect eval-retry` rebuild the sentinel from this record, so a retried eval runs the same monitors and protocols with the same instance names. Each name in the record must still be registered when you retry ([How Names Are Found](#how-names-are-found)). Running the task file again registers the monitors and protocols that it defines or imports.
 
-If a monitor or protocol declares a version above 0, the default, with `@monitor(version=...)` or `@protocol(version=...)`, the record includes it as the entry's `version`. If the recorded version differs from the installed one, Inspect still rebuilds the entry, and logs a warning that shows both versions. An entry recorded without a version gets no such check, so a monitor that has since moved from version 0 to 1 is rebuilt without a warning.
+If a monitor or protocol declares a version with `@monitor(version=...)` or `@protocol(version=...)`, the record includes it. When you retry with a different version installed, Inspect still rebuilds the entry, and logs a warning that shows both versions. Start versions at 1: the default, 0, isn't recorded, so a change from it gets no warning.
