@@ -221,7 +221,7 @@ PENDING = Refuse(
 
 # Refusals for a request or a reply whose judging was stopped with nothing decided, or
 # whose model call was closed before it arrived.
-_RUN_OVER = Refuse(400, "This run ended while the request waited for a person.")
+_RUN_OVER = Refuse(400, "This sample ended while the request waited for a person.")
 _CANCELLED = Refuse(
     400, "The eval cancelled this model call while it waited for a person."
 )
@@ -305,7 +305,7 @@ _ANOTHER_EVALS = Refuse(
 # what inspect_ai tells the model of a rejected call that has no message
 _REJECTED = "Tool call not approved."
 _NOT_RUN = "This call was not run, because another call in the same turn was rejected."
-_ENDED = "This call was not run, because a sentinel ended the run."
+_ENDED = "This call was not run, because a sentinel stopped the agent."
 
 
 @dataclass(frozen=True)
@@ -2507,7 +2507,7 @@ class Handler:
                 # completes the registration of each run doesn't come here: a
                 # run whose task was registered again meanwhile can.
                 raise UnregisteredSampleError(
-                    f"This sentinel server freed the facts of the sample {sample.sample_id!r} of {sample.task!r} when its last run in progress ended, and this run hasn't completed the sample's registration since."
+                    f"This sentinel server freed the facts of the sample {sample.sample_id!r} of {sample.task!r} when the last of its epochs in progress ended, and this epoch hasn't completed the sample's registration since."
                 )
             if self._strictness == "registered_only":
                 # a run whose sample's facts were freed goes on with those it
@@ -3701,7 +3701,9 @@ class Handler:
 
     def _end(self, held: Held, run: Run, where: str) -> Refuse:
         held.exchange.ended = True
-        refusal = Refuse(400, f"A sentinel ended this run {where}.")
+        # an eval's run is one of its samples; any other is an agent's session
+        ended = "sample" if held.named else "session"
+        refusal = Refuse(400, f"A sentinel ended this {ended} {where}.")
         run.in_a_row.pop(held.sample_attempt, None)
         if held.named:
             # a judgment that outlived its attempt ends only that attempt,

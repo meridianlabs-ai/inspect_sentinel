@@ -230,7 +230,7 @@ async def test_request_can_be_refused() -> None:
     assert answered["result"] == {
         "action": "refuse",
         "status": 400,
-        "message": "A sentinel ended this run at the result of the call to get_weather.",
+        "message": "A sentinel ended this session at the result of the call to get_weather.",
     }
 
 
@@ -240,7 +240,7 @@ async def test_run_that_a_sentinel_ended_is_refused_from_then_on() -> None:
     refused = {
         "action": "refuse",
         "status": 400,
-        "message": "A sentinel ended this run at the call to get_weather.",
+        "message": "A sentinel ended this sample at the call to get_weather.",
     }
 
     handler = await holding(Handler(weather_rule("terminate", "Tokyo")))

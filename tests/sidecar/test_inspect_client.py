@@ -524,7 +524,7 @@ async def test_a_request_of_an_ended_run_is_refused_with_no_steps() -> None:
     # the sample is the run, however its conversations open
     assert (
         answer.message
-        == "A sentinel ended this run at the result of the call to get_weather."
+        == "A sentinel ended this sample at the result of the call to get_weather."
     )
     assert await _judged(handler) == {"version": 1, "outcome": "terminate", "steps": []}
 

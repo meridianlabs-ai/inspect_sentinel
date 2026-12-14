@@ -3436,7 +3436,7 @@ async def test_a_run_a_sentinel_ends_closes_its_other_calls() -> None:
             reply(message(weather("Bergen", "toolu_9")), id="z")
         )
 
-        assert isinstance(ended, Refuse) and "ended this run" in ended.message
+        assert isinstance(ended, Refuse) and "ended this sample" in ended.message
         assert await _list_pending(client) == []
         result = await _result(client)
     assert (result["state"], result["outcome"]) == ("decided", "terminate")
@@ -4391,7 +4391,7 @@ async def test_ending_the_sample_withdraws_a_channels_question(
     assert desk.withdrawn
     [answer] = answers
     assert isinstance(answer, Refuse)
-    assert answer.message == "This run ended while the request waited for a person."
+    assert answer.message == "This sample ended while the request waited for a person."
     assert records is not None
     assert [(r.kind, r.path) for r in records] == [
         ("record", "escalates"),

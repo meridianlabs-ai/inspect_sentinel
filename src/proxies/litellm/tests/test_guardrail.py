@@ -3003,7 +3003,7 @@ def test_a_turn_ended_after_a_call_went_out_raises_in_the_sdk(
     with pytest.raises(openai.APIError) as raised:
         _read_by_the_sdk(_CHAT, _as_litellm_writes(_CHAT, let_go, data))
 
-    assert "ended this run" in str(raised.value)
+    assert "ended this session" in str(raised.value)
 
 
 def _stand_in(answer: Callable[[str, dict[str, Any]], Any]) -> Starlette:

@@ -84,12 +84,12 @@ class ServerTls:
             return (
                 f"The TLS certificate in {self.expiring} expired at {at}. "
                 "Restart the sentinel server with a new one now: "
-                "it reads its certificates only at startup, and a restart drops the runs it holds."
+                "it reads its certificates only at startup, and a restart drops the samples and agent sessions in progress."
             )
         return (
             f"The TLS certificate in {self.expiring} expires at {at}, in {_duration(left)}. "
             "Restart the sentinel server with a new one before then, while no eval is running: "
-            "it reads its certificates only at startup, and a restart drops the runs it holds."
+            "it reads its certificates only at startup, and a restart drops the samples and agent sessions in progress."
         )
 
     def notice(self, now: datetime | None = None) -> str | None:
