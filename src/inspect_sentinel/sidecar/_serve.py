@@ -183,7 +183,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
 @click.option(
     "--runtime-task-registration/--no-runtime-task-registration",
     default=True,
-    help="Let evals register their tasks as they start. When this is off, only the tasks in the tasks folder are run.",
+    help="Let evals register their tasks as they start. When this is off, only the tasks in the tasks folder are registered.",
 )
 @click.option(
     "--agent-session-header",
@@ -226,7 +226,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     type=int,
     default=MAX_AGENT_CALLS,
     metavar="COUNT",
-    help="How many agent model calls are judged in parallel. More are refused with a 429.",
+    help="How many agent model calls are judged in parallel. More requests are refused with a 429.",
 )
 @click.option(
     "--max-body-bytes",
