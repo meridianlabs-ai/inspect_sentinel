@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "AnswerQuestionParams": {
-      "description": "Parameters of `answer_question`: the person's choice.\n\nFor now the eval sends the answer, signed with the eval's token, and the sidecar accepts it only for a question from one of that eval's own runs. So any client that holds the eval's token can answer that eval's questions. Later, reviewers will answer with credentials of their own, which the sidecar will check.",
+      "description": "Parameters of `answer_question`: the person's choice.\n\nFor now the eval sends the answer, signed with the eval's token, and the sentinel server accepts it only for a question from one of that eval's own runs. So any client that holds the eval's token can answer that eval's questions. Later, reviewers will answer with credentials of their own, which the sentinel server will check.",
       "properties": {
         "eval_id": {
           "description": "The eval's id, as its requests name it.",
@@ -10,7 +10,7 @@
           "type": "string"
         },
         "timestamp": {
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp",
           "type": "integer"
         },
@@ -44,7 +44,7 @@
             }
           ],
           "default": null,
-          "description": "The person's reason, if they gave one. For `reject`, the sidecar tells the model this reason.",
+          "description": "The person's reason, if they gave one. For `reject`, the sentinel server tells the model this reason.",
           "title": "Reason"
         }
       },
@@ -59,7 +59,7 @@
       "type": "object"
     },
     "AnswerQuestionResult": {
-      "description": "The answer that the sidecar gave the step. Sending the same answer again returns the same result.",
+      "description": "The answer that the sentinel server gave the step. Sending the same answer again returns the same result.",
       "properties": {
         "id": {
           "title": "Id",
@@ -83,7 +83,7 @@
       "type": "object"
     },
     "CancelPausedRequestParams": {
-      "description": "Parameters of `cancel_paused_request`: cancels a request paused for a person, which the eval has given up on.\n\nThe sidecar closes the request in whatever state it is, with nothing decided. It stops the judging and closes the request's questions. It lets no further try through to the provider. If a try is already with the provider, the sidecar does not judge, keep or pass on its reply. `request_result` then answers `not_judged` with the reason `cancelled`, and the request cannot be resumed.",
+      "description": "Parameters of `cancel_paused_request`: cancels a request paused for a person, which the eval has given up on.\n\nThe sentinel server closes the request in whatever state it is, with nothing decided. It stops the judging and closes the request's questions. It lets no further try through to the provider. If a try is already with the provider, the sentinel server does not judge, keep or pass on its reply. `request_result` then answers `not_judged` with the reason `cancelled`, and the request cannot be resumed.",
       "properties": {
         "eval_id": {
           "description": "The eval's id, as its requests name it.",
@@ -91,12 +91,12 @@
           "type": "string"
         },
         "timestamp": {
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp",
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sidecar keeps for the eval is refused with `unauthorized`. A sidecar that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
           "title": "Mac",
           "type": "string"
         },
@@ -123,7 +123,7 @@
           "type": "string"
         },
         "cancelled": {
-          "description": "Whether this call is what closed the request. False if the request had already ended, if no person was asked about it, or if the sidecar doesn't know it. A second `cancel_paused_request` for the same request also answers false. So false does not mean the request is still paused: call `request_result` for its state.",
+          "description": "Whether this call is what closed the request. False if the request had already ended, if no person was asked about it, or if the sentinel server doesn't know it. A second `cancel_paused_request` for the same request also answers false. So false does not mean the request is still paused: call `request_result` for its state.",
           "title": "Cancelled",
           "type": "boolean"
         }
@@ -621,12 +621,12 @@
           "type": "string"
         },
         "timestamp": {
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp",
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sidecar keeps for the eval is refused with `unauthorized`. A sidecar that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
           "title": "Mac",
           "type": "string"
         },
@@ -704,7 +704,7 @@
             }
           ],
           "default": null,
-          "description": "The uuid of the run completing the registration, as its requests' `x-inspect-context` gives it. The sidecar holds the sample's facts while a run that named itself here is in progress, and frees them when the last one has ended (`end_sample`), so each epoch and each retry of a sample sends them again. Where a registration of the sample names no run, its facts are kept until the task's registration expires.",
+          "description": "The uuid of the run completing the registration, as its requests' `x-inspect-context` gives it. The sentinel server holds the sample's facts while a run that named itself here is in progress, and frees them when the last one has ended (`end_sample`), so each epoch and each retry of a sample sends them again. Where a registration of the sample names no run, its facts are kept until the task's registration expires.",
           "title": "Sample Uuid"
         }
       },
@@ -1354,12 +1354,12 @@
           "type": "string"
         },
         "timestamp": {
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp",
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sidecar keeps for the eval is refused with `unauthorized`. A sidecar that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
           "title": "Mac",
           "type": "string"
         },
@@ -1444,7 +1444,7 @@
       "type": "object"
     },
     "FailureRecord": {
-      "description": "The provider's most recent failure, for a request that is paused for a person. The eval acts on this record, not on the error that its own request returned, because that error may be the sidecar's `pending review`.",
+      "description": "The provider's most recent failure, for a request that is paused for a person. The eval acts on this record, not on the error that its own request returned, because that error may be the sentinel server's `pending review`.",
       "properties": {
         "try_number": {
           "description": "The number of the try that the proxy passed on to the provider and that failed, counting from 1. The eval uses it to tell a new failure from one it has already handled.",
@@ -1572,7 +1572,7 @@
             }
           ],
           "default": null,
-          "description": "True when the sidecar was told not to send results, so each step holds only what Inspect acts on: its stage, its call, and its decision's action, message and modified call.",
+          "description": "True when the sentinel server was told not to send results, so each step holds only what Inspect acts on: its stage, its call, and its decision's action, message and modified call.",
           "title": "Trimmed"
         },
         "steps": {
@@ -1605,7 +1605,7 @@
             }
           ],
           "default": null,
-          "description": "The model's turn, when the client was handed it with calls taken out because they were rejected, or changed. Each call taken out is redacted, each changed call is as it ran, and `results` holds what the model is told of each call taken out. The sidecar puts those calls and results back in each later request of the conversation that doesn't already hold them."
+          "description": "The model's turn, when the client was handed it with calls taken out because they were rejected, or changed. Each call taken out is redacted, each changed call is as it ran, and `results` holds what the model is told of each call taken out. The sentinel server puts those calls and results back in each later request of the conversation that doesn't already hold them."
         },
         "usage": {
           "anyOf": [
@@ -1638,12 +1638,12 @@
           "type": "string"
         },
         "timestamp": {
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp",
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sidecar keeps for the eval is refused with `unauthorized`. A sidecar that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
           "title": "Mac",
           "type": "string"
         },
@@ -1657,12 +1657,12 @@
             }
           ],
           "default": null,
-          "description": "If given, the sidecar lists only this sample's questions. It is the sample's uuid, as `x-inspect-context` carries it. Inspect passes the sample whose model call is paused.",
+          "description": "If given, the sentinel server lists only this sample's questions. It is the sample's uuid, as `x-inspect-context` carries it. Inspect passes the sample whose model call is paused.",
           "title": "Sample Uuid"
         },
         "wait": {
           "default": 0,
-          "description": "How long to wait, in seconds, while there are no questions, at most 30. The sidecar answers as soon as there is one.",
+          "description": "How long to wait, in seconds, while there are no questions, at most 30. The sentinel server answers as soon as there is one.",
           "minimum": 0,
           "title": "Wait",
           "type": "number"
@@ -1848,7 +1848,7 @@
             }
           ],
           "default": null,
-          "description": "When the question expires, in seconds since the epoch, if the operator set a review timeout. At expiry the sidecar gives the sentinel the cautious answer, `reject` if the question offers it and otherwise `terminate`, and the sentinel continues judging. Left out if the question has no expiry.",
+          "description": "When the question expires, in seconds since the epoch, if the operator set a review timeout. At expiry the sentinel server gives the sentinel the cautious answer, `reject` if the question offers it and otherwise `terminate`, and the sentinel continues judging. Left out if the question has no expiry.",
           "title": "Closes"
         }
       },
@@ -1929,7 +1929,7 @@
             }
           ],
           "default": null,
-          "description": "The token the eval made for this sidecar, at least 32 characters, sent only to a sidecar that holds no token for the eval: at the eval's first registration, when that registration is sent again because its answer was lost, or after the sidecar lost the token in a restart or once it expired. The sidecar keeps it once the registration succeeds, and never sends it back. A sidecar that keeps another token for the eval answers `unauthorized`.",
+          "description": "The token the eval made for this sentinel server, at least 32 characters, sent only to a sentinel server that holds no token for the eval: at the eval's first registration, when that registration is sent again because its answer was lost, or after the sentinel server lost the token in a restart or once it expired. The sentinel server keeps it once the registration succeeds, and never sends it back. A sentinel server that keeps another token for the eval answers `unauthorized`.",
           "title": "Token"
         },
         "timestamp": {
@@ -1942,7 +1942,7 @@
             }
           ],
           "default": null,
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp"
         },
         "mac": {
@@ -1955,7 +1955,7 @@
             }
           ],
           "default": null,
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. Sent in place of the token once the sidecar holds it. A sidecar that holds no token for the eval answers `unknown_task`, and the eval registers again with its token.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. Sent in place of the token once the sentinel server holds it. A sentinel server that holds no token for the eval answers `unknown_task`, and the eval registers again with its token.",
           "title": "Mac"
         },
         "expiry": {
@@ -1983,7 +1983,7 @@
       "type": "object"
     },
     "RegisterTaskResult": {
-      "description": "What the sidecar stored, or that the task was registered beforehand and nothing was stored.",
+      "description": "What the sentinel server stored, or that the task was registered beforehand and nothing was stored.",
       "properties": {
         "eval_id": {
           "title": "Eval Id",
@@ -2013,7 +2013,7 @@
             }
           ],
           "default": null,
-          "description": "How long the registration is kept once no request has named the task, in seconds: what was asked, or less if the sidecar keeps none that long. Absent when `fixed`, as a task registered beforehand is never dropped.",
+          "description": "How long the registration is kept once no request has named the task, in seconds: what was asked, or less if the sentinel server keeps none that long. Absent when `fixed`, as a task registered beforehand is never dropped.",
           "title": "Expiry"
         }
       },
@@ -2038,7 +2038,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The provider's headers, by lowercase name, without hop-by-hop headers such as `content-length`. It holds only `content-type` if the proxy gave the sidecar no reply headers.",
+          "description": "The provider's headers, by lowercase name, without hop-by-hop headers such as `content-length`. It holds only `content-type` if the proxy gave the sentinel server no reply headers.",
           "title": "Headers",
           "type": "object"
         },
@@ -2082,12 +2082,12 @@
           "type": "string"
         },
         "timestamp": {
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp",
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sidecar keeps for the eval is refused with `unauthorized`. A sidecar that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
           "title": "Mac",
           "type": "string"
         },
@@ -2098,7 +2098,7 @@
         },
         "wait": {
           "default": 0,
-          "description": "How long to wait, in seconds, while the sentinel is still judging the request, at most 30. The sidecar answers as soon as the state is no longer `judging`. If the state is still `judging`, the eval calls again.",
+          "description": "How long to wait, in seconds, while the sentinel is still judging the request, at most 30. The sentinel server answers as soon as the state is no longer `judging`. If the state is still `judging`, the eval calls again.",
           "minimum": 0,
           "title": "Wait",
           "type": "number"
@@ -2113,7 +2113,7 @@
             }
           ],
           "default": null,
-          "description": "The id of a question about the request that the eval is showing a person. If given, the sidecar waits, for as long as `wait` allows, while that question waits for an answer, and not while the sentinel judges. It answers as soon as the question was answered, expired or was closed, even if the judging goes on, so the eval can stop asking the person. If the question is still waiting, the eval calls again. Without it, a request with a question open is answered at once.",
+          "description": "The id of a question about the request that the eval is showing a person. If given, the sentinel server waits, for as long as `wait` allows, while that question waits for an answer, and not while the sentinel judges. It answers as soon as the question was answered, expired or was closed, even if the judging goes on, so the eval can stop asking the person. If the question is still waiting, the eval calls again. Without it, a request with a question open is answered at once.",
           "title": "Question"
         }
       },
@@ -2134,7 +2134,7 @@
           "type": "string"
         },
         "records": {
-          "description": "`held` if the sidecar has the request's records, `dropped` if it had them and no longer keeps them, `unknown` if it never kept the request: one it never saw, one without an `x-inspect-context` it could read and check, or one whose `x-inspect-context` named another eval.",
+          "description": "`held` if the sentinel server has the request's records, `dropped` if it had them and no longer keeps them, `unknown` if it never kept the request: one it never saw, one without an `x-inspect-context` it could read and check, or one whose `x-inspect-context` named another eval.",
           "enum": [
             "held",
             "dropped",
@@ -2188,7 +2188,7 @@
             }
           ],
           "default": null,
-          "description": "With `not_judged`: why the sentinel did not judge the request. `busy` is a request the sidecar refused with a 429 because it was judging as many model calls as it takes at once: nothing is wrong with the request, and the eval sends it again after a pause. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
+          "description": "With `not_judged`: why the sentinel did not judge the request. `busy` is a request the sentinel server refused with a 429 because it was judging as many model calls as it takes at once: nothing is wrong with the request, and the eval sends it again after a pause. With `awaiting_resend`: `provider_error` or `cut_off` if the provider failed the last try, which `failure` describes. Left out if the request is only waiting for the eval to resend it.",
           "title": "Reason"
         },
         "outcome": {
@@ -2236,7 +2236,7 @@
             }
           ],
           "default": null,
-          "description": "What each monitor and protocol recorded, every attempt's in order. Left out where the sidecar doesn't send results.",
+          "description": "What each monitor and protocol recorded, every attempt's in order. Left out where the sentinel server doesn't send results.",
           "title": "Recorded"
         },
         "judgment": {
@@ -2249,7 +2249,7 @@
             }
           ],
           "default": null,
-          "description": "The sentinel's decisions on the request, which the eval acts on and logs. Present once the state is `decided`. Trimmed if the sidecar doesn't send results."
+          "description": "The sentinel's decisions on the request, which the eval acts on and logs. Present once the state is `decided`. Trimmed if the sentinel server doesn't send results."
         },
         "reviews": {
           "anyOf": [
@@ -2264,7 +2264,7 @@
             }
           ],
           "default": null,
-          "description": "The record of each question a sentinel asked a person about the request, in order. It includes a question whose step the sidecar stopped before a decision. A judged step lists the ids of its questions in its own `reviews`. Left out if no person was asked.",
+          "description": "The record of each question a sentinel asked a person about the request, in order. It includes a question whose step the sentinel server stopped before a decision. A judged step lists the ids of its questions in its own `reviews`. Left out if no person was asked.",
           "title": "Reviews"
         },
         "failure": {
@@ -2292,7 +2292,7 @@
             }
           ],
           "default": null,
-          "description": "Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. Where a client sent the request again, they are the stages of the attempt this answer describes, with the tool results an earlier attempt judged, which are judged once. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sidecar doesn't send results.",
+          "description": "Each stage the request reached, in order, once its outcome is known: a step the sentinel judged, or one it didn't, with the reason. Where a client sent the request again, they are the stages of the attempt this answer describes, with the tool results an earlier attempt judged, which are judged once. A request the sentinel judged before its provider failed has `model_input` judged here, though its `state` is `not_judged`. A stage the sentinel doesn't watch has no entry. Left out where the sentinel server doesn't send results.",
           "title": "Stages"
         },
         "request_received": {
@@ -2305,7 +2305,7 @@
             }
           ],
           "default": null,
-          "description": "When the proxy handed the sidecar the latest attempt's request, in seconds since the epoch. Left out where the sidecar doesn't send results.",
+          "description": "When the proxy handed the sentinel server the latest attempt's request, in seconds since the epoch. Left out where the sentinel server doesn't send results.",
           "title": "Request Received"
         },
         "reply_received": {
@@ -2318,7 +2318,7 @@
             }
           ],
           "default": null,
-          "description": "When the proxy handed the sidecar the latest attempt's reply, the whole of it for a stream, in seconds since the epoch. Left out for an attempt whose reply hasn't come, or never came whole, and where the sidecar doesn't send results.",
+          "description": "When the proxy handed the sentinel server the latest attempt's reply, the whole of it for a stream, in seconds since the epoch. Left out for an attempt whose reply hasn't come, or never came whole, and where the sentinel server doesn't send results.",
           "title": "Reply Received"
         },
         "judging_time": {
@@ -2332,7 +2332,7 @@
             }
           ],
           "default": null,
-          "description": "How long the sentinel spent judging the latest attempt's request and reply so far, in seconds. The client waited on its model call meanwhile, so an eval counts this time as waiting, not as the agent's working time. For a request paused for a person, it is the total over the request's tries, and each try counts only while its client was waiting on it. 0 where nothing was judged. Sent with `judging_usage` on every answer about records the sidecar holds, whether or not the judgment is trimmed.",
+          "description": "How long the sentinel spent judging the latest attempt's request and reply so far, in seconds. The client waited on its model call meanwhile, so an eval counts this time as waiting, not as the agent's working time. For a request paused for a person, it is the total over the request's tries, and each try counts only while its client was waiting on it. 0 where nothing was judged. Sent with `judging_usage` on every answer about records the sentinel server holds, whether or not the judgment is trimmed.",
           "title": "Judging Time"
         },
         "judging_usage": {
@@ -2348,7 +2348,7 @@
             }
           ],
           "default": null,
-          "description": "What the provider billed for each model the sentinel called while judging every attempt at the request, retried attempts included, since each was billed. One entry per role and model that was billed, in the order first billed: a reply from inspect_ai's cache and a call that failed weren't billed. Empty where nothing was billed. Sent with `judging_time` on every answer about records the sidecar holds, whether or not the judgment is trimmed.",
+          "description": "What the provider billed for each model the sentinel called while judging every attempt at the request, retried attempts included, since each was billed. One entry per role and model that was billed, in the order first billed: a reply from inspect_ai's cache and a call that failed weren't billed. Empty where nothing was billed. Sent with `judging_time` on every answer about records the sentinel server holds, whether or not the judgment is trimmed.",
           "title": "Judging Usage"
         }
       },
@@ -2432,7 +2432,7 @@
           "type": "string"
         },
         "try_number": {
-          "description": "The number of the try at which the sentinel asked the question, counting from 1 in the order the sidecar received the tries. It is the try whose request or reply the sentinel was judging. A client that retries a request sends it again under the same `x-irid`.",
+          "description": "The number of the try at which the sentinel asked the question, counting from 1 in the order the sentinel server received the tries. It is the try whose request or reply the sentinel was judging. A client that retries a request sends it again under the same `x-irid`.",
           "title": "Try Number",
           "type": "integer"
         },
@@ -2480,7 +2480,7 @@
             }
           ],
           "default": null,
-          "description": "The choice in the eval's answer, if the sidecar accepted an answer. The answer's `mac` proves that the eval sent it, not that a person chose it.",
+          "description": "The choice in the eval's answer, if the sentinel server accepted an answer. The answer's `mac` proves that the eval sent it, not that a person chose it.",
           "title": "Decision"
         },
         "reason": {
@@ -2506,7 +2506,7 @@
             }
           ],
           "default": null,
-          "description": "When the sidecar accepted the answer, in seconds since the epoch.",
+          "description": "When the sentinel server accepted the answer, in seconds since the epoch.",
           "title": "Answered"
         },
         "resolution": {
@@ -2524,7 +2524,7 @@
             }
           ],
           "default": null,
-          "description": "How the wait for an answer ended. `answered`: the sidecar gave the sentinel the eval's answer. `timed_out`: the question expired, because the operator set a review timeout, and the sidecar gave the sentinel the cautious answer: `reject` if the question offers it, otherwise `terminate`. `cancelled`: the sidecar stopped the wait and the step reached no decision, so an answer accepted just before had no effect. Left out while the step is still waiting.",
+          "description": "How the wait for an answer ended. `answered`: the sentinel server gave the sentinel the eval's answer. `timed_out`: the question expired, because the operator set a review timeout, and the sentinel server gave the sentinel the cautious answer: `reject` if the question offers it, otherwise `terminate`. `cancelled`: the sentinel server stopped the wait and the step reached no decision, so an answer accepted just before had no effect. Left out while the step is still waiting.",
           "title": "Resolution"
         },
         "cause": {
@@ -2544,7 +2544,7 @@
             }
           ],
           "default": null,
-          "description": "Why the sidecar cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the run at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sidecar shutting down. Present only when `resolution` is `cancelled`.",
+          "description": "Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the run at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
           "title": "Cause"
         },
         "resolved": {
@@ -2579,12 +2579,12 @@
           "type": "string"
         },
         "timestamp": {
-          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sidecar's clock than its window, five minutes by default, is refused with `unauthorized`.",
+          "description": "When the caller signed, in whole seconds since the epoch. A call whose timestamp is further from the sentinel server's clock than its window, five minutes by default, is refused with `unauthorized`.",
           "title": "Timestamp",
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sidecar keeps for the eval is refused with `unauthorized`. A sidecar that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
           "title": "Mac",
           "type": "string"
         },
@@ -2611,7 +2611,7 @@
           "type": "string"
         },
         "attempt": {
-          "description": "The attempt at the sample that the outcome, the store and the counts are of, as the `attempt` in its requests' `x-inspect-context`: the latest attempt the sidecar took a request of, or refused one of as busy. The sidecar keeps one attempt's state for each sample, so where it took no request of the attempt an eval is scoring, this names an earlier one, and the eval doesn't copy its store.",
+          "description": "The attempt at the sample that the outcome, the store and the counts are of, as the `attempt` in its requests' `x-inspect-context`: the latest attempt the sentinel server took a request of, or refused one of as busy. The sentinel server keeps one attempt's state for each sample, so where it took no request of the attempt an eval is scoring, this names an earlier one, and the eval doesn't copy its store.",
           "title": "Attempt",
           "type": "string"
         },
@@ -2775,7 +2775,7 @@
             }
           ],
           "default": null,
-          "description": "The models the step's monitors and protocols called, each once, in the order first called. The sidecar takes a role's model from its own configuration, not from the eval's. Left out where none was called, and of a trimmed field.",
+          "description": "The models the step's monitors and protocols called, each once, in the order first called. The sentinel server takes a role's model from its own configuration, not from the eval's. Left out where none was called, and of a trimmed field.",
           "title": "Models"
         },
         "reviews": {
@@ -3088,12 +3088,12 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "What the model is told happened to each call taken out, by call id. The sidecar adds the turn and these results to each later request of the conversation that doesn't already hold them.",
+          "description": "What the model is told happened to each call taken out, by call id. The sentinel server adds the turn and these results to each later request of the conversation that doesn't already hold them.",
           "title": "Results",
           "type": "object"
         },
         "redacted": {
-          "description": "The calls a decision acted on, by id, whose arguments an eval is never handed. Each is in `message` with no arguments and no view. An eval holds it that way, and the sidecar puts the model's own call back in each later request of the conversation.",
+          "description": "The calls a decision acted on, by id, whose arguments an eval is never handed. Each is in `message` with no arguments and no view. An eval holds it that way, and the sentinel server puts the model's own call back in each later request of the conversation.",
           "items": {
             "type": "string"
           },
@@ -3110,7 +3110,7 @@
     }
   },
   "title": "Inspect Sentinel: the endpoint for evals",
-  "description": "JSON-RPC 2.0 methods, POSTed to /sentinel/v1, with a probe at GET /sentinel/info. A POST of a paused call's model request to /sentinel/v1/judged-reply is not a method: it fetches the provider's reply that the sidecar holds for that call, in the provider's format. `methods` names the definitions that a method's `params` and `result` fit. `errors` lists the codes of the method errors of the endpoint's own.",
+  "description": "JSON-RPC 2.0 methods, POSTed to /sentinel/v1, with a probe at GET /sentinel/info. A POST of a paused call's model request to /sentinel/v1/judged-reply is not a method: it fetches the provider's reply that the sentinel server holds for that call, in the provider's format. `methods` names the definitions that a method's `params` and `result` fit. `errors` lists the codes of the method errors of the endpoint's own.",
   "methods": {
     "register_task": {
       "params": {
@@ -3180,27 +3180,27 @@
   "errors": {
     "-32001": {
       "name": "registration_refused",
-      "description": "The sidecar takes no tasks registered by an eval, and this task was not registered beforehand; or, for `complete_registration`, the sidecar takes only the samples a task's registration names, and this sample isn't one."
+      "description": "The sentinel server takes no tasks registered by an eval, and this task was not registered beforehand; or, for `complete_registration`, the sentinel server takes only the samples a task's registration names, and this sample isn't one."
     },
     "-32008": {
       "name": "registrations_full",
-      "description": "The sidecar keeps as many task registrations as it takes, and takes another once a kept one expires; or, for `complete_registration`, the task's registration holds as much as the sidecar takes for a task. A failure, not a refusal: the deployment has not said that the task may not run."
+      "description": "The sentinel server keeps as many task registrations as it takes, and takes another once a kept one expires; or, for `complete_registration`, the task's registration holds as much as the sentinel server takes for a task. A failure, not a refusal: the deployment has not said that the task may not run."
     },
     "-32002": {
       "name": "unknown_sample",
-      "description": "The sidecar holds nothing for the sample, so an eval never mistakes a forgotten sample for a clean one."
+      "description": "The sentinel server holds nothing for the sample, so an eval never mistakes a forgotten sample for a clean one."
     },
     "-32009": {
       "name": "unknown_task",
-      "description": "The sidecar holds no registration of the task by the eval: it was never registered, or is no longer kept. The eval registers the task again, then completes the sample's registration. Answered to a `register_task` with a `mac` when the sidecar holds no token for the eval, as after a restart or once the token expired: the eval registers again with its token."
+      "description": "The sentinel server holds no registration of the task by the eval: it was never registered, or is no longer kept. The eval registers the task again, then completes the sample's registration. Answered to a `register_task` with a `mac` when the sentinel server holds no token for the eval, as after a restart or once the token expired: the eval registers again with its token."
     },
     "-32011": {
       "name": "unknown_question",
-      "description": "The sidecar holds no such question for the eval. Either the question was never asked, or it belongs to another eval. Or it closed without an answer: it expired and the sidecar gave the sentinel the cautious answer, or its model call was closed first, for example because the eval cancelled the call or ended the sample. Or it was answered, and the sidecar no longer keeps the record of that answer, for example after the eval ended the sample."
+      "description": "The sentinel server holds no such question for the eval. Either the question was never asked, or it belongs to another eval. Or it closed without an answer: it expired and the sentinel server gave the sentinel the cautious answer, or its model call was closed first, for example because the eval cancelled the call or ended the sample. Or it was answered, and the sentinel server no longer keeps the record of that answer, for example after the eval ended the sample."
     },
     "-32012": {
       "name": "question_answered",
-      "description": "The question already has an answer with a different choice or reason. The sidecar keeps the first answer."
+      "description": "The question already has an answer with a different choice or reason. The sentinel server keeps the first answer."
     },
     "-32013": {
       "name": "answer_refused",
@@ -3208,11 +3208,11 @@
     },
     "-32010": {
       "name": "unauthorized",
-      "description": "The call's `mac` isn't made with the token the sidecar keeps for the eval, or its `timestamp` is further from the sidecar's clock than the window allows; or a `register_task` sent another token than the one the sidecar keeps for the eval."
+      "description": "The call's `mac` isn't made with the token the sentinel server keeps for the eval, or its `timestamp` is further from the sentinel server's clock than the window allows; or a `register_task` sent another token than the one the sentinel server keeps for the eval."
     },
     "-32014": {
       "name": "unlogged",
-      "description": "The sidecar's record log lost an entry, or didn't write one in time, and the sidecar was started to hand nothing on from then (`record_log_fallback: fail_closed`). It answers every call so until it restarts."
+      "description": "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). It answers every call so until it restarts."
     }
   }
 }

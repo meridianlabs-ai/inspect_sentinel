@@ -183,7 +183,7 @@ class SentinelStep(BaseModel):
     )
     models: list[SentinelModel] | None = Field(
         default=None,
-        description="The models the step's monitors and protocols called, each once, in the order first called. The sidecar takes a role's model from its own configuration, not from the eval's. Left out where none was called, and of a trimmed field.",
+        description="The models the step's monitors and protocols called, each once, in the order first called. The sentinel server takes a role's model from its own configuration, not from the eval's. Left out where none was called, and of a trimmed field.",
     )
     reviews: list[str] | None = Field(
         default=None,
@@ -198,11 +198,11 @@ class WithheldTurn(BaseModel):
         description="The model's message, as Inspect writes a `ChatMessageAssistant`, every call in it included, each redacted call with its id and function only, and each changed call as it ran."
     )
     results: dict[str, str] = Field(
-        description="What the model is told happened to each call taken out, by call id. The sidecar adds the turn and these results to each later request of the conversation that doesn't already hold them."
+        description="What the model is told happened to each call taken out, by call id. The sentinel server adds the turn and these results to each later request of the conversation that doesn't already hold them."
     )
     redacted: list[str] = Field(
         default_factory=list[str],
-        description="The calls a decision acted on, by id, whose arguments an eval is never handed. Each is in `message` with no arguments and no view. An eval holds it that way, and the sidecar puts the model's own call back in each later request of the conversation.",
+        description="The calls a decision acted on, by id, whose arguments an eval is never handed. Each is in `message` with no arguments and no view. An eval holds it that way, and the sentinel server puts the model's own call back in each later request of the conversation.",
     )
 
 
@@ -215,7 +215,7 @@ class Judgment(BaseModel):
     )
     trimmed: bool | None = Field(
         default=None,
-        description="True when the sidecar was told not to send results, so each step holds only what Inspect acts on: its stage, its call, and its decision's action, message and modified call.",
+        description="True when the sentinel server was told not to send results, so each step holds only what Inspect acts on: its stage, its call, and its decision's action, message and modified call.",
     )
     steps: list[SentinelStep] = Field(
         description="Every step judged during the exchange, in the order they were judged. A step that ended the run is the last. Empty when the run had already ended."
@@ -226,7 +226,7 @@ class Judgment(BaseModel):
     )
     proposed: WithheldTurn | None = Field(
         default=None,
-        description="The model's turn, when the client was handed it with calls taken out because they were rejected, or changed. Each call taken out is redacted, each changed call is as it ran, and `results` holds what the model is told of each call taken out. The sidecar puts those calls and results back in each later request of the conversation that doesn't already hold them.",
+        description="The model's turn, when the client was handed it with calls taken out because they were rejected, or changed. Each call taken out is redacted, each changed call is as it ran, and `results` holds what the model is told of each call taken out. The sentinel server puts those calls and results back in each later request of the conversation that doesn't already hold them.",
     )
     usage: dict[str, Any] | None = Field(
         default=None,
