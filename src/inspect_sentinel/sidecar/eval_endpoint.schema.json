@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "AnswerQuestionParams": {
-      "description": "Parameters of `answer_question`: the person's choice.\n\nFor now the eval sends the answer, signed with the eval's token, and the sentinel server accepts it only for a question from one of that eval's own runs. So any client that holds the eval's token can answer that eval's questions. Later, reviewers will answer with credentials of their own, which the sentinel server will check.",
+      "description": "Parameters of `answer_question`: the person's choice.\n\nFor now the eval sends the answer, signed with the eval's token, and the sentinel server accepts it only for a question from one of that eval's own samples. So any client that holds the eval's token can answer that eval's questions. Later, reviewers will answer with credentials of their own, which the sentinel server will check.",
       "properties": {
         "eval_id": {
           "description": "The eval's id, as its requests name it.",
@@ -613,7 +613,7 @@
       "type": "object"
     },
     "CompleteRegistrationParams": {
-      "description": "Parameters of `complete_registration`: one sample of a registered task, sent before each run of the sample makes its first request.",
+      "description": "Parameters of `complete_registration`: one sample of a registered task, sent before each epoch of the sample makes its first request.",
       "properties": {
         "eval_id": {
           "description": "The eval's id, as its requests name it.",
@@ -704,7 +704,7 @@
             }
           ],
           "default": null,
-          "description": "The uuid of the run completing the registration, as its requests' `x-inspect-context` gives it. The sentinel server holds the sample's facts while a run that named itself here is in progress, and frees them when the last one has ended (`end_sample`), so each epoch and each retry of a sample sends them again. Where a registration of the sample names no run, its facts are kept until the task's registration expires.",
+          "description": "The uuid of the sample's epoch that completes the registration, as its requests' `x-inspect-context` gives it. The sentinel server holds the sample's facts while an epoch that named itself here is in progress, and frees them when the last one has ended (`end_sample`), so each epoch and each retry of a sample sends them again. Where a registration of the sample names no epoch, its facts are kept until the task's registration expires.",
           "title": "Sample Uuid"
         }
       },
@@ -1378,7 +1378,7 @@
             }
           ],
           "default": null,
-          "description": "The sample's task, as `register_task` gave it. It finds the task's registration, where the run stops counting as one in progress of its sample (`complete_registration`). The sample is ended whatever it names.",
+          "description": "The sample's task, as `register_task` gave it. It finds the task's registration, where the epoch stops counting as one in progress of its sample (`complete_registration`). The sample is ended whatever it names.",
           "title": "Task"
         }
       },
@@ -1553,7 +1553,7 @@
           "type": "integer"
         },
         "outcome": {
-          "description": "What the exchange came to: `proceed` when the reply goes on, `reject` when the model's turn was refused and the run goes on, and `terminate` when the run has ended, in this exchange or before it.",
+          "description": "What the exchange came to: `proceed` when the reply goes on, `reject` when the model's turn was refused and the sample goes on, and `terminate` when the sample has ended, in this exchange or before it.",
           "enum": [
             "proceed",
             "reject",
@@ -1576,7 +1576,7 @@
           "title": "Trimmed"
         },
         "steps": {
-          "description": "Every step judged during the exchange, in the order they were judged. A step that ended the run is the last. Empty when the run had already ended.",
+          "description": "Every step judged during the exchange, in the order they were judged. A step that ended the sample is the last. Empty when the sample had already ended.",
           "items": {
             "$ref": "#/$defs/SentinelStep"
           },
@@ -1593,7 +1593,7 @@
             }
           ],
           "default": null,
-          "description": "The model's turn, when the client was refused it because a call in it was rejected, or because a sentinel ended the run at the reply or at a call in it."
+          "description": "The model's turn, when the client was refused it because a call in it was rejected, or because a sentinel ended the sample at the reply or at a call in it."
         },
         "proposed": {
           "anyOf": [
@@ -1724,7 +1724,7 @@
           "type": "string"
         },
         "sample_uuid": {
-          "description": "The uuid of the sample whose run the question belongs to.",
+          "description": "The uuid of the sample's epoch that the question belongs to.",
           "title": "Sample Uuid",
           "type": "string"
         },
@@ -2544,7 +2544,7 @@
             }
           ],
           "default": null,
-          "description": "Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the run at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
+          "description": "Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the sample at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
           "title": "Cause"
         },
         "resolved": {
@@ -2844,7 +2844,7 @@
             }
           ],
           "default": null,
-          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where its sample or run ended while it was being judged. Left out for a step that was judged.",
+          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where the eval or a sentinel ended its sample before it was judged. Left out for a step that was judged.",
           "title": "Reason"
         }
       },

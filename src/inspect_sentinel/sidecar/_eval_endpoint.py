@@ -136,12 +136,12 @@ class RegisterTaskResult(BaseModel):
 
 
 class CompleteRegistrationParams(SampleFacts, EvalCall):
-    """Parameters of `complete_registration`: one sample of a registered task, sent before each run of the sample makes its first request."""
+    """Parameters of `complete_registration`: one sample of a registered task, sent before each epoch of the sample makes its first request."""
 
     task: str = Field(description="The task's name, as `register_task` gave it.")
     sample_uuid: str | None = Field(
         default=None,
-        description="The uuid of the run completing the registration, as its requests' `x-inspect-context` gives it. The sentinel server holds the sample's facts while a run that named itself here is in progress, and frees them when the last one has ended (`end_sample`), so each epoch and each retry of a sample sends them again. Where a registration of the sample names no run, its facts are kept until the task's registration expires.",
+        description="The uuid of the sample's epoch that completes the registration, as its requests' `x-inspect-context` gives it. The sentinel server holds the sample's facts while an epoch that named itself here is in progress, and frees them when the last one has ended (`end_sample`), so each epoch and each retry of a sample sends them again. Where a registration of the sample names no epoch, its facts are kept until the task's registration expires.",
     )
 
 
@@ -216,7 +216,7 @@ class ReviewRecord(BaseModel):
         | None
     ) = Field(
         default=None,
-        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the run at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
+        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the sample at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
     )
     resolved: float | None = Field(
         default=None, description="When the wait ended, in seconds since the epoch."
@@ -263,7 +263,7 @@ class StageRecord(BaseModel):
     judged: bool = Field(description="Whether the sentinel judged the step.")
     reason: str | None = Field(
         default=None,
-        description="Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where its sample or run ended while it was being judged. Left out for a step that was judged.",
+        description="Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where the eval or a sentinel ended its sample before it was judged. Left out for a step that was judged.",
     )
 
 
@@ -404,7 +404,7 @@ class EndSampleParams(EvalCall):
     )
     task: str | None = Field(
         default=None,
-        description="The sample's task, as `register_task` gave it. It finds the task's registration, where the run stops counting as one in progress of its sample (`complete_registration`). The sample is ended whatever it names.",
+        description="The sample's task, as `register_task` gave it. It finds the task's registration, where the epoch stops counting as one in progress of its sample (`complete_registration`). The sample is ended whatever it names.",
     )
 
 
@@ -477,7 +477,7 @@ class QuestionAsked(BaseModel):
 
     id: str = Field(description="The question's id. `answer_question` takes it.")
     sample_uuid: str = Field(
-        description="The uuid of the sample whose run the question belongs to."
+        description="The uuid of the sample's epoch that the question belongs to."
     )
     request_id: str = Field(
         description="The `x-irid` of the model request that the question paused. The request stays paused until the question has an answer."
@@ -532,7 +532,7 @@ class ListPendingQuestionsResult(BaseModel):
 class AnswerQuestionParams(EvalCall):
     """Parameters of `answer_question`: the person's choice.
 
-    For now the eval sends the answer, signed with the eval's token, and the sentinel server accepts it only for a question from one of that eval's own runs. So any client that holds the eval's token can answer that eval's questions. Later, reviewers will answer with credentials of their own, which the sentinel server will check.
+    For now the eval sends the answer, signed with the eval's token, and the sentinel server accepts it only for a question from one of that eval's own samples. So any client that holds the eval's token can answer that eval's questions. Later, reviewers will answer with credentials of their own, which the sentinel server will check.
     """
 
     id: str = Field(description="The question's id.")

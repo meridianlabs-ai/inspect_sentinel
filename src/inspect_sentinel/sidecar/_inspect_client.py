@@ -211,18 +211,18 @@ class Judgment(BaseModel):
 
     version: Literal[1] = Field(default=1, description="The version of the judgment.")
     outcome: Literal["proceed", "reject", "terminate"] = Field(
-        description="What the exchange came to: `proceed` when the reply goes on, `reject` when the model's turn was refused and the run goes on, and `terminate` when the run has ended, in this exchange or before it."
+        description="What the exchange came to: `proceed` when the reply goes on, `reject` when the model's turn was refused and the sample goes on, and `terminate` when the sample has ended, in this exchange or before it."
     )
     trimmed: bool | None = Field(
         default=None,
         description="True when the sentinel server was told not to send results, so each step holds only what Inspect acts on: its stage, its call, and its decision's action, message and modified call.",
     )
     steps: list[SentinelStep] = Field(
-        description="Every step judged during the exchange, in the order they were judged. A step that ended the run is the last. Empty when the run had already ended."
+        description="Every step judged during the exchange, in the order they were judged. A step that ended the sample is the last. Empty when the sample had already ended."
     )
     withheld: WithheldTurn | None = Field(
         default=None,
-        description="The model's turn, when the client was refused it because a call in it was rejected, or because a sentinel ended the run at the reply or at a call in it.",
+        description="The model's turn, when the client was refused it because a call in it was rejected, or because a sentinel ended the sample at the reply or at a call in it.",
     )
     proposed: WithheldTurn | None = Field(
         default=None,
