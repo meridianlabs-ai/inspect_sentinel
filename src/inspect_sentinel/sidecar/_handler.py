@@ -231,7 +231,7 @@ _CLOSED = Refuse(
 )
 _OTHER_REQUEST = Refuse(
     400,
-    f"A different request with this {REQUEST_ID} is, or was, paused for a person's review. This request does not match it, so the sidecar did not judge it.",
+    f"A different request with this {REQUEST_ID} is, or was, paused for a person's review. This request does not match it, so the sentinel server did not judge it.",
 )
 _OVER = Refuse(
     400,
@@ -239,7 +239,7 @@ _OVER = Refuse(
 )
 _RESEND_TOO_LATE = Refuse(
     504,
-    "This try of the model call ran out of the time its client said it waits before the sidecar could send it on. The call still waits to be sent again.",
+    "This try of the model call ran out of the time its client said it waits before the sentinel server could send it on. The call still waits to be sent again.",
 )
 FAILED_TRY = "x-sentinel-failed-try"
 """The header the sidecar adds when the judged-reply path returns a provider's error. Its value is the number of the failed try. The sidecar's own refusals never carry it, so an eval can tell a provider's error from a refusal by the sidecar."""
@@ -293,7 +293,7 @@ _NOT_KEPT = frozenset(
 
 _UNDER_REVIEW = Refuse(
     503,
-    "A tool's result in this request is waiting for a person's review, which another model call of the sample asked for. The sidecar did not judge this request. A resend is judged once the review has ended.",
+    "A tool's result in this request is waiting for a person's review, which another model call of the sample asked for. The sentinel server did not judge this request. A resend is judged once the review has ended.",
 )
 """The refusal for a request that holds a tool's result which a person is reviewing for another model call of the same sample. The status is 503 because a client resends a request by itself after a 503."""
 
@@ -792,7 +792,7 @@ class Handler:
         """The error for an answer the gate stopped, which says that the record log failed and what the sidecar does about it."""
         log = self._entries.id if self._entries is not None else ""
         return RecordLogError(
-            f"The record log {log} lost an entry, or didn't write one in time, so the sidecar hands on nothing that lets a call go on until it restarts (record_log_fallback: fail_closed)."
+            f"The record log {log} lost an entry, or didn't write one in time, so the sentinel server hands on nothing that lets a call go on until it restarts (record_log_fallback: fail_closed)."
         )
 
     def flush_record_log(self, timeout: float | None = None) -> bool:
@@ -2027,7 +2027,7 @@ class Handler:
         eval_id = signed.sample.eval_id
         kept = await self._state.eval_token(eval_id, renew=False)
         if kept is None:
-            return f"This sidecar holds no registration of the eval {eval_id!r}, as after a restart, so it can't check the request's {INSPECT_CONTEXT} header. The eval registers its task again."
+            return f"This sentinel server holds no registration of the eval {eval_id!r}, as after a restart, so it can't check the request's {INSPECT_CONTEXT} header. The eval registers its task again."
         problem = unproven(
             kept,
             request_values(signed.sample, signed.request_id, signed.timestamp),
@@ -2497,7 +2497,7 @@ class Handler:
             if kept is None:
                 if self._strictness != "open":
                     raise UnregisteredSampleError(
-                        f"This sidecar judges only the requests of tasks it holds, and holds no task {sample.task!r} of the eval {sample.eval_id!r}."
+                        f"This sentinel server judges only the requests of tasks it holds, and holds no task {sample.task!r} of the eval {sample.eval_id!r}."
                     )
                 return None
             found = kept.eval_context(sample)
@@ -2507,14 +2507,14 @@ class Handler:
                 # completes the registration of each run doesn't come here: a
                 # run whose task was registered again meanwhile can.
                 raise UnregisteredSampleError(
-                    f"This sidecar freed the facts of the sample {sample.sample_id!r} of {sample.task!r} when its last run in progress ended, and this run hasn't completed the sample's registration since."
+                    f"This sentinel server freed the facts of the sample {sample.sample_id!r} of {sample.task!r} when its last run in progress ended, and this run hasn't completed the sample's registration since."
                 )
             if self._strictness == "registered_only":
                 # a run whose sample's facts were freed goes on with those it
                 # found, as it does where the sidecar is less strict
                 if found is None and not (holds and sample.sample_id in kept.freed):
                     raise UnregisteredSampleError(
-                        f"This sidecar judges only the samples it holds, and the registration of {sample.task!r} isn't complete for the sample {sample.sample_id!r}."
+                        f"This sentinel server judges only the samples it holds, and the registration of {sample.task!r} isn't complete for the sample {sample.sample_id!r}."
                     )
                 if not 1 <= sample.epoch <= kept.registration.epochs:
                     raise UnregisteredSampleError(
@@ -2529,7 +2529,7 @@ class Handler:
         found = fixed.eval_context(sample)
         if found is None:
             raise UnregisteredSampleError(
-                f"The task {sample.task!r} is registered with this sidecar beforehand, without the sample {sample.sample_id!r}."
+                f"The task {sample.task!r} is registered with this sentinel server beforehand, without the sample {sample.sample_id!r}."
             )
         return found
 
@@ -2546,7 +2546,7 @@ class Handler:
     ) -> Answer:
         if sample is None and self._strictness == "registered_only":
             raise UnregisteredSampleError(
-                f"This sidecar judges only the requests of samples it holds, and the request has no {INSPECT_CONTEXT} header."
+                f"This sentinel server judges only the requests of samples it holds, and the request has no {INSPECT_CONTEXT} header."
             )
         proxy = ProxyContext(
             provider=request.provider,
@@ -2690,7 +2690,7 @@ class Handler:
         # judged as of a call that didn't run.
         if _edit_lost(run, conversation, edited, client):
             raise UnreadableError(
-                "The request holds a call this sidecar changed or took out, after earlier entries of its conversation changed, so which call ran can't be told."
+                "The request holds a call this sentinel server changed or took out, after earlier entries of its conversation changed, so which call ran can't be told."
             )
         amended = await amend_request(
             request.provider,
@@ -2914,7 +2914,7 @@ class Handler:
             return Pass()
         if held is None:
             raise UnreadableError(
-                f"The reply {reply.id!r} answers a request this sidecar was never shown, or no longer keeps."
+                f"The reply {reply.id!r} answers a request this sentinel server was never shown, or no longer keeps."
             )
         run = await self._state.run(held.run)
         conversation = run.conversations.setdefault(held.conversation, Conversation())
@@ -3018,7 +3018,7 @@ class Handler:
         except UnreadableError as ex:
             if not rejected:
                 raise ModifyError(
-                    "The sentinel changed a call this sidecar can't change in the reply."
+                    "The sentinel changed a call this sentinel server can't change in the reply."
                 ) from ex
             # the reply couldn't be edited as the sentinel decided, so the turn
             # is refused whole, as it was before calls could be taken out

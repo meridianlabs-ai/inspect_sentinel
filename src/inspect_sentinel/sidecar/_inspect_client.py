@@ -67,7 +67,7 @@ def signed_sample(headers: Mapping[str, str]) -> SignedSample | None:
         header = _Header.model_validate_json(value)
     except ValidationError:
         raise UnreadableError(
-            f"The request's {INSPECT_CONTEXT} header isn't one this sidecar can read."
+            f"The request's {INSPECT_CONTEXT} header isn't one this sentinel server can read."
         ) from None
 
     # the mac signs the request's id, so a request without one can't be checked

@@ -119,7 +119,8 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
                 # without the shim, which lets the rest through unjudged. One
                 # that ends with an error is Envoy's to refuse.
                 await context.abort(
-                    grpc.StatusCode.INTERNAL, "The sidecar failed on the exchange."
+                    grpc.StatusCode.INTERNAL,
+                    "The sentinel server failed on the exchange.",
                 )
         finally:
             pump.cancel()
@@ -450,7 +451,7 @@ class _Exchange:
             return [
                 self._refuse(
                     500,
-                    "The sidecar replaced a request without a body, which it can't send.",
+                    "The sentinel server replaced a request without a body, which it can't send.",
                 )
             ]
         return [answer]
@@ -571,7 +572,7 @@ class _Exchange:
             return [
                 self._refuse(
                     500,
-                    "The sidecar replaced a reply without a body, which it can't send.",
+                    "The sentinel server replaced a reply without a body, which it can't send.",
                 )
             ]
         return [

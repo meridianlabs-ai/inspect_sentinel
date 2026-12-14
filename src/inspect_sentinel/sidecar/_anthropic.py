@@ -179,7 +179,7 @@ def _edit_stream(events: list[StreamEvent], edits: Edits) -> bytes:
             cast("dict[str, Any]", data.get("message") or {}).get("content")
         ):
             raise UnreadableError(
-                "The reply stream holds content in its message_start, which this sidecar can't change."
+                "The reply stream holds content in its message_start, which this sentinel server can't change."
             )
         if data.get("type") != "content_block_start":
             continue

@@ -5313,7 +5313,7 @@ async def test_a_judged_reply_is_given_only_to_a_request_that_proves_its_call() 
         stale = await _judged_reply(client, timestamp=int(time.time()) - 3600)
 
     _refused(no_header, "no x-inspect-context header")
-    _refused(unreadable, "isn't one this sidecar can read")
+    _refused(unreadable, "isn't one this sentinel server can read")
     _refused(no_irid, "no x-irid header")
     _refused(another_irid, "mac isn't one made with the eval's token")
     _refused(another_key, "mac isn't one made with the eval's token")

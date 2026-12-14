@@ -608,7 +608,8 @@ async def test_a_header_that_cant_be_read_is_refused(value: str) -> None:
     )
 
     assert answer == Refuse(
-        400, "The request's x-inspect-context header isn't one this sidecar can read."
+        400,
+        "The request's x-inspect-context header isn't one this sentinel server can read.",
     )
 
 
@@ -2290,7 +2291,8 @@ async def test_a_header_without_its_credentials_is_unreadable(left_out: str) -> 
     answer = await handler.request(_sent(header, "x", "irid-x"))
 
     assert answer == Refuse(
-        400, "The request's x-inspect-context header isn't one this sidecar can read."
+        400,
+        "The request's x-inspect-context header isn't one this sentinel server can read.",
     )
     assert not await _kept(handler, "irid-x")
 

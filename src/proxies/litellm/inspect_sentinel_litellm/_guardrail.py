@@ -320,7 +320,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         **kwargs: Any,
     ) -> None:
         if not api_base:
-            raise ValueError("api_base must say where the sentinel sidecar listens.")
+            raise ValueError("api_base must say where the sentinel server listens.")
         if unreachable_fallback not in ("fail_closed", "fail_open"):
             raise ValueError(
                 f"unreachable_fallback is 'fail_closed' or 'fail_open', not {unreachable_fallback!r}."
@@ -669,11 +669,11 @@ class LiteLLMGuardrail(CustomGuardrail):
                     )
             except (aiohttp.ClientError, asyncio.TimeoutError) as ex:
                 logger.warning(
-                    "The sentinel sidecar could not be reached (%s).", type(ex).__name__
+                    "The sentinel server could not be reached (%s).", type(ex).__name__
                 )
                 return Response(
                     content=json.dumps(
-                        {"error": "The sentinel sidecar could not be reached."}
+                        {"error": "The sentinel server could not be reached."}
                     ),
                     status_code=502,
                     media_type=_JSON,
@@ -766,7 +766,7 @@ class LiteLLMGuardrail(CustomGuardrail):
     def _unanswered(self) -> None:
         # the sidecar gave no usable answer, and the reason is already logged
         if not self._let_through:
-            raise HTTPException(503, "The sentinel sidecar gave no usable answer.")
+            raise HTTPException(503, "The sentinel server gave no usable answer.")
 
     async def _ask_about_reply(
         self,
@@ -1052,7 +1052,7 @@ class _Relay:
                 # the reply can't go on unjudged from where it is
                 yield _refused_mid_stream(
                     self._context,
-                    HTTPException(503, "The sentinel sidecar gave no usable answer."),
+                    HTTPException(503, "The sentinel server gave no usable answer."),
                     self._format,
                 )
                 return
@@ -1370,7 +1370,7 @@ async def _answer_chunks(answer: aiohttp.ClientResponse) -> AsyncIterator[bytes]
         # cuts the stream short instead of ending it. A client reads that as a
         # failed connection.
         logger.warning(
-            "The sentinel sidecar's stream ended before its end (%s).",
+            "The sentinel server's stream ended before its end (%s).",
             type(ex).__name__,
         )
         raise
@@ -1866,8 +1866,8 @@ def _refusal(answer: dict[str, Any]) -> HTTPException:
     ):
         # a refusal that can't be carried out as asked still refuses,
         # whatever `unreachable_fallback` says of a failure
-        logger.warning("The sentinel sidecar's refusal could not be read.")
-        return HTTPException(503, "The sentinel sidecar's refusal could not be read.")
+        logger.warning("The sentinel server's refusal could not be read.")
+        return HTTPException(503, "The sentinel server's refusal could not be read.")
     retry_after = answer.get("retry_after")
     if isinstance(retry_after, int) and not isinstance(retry_after, bool):
         # the sidecar is judging as many calls as it takes at once, and says
@@ -1947,5 +1947,5 @@ def _error_code(status: int) -> str:
 def _failed(reason: str) -> SidecarError:
     # the reason is one of this module's own short strings, never anything a
     # request, a reply or the sidecar's answer held
-    logger.warning("The sentinel sidecar gave no usable answer (%s).", reason)
+    logger.warning("The sentinel server gave no usable answer (%s).", reason)
     return SidecarError(reason)

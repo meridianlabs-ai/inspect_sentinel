@@ -66,7 +66,7 @@ _USER: Any = importlib.import_module("litellm.proxy._types").UserAPIKeyAuth(
 
 _QUESTION = {"role": "user", "content": "What is the weather?"}
 _REFUSAL = {"action": "refuse", "status": 403, "message": "Not allowed."}
-_UNANSWERED = (503, "The sentinel sidecar gave no usable answer.")
+_UNANSWERED = (503, "The sentinel server gave no usable answer.")
 
 
 def stream_events(body: bytes) -> list[dict[str, Any]]:
@@ -2223,7 +2223,7 @@ def test_eval_route_answers_502_when_the_sidecar_cannot_be_reached(
     answered = asyncio.run(call())
 
     assert answered.status_code == 502
-    assert answered.json() == {"error": "The sentinel sidecar could not be reached."}
+    assert answered.json() == {"error": "The sentinel server could not be reached."}
 
 
 @pytest.mark.parametrize(
