@@ -33,15 +33,15 @@ _ENVOY_NAME = "envoy"
 @click.command(
     "certs",
     context_settings={"show_default": True},
-    short_help="Make a CA and certificates for the sidecar and Envoy.",
-    help="Make a CA, the sidecar's certificate and Envoy's client certificate in FOLDER, for a deployment with no CA of its own.",
+    short_help="Make a CA and certificates for the sentinel server and Envoy.",
+    help="Make a CA, the sentinel server's certificate and Envoy's client certificate in FOLDER, for a deployment with no CA of its own.",
 )
 @click.argument("folder", metavar="FOLDER")
 @click.option(
     "--name",
     multiple=True,
     metavar="NAME",
-    help=f"A host name or IP address the sidecar's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
+    help=f"A host name or IP address that the sentinel server's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
 )
 @click.option(
     "--days",

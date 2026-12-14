@@ -219,7 +219,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     type=float,
     default=JUDGING_TIMEOUT,
     metavar="SECONDS",
-    help="How long the sidecar may spend judging one try of a model call. inf for no limit.",
+    help="How long the server may spend judging one try of a model call. Use inf for no limit.",
 )
 @click.option(
     "--max-agent-calls",
@@ -265,7 +265,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     type=float,
     default=TIMESTAMP_WINDOW,
     metavar="SECONDS",
-    help="How far the timestamp of an eval's request may be from the sidecar's clock.",
+    help="How far the timestamp of an eval's request may be from the server's clock.",
 )
 @click.pass_context
 def serve_command(
@@ -306,7 +306,7 @@ def serve_command(
     run_expiry: float | None,
     timestamp_window: float,
 ) -> None:
-    """Run a sentinel in a sidecar, beside a model proxy."""
+    """Run a sentinel server beside a model proxy."""
     refuse_swallowed_options(ctx)
     if release is not None:
         # the old name of --stream-release, and of `stream_release` in the

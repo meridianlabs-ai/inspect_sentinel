@@ -13,8 +13,8 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
 @click.command(
     "config",
     context_settings={"show_default": True},
-    short_help="Write Envoy's configuration for the sidecar.",
-    help=f"Write Envoy's configuration, for Envoy {ENVOY_VERSION}, to put the sidecar in front of model providers.",
+    short_help="Write Envoy's configuration for the sentinel server.",
+    help=f"Write Envoy's configuration, for Envoy {ENVOY_VERSION}, to put the sentinel server in front of model providers.",
 )
 @click.option("--port", type=int, default=8080, help="The port Envoy listens on.")
 @click.option(
@@ -39,11 +39,13 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
     default=8900,
     help="Where Envoy sends /sentinel/: the sidecar's --port, or its --eval-port.",
 )
-@click.option("--shim-port", type=int, default=8902, help="The sidecar's --envoy-port.")
+@click.option(
+    "--shim-port", type=int, default=8902, help="The sentinel server's --envoy-port."
+)
 @click.option(
     "--no-eval-endpoint",
     is_flag=True,
-    help="Route no /sentinel/ to the sidecar, for one whose endpoint for evals has a port of its own.",
+    help="Route nothing under /sentinel/ to the sentinel server, for a server whose endpoint for evals has a port of its own.",
 )
 @click.option(
     "--sidecar-tls",
@@ -95,7 +97,7 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
     type=int,
     default=MAX_BODY_BYTES,
     metavar="BYTES",
-    help="The largest request Envoy holds while it is judged: the sidecar's --max-body-bytes.",
+    help="The largest request Envoy holds while it is judged: the sentinel server's --max-body-bytes.",
 )
 @click.option(
     "--message-timeout",

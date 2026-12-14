@@ -62,7 +62,7 @@ sentinel.add_command(
 
 @sentinel.group("envoy", cls=_CommandsAsAdded)
 def envoy() -> None:
-    """Set up Envoy in front of the sidecar."""
+    """Set up Envoy in front of the sentinel server."""
 
 
 # writing Envoy's configuration needs no extra
