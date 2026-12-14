@@ -660,8 +660,8 @@ def handler_from_options(
     if eval_only:
         raise ValueError(
             f"The sentinel holds {', '.join(eval_only)}, declared `portable=False`, which runs only in an eval's process. "
-            "No sample runs in a sidecar, so what it reaches for there, such as `sandbox()`, `store()` or `transcript()`, isn't the eval's. "
-            "Take it out of this sidecar's sentinel, or make it portable."
+            "No sample runs in a sentinel server, so what it reaches for there, such as `sandbox()`, `store()` or `transcript()`, isn't the eval's. "
+            "Take it out of this server's sentinel, or make it portable."
         )
     return Handler(
         built,
@@ -938,7 +938,7 @@ _STDERR = 2
 class _Unavailable(io.TextIOBase):
     # standard output that wasn't open when the sidecar started
     def write(self, s: str) -> int:
-        raise OSError("Standard output wasn't open when the sidecar started.")
+        raise OSError("Standard output wasn't open when the sentinel server started.")
 
 
 def _config(

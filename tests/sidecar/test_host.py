@@ -70,7 +70,7 @@ async def test_a_person_who_cannot_be_asked_is_answered_for_with_caution(
         answer = await SidecarHost().ask_human(_CALL, (), choices)
 
     assert answer.decision == expected
-    assert answer.reason == "No person can be asked from the sidecar yet."
+    assert answer.reason == "No person can be asked from the sentinel server yet."
     assert "get_weather" in caplog.text
 
 

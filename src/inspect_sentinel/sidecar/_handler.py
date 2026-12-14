@@ -635,7 +635,7 @@ class Handler:
             )
         if max_agent_calls < 1:
             raise ValueError(
-                f"The sidecar judges at least one agent model call at once, not {max_agent_calls}."
+                f"The sentinel server judges at least one agent model call at once, not {max_agent_calls}."
             )
         if keepalive is not None and not keepalive > 0:
             raise ValueError(
@@ -1607,7 +1607,7 @@ class Handler:
                 and now - operation.last_heard >= expiry
             ):
                 logger.info(
-                    "The sidecar closed the model call %s of the eval %s. It waited at %s, and no try, lookup or reply arrived for it in %s seconds.",
+                    "The sentinel server closed the model call %s of the eval %s. It waited at %s, and no try, lookup or reply arrived for it in %s seconds.",
                     operation.request_id,
                     operation.eval_id,
                     attempt.state,

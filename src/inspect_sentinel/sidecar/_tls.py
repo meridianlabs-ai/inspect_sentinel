@@ -83,12 +83,12 @@ class ServerTls:
         if left <= timedelta(0):
             return (
                 f"The TLS certificate in {self.expiring} expired at {at}. "
-                "Restart the sidecar with a new one now: "
+                "Restart the sentinel server with a new one now: "
                 "it reads its certificates only at startup, and a restart drops the runs it holds."
             )
         return (
             f"The TLS certificate in {self.expiring} expires at {at}, in {_duration(left)}. "
-            "Restart the sidecar with a new one before then, while no eval is running: "
+            "Restart the sentinel server with a new one before then, while no eval is running: "
             "it reads its certificates only at startup, and a restart drops the runs it holds."
         )
 
@@ -100,7 +100,7 @@ class ServerTls:
             return None
         at = self.expires.isoformat(timespec="seconds")
         verb = "expired" if left <= timedelta(0) else "expires"
-        return f"A TLS certificate the sidecar serves or trusts {verb} at {at}: its log says which, and what to do."
+        return f"A TLS certificate that the sentinel server serves or trusts {verb} at {at}: its log says which, and what to do."
 
 
 def read_tls(
@@ -138,7 +138,7 @@ def read_tls(
     chain = _certificates(pem)
     if not chain or _skipped(cert_path, pem, chain, "--tls-cert") is not False:
         raise ValueError(
-            f"--tls-cert {cert} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes the certificate first, then any intermediate certificates, each in plain PEM."
+            f"--tls-cert {cert} holds certificates that the sentinel server can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes the certificate first, then any intermediate certificates, each in plain PEM."
         )
     private_key = _read(key_path, "--tls-key")
     cert_chain = b"".join(
@@ -151,7 +151,7 @@ def read_tls(
         context.load_cert_chain(cert_path, key_path, password=_no_password)
     except _EncryptedKeyError:
         raise ValueError(
-            f"--tls-key {key} is encrypted, and the sidecar takes an unencrypted key."
+            f"--tls-key {key} is encrypted, and the sentinel server takes only an unencrypted key."
         ) from None
     except ssl.SSLError as ex:
         raise ValueError(
@@ -178,7 +178,7 @@ def read_tls(
             # OpenSSL's TRUSTED CERTIFICATE form can limit what a CA is
             # trusted for, which the shim's copy in plain PEM couldn't say
             raise ValueError(
-                f"--tls-client-ca {client_ca} holds certificates the sidecar can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes each CA in plain PEM."
+                f"--tls-client-ca {client_ca} holds certificates that the sentinel server can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes each CA in plain PEM."
             )
         if not all(_is_ca(certificate) for certificate in cas):
             raise ValueError(
@@ -208,7 +208,7 @@ def _set_groups(context: ssl.SSLContext, groups: tuple[str, ...]) -> None:
     set_groups: Any = getattr(context, "set_groups", None)
     if set_groups is None:
         raise ValueError(
-            f"--tls-post-quantum required needs Python 3.15 or later, whose ssl can restrict key exchange to {' and '.join(groups)}; this is Python {platform.python_version()}. Run the sidecar on 3.15, or use --tls-post-quantum preferred."
+            f"--tls-post-quantum required needs Python 3.15 or later, whose ssl can restrict key exchange to {' and '.join(groups)}; this is Python {platform.python_version()}. Run the sentinel server on 3.15, or use --tls-post-quantum preferred."
         )
     try:
         set_groups(":".join(groups))

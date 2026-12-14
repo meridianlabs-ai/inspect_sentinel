@@ -282,11 +282,9 @@ def escalated(escalations: Escalations) -> tuple[Escalated, ...]:
     )
 
 
-def cautious(choices: Sequence[str], reason: str) -> HumanAnswer:
-    """The answer the sidecar gives when no person answered: `reject` if the question offered it, otherwise `terminate`. Either way the step fails closed."""
-    return HumanAnswer(
-        decision="reject" if "reject" in choices else "terminate", reason=reason
-    )
+def cautious_decision(choices: Sequence[str]) -> str:
+    """The decision the sidecar gives when no person answered: `reject` if the question offered it, otherwise `terminate`. Either way the step fails closed."""
+    return "reject" if "reject" in choices else "terminate"
 
 
 class Reviews:
@@ -356,15 +354,17 @@ class Reviews:
             review.resolve("answered")
             return question.answer
         review.resolve("timed_out")
+        decision = cautious_decision(question.choices)
         logger.warning(
-            "Question %s expired with no answer, so the sidecar gave the %s stage of %s the cautious answer.",
+            "Question %s expired with no answer, so the sentinel server answered the %s stage of %s with %s.",
             question.id,
             question.stage,
             question.about,
+            decision,
         )
-        return cautious(
-            question.choices,
-            "Nobody answered before the question expired, so the sidecar gave the cautious answer.",
+        return HumanAnswer(
+            decision=decision,
+            reason=f"Nobody answered before the question expired, so the sentinel server answered {decision}.",
         )
 
     async def list_pending(

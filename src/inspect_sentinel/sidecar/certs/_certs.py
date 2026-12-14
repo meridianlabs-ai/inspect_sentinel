@@ -93,7 +93,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
     end = start + timedelta(days=days)
     ca_key = ec.generate_private_key(ec.SECP384R1())
     ca_name = x509.Name(
-        [x509.NameAttribute(NameOID.COMMON_NAME, "inspect_sentinel sidecar CA")]
+        [x509.NameAttribute(NameOID.COMMON_NAME, "inspect_sentinel CA")]
     )
     ca = (
         x509.CertificateBuilder()
@@ -128,7 +128,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
         ca,
         ca_key,
         # a host name may be longer than a common name may be
-        "inspect_sentinel sidecar",
+        "inspect_sentinel server",
         names,
         ExtendedKeyUsageOID.SERVER_AUTH,
         start,

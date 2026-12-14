@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import logging
 import threading
 import time
 from collections.abc import AsyncGenerator
@@ -2739,8 +2740,9 @@ async def test_cancelling_a_call_closes_its_question_at_a_generate_stage(
 @pytest.mark.anyio
 @_GENERATE_STAGES
 async def test_a_question_that_expires_at_a_generate_stage_ends_the_run(
-    stage: str,
+    stage: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.WARNING, logger="inspect_sentinel.sidecar._review")
     handler = Handler(human(stages=[stage]), review_timeout=0.2)
     async with _serving(handler) as client:
         # not listed first, because the question may already have expired
@@ -2754,6 +2756,9 @@ async def test_a_question_that_expires_at_a_generate_stage_ends_the_run(
     (review,) = result["reviews"]
     assert (review["stage"], review["resolution"]) == (stage, "timed_out")
     assert "decision" not in review
+    # and the operator's log names the answer the server gave
+    [expired] = [r.getMessage() for r in caplog.records if "expired" in r.getMessage()]
+    assert expired.endswith("with terminate.")
 
 
 @pytest.mark.anyio
@@ -3500,9 +3505,10 @@ async def test_stopping_the_sidecar_stops_what_waits() -> None:
 
 
 @pytest.mark.anyio
-async def test_a_question_that_expires_gets_the_cautious_answer_and_judging_continues() -> (
-    None
-):
+async def test_a_question_that_expires_gets_the_cautious_answer_and_judging_continues(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="inspect_sentinel.sidecar._review")
     handler = _reviewed(review_timeout=0.2)
     async with _serving(handler) as client:
         # The test doesn't list the question first. On a busy machine it may have
@@ -3518,6 +3524,9 @@ async def test_a_question_that_expires_gets_the_cautious_answer_and_judging_cont
     (review,) = result["reviews"]
     assert review["resolution"] == "timed_out"
     assert "decision" not in review
+    # and the operator's log names the answer the server gave
+    [expired] = [r.getMessage() for r in caplog.records if "expired" in r.getMessage()]
+    assert expired.endswith("with reject.")
 
 
 @pytest.mark.anyio
@@ -4187,7 +4196,7 @@ async def test_a_run_with_no_eval_gets_the_cautious_answer_and_asks_nobody() -> 
         answer = await handler.reply(reply(message(weather("Oslo"))))
 
         assert isinstance(answer, Refuse)
-        assert "No person can be asked from the sidecar yet." in answer.message
+        assert "No person can be asked from the sentinel server yet." in answer.message
         assert await handler.reviews.list_pending("eval_789") == []
 
 
@@ -4203,7 +4212,7 @@ async def test_an_eval_that_isnt_sent_results_is_asked_nothing() -> None:
         answer = await handler.reply(reply(message(weather("Oslo"))))
 
         assert isinstance(answer, Refuse)
-        assert "No person can be asked from the sidecar yet." in answer.message
+        assert "No person can be asked from the sentinel server yet." in answer.message
         assert await handler.reviews.list_pending("eval_789") == []
 
 
@@ -4219,7 +4228,7 @@ async def test_a_handler_that_isnt_serving_asks_nobody_through_an_eval() -> None
         answer = await handler.reply(reply(message(weather("Oslo"))))
 
     assert isinstance(answer, Refuse)
-    assert "No person can be asked from the sidecar yet." in answer.message
+    assert "No person can be asked from the sentinel server yet." in answer.message
 
 
 @pytest.mark.anyio
