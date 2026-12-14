@@ -250,12 +250,16 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     help="How many tasks registered by evals, and evals' tokens, are kept at once.",
 )
 @click.option(
-    "--run-expiry",
+    "--sample-expiry",
     type=float,
-    default=RUN_EXPIRY,
+    default=None,
+    # None, so that the body can tell it from a value given, and shown as
+    # what it stands for
+    show_default=str(RUN_EXPIRY),
     metavar="SECONDS",
-    help="How long a run's state is kept once no request names it.",
+    help="How long the server keeps a sample, or an agent's session, that no request has named. An eval's token is kept for the same time after the eval's last request.",
 )
+@click.option("--run-expiry", type=float, hidden=True)
 @click.option(
     "--timestamp-window",
     type=float,
@@ -298,7 +302,8 @@ def serve_command(
     max_body_bytes: int,
     task_expiry: float,
     max_task_registrations: int,
-    run_expiry: float,
+    sample_expiry: float | None,
+    run_expiry: float | None,
     timestamp_window: float,
 ) -> None:
     """Run a sentinel in a sidecar, beside a model proxy."""
@@ -312,6 +317,15 @@ def serve_command(
         if stream_release is None:
             stream_release = release
     stream_release = stream_release or "whole"
+    if run_expiry is not None:
+        # the old name of --sample-expiry, and of `sample_expiry` in the
+        # stanza, for one release, as --run-header is
+        logging.getLogger("uvicorn.error").warning(
+            "--run-expiry, and `run_expiry` in the server stanza, are deprecated, and will be removed in a later release: use --sample-expiry, or `sample_expiry`."
+        )
+        if sample_expiry is None:
+            sample_expiry = run_expiry
+    sample_expiry = RUN_EXPIRY if sample_expiry is None else sample_expiry
     if (
         record_log is not None
         and record_log_fallback == "fail_closed"
@@ -362,7 +376,7 @@ def serve_command(
         max_task_registrations=max_task_registrations,
         timestamp_window=timestamp_window,
         run_header=agent_session_header,
-        run_expiry=run_expiry,
+        run_expiry=sample_expiry,
         record_log=record_log,
         record_log_fallback=record_log_fallback,
         record_log_stream=entries,
@@ -454,6 +468,8 @@ class ServerSettings(BaseModel):
     task_expiry: float | None = None
     max_task_registrations: int | None = None
     max_body_bytes: int | None = None
+    sample_expiry: float | None = None
+    # the old name of `sample_expiry`, for one release
     run_expiry: float | None = None
     timestamp_window: float | None = None
     review_timeout: float | None = None
@@ -537,6 +553,10 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     if {"run_header", "agent_session_header"} <= settings.model_fields_set:
         raise ValueError(
             f"{config}: `run_header` is the deprecated name of `agent_session_header`: give only `agent_session_header`."
+        )
+    if {"run_expiry", "sample_expiry"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `run_expiry` is the deprecated name of `sample_expiry`: give only `sample_expiry`."
         )
     if {"release", "stream_release"} <= settings.model_fields_set:
         raise ValueError(

@@ -1584,7 +1584,7 @@ class Handler:
             self.sweep()
 
     def sweep(self) -> tuple[int, int]:
-        """Close or forget the model calls a person was asked about that have been kept for the state's expiry (`--run-expiry`). A handler that is serving calls this itself, every minute.
+        """Close or forget the model calls a person was asked about that have been kept for the state's expiry (`--sample-expiry`). A handler that is serving calls this itself, every minute.
 
         A call that is waiting for a resend or for the provider's reply, and that nothing has named for the expiry, is closed. `request_result` then reports it as not judged, with the reason `expired`, and it is never reopened. The expiry measures only how long the sidecar has had no contact about the call. It says nothing of whether the client has gone: a client that is still there asks about the call or sends a try of it, and either keeps the call. A call with an open question is never closed here, however long the person takes: a question closes when its own time is up (`--review-timeout`), or never.
 
@@ -1947,7 +1947,7 @@ class Handler:
     def _kept(self, eval_id: str, outcome: Registered) -> None:
         """Raise for a registration, or an eval's secret, that the state didn't keep.
 
-        A token is kept for `--run-expiry` after the eval was last named, apart from the registration that made it, which may expire sooner or, for a task registered beforehand, take no room at all. So the tokens are bounded on their own, by the same number as the tasks registered by evals, and nothing kept is dropped to make room: a kept token guards the records of the eval's runs for as long as they are kept.
+        A token is kept for `--sample-expiry` after the eval was last named, apart from the registration that made it, which may expire sooner or, for a task registered beforehand, take no room at all. So the tokens are bounded on their own, by the same number as the tasks registered by evals, and nothing kept is dropped to make room: a kept token guards the records of the eval's runs for as long as they are kept.
 
         Raises:
             UnauthorizedError: If the handler keeps another secret for the eval.

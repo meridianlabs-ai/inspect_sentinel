@@ -159,7 +159,6 @@ def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
     assert arguments["max_agent_calls"] == 60
     assert arguments["generate_config"] is None
     assert arguments["max_body_bytes"] == 64 * 1024 * 1024
-    assert arguments["run_expiry"] == 24 * 60 * 60
     assert arguments["timestamp_window"] == 300
     assert arguments["review_timeout"] is None
     assert arguments["tasks_folder"] is None
@@ -168,9 +167,11 @@ def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
     assert arguments["task_expiry"] == 30 * 24 * 60 * 60
     assert arguments["max_task_registrations"] == 1000
     assert (arguments["envoy_port"], arguments["envoy_header"]) == (None, ())
-    # results are sent unless they are withheld, and replies held whole
+    # results are sent unless they are withheld, replies held whole, and a
+    # sample kept for a day
     building = passed_on("--sentinel", "no_tokyo").building
     assert (building["eval_results"], building["release"]) == (True, "whole")
+    assert building["run_expiry"] == 24 * 60 * 60
 
 
 def test_the_command_passes_on_every_option_its_functions_take() -> None:
@@ -226,7 +227,7 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
     (["--max-task-registrations", "5"], "max_task_registrations", 5),
     (["--timestamp-window", "45"], "timestamp_window", 45.0),
     (["--agent-session-header", "x-session"], "run_header", "x-session"),
-    (["--run-expiry", "600"], "run_expiry", 600.0),
+    (["--sample-expiry", "600"], "run_expiry", 600.0),
     (["--record-log", "stdout"], "record_log", "stdout"),
     (["--record-log-fallback", "fail_closed"], "record_log_fallback", "fail_closed"),
 ]
@@ -739,6 +740,10 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
             "give only `agent_session_header`",
         ),
         (
+            "sentinel:\n  name: no_tokyo\nserver:\n  run_expiry: 60\n  sample_expiry:\n",
+            "give only `sample_expiry`",
+        ),
+        (
             "sentinel:\n  name: no_tokyo\nserver:\n  release: early\n  stream_release:\n",
             "give only `stream_release`",
         ),
@@ -765,6 +770,7 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
         "no sentinel",
         "a tasks folder that isn't a path",
         "the agent session header under its old name too",
+        "the sample expiry under its old name too",
         "the stream release under its old name too",
         "withholding results under its old name too",
         "a tasks folder with no value",
@@ -1224,6 +1230,67 @@ def test_the_stream_releases_new_name_wins_over_its_old_one(
     passed = passed_on("--sentinel", str(config), *given)
 
     assert passed.building["release"] == release
+
+
+@pytest.mark.parametrize("given", ["option", "stanza"])
+def test_the_sample_expirys_old_name_still_sets_it_with_a_warning(
+    given: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  run_expiry: 600\n")
+    # the server's own log, where its other warnings go, read there alone
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            passed = (
+                passed_on("--sentinel", "no_tokyo", "--run-expiry", "600")
+                if given == "option"
+                else passed_on("--sentinel", str(config))
+            )
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert passed.building["run_expiry"] == 600
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "are deprecated" in warning
+    assert "--sample-expiry" in warning
+
+
+@pytest.mark.parametrize(
+    ("stanza", "given", "expiry"),
+    [
+        ("run_expiry: 60", ["--run-expiry", "70"], 70),
+        ("run_expiry: 60", ["--sample-expiry", "70"], 70),
+        ("sample_expiry: 60", ["--run-expiry", "70"], 60),
+        ("", ["--run-expiry", "70", "--sample-expiry", "80"], 80),
+    ],
+    ids=[
+        "the old option over the old key, as before",
+        "the new option over the old key",
+        "the new key over the old option",
+        "the new option over the old one",
+    ],
+)
+def test_the_sample_expirys_new_name_wins_over_its_old_one(
+    stanza: str, given: list[str], expiry: float, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"sentinel:\n  name: no_tokyo\nserver:\n  {stanza or 'port: 8900'}\n"
+    )
+
+    passed = passed_on("--sentinel", str(config), *given)
+
+    assert passed.building["run_expiry"] == expiry
 
 
 def test_no_header_names_a_run_by_default() -> None:
