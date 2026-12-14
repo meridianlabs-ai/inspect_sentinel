@@ -314,11 +314,11 @@ def test_a_command_whose_extra_is_missing_is_listed_and_says_what_it_needs() -> 
     refused = _without("cryptography", "envoy", "certs", "made", "--days", "5")
 
     assert listed.returncode == 0, listed.stderr
-    assert "certs   Needs the `sidecar` extra" in listed.stdout
+    assert "certs   Needs the `server` extra" in listed.stdout
     # a command that needs no extra is as it was
     assert "config  Write Envoy's configuration" in listed.stdout
     assert refused.returncode == 1
-    assert "`sentinel envoy certs` needs the `sidecar` extra" in refused.stderr
+    assert "`sentinel envoy certs` needs the `server` extra" in refused.stderr
     assert refused.stdout == ""
 
 

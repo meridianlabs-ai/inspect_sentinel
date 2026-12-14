@@ -1598,6 +1598,11 @@ openai = [
 scout = [
     { name = "inspect-scout" },
 ]
+server = [
+    { name = "cryptography" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
 sidecar = [
     { name = "cryptography" },
     { name = "starlette" },
@@ -1613,6 +1618,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1.3" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=42.0" },
     { name = "cryptography", marker = "extra == 'envoy'", specifier = ">=42.0" },
+    { name = "cryptography", marker = "extra == 'server'", specifier = ">=42.0" },
     { name = "cryptography", marker = "extra == 'sidecar'", specifier = ">=42.0" },
     { name = "griffe", marker = "extra == 'doc'", specifier = ">=2" },
     { name = "grpcio", marker = "extra == 'dev'", specifier = ">=1.74.0" },
@@ -1642,6 +1648,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'" },
     { name = "starlette", marker = "extra == 'dev'", specifier = ">=1.3.1" },
     { name = "starlette", marker = "extra == 'envoy'", specifier = ">=1.3.1" },
+    { name = "starlette", marker = "extra == 'server'", specifier = ">=1.3.1" },
     { name = "starlette", marker = "extra == 'sidecar'", specifier = ">=1.3.1" },
     { name = "trio", marker = "extra == 'dev'" },
     { name = "twine", marker = "extra == 'dist'" },
@@ -1651,9 +1658,10 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.29.0" },
     { name = "uvicorn", marker = "extra == 'envoy'", specifier = ">=0.29.0" },
+    { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.29.0" },
     { name = "uvicorn", marker = "extra == 'sidecar'", specifier = ">=0.29.0" },
 ]
-provides-extras = ["anthropic", "dev", "dist", "doc", "envoy", "openai", "scout", "sidecar"]
+provides-extras = ["anthropic", "dev", "dist", "doc", "envoy", "openai", "scout", "server", "sidecar"]
 
 [[package]]
 name = "inspect-swe"
