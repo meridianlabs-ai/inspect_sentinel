@@ -31,7 +31,7 @@ guardrails:
 | `default_on` | `true` to judge every request. Without it, LiteLLM judges only a request or a key that names the guardrail |
 | `unreachable_fallback` | optional: `fail_closed` refuses a call when the sidecar gives no usable answer, and `fail_open` lets it through. A replaced request that LiteLLM can't take counts as no usable answer, and with `fail_open` its reply goes on unjudged. `fail_closed` unless set |
 | `timeout` | optional: how many seconds the sidecar may take to answer. For a streamed reply, it counts from when the sidecar has the whole reply, so neither a slow provider nor a caller slow to read is held to it. No limit unless set, because a sentinel may ask a person |
-| `sidecar_headers` | optional: request headers to show the sidecar besides Inspect's own, as a list of names, or prefixes ending in `*` |
+| `sentinel_headers` | optional: request headers to show the sentinel besides Inspect's own, as a list of names, or prefixes ending in `*`. `sidecar_headers`, its name before 0.5.0, is still read for one release, with a warning |
 | `max_reply_bytes` | optional: the largest reply that is held to be judged. 32 MiB unless set |
 
 An older LiteLLM loads a guardrail only from a file beside its config, and stops with `Could not find module file`. There, put this one line in a file named `sentinel_guardrail.py` beside the config, and name the class as `sentinel_guardrail.LiteLLMGuardrail`:
@@ -60,8 +60,8 @@ The guardrail begins handing a streamed reply over once its first chunk has come
 Each request and each reply that isn't streamed is one JSON-RPC 2.0 call to the sidecar, `judge_request` or `judge_reply`. A streamed reply is a reply stream: `begin_reply`, a `reply_chunk` call for what has arrived each time the last one is answered, and `end_reply`, while a `next_release` call waits beside them for what to send the caller. A call carries the route's format, the model's name in LiteLLM, the user's id, the request's or the reply's body, and some of the request's headers:
 
 - An Inspect eval's own two, `x-inspect-context` and `x-irid`, which say which sample a request is for. The guardrail passes them on without reading them, and removes them from what LiteLLM sends the provider.
-- Any listed in `sidecar_headers`.
-- The caller's SDK headers that say how long it waits and how often it has tried: `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count`. They go in a field of their own, `sdk_headers`, whatever `sidecar_headers` lists, so that the sidecar judges a call for no longer than its caller waits. The sentinel is shown them only if `sidecar_headers` lists them too.
+- Any listed in `sentinel_headers`.
+- The caller's SDK headers that say how long it waits and how often it has tried: `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count`. They go in a field of their own, `sdk_headers`, whatever `sentinel_headers` lists, so that the sidecar judges a call for no longer than its caller waits. The sentinel is shown them only if `sentinel_headers` lists them too.
 
 A call never carries a credential, and it leaves out the notes LiteLLM keeps on the caller.
 
