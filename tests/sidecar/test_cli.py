@@ -81,14 +81,14 @@ def test_a_subcommand_and_its_module_run_the_same_command(
         # the flag after it would be the header's name, and never set
         (
             serve_command,
-            ["--sentinel", "x", "--run-header", "--no-eval-results"],
-            "--run-header",
+            ["--sentinel", "x", "--agent-session-header", "--withhold-results"],
+            "--agent-session-header",
         ),
         # nor is a misspelled option taken as a value
         (
             serve_command,
-            ["--sentinel", "x", "--run-header", "--no-eval-result"],
-            "--run-header",
+            ["--sentinel", "x", "--agent-session-header", "--withhold-result"],
+            "--agent-session-header",
         ),
         (envoy_config_command, ["--ca-file", "--no-eval-endpoint"], "--ca-file"),
         (envoy_certs_command, ["made", "--name", "--days"], "--name"),
@@ -134,13 +134,13 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
             "listener_client_ca": "/tls/agents.crt",
         },
     ),
-    (["--sidecar-host", "sidecar"], {"sidecar_host": "sidecar"}),
-    (["--sidecar-port", "8910"], {"sidecar_port": 8910}),
+    (["--server-host", "sidecar"], {"sidecar_host": "sidecar"}),
+    (["--server-port", "8910"], {"sidecar_port": 8910}),
     (["--shim-port", "8912"], {"shim_port": 8912}),
     (["--no-eval-endpoint"], {"eval_endpoint": False}),
     # a folder names the three files `sentinel envoy certs` makes in it
     (
-        ["--sidecar-tls", "/run/tls"],
+        ["--server-tls", "/run/tls"],
         {
             "sidecar_ca": f"/run/tls/{CA_FILE}",
             "sidecar_client_cert": f"/run/tls/{ENVOY_CERT}",
@@ -149,7 +149,7 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
     ),
     # and a file named by its own option wins over the folder's, each alone
     (
-        ["--sidecar-tls", "/run/tls", "--sidecar-ca", "/etc/sentinel-ca.crt"],
+        ["--server-tls", "/run/tls", "--server-ca", "/etc/sentinel-ca.crt"],
         {
             "sidecar_ca": "/etc/sentinel-ca.crt",
             "sidecar_client_cert": f"/run/tls/{ENVOY_CERT}",
@@ -158,9 +158,9 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
     ),
     (
         [
-            *("--sidecar-tls", "/run/tls"),
-            *("--sidecar-client-cert", "/etc/client.crt"),
-            *("--sidecar-client-key", "/etc/client.key"),
+            *("--server-tls", "/run/tls"),
+            *("--server-client-cert", "/etc/client.crt"),
+            *("--server-client-key", "/etc/client.key"),
         ],
         {
             "sidecar_ca": f"/run/tls/{CA_FILE}",
@@ -169,7 +169,7 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
         },
     ),
     (
-        ["--sidecar-ca", "/etc/sentinel-ca.crt", "--sidecar-name", "sentinel.internal"],
+        ["--server-ca", "/etc/sentinel-ca.crt", "--server-name", "sentinel.internal"],
         {"sidecar_ca": "/etc/sentinel-ca.crt", "sidecar_name": "sentinel.internal"},
     ),
     (["--anthropic", "http://anthropic.test"], {"anthropic": "http://anthropic.test"}),
@@ -200,6 +200,78 @@ def test_each_option_reaches_the_configuration_envoy_is_written(
     assert written.output == envoy_yaml(**settings)
     # and it is not the configuration written with no option given
     assert written.output != envoy_yaml()
+
+
+def _envoy_config(*given: str) -> subprocess.CompletedProcess[str]:
+    # run as a process, so that the YAML on standard output and a warning on
+    # standard error stay apart, whichever click is installed
+    return subprocess.run(
+        [sys.executable, "-m", "inspect_sentinel.sidecar.envoy", *given],
+        capture_output=True,
+        text=True,
+    )
+
+
+_ENVOY_SERVER = [
+    *("--server-ca", "/etc/sentinel-ca.crt"),
+    *("--server-client-cert", "/etc/client.crt"),
+    *("--server-client-key", "/etc/client.key"),
+    *("--server-name", "sentinel.internal"),
+]
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        ["--server-host", "sentinel"],
+        ["--server-port", "8910"],
+        ["--server-tls", "/run/tls"],
+        _ENVOY_SERVER,
+    ],
+    ids=["host", "port", "tls", "ca, client certificate and key, and name"],
+)
+def test_envoy_configs_old_option_names_still_work_with_a_warning(
+    new: list[str],
+) -> None:
+    old = [given.replace("--server-", "--sidecar-") for given in new]
+
+    written = _envoy_config(*old)
+
+    assert written.returncode == 0, written.stderr
+    assert written.stdout == _envoy_config(*new).stdout
+    [warning] = written.stderr.splitlines()
+    assert "deprecated" in warning
+    assert all(name in warning for name in new if name.startswith("--server-"))
+
+
+@pytest.mark.parametrize(
+    ("given", "new"),
+    [
+        (["--sidecar-host", "old", "--server-host", "new"], ["--server-host", "new"]),
+        (
+            ["--sidecar-port", "8910", "--server-port", "8920"],
+            ["--server-port", "8920"],
+        ),
+        (["--sidecar-tls", "/old", "--server-tls", "/new"], ["--server-tls", "/new"]),
+        # given at its default value, the new name still wins
+        (
+            ["--server-host", "127.0.0.1", "--sidecar-host", "other"],
+            ["--server-host", "127.0.0.1"],
+        ),
+        (
+            ["--server-port", "8900", "--sidecar-port", "8910"],
+            ["--server-port", "8900"],
+        ),
+    ],
+    ids=["host", "port", "tls", "host at its default", "port at its default"],
+)
+def test_envoy_configs_new_option_names_win_over_the_old(
+    given: list[str], new: list[str]
+) -> None:
+    written = _envoy_config(*given)
+
+    assert written.returncode == 0, written.stderr
+    assert written.stdout == _envoy_config(*new).stdout
 
 
 def test_help_is_shown_whatever_else_is_missing_or_wrong(tmp_path: Path) -> None:
@@ -251,11 +323,11 @@ def test_a_command_whose_extra_is_missing_is_listed_and_says_what_it_needs() -> 
     refused = _without("cryptography", "envoy", "certs", "made", "--days", "5")
 
     assert listed.returncode == 0, listed.stderr
-    assert "certs   Needs the `sidecar` extra" in listed.stdout
+    assert "certs   Needs the `server` extra" in listed.stdout
     # a command that needs no extra is as it was
     assert "config  Write Envoy's configuration" in listed.stdout
     assert refused.returncode == 1
-    assert "`sentinel envoy certs` needs the `sidecar` extra" in refused.stderr
+    assert "`sentinel envoy certs` needs the `server` extra" in refused.stderr
     assert refused.stdout == ""
 
 

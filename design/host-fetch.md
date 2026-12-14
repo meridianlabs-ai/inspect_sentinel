@@ -307,7 +307,7 @@ A call is recorded with the monitor or protocol function that made it, as that f
 - A `fetch` made when no function is running, as from a task that outlived its function, raises as `Host.score` does there.
 - The replay's recorder does not take times today. It becomes one that does.
 
-- **A sidecar** writes them as `fetches` in the function's `record` entry of the record log, and in the record that `request_result` returns to an eval. An older inspect_ai ignores the new key. Where the sidecar returns an eval only the step's decision (`eval_results` off), the eval gets no calls, and they are in the record log alone.
+- **A sidecar** writes them as `fetches` in the function's `record` entry of the record log, and in the record that `request_result` returns to an eval. An older inspect_ai ignores the new key. Where the sidecar returns an eval only the step's decision (`--withhold-results`), the eval gets no calls, and they are in the record log alone.
 - **An eval** writes them as `SentinelEvent.fetches`, whether the monitor ran in the eval or in a sidecar.
 - **A replay** returns them in `ReplayReport.fetches`, every call made at the step, in the order made.
 

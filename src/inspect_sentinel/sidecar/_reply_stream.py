@@ -457,7 +457,7 @@ class ReplyStream:
 
     def _too_large(self) -> TooLargeError:
         return TooLargeError(
-            f"The provider's reply is larger than the {self._max_held_bytes} bytes the sidecar holds, so it was not judged."
+            f"The provider's reply is larger than the {self._max_held_bytes} bytes the sentinel server holds, so it was not judged."
         )
 
     def _closed(self) -> bool:

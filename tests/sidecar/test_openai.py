@@ -615,7 +615,7 @@ async def test_rejection_is_added_in_the_format_of_the_request(
             "storm",
             Refuse(
                 400,
-                "A sentinel ended this run at the result of the call to get_weather.",
+                "A sentinel ended this session at the result of the call to get_weather.",
             ),
         ),
         ("rain", Pass()),

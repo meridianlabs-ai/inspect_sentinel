@@ -133,7 +133,7 @@ def envoy_config(
         raise ValueError("Envoy's client certificate is given with its key.")
     if sidecar_ca is None and (sidecar_client_cert is not None or sidecar_name):
         raise ValueError(
-            "A client certificate, or the name the sidecar's certificate carries, needs the CA the sidecar's certificate is checked against."
+            "A client certificate, or the name that the sentinel server's certificate carries, needs the CA that the sentinel server's certificate is checked against."
         )
     if (listener_cert is None) != (listener_key is None):
         raise ValueError("The listener's certificate is given with its key.")
@@ -157,7 +157,7 @@ def envoy_config(
         and not any(provider.tls for provider in providers.values())
     ):
         raise ValueError(
-            "Requiring post-quantum key exchange applies to TLS, to the sidecar, to a provider or on the listener, and none of them uses it."
+            "Requiring post-quantum key exchange applies to TLS: to the sentinel server, to a provider or on the listener. None of them uses it."
         )
     sidecar_tls = (
         _SidecarTls(

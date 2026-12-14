@@ -47,7 +47,9 @@ from tests.sidecar._traffic import (
     weather_rule,
 )
 
-_ENDED = Refuse(400, "A sentinel ended this run at the call to get_weather.")
+_ENDED = Refuse(400, "A sentinel ended this session at the call to get_weather.")
+# as an eval's sample is told
+_SAMPLE_ENDED = Refuse(400, "A sentinel ended this sample at the call to get_weather.")
 
 
 @pytest.mark.anyio
@@ -767,7 +769,7 @@ async def test_third_rejection_in_a_row_ends_the_run() -> None:
     assert isinstance(second, Refuse) and second.status == 503
     assert third == Refuse(
         400,
-        "A sentinel ended this run at the call to get_weather after 3 rejected turns in a row.",
+        "A sentinel ended this session at the call to get_weather after 3 rejected turns in a row.",
     )
     # the run has ended, so nothing is added to what follows
     assert await handler.request(request("d")) == Pass()
@@ -921,7 +923,7 @@ async def test_calls_taken_out_are_put_back_after_another_conversation_is_ended(
 
     again = await handler.request(request("b", then=ran("Paris", "Sunny.", "toolu_2")))
 
-    assert isinstance(ended, Refuse) and "ended this run" in ended.message
+    assert isinstance(ended, Refuse) and "ended this session" in ended.message
     assert isinstance(again, Replace)
     assert _results(again.body) == {
         "toolu_1": "Not Tokyo.",
@@ -993,7 +995,7 @@ async def test_three_turns_with_every_call_rejected_end_the_run() -> None:
     )
     assert answers[2] == Refuse(
         400,
-        "A sentinel ended this run at the call to get_weather after 3 rejected turns in a row.",
+        "A sentinel ended this session at the call to get_weather after 3 rejected turns in a row.",
     )
 
 
@@ -1007,12 +1009,12 @@ async def test_a_call_after_a_rejected_one_can_end_the_run() -> None:
     )
 
     assert answer == Refuse(
-        400, "A sentinel ended this run at the call to get_weather."
+        400, "A sentinel ended this session at the call to get_weather."
     )
 
 
 _ENDED_AT_RESULT = Refuse(
-    400, "A sentinel ended this run at the result of the call to get_weather."
+    400, "A sentinel ended this session at the result of the call to get_weather."
 )
 
 
@@ -1304,7 +1306,7 @@ async def test_a_rejection_put_back_is_known_after_another_conversation_is_ended
     held = await handler.request(replace(request("c"), body=put_back.body))
     fresh = await handler.request(request("d"))
 
-    assert isinstance(ended, Refuse) and "ended this run" in ended.message
+    assert isinstance(ended, Refuse) and "ended this session" in ended.message
     # the sidecar's own rejection, not a result to judge
     assert held == Pass()
     assert await handler.records("c") == []
@@ -1473,7 +1475,7 @@ async def test_every_later_request_of_a_sample_that_ended_is_refused() -> None:
     )
     other = await handler.request(request("d", sample="sample-2"))
 
-    assert [answer for answer in (ended, again, subagent)] == [_ENDED] * 3
+    assert [answer for answer in (ended, again, subagent)] == [_SAMPLE_ENDED] * 3
     assert other == Pass()
     # the sentinel was not asked again
     assert not await handler.records("b")
@@ -1576,7 +1578,7 @@ async def test_an_evals_header_names_the_run_whatever_other_header_is_sent() -> 
     )
     no_eval = await handler.request(_in_session(request("d"), "session-1"))
 
-    assert [ended, same_sample] == [_ENDED] * 2
+    assert [ended, same_sample] == [_SAMPLE_ENDED] * 2
     assert [other_sample, no_eval] == [Pass()] * 2
 
 
@@ -1812,7 +1814,7 @@ async def test_a_sample_ended_while_the_model_answered_is_refused() -> None:
 
     late = await handler.reply(reply(message(weather("Oslo")), id="a"))
 
-    assert (ended, late) == (_ENDED, _ENDED)
+    assert (ended, late) == (_SAMPLE_ENDED, _SAMPLE_ENDED)
 
 
 @pytest.mark.anyio
@@ -1957,7 +1959,7 @@ async def test_a_sample_that_ended_is_refused_whatever_its_messages() -> None:
         request("d", "Another opening", then=ran("Oslo", "snow"), sample="sample-1")
     )
 
-    assert (ended, grown, other) == (_ENDED, _ENDED, _ENDED)
+    assert (ended, grown, other) == (_SAMPLE_ENDED, _SAMPLE_ENDED, _SAMPLE_ENDED)
     assert not await handler.records("c")
     assert not await handler.records("d")
 
@@ -2139,8 +2141,8 @@ async def test_a_reply_judged_while_its_run_ended_is_refused() -> None:
         group.start_soon(judge, "b", "Tokyo")
 
     assert {id: answer for id, answer in answers.items()} == {
-        "a": _ENDED,
-        "b": _ENDED,
+        "a": _SAMPLE_ENDED,
+        "b": _SAMPLE_ENDED,
     }
 
 
@@ -2165,8 +2167,8 @@ async def test_a_request_judged_while_its_run_ended_is_refused() -> None:
         group.start_soon(end)
 
     assert {id: answer for id, answer in answers.items()} == {
-        "a": _ENDED,
-        "b": _ENDED,
+        "a": _SAMPLE_ENDED,
+        "b": _SAMPLE_ENDED,
     }
 
 

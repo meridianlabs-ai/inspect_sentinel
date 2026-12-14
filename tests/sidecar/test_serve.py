@@ -154,22 +154,24 @@ def test_defaults_are_one_port_and_a_shared_services_limits() -> None:
 
     assert (arguments["host"], arguments["port"]) == ("127.0.0.1", 8900)
     assert arguments["reject_status"] == 400
-    assert arguments["release"] == "whole"
     assert arguments["keepalive"] == 15.0
     assert arguments["judging_timeout"] == 600
     assert arguments["max_agent_calls"] == 60
     assert arguments["generate_config"] is None
     assert arguments["max_body_bytes"] == 64 * 1024 * 1024
-    assert arguments["run_expiry"] == 24 * 60 * 60
     assert arguments["timestamp_window"] == 300
     assert arguments["review_timeout"] is None
-    assert arguments["eval_results"] is True
     assert arguments["tasks_folder"] is None
     assert arguments["runtime_task_registration"] is True
     assert arguments["strictness"] == "open"
     assert arguments["task_expiry"] == 30 * 24 * 60 * 60
     assert arguments["max_task_registrations"] == 1000
     assert (arguments["envoy_port"], arguments["envoy_header"]) == (None, ())
+    # results are sent unless they are withheld, replies held whole, and a
+    # sample kept for a day
+    building = passed_on("--sentinel", "no_tokyo").building
+    assert (building["eval_results"], building["release"]) == (True, "whole")
+    assert building["run_expiry"] == 24 * 60 * 60
 
 
 def test_the_command_passes_on_every_option_its_functions_take() -> None:
@@ -211,21 +213,21 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
     (["--tls-key", "served.key"], "tls_key", "served.key"),
     (["--tls-client-ca", "ca.crt"], "tls_client_ca", "ca.crt"),
     (["--tls-post-quantum", "required"], "tls_post_quantum", "required"),
-    (["--release", "early"], "release", "early"),
+    (["--stream-release", "early"], "release", "early"),
     (["--keepalive", "5"], "keepalive", 5.0),
     (["--reject-status", "503"], "reject_status", 503),
     (["--judging-timeout", "30"], "judging_timeout", 30.0),
     (["--max-agent-calls", "12"], "max_agent_calls", 12),
     (["--review-timeout", "120"], "review_timeout", 120.0),
     (["--max-body-bytes", "1024"], "max_body_bytes", 1024),
-    (["--no-eval-results"], "eval_results", False),
+    (["--withhold-results"], "eval_results", False),
     (["--no-runtime-task-registration"], "runtime_task_registration", False),
     (["--strictness", "known_tasks"], "strictness", "known_tasks"),
     (["--task-expiry", "60"], "task_expiry", 60.0),
     (["--max-task-registrations", "5"], "max_task_registrations", 5),
     (["--timestamp-window", "45"], "timestamp_window", 45.0),
-    (["--run-header", "x-session"], "run_header", "x-session"),
-    (["--run-expiry", "600"], "run_expiry", 600.0),
+    (["--agent-session-header", "x-session"], "run_header", "x-session"),
+    (["--sample-expiry", "600"], "run_expiry", 600.0),
     (["--record-log", "stdout"], "record_log", "stdout"),
     (["--record-log-fallback", "fail_closed"], "record_log_fallback", "fail_closed"),
 ]
@@ -270,7 +272,7 @@ async def test_handler_is_built_from_the_arguments() -> None:
 
 @pytest.mark.anyio
 async def test_an_inspect_client_can_be_sent_only_what_it_acts_on() -> None:
-    handler = serve_handler("--sentinel", "no_tokyo", "--no-eval-results")
+    handler = serve_handler("--sentinel", "no_tokyo", "--withhold-results")
     await holding(handler)
     headers = inspect_headers(irid="irid-1", epoch=1)
     await handler.request(replace(request(), headers=headers))
@@ -559,9 +561,9 @@ server:
   reject_status: 503
   judging_timeout: 30
   max_agent_calls: 12
-  release: early
+  stream_release: early
   keepalive: 5
-  eval_results: false
+  withhold_results: true
   runtime_task_registration: false
   strictness: known_tasks
   task_expiry: 60
@@ -571,7 +573,7 @@ server:
   envoy:
     port: 9001
     headers: [x-team]
-tasks_folder: tasks
+tasks: tasks
 """
 
 
@@ -584,10 +586,10 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
     assert arguments["model_role"] == ("monitor=mockllm/model",)
     assert (arguments["port"], arguments["reject_status"]) == (9000, 503)
     assert (arguments["judging_timeout"], arguments["max_agent_calls"]) == (30, 12)
-    assert arguments["release"] == "early"
+    assert arguments["stream_release"] == "early"
     assert arguments["keepalive"] == 5
-    assert (arguments["eval_results"], arguments["runtime_task_registration"]) == (
-        False,
+    assert (arguments["withhold_results"], arguments["runtime_task_registration"]) == (
+        True,
         False,
     )
     assert arguments["strictness"] == "known_tasks"
@@ -600,6 +602,43 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
     assert arguments["tasks_folder"] == str(tmp_path.resolve() / "tasks")
     # the sentinel is built from the file's sentinel, which the core reads
     assert arguments["sentinel"] == {"name": "no_tokyo"}
+
+
+def test_the_tasks_folders_old_name_still_names_it_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\ntasks_folder: tasks\n")
+    # the server's own log, where its other warnings go, read there alone:
+    # whether it reaches the root depends on whether uvicorn configured it
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            arguments = serve_options("--sentinel", str(config))
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert arguments["tasks_folder"] == str(tmp_path.resolve() / "tasks")
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "`tasks_folder` is deprecated" in warning
+
+
+def test_the_tasks_folders_old_name_with_no_value_is_still_read_as_no_folder(
+    tmp_path: Path,
+) -> None:
+    # as it was before the name was deprecated; `tasks:` with no value is refused
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\ntasks_folder:\n")
+
+    arguments = serve_options("--sentinel", str(config))
+
+    assert arguments["tasks_folder"] is None
 
 
 @pytest.mark.parametrize(
@@ -629,17 +668,17 @@ def test_an_option_turns_back_on_what_the_stanza_turned_off(
     config = tmp_path / "sentinel.yaml"
     config.write_text(
         "sentinel:\n  name: no_tokyo\n"
-        "server:\n  eval_results: false\n  runtime_task_registration: false\n"
+        "server:\n  withhold_results: true\n  runtime_task_registration: false\n"
     )
     file = ["--sentinel", str(config)]
-    on = ["--eval-results", "--runtime-task-registration"]
+    on = ["--no-withhold-results", "--runtime-task-registration"]
 
     off = serve_options(*file)
     arguments = serve_options(*(file + on if first == "the file" else on + file))
 
-    assert (off["eval_results"], off["runtime_task_registration"]) == (False, False)
-    assert (arguments["eval_results"], arguments["runtime_task_registration"]) == (
-        True,
+    assert (off["withhold_results"], off["runtime_task_registration"]) == (True, False)
+    assert (arguments["withhold_results"], arguments["runtime_task_registration"]) == (
+        False,
         True,
     )
 
@@ -707,7 +746,28 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
             "and nothing else",
         ),
         ("server:\n  port: 9000\n", "and nothing else"),
-        ("sentinel:\n  name: no_tokyo\ntasks_folder: [a]\n", "a folder's path"),
+        ("sentinel:\n  name: no_tokyo\ntasks: [a]\n", "a folder's path"),
+        (
+            "sentinel:\n  name: no_tokyo\nserver:\n  run_header: a\n  agent_session_header:\n",
+            "give only `agent_session_header`",
+        ),
+        (
+            "sentinel:\n  name: no_tokyo\nserver:\n  run_expiry: 60\n  sample_expiry:\n",
+            "give only `sample_expiry`",
+        ),
+        (
+            "sentinel:\n  name: no_tokyo\nserver:\n  release: early\n  stream_release:\n",
+            "give only `stream_release`",
+        ),
+        (
+            "sentinel:\n  name: no_tokyo\nserver:\n  eval_results: true\n  withhold_results:\n",
+            "give only `withhold_results`",
+        ),
+        ("sentinel:\n  name: no_tokyo\ntasks:\n", "a folder's path"),
+        (
+            "sentinel:\n  name: no_tokyo\ntasks: a\ntasks_folder: b\n",
+            "give only `tasks`",
+        ),
         ("sentinel: [oops\n", "could not parse"),
         (
             "sentinel:\n  name: no_tokyo\n  name: no_paris\nserver:\n  port: 9000\n",
@@ -721,6 +781,12 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
         "another key",
         "no sentinel",
         "a tasks folder that isn't a path",
+        "the agent session header under its old name too",
+        "the sample expiry under its old name too",
+        "the stream release under its old name too",
+        "withholding results under its old name too",
+        "a tasks folder with no value",
+        "the tasks folder under its old name too",
         "not YAML",
         # read as the core reads a sentinel file, not with the last one winning
         "a key twice",
@@ -965,7 +1031,9 @@ def test_a_sidecar_writes_its_record_log_alone_on_standard_output(
 def test_the_handler_keeps_a_client_alive_as_the_arguments_say(
     given: list[str], keepalive: float | None
 ) -> None:
-    handler = serve_handler("--sentinel", "no_tokyo", "--release", "early", *given)
+    handler = serve_handler(
+        "--sentinel", "no_tokyo", "--stream-release", "early", *given
+    )
 
     assert handler.keepalive == keepalive
 
@@ -976,17 +1044,265 @@ def test_the_handler_names_runs_by_the_header_it_is_given(
 ) -> None:
     config = tmp_path / "sentinel.yaml"
     config.write_text(
-        "sentinel:\n  name: no_tokyo\nserver:\n  run_header: X-Claude-Code-Session-Id\n"
+        "sentinel:\n  name: no_tokyo\nserver:\n  agent_session_header: X-Claude-Code-Session-Id\n"
     )
     handler = (
         serve_handler(
-            "--sentinel", "no_tokyo", "--run-header", "X-Claude-Code-Session-Id"
+            "--sentinel",
+            "no_tokyo",
+            "--agent-session-header",
+            "X-Claude-Code-Session-Id",
         )
         if given == "option"
         else serve_handler("--sentinel", str(config))
     )
 
     assert handler.run_header == "x-claude-code-session-id"
+
+
+@pytest.mark.parametrize("given", ["option", "stanza"])
+def test_the_agent_session_headers_old_name_still_names_it_with_a_warning(
+    given: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  run_header: x-session\n")
+    # the server's own log, where its other warnings go, read there alone
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            handler = (
+                serve_handler("--sentinel", "no_tokyo", "--run-header", "x-session")
+                if given == "option"
+                else serve_handler("--sentinel", str(config))
+            )
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert handler.run_header == "x-session"
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "are deprecated" in warning
+    assert "--agent-session-header" in warning
+
+
+@pytest.mark.parametrize(
+    ("stanza", "given", "header"),
+    [
+        ("run_header: from-file", ["--run-header", "given"], "given"),
+        ("run_header: from-file", ["--agent-session-header", "given"], "given"),
+        ("agent_session_header: from-file", ["--run-header", "given"], "from-file"),
+        ("", ["--run-header", "old", "--agent-session-header", "new"], "new"),
+    ],
+    ids=[
+        "the old option over the old key, as before",
+        "the new option over the old key",
+        "the new key over the old option",
+        "the new option over the old one",
+    ],
+)
+def test_the_agent_session_headers_new_name_wins_over_its_old_one(
+    stanza: str, given: list[str], header: str, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"sentinel:\n  name: no_tokyo\nserver:\n  {stanza or 'port: 8900'}\n"
+    )
+
+    handler = serve_handler("--sentinel", str(config), *given)
+
+    assert handler.run_header == header
+
+
+@pytest.mark.parametrize("given", ["option", "stanza"])
+def test_withholding_results_by_its_old_name_still_withholds_them_with_a_warning(
+    given: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  eval_results: false\n")
+    # the server's own log, where its other warnings go, read there alone
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            handler = (
+                serve_handler("--sentinel", "no_tokyo", "--no-eval-results")
+                if given == "option"
+                else serve_handler("--sentinel", str(config))
+            )
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert handler.eval_results is False
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "are deprecated" in warning
+    assert "--withhold-results" in warning
+
+
+@pytest.mark.parametrize(
+    ("stanza", "given", "sent"),
+    [
+        ("eval_results: false", ["--eval-results"], True),
+        ("eval_results: false", ["--no-withhold-results"], True),
+        ("withhold_results: true", ["--eval-results"], False),
+        ("", ["--no-eval-results", "--no-withhold-results"], True),
+    ],
+    ids=[
+        "the old option over the old key, as before",
+        "the new option over the old key",
+        "the new key over the old option",
+        "the new option over the old one",
+    ],
+)
+def test_withholding_results_by_its_new_name_wins_over_its_old_one(
+    stanza: str, given: list[str], sent: bool, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"sentinel:\n  name: no_tokyo\nserver:\n  {stanza or 'port: 8900'}\n"
+    )
+
+    passed = passed_on("--sentinel", str(config), *given)
+
+    assert passed.building["eval_results"] is sent
+    assert passed.serving["eval_results"] is sent
+
+
+@pytest.mark.parametrize("given", ["option", "stanza"])
+def test_the_stream_releases_old_name_still_sets_it_with_a_warning(
+    given: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  release: early\n")
+    # the server's own log, where its other warnings go, read there alone
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            passed = (
+                passed_on("--sentinel", "no_tokyo", "--release", "early")
+                if given == "option"
+                else passed_on("--sentinel", str(config))
+            )
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert passed.building["release"] == "early"
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "are deprecated" in warning
+    assert "--stream-release" in warning
+
+
+@pytest.mark.parametrize(
+    ("stanza", "given", "release"),
+    [
+        ("release: early", ["--release", "whole"], "whole"),
+        ("release: early", ["--stream-release", "whole"], "whole"),
+        ("stream_release: early", ["--release", "whole"], "early"),
+        ("", ["--release", "whole", "--stream-release", "early"], "early"),
+    ],
+    ids=[
+        "the old option over the old key, as before",
+        "the new option over the old key",
+        "the new key over the old option",
+        "the new option over the old one",
+    ],
+)
+def test_the_stream_releases_new_name_wins_over_its_old_one(
+    stanza: str, given: list[str], release: str, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"sentinel:\n  name: no_tokyo\nserver:\n  {stanza or 'port: 8900'}\n"
+    )
+
+    passed = passed_on("--sentinel", str(config), *given)
+
+    assert passed.building["release"] == release
+
+
+@pytest.mark.parametrize("given", ["option", "stanza"])
+def test_the_sample_expirys_old_name_still_sets_it_with_a_warning(
+    given: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\nserver:\n  run_expiry: 600\n")
+    # the server's own log, where its other warnings go, read there alone
+    log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(log, "propagate", False)
+    log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            passed = (
+                passed_on("--sentinel", "no_tokyo", "--run-expiry", "600")
+                if given == "option"
+                else passed_on("--sentinel", str(config))
+            )
+    finally:
+        log.removeHandler(caplog.handler)
+
+    assert passed.building["run_expiry"] == 600
+    [warning] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "uvicorn.error" and r.levelno == logging.WARNING
+    ]
+    assert "are deprecated" in warning
+    assert "--sample-expiry" in warning
+
+
+@pytest.mark.parametrize(
+    ("stanza", "given", "expiry"),
+    [
+        ("run_expiry: 60", ["--run-expiry", "70"], 70),
+        ("run_expiry: 60", ["--sample-expiry", "70"], 70),
+        ("sample_expiry: 60", ["--run-expiry", "70"], 60),
+        ("", ["--run-expiry", "70", "--sample-expiry", "80"], 80),
+    ],
+    ids=[
+        "the old option over the old key, as before",
+        "the new option over the old key",
+        "the new key over the old option",
+        "the new option over the old one",
+    ],
+)
+def test_the_sample_expirys_new_name_wins_over_its_old_one(
+    stanza: str, given: list[str], expiry: float, tmp_path: Path
+) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"sentinel:\n  name: no_tokyo\nserver:\n  {stanza or 'port: 8900'}\n"
+    )
+
+    passed = passed_on("--sentinel", str(config), *given)
+
+    assert passed.building["run_expiry"] == expiry
 
 
 def test_no_header_names_a_run_by_default() -> None:
