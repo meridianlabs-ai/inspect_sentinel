@@ -943,7 +943,9 @@ def test_envoy_tls_settings_that_cant_be_written(
         envoy_config(**settings)  # type: ignore[arg-type] # each a file's path
 
 
-@pytest.mark.parametrize("option", ["--sidecar-tls", "--sidecar-ca"])
+@pytest.mark.parametrize(
+    "option", ["--server-tls", "--server-ca", "--sidecar-tls", "--sidecar-ca"]
+)
 def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
     generated = subprocess.run(
         [sys.executable, "-m", "inspect_sentinel.sidecar.envoy", option, ""],
@@ -953,6 +955,8 @@ def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
 
     assert generated.returncode == 2
     assert f"{option} is empty" in generated.stderr
+    # an old name refused is still told its new one
+    assert option.replace("--sidecar-", "--server-") in generated.stderr
     assert generated.stdout == ""
 
 

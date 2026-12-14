@@ -134,13 +134,13 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
             "listener_client_ca": "/tls/agents.crt",
         },
     ),
-    (["--sidecar-host", "sidecar"], {"sidecar_host": "sidecar"}),
-    (["--sidecar-port", "8910"], {"sidecar_port": 8910}),
+    (["--server-host", "sidecar"], {"sidecar_host": "sidecar"}),
+    (["--server-port", "8910"], {"sidecar_port": 8910}),
     (["--shim-port", "8912"], {"shim_port": 8912}),
     (["--no-eval-endpoint"], {"eval_endpoint": False}),
     # a folder names the three files `sentinel envoy certs` makes in it
     (
-        ["--sidecar-tls", "/run/tls"],
+        ["--server-tls", "/run/tls"],
         {
             "sidecar_ca": f"/run/tls/{CA_FILE}",
             "sidecar_client_cert": f"/run/tls/{ENVOY_CERT}",
@@ -149,7 +149,7 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
     ),
     # and a file named by its own option wins over the folder's, each alone
     (
-        ["--sidecar-tls", "/run/tls", "--sidecar-ca", "/etc/sentinel-ca.crt"],
+        ["--server-tls", "/run/tls", "--server-ca", "/etc/sentinel-ca.crt"],
         {
             "sidecar_ca": "/etc/sentinel-ca.crt",
             "sidecar_client_cert": f"/run/tls/{ENVOY_CERT}",
@@ -158,9 +158,9 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
     ),
     (
         [
-            *("--sidecar-tls", "/run/tls"),
-            *("--sidecar-client-cert", "/etc/client.crt"),
-            *("--sidecar-client-key", "/etc/client.key"),
+            *("--server-tls", "/run/tls"),
+            *("--server-client-cert", "/etc/client.crt"),
+            *("--server-client-key", "/etc/client.key"),
         ],
         {
             "sidecar_ca": f"/run/tls/{CA_FILE}",
@@ -169,7 +169,7 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
         },
     ),
     (
-        ["--sidecar-ca", "/etc/sentinel-ca.crt", "--sidecar-name", "sentinel.internal"],
+        ["--server-ca", "/etc/sentinel-ca.crt", "--server-name", "sentinel.internal"],
         {"sidecar_ca": "/etc/sentinel-ca.crt", "sidecar_name": "sentinel.internal"},
     ),
     (["--anthropic", "http://anthropic.test"], {"anthropic": "http://anthropic.test"}),
@@ -200,6 +200,69 @@ def test_each_option_reaches_the_configuration_envoy_is_written(
     assert written.output == envoy_yaml(**settings)
     # and it is not the configuration written with no option given
     assert written.output != envoy_yaml()
+
+
+def _envoy_config(*given: str) -> subprocess.CompletedProcess[str]:
+    # run as a process, so that the YAML on standard output and a warning on
+    # standard error stay apart, whichever click is installed
+    return subprocess.run(
+        [sys.executable, "-m", "inspect_sentinel.sidecar.envoy", *given],
+        capture_output=True,
+        text=True,
+    )
+
+
+_ENVOY_SERVER = [
+    *("--server-ca", "/etc/sentinel-ca.crt"),
+    *("--server-client-cert", "/etc/client.crt"),
+    *("--server-client-key", "/etc/client.key"),
+    *("--server-name", "sentinel.internal"),
+]
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        ["--server-host", "sentinel"],
+        ["--server-port", "8910"],
+        ["--server-tls", "/run/tls"],
+        _ENVOY_SERVER,
+    ],
+    ids=["host", "port", "tls", "ca, client certificate and key, and name"],
+)
+def test_envoy_configs_old_option_names_still_work_with_a_warning(
+    new: list[str],
+) -> None:
+    old = [given.replace("--server-", "--sidecar-") for given in new]
+
+    written = _envoy_config(*old)
+
+    assert written.returncode == 0, written.stderr
+    assert written.stdout == _envoy_config(*new).stdout
+    [warning] = written.stderr.splitlines()
+    assert "deprecated" in warning
+    assert all(name in warning for name in new if name.startswith("--server-"))
+
+
+@pytest.mark.parametrize(
+    ("given", "new"),
+    [
+        (["--sidecar-host", "old", "--server-host", "new"], ["--server-host", "new"]),
+        (
+            ["--sidecar-port", "8910", "--server-port", "8920"],
+            ["--server-port", "8920"],
+        ),
+        (["--sidecar-tls", "/old", "--server-tls", "/new"], ["--server-tls", "/new"]),
+    ],
+    ids=["host", "port", "tls"],
+)
+def test_envoy_configs_new_option_names_win_over_the_old(
+    given: list[str], new: list[str]
+) -> None:
+    written = _envoy_config(*given)
+
+    assert written.returncode == 0, written.stderr
+    assert written.stdout == _envoy_config(*new).stdout
 
 
 def test_help_is_shown_whatever_else_is_missing_or_wrong(tmp_path: Path) -> None:

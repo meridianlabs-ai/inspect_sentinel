@@ -9,6 +9,9 @@ from .. import certs
 from .._exchange import MAX_BODY_BYTES
 from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
 
+_SERVER_HOST = "127.0.0.1"
+_SERVER_PORT = 8900
+
 
 @click.command(
     "config",
@@ -31,13 +34,15 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
     help="Require a client certificate signed by a CA in this file of every agent. Needs --listener-cert.",
 )
 @click.option(
-    "--sidecar-host", default="127.0.0.1", help="Where Envoy reaches the sidecar."
+    "--server-host",
+    default=_SERVER_HOST,
+    help="Where Envoy reaches the sentinel server.",
 )
 @click.option(
-    "--sidecar-port",
+    "--server-port",
     type=int,
-    default=8900,
-    help="Where Envoy sends /sentinel/: the sidecar's --port, or its --eval-port.",
+    default=_SERVER_PORT,
+    help="Where Envoy sends /sentinel/: the sentinel server's --port, or its --eval-port.",
 )
 @click.option(
     "--shim-port", type=int, default=8902, help="The sentinel server's --envoy-port."
@@ -48,30 +53,38 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
     help="Route nothing under /sentinel/ to the sentinel server, for a server whose endpoint for evals has a port of its own.",
 )
 @click.option(
-    "--sidecar-tls",
+    "--server-tls",
     metavar="FOLDER",
-    help="Reach the sidecar over TLS, with the files `sentinel envoy certs` makes in FOLDER.",
+    help="Reach the sentinel server over TLS, with the files that `sentinel envoy certs` makes in FOLDER.",
 )
 @click.option(
-    "--sidecar-ca",
+    "--server-ca",
     metavar="PATH",
-    help="Reach the sidecar over TLS, checking its certificate against the CAs in this file.",
+    help="Reach the sentinel server over TLS, checking its certificate against the CAs in this file.",
 )
 @click.option(
-    "--sidecar-client-cert",
+    "--server-client-cert",
     metavar="PATH",
-    help="The client certificate Envoy presents to the sidecar, for its --tls-client-ca.",
+    help="The client certificate that Envoy presents to the sentinel server, for its --tls-client-ca.",
 )
 @click.option(
-    "--sidecar-client-key",
+    "--server-client-key",
     metavar="PATH",
-    help="The private key of --sidecar-client-cert.",
+    help="The private key of --server-client-cert.",
 )
 @click.option(
-    "--sidecar-name",
+    "--server-name",
     metavar="NAME",
-    help="The host name or IP address the sidecar's certificate must carry, if not --sidecar-host.",
+    help="The host name or IP address that the sentinel server's certificate must carry, if it is not --server-host.",
 )
+# the old names of the seven options above, for one release
+@click.option("--sidecar-host", hidden=True)
+@click.option("--sidecar-port", type=int, hidden=True)
+@click.option("--sidecar-tls", hidden=True)
+@click.option("--sidecar-ca", hidden=True)
+@click.option("--sidecar-client-cert", hidden=True)
+@click.option("--sidecar-client-key", hidden=True)
+@click.option("--sidecar-name", hidden=True)
 @click.option(
     "--anthropic",
     default="https://api.anthropic.com",
@@ -119,10 +132,17 @@ def envoy_config_command(
     listener_cert: str | None,
     listener_key: str | None,
     listener_client_ca: str | None,
-    sidecar_host: str,
-    sidecar_port: int,
+    server_host: str,
+    server_port: int,
     shim_port: int,
     no_eval_endpoint: bool,
+    server_tls: str | None,
+    server_ca: str | None,
+    server_client_cert: str | None,
+    server_client_key: str | None,
+    server_name: str | None,
+    sidecar_host: str | None,
+    sidecar_port: int | None,
     sidecar_tls: str | None,
     sidecar_ca: str | None,
     sidecar_client_cert: str | None,
@@ -138,7 +158,32 @@ def envoy_config_command(
     post_quantum: Literal["preferred", "required"],
 ) -> None:
     refuse_swallowed_options(ctx)
+    old = [
+        f"--sidecar-{name}"
+        for name, value in {
+            "host": sidecar_host,
+            "port": sidecar_port,
+            "tls": sidecar_tls,
+            "ca": sidecar_ca,
+            "client-cert": sidecar_client_cert,
+            "client-key": sidecar_client_key,
+            "name": sidecar_name,
+        }.items()
+        if value is not None
+    ]
+    if old:
+        # first, so that an old name refused below is still told its new one
+        new = [name.replace("--sidecar-", "--server-") for name in old]
+        click.echo(
+            f"Warning: {' and '.join(old)} {'is' if len(old) == 1 else 'are'} deprecated, and will be removed in a later release: use {' and '.join(new)}.",
+            err=True,
+        )
     for option, value in {
+        "--server-tls": server_tls,
+        "--server-ca": server_ca,
+        "--server-client-cert": server_client_cert,
+        "--server-client-key": server_client_key,
+        "--server-name": server_name,
         "--sidecar-tls": sidecar_tls,
         "--sidecar-ca": sidecar_ca,
         "--sidecar-client-cert": sidecar_client_cert,
@@ -151,13 +196,31 @@ def envoy_config_command(
         # an empty value, as from an unset variable, would turn TLS off
         if value == "":
             raise click.UsageError(f"{option} is empty.", ctx)
-    folder = PurePosixPath(sidecar_tls) if sidecar_tls is not None else None
+    if old:
+        # an old name is used where its new one is left at its default: the
+        # new name wins wherever it is given a value of its own
+        if sidecar_host is not None and server_host == _SERVER_HOST:
+            server_host = sidecar_host
+        if sidecar_port is not None and server_port == _SERVER_PORT:
+            server_port = sidecar_port
+        server_tls = server_tls if server_tls is not None else sidecar_tls
+        server_ca = server_ca if server_ca is not None else sidecar_ca
+        server_client_cert = (
+            server_client_cert
+            if server_client_cert is not None
+            else sidecar_client_cert
+        )
+        server_client_key = (
+            server_client_key if server_client_key is not None else sidecar_client_key
+        )
+        server_name = server_name if server_name is not None else sidecar_name
+    folder = PurePosixPath(server_tls) if server_tls is not None else None
     try:
         sys.stdout.write(
             envoy_yaml(
                 port=port,
-                sidecar_host=sidecar_host,
-                sidecar_port=sidecar_port,
+                sidecar_host=server_host,
+                sidecar_port=server_port,
                 shim_port=shim_port,
                 anthropic=None if no_anthropic else anthropic,
                 openai=None if no_openai else openai,
@@ -165,11 +228,10 @@ def envoy_config_command(
                 message_timeout=message_timeout,
                 ca_file=ca_file,
                 eval_endpoint=not no_eval_endpoint,
-                sidecar_ca=sidecar_ca or _in(folder, certs.CA_FILE),
-                sidecar_client_cert=sidecar_client_cert
-                or _in(folder, certs.ENVOY_CERT),
-                sidecar_client_key=sidecar_client_key or _in(folder, certs.ENVOY_KEY),
-                sidecar_name=sidecar_name,
+                sidecar_ca=server_ca or _in(folder, certs.CA_FILE),
+                sidecar_client_cert=server_client_cert or _in(folder, certs.ENVOY_CERT),
+                sidecar_client_key=server_client_key or _in(folder, certs.ENVOY_KEY),
+                sidecar_name=server_name,
                 listener_cert=listener_cert,
                 listener_key=listener_key,
                 listener_client_ca=listener_client_ca,
