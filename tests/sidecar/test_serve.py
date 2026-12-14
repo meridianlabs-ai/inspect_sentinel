@@ -629,6 +629,18 @@ def test_the_tasks_folders_old_name_still_names_it_with_a_warning(
     assert "`tasks_folder` is deprecated" in warning
 
 
+def test_the_tasks_folders_old_name_with_no_value_is_still_read_as_no_folder(
+    tmp_path: Path,
+) -> None:
+    # as it was before the name was deprecated; `tasks:` with no value is refused
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: no_tokyo\ntasks_folder:\n")
+
+    arguments = serve_options("--sentinel", str(config))
+
+    assert arguments["tasks_folder"] is None
+
+
 @pytest.mark.parametrize(
     "given",
     [["--reject-status", "400"], ["--reject-status=400"]],

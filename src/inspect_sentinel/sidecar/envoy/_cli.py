@@ -3,14 +3,12 @@ from pathlib import PurePosixPath
 from typing import Literal
 
 import click
+from click.core import ParameterSource
 
 from ..._cli.util import refuse_swallowed_options
 from .. import certs
 from .._exchange import MAX_BODY_BYTES
 from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
-
-_SERVER_HOST = "127.0.0.1"
-_SERVER_PORT = 8900
 
 
 @click.command(
@@ -35,13 +33,13 @@ _SERVER_PORT = 8900
 )
 @click.option(
     "--server-host",
-    default=_SERVER_HOST,
+    default="127.0.0.1",
     help="Where Envoy reaches the sentinel server.",
 )
 @click.option(
     "--server-port",
     type=int,
-    default=_SERVER_PORT,
+    default=8900,
     help="Where Envoy sends /sentinel/: the sentinel server's --port, or its --eval-port.",
 )
 @click.option(
@@ -197,11 +195,11 @@ def envoy_config_command(
         if value == "":
             raise click.UsageError(f"{option} is empty.", ctx)
     if old:
-        # an old name is used where its new one is left at its default: the
-        # new name wins wherever it is given a value of its own
-        if sidecar_host is not None and server_host == _SERVER_HOST:
+        # an old name is used where its new one isn't given: the new name wins
+        # wherever it is given, even at its default value
+        if sidecar_host is not None and _not_given(ctx, "server_host"):
             server_host = sidecar_host
-        if sidecar_port is not None and server_port == _SERVER_PORT:
+        if sidecar_port is not None and _not_given(ctx, "server_port"):
             server_port = sidecar_port
         server_tls = server_tls if server_tls is not None else sidecar_tls
         server_ca = server_ca if server_ca is not None else sidecar_ca
@@ -240,6 +238,10 @@ def envoy_config_command(
         )
     except ValueError as ex:
         raise click.UsageError(str(ex), ctx) from None
+
+
+def _not_given(ctx: click.Context, name: str) -> bool:
+    return ctx.get_parameter_source(name) is ParameterSource.DEFAULT
 
 
 def _in(folder: PurePosixPath | None, name: str) -> str | None:

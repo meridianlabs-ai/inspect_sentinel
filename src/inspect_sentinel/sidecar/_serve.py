@@ -579,9 +579,10 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
             config,
         )
     folder = content.get(key)
-    # a key given with no value, as `tasks:` alone, is refused too, rather than
-    # read as no folder
-    if key in content and not isinstance(folder, str):
+    # `tasks:` with no value is refused, rather than read as no folder; the
+    # old name reads it as no folder, as it did before it was deprecated
+    empty_old_key = key == "tasks_folder" and folder is None
+    if key in content and not isinstance(folder, str) and not empty_old_key:
         raise ValueError(f"{config}: `{key}` is a folder's path.")
     return content["sentinel"], settings, folder
 

@@ -253,8 +253,17 @@ def test_envoy_configs_old_option_names_still_work_with_a_warning(
             ["--server-port", "8920"],
         ),
         (["--sidecar-tls", "/old", "--server-tls", "/new"], ["--server-tls", "/new"]),
+        # given at its default value, the new name still wins
+        (
+            ["--server-host", "127.0.0.1", "--sidecar-host", "other"],
+            ["--server-host", "127.0.0.1"],
+        ),
+        (
+            ["--server-port", "8900", "--sidecar-port", "8910"],
+            ["--server-port", "8900"],
+        ),
     ],
-    ids=["host", "port", "tls"],
+    ids=["host", "port", "tls", "host at its default", "port at its default"],
 )
 def test_envoy_configs_new_option_names_win_over_the_old(
     given: list[str], new: list[str]
