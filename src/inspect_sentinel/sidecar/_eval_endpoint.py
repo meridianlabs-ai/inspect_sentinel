@@ -707,12 +707,12 @@ def eval_routes(
             if not results and asked.method in _RESULTS:
                 raise RpcError(
                     METHOD_NOT_FOUND,
-                    f"This sidecar doesn't send results, so there is no method {asked.method!r}.",
+                    f"This sentinel server withholds its results, so there is no method {asked.method!r}.",
                 )
             if not results and asked.method in _REVIEW:
                 raise RpcError(
                     METHOD_NOT_FOUND,
-                    f"This sidecar sends an eval no results, so it asks no person through an eval and does not serve the method {asked.method!r}.",
+                    f"This sentinel server withholds its results, so it asks no person through an eval and does not serve the method {asked.method!r}.",
                 )
             response = answered(
                 id, await _answer(handler, asked.method, asked.params, results)
@@ -746,7 +746,7 @@ def eval_routes(
         if not results:
             return JSONResponse(
                 {
-                    "error": "This sidecar doesn't send results, so it asks no person through an eval, and holds no reply for one."
+                    "error": "This sentinel server withholds its results, so it asks no person through an eval, and holds no reply for one."
                 },
                 status_code=404,
             )
@@ -809,7 +809,7 @@ async def _answered(
             ):
                 raise RpcError(
                     UNKNOWN_TASK,
-                    f"The sidecar holds no token for the eval {given.eval_id!r}, as after a restart or once it expired, so the eval registers the task again with its token.",
+                    f"The sentinel server holds no token for the eval {given.eval_id!r}, as after a restart or once it expired, so the eval registers the task again with its token.",
                 )
         registration = TaskRegistration.model_validate(
             given.model_dump(include=set(TaskRegistration.model_fields))
@@ -841,7 +841,7 @@ async def _answered(
         if not holds:
             raise RpcError(
                 UNKNOWN_TASK,
-                f"The sidecar holds nothing of the eval {given.eval_id!r}, which registers the task again.",
+                f"The sentinel server holds nothing of the eval {given.eval_id!r}, which registers the task again.",
             )
         sample = SampleFacts.model_validate(
             given.model_dump(include=set(SampleFacts.model_fields))
@@ -961,7 +961,7 @@ async def _answered(
         if run is None:
             raise RpcError(
                 UNKNOWN_SAMPLE,
-                f"The sidecar holds nothing for the sample {given.sample_uuid!r}.",
+                f"The sentinel server holds nothing for the sample {given.sample_uuid!r}.",
             )
         totals = run.totals
         return SampleResultResult(
@@ -1018,7 +1018,7 @@ async def _answer_question(
     ):
         raise RpcError(
             UNKNOWN_QUESTION,
-            f"The sidecar holds nothing for the eval {given.eval_id!r}, so it holds no question for it.",
+            f"The sentinel server holds nothing for the eval {given.eval_id!r}, so it holds no question for it.",
         )
     try:
         handler.answer_question(given.eval_id, given.id, given.decision, given.reason)

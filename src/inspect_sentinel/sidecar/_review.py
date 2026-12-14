@@ -444,7 +444,7 @@ class Reviews:
         question = self._open.get(id)
         if receipt is not None or question is None or question.eval_id != eval_id:
             raise UnknownQuestionError(
-                f"The sidecar holds no question {id!r} for the eval {eval_id!r}. It may have closed without an answer, or its sample may have ended."
+                f"The sentinel server holds no question {id!r} for the eval {eval_id!r}. It may have closed without an answer, or its sample may have ended."
             )
         if question.answer is not None:
             # Already answered, and the receipt has since been dropped. The

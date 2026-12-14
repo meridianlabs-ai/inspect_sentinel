@@ -2400,7 +2400,7 @@ async def test_a_header_is_accepted_only_within_the_window(
     else:
         assert isinstance(answer, Refuse) and answer.status == 400
         way = "behind" if off < 0 else "ahead of"
-        assert f"301 seconds {way} the sidecar's clock" in answer.message
+        assert f"301 seconds {way} the sentinel server's clock" in answer.message
         assert not await _kept(handler, "irid-x")
 
 

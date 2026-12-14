@@ -5327,7 +5327,7 @@ async def test_a_sidecar_that_sends_no_results_serves_no_judged_reply() -> None:
         answered = await _judged_reply(client)
 
     assert answered.status_code == 404
-    assert "doesn't send results" in answered.json()["error"]
+    assert "withholds its results" in answered.json()["error"]
 
 
 @pytest.mark.anyio

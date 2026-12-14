@@ -246,19 +246,19 @@ FAILED_TRY = "x-sentinel-failed-try"
 
 _NO_CALL_NAMED = Refuse(
     400,
-    f"The request has no {INSPECT_CONTEXT} header, so the sidecar cannot tell which model call's judged reply to return.",
+    f"The request has no {INSPECT_CONTEXT} header, so the sentinel server cannot tell which model call's judged reply to return.",
 )
 _NO_JUDGED_REPLY = Refuse(
     400,
-    f"This sidecar holds no reply for a model call of the eval with this {REQUEST_ID}. Either no person was asked about the call, or the sidecar no longer keeps what it held for it. An eval gets a call's state with request_result.",
+    f"This sentinel server holds no reply for a model call of the eval with this {REQUEST_ID}. Either no person was asked about the call, or the sentinel server no longer keeps what it held for it. An eval gets a call's state with request_result.",
 )
 _NOT_ENDED = Refuse(
     400,
-    "This model call has not ended, so the sidecar holds no reply for the eval yet. An eval gets the call's state with request_result.",
+    "This model call has not ended, so the sentinel server holds no reply for the eval yet. An eval gets the call's state with request_result.",
 )
 _NOT_GOING_ON = Refuse(
     400,
-    "This model call ended without its turn going ahead, so the sidecar holds no reply for the eval. An eval gets the call's result with request_result.",
+    "This model call ended without its turn going ahead, so the sentinel server holds no reply for the eval. An eval gets the call's result with request_result.",
 )
 
 # A model call a person was asked about is kept after it has ended, with its reply, for
@@ -1959,11 +1959,11 @@ class Handler:
             )
         if outcome == "tokens_full":
             raise RegistrationsFullError(
-                f"This sidecar already keeps the {self._max_task_registrations} tasks registered by evals that it takes, or the tokens of as many evals. One is taken again once a kept task or token expires."
+                f"This sentinel server already keeps the {self._max_task_registrations} tasks registered by evals that it takes, or the tokens of as many evals. One is taken again once a kept task or token expires."
             )
         if outcome == "full":
             raise RegistrationsFullError(
-                f"This sidecar already keeps the {self._max_task_registrations} tasks registered by evals that it takes. One is taken again once a kept task expires."
+                f"This sentinel server already keeps the {self._max_task_registrations} tasks registered by evals that it takes. One is taken again once a kept task expires."
             )
 
     async def keep_eval_token(self, eval_id: str, token: str) -> None:
@@ -2398,7 +2398,7 @@ class Handler:
             return None
         if not self._runtime_task_registration:
             raise RegistrationError(
-                "This sidecar takes no tasks registered by an eval."
+                "This sentinel server takes no tasks registered by an eval."
             )
         granted = min(expiry if expiry is not None else TASK_EXPIRY, self._task_expiry)
         kept = RegisteredTask(registration)
@@ -2451,12 +2451,12 @@ class Handler:
         kept = await self._state.registration(eval_id, task)
         if kept is None:
             raise UnknownTaskError(
-                f"This sidecar holds no registration of the task {task!r} by the eval {eval_id!r}. Register the task, then complete the sample's registration."
+                f"This sentinel server holds no registration of the task {task!r} by the eval {eval_id!r}. Register the task, then complete the sample's registration."
             )
         if sample.sample_id not in kept.sample_ids:
             if self._strictness == "registered_only":
                 raise RegistrationError(
-                    f"This sidecar takes only the samples a task's registration names, and the registration of {task!r} doesn't name the sample {sample.sample_id!r}."
+                    f"This sentinel server takes only the samples a task's registration names, and the registration of {task!r} doesn't name the sample {sample.sample_id!r}."
                 )
         if run is not None:
             ended = await self._state.peek_run(_run_key(True, run))
@@ -2472,7 +2472,7 @@ class Handler:
 
     def _full(self, task: str, held: int) -> RegistrationsFullError:
         return RegistrationsFullError(
-            f"The registration of {task!r} would hold {held} bytes, and this sidecar keeps no more than {self._max_registration_bytes} for a task: its registration, and the facts of each sample with a run in progress."
+            f"The registration of {task!r} would hold {held} bytes, and this sentinel server keeps no more than {self._max_registration_bytes} for a task: its registration, and the facts of each sample with a run in progress."
         )
 
     def _view(self, call: ToolCall, run: Run) -> ToolCallView:
