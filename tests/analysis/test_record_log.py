@@ -256,17 +256,19 @@ async def test_a_record_log_is_read_among_other_lines_and_other_logs(
     (alone / "second.log").write_text(other.getvalue())
     # the two logs interleaved on one stream with another program's lines, an
     # entry read twice, one this reader doesn't read, one that is broken, one
-    # cut short, and a line nested deeper than a JSON decoder goes
+    # whose time isn't in UTC, one cut short, and a line nested deeper than a
+    # JSON decoder goes
     mixed = [
         "INFO: Started server process",
         '{"not": "an entry"}',
         lines[0],
         others[0],
-        json.dumps({**json.loads(lines[1]), "version": 2}),
+        json.dumps({**json.loads(lines[1]), "version": 3}),
         json.dumps(
             {k: v for k, v in json.loads(others[0]).items() if k != "step_id"}
             | {"type": "review", "sequence": 999}
         ),
+        json.dumps({**json.loads(lines[1]), "time": "2026-12-15T23:32:18+00:60"}),
         *lines[1:],
         lines[0],
         *others[1:],
@@ -282,9 +284,42 @@ async def test_a_record_log_is_read_among_other_lines_and_other_logs(
 
     assert read == _steps(read_record_log(alone))
     assert {s["log"] for s in read} == {first.record_log_id, second.record_log_id}
-    # the three that name a record log and can't be read are said to be
+    # the four that name a record log and can't be read are said to be
     [warned] = [r.getMessage() for r in caplog.records]
-    assert "3 lines of" in warned
+    assert "4 lines of" in warned
+
+
+@pytest.mark.anyio
+async def test_a_version_1_log_with_times_in_seconds_reads_as_the_same(
+    tmp_path: Path,
+) -> None:
+    out = io.StringIO()
+    handler = await _agent_with_no_eval(out)
+    assert handler.flush_record_log(5)
+    written = tmp_path / "written.log"
+    written.write_text(out.getvalue())
+
+    def in_seconds(entry: dict[str, Any]) -> dict[str, Any]:
+        # as version 1 wrote it: each time in seconds since the epoch
+        return {"version": 1} | {
+            name: datetime.fromisoformat(value).timestamp()
+            if name
+            in ("time", "timestamp", "completed", "asked", "answered", "resolved")
+            and isinstance(value, str)
+            else value
+            for name, value in entry.items()
+            if name != "version"
+        }
+
+    old = tmp_path / "old.log"
+    old.write_text(
+        "".join(
+            json.dumps(in_seconds(json.loads(line))) + "\n"
+            for line in out.getvalue().splitlines()
+        )
+    )
+
+    assert _steps(read_record_log(old)) == _steps(read_record_log(written))
 
 
 def test_a_record_log_of_no_entries_gives_no_rows(tmp_path: Path) -> None:

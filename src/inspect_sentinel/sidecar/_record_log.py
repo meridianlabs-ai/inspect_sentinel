@@ -13,6 +13,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TextIO, TypeAlias
 
 import anyio
@@ -33,8 +34,18 @@ from ._review import Review
 if TYPE_CHECKING:
     from ._state import SampleNumbers
 
-RECORD_LOG_VERSION = 1
-"""The version of the record log's entries, which every entry carries as `version`."""
+RECORD_LOG_VERSION = 2
+"""The version of the record log's entries, which every entry carries as `version`. Version 2 writes times as ISO 8601 in UTC, where version 1 wrote seconds since the epoch."""
+
+
+def _utc(seconds: float | None) -> str | None:
+    # a time as an eval's log writes one: ISO 8601 in UTC, to the microsecond,
+    # so that a log system reads it as a time and the text sorts as the time
+    if seconds is None:
+        return None
+    moment = datetime.fromtimestamp(seconds, timezone.utc)
+    return moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
 
 RecordLogFallback: TypeAlias = Literal["fail_open", "fail_closed"]
 """What a sidecar does once an entry can't be written to its record log: under `fail_open` it carries on, with a warning, and under `fail_closed` it is out of service until it restarts, handing nothing on that lets a call go on. As the LiteLLM guardrail's `unreachable_fallback` names its two choices."""
@@ -225,7 +236,7 @@ class EntryWriter:
                         if numbered is not None
                         else {}
                     ),
-                    "time": time.time(),
+                    "time": _utc(time.time()),
                     "type": entry_type,
                     "sentinel": self._sentinel,
                     **(_where(where) if where is not None else {}),
@@ -627,8 +638,8 @@ def record_fields(record: Record, step_id: str) -> dict[str, Any]:
         }
     if record.timestamp is not None:
         fields |= {
-            "timestamp": record.timestamp,
-            "completed": record.completed,
+            "timestamp": _utc(record.timestamp),
+            "completed": _utc(record.completed),
             "working_time": record.working_time,
         }
     if record.fetches:
@@ -687,13 +698,13 @@ def review_fields(
         "id": review.id,
         **channel_fields,
         "try_number": try_number,
-        "asked": review.asked,
+        "asked": _utc(review.asked),
         "decision": review.decision,
         "reason": review.reason,
-        "answered": review.answered,
+        "answered": _utc(review.answered),
         "resolution": review.resolution,
         "cause": review.cause,
-        "resolved": review.resolved,
+        "resolved": _utc(review.resolved),
     }
 
 

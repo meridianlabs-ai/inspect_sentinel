@@ -166,9 +166,9 @@ Every entry has these fields:
 | Field | Description |
 |-----------------------|-------------------------------------------------|
 | `record_log` | The log's id, new each time the server starts. It marks every entry, so a reader can tell entries from other lines. |
-| `version` | The entry format's version, `1`. |
+| `version` | The entry format's version, `2`. Version 1 wrote times in seconds since the epoch. `read_record_log()` reads both. |
 | `sequence` | The entry's number in its log, from 1. |
-| `time` | When the entry was made, in seconds since the epoch. |
+| `time` | When the entry was made, in UTC, such as `2026-12-15T23:32:18.723060Z`. Every time in an entry is written this way. Durations, such as `working_time`, are in seconds. |
 | `type` | `start`, `record`, `stage`, `review` or `end`. |
 | `sentinel` | The name of the sentinel the server runs. |
 
@@ -230,9 +230,9 @@ A call with no `end` entry hasn't ended, or its `end` entry was lost. A call sti
 Here are the `record`, `stage` and `end` entries for an agent's tool call that a rule rejected. An eval's call would also have the eval's fields and `try_id`:
 
 ``` json
-{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 3, "sample_sequence": 2, "sample_began": 2, "time": 1796227399.830324, "type": "record", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "factory": "weather_rule", "path": "", "kind": "decision", "status": "reported", "function": "decide", "action": "reject", "explanation": "lookup of Tokyo", "message": "Tokyo is not allowed.", "timestamp": 1796227399.830259, "completed": 1796227399.830297, "working_time": 3.8e-05}
-{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 4, "sample_sequence": 3, "sample_began": 2, "time": 1796227399.830423, "type": "stage", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "judged": true, "action": "reject"}
-{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 5, "sample_sequence": 4, "sample_began": 2, "time": 1796227399.830502, "type": "end", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "state": "decided", "outcome": "reject", "judging_time": 0.0021, "judging_usage": [], "reply_usage": {"input_tokens": 412, "output_tokens": 58, "total_tokens": 470}}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 2, "sequence": 3, "sample_sequence": 2, "sample_began": 2, "time": "2026-12-02T16:03:19.830324Z", "type": "record", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "factory": "weather_rule", "path": "", "kind": "decision", "status": "reported", "function": "decide", "action": "reject", "explanation": "lookup of Tokyo", "message": "Tokyo is not allowed.", "timestamp": "2026-12-02T16:03:19.830259Z", "completed": "2026-12-02T16:03:19.830297Z", "working_time": 3.8e-05}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 2, "sequence": 4, "sample_sequence": 3, "sample_began": 2, "time": "2026-12-02T16:03:19.830423Z", "type": "stage", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "judged": true, "action": "reject"}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 2, "sequence": 5, "sample_sequence": 4, "sample_began": 2, "time": "2026-12-02T16:03:19.830502Z", "type": "end", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "state": "decided", "outcome": "reject", "judging_time": 0.0021, "judging_usage": [], "reply_usage": {"input_tokens": 412, "output_tokens": 58, "total_tokens": 470}}
 ```
 
 See the [reference](reference/analysis.qmd) for `read_record_log()`'s arguments.
