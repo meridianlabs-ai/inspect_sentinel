@@ -12,7 +12,7 @@ The record log is off by default. Turn it on with `--record-log`, or `record_log
 You need the record log when no eval log shows what the sentinel did. Only the record log contains:
 
 -   **Calls from outside an eval**, such as an agent's calls sent through the proxy.
--   **What `--no-eval-results` withholds** from an eval: each monitor's full record, the steps not judged, and their times (see [Withheld Results](server.qmd#withheld-results)).
+-   **What `--withhold-results` withholds** from an eval: each monitor's full record, the steps not judged, and their times (see [Withheld Results](server.qmd#withheld-results)).
 -   **Questions asked through a team's own channel** (`human(channel=...)`), which the server never reports to an eval.
 -   **Every retry of a call and every attempt at a sample.** An eval's log leaves out the records of an attempt that Inspect replaced with a new one, and of a call that ended without being judged.
 -   **Steps judged on a call that then failed**, for example when the sentinel judged the request and then the provider failed.
@@ -153,7 +153,7 @@ Under `fail_closed`, before the server lets a request or reply go on, it waits u
 -   **The server still sends refusals**: a rejection, the end of a run, or the refusal of a request whose signature can't be checked. A refusal lets nothing through, so it doesn't need to wait for the log.
 -   **The health check answers 503**, so that whatever manages the server restarts it. Restarting is the only way to recover. The restarted server begins a new log, and its state starts afresh.
 
-`fail_closed` needs `release: whole`, the default. Under `release: early`, text reaches the client before its entries are written, so a server configured with both `fail_closed` and `release: early` doesn't start.
+`fail_closed` needs `stream_release: whole`, the default. Under `stream_release: early`, text reaches the client before its entries are written, so a server configured with both `fail_closed` and `stream_release: early` doesn't start.
 
 ::: {.callout-note appearance="simple"}
 An answer that the server gave before the log failed still holds. The server's log on standard error shows when the record log failed.
@@ -177,7 +177,7 @@ Every entry except `start` is about a call, and also has these fields:
 | Field | Description |
 |-----------------------|-------------------------------------------------|
 | `run`, `conversation` | The server's names for the call's run and conversation. |
-| `sample_sequence`, `sample_began` | The entry's number among its sample's entries, from 1, and the log `sequence` at which that count began. The sample is the eval's sample, or, for a call from outside an eval, the call's run. The count starts afresh after the sample has been idle for `--run-expiry`. Absent where neither is known, for example for a request refused before the server read it. |
+| `sample_sequence`, `sample_began` | The entry's number among its sample's entries, from 1, and the log `sequence` at which that count began. The sample is the eval's sample, or, for a call from outside an eval, the call's run. The count starts afresh after the sample has been idle for `--sample-expiry`. Absent where neither is known, for example for a request refused before the server read it. |
 | `exchange` | The proxy's id for the request and its reply. |
 | `proxy_call_id` | The proxy's own id for the call, where it sent one. |
 | `eval_id`, `task`, `sample_id`, `epoch`, `sample_uuid`, `attempt`, `attempt_number`, `request_id` | For an eval's call: the sample that the call's `x-inspect-context` identifies, and the call's `x-irid`. Absent for other calls. |
@@ -203,7 +203,7 @@ Statuses and reasons have the meanings that [The Transcript](transcript.qmd#stat
 | `versions` | The versions of `inspect_sentinel`, `inspect_ai` and Python. |
 | `host` | The name of the machine or container. |
 | `sentinel_config` | The sentinel as an eval's log records it: each monitor and protocol by its registered name, with its params. A file path in a param is written as given. |
-| `settings` | The server's settings as configured, such as `release`, `judging_timeout`, `eval_results`, `strictness`, `record_log_fallback` and `keepalive`. A time setting of null means no limit; for `keepalive`, null sends no keepalives. `tasks` lists the tasks registered beforehand by name. |
+| `settings` | The server's settings as configured, such as `stream_release`, `judging_timeout`, `withhold_results`, `strictness`, `record_log_fallback` and `keepalive`. A time setting of null means no limit; for `keepalive`, null sends no keepalives. `tasks` lists the tasks registered beforehand by name. |
 
 ::: {.callout-warning appearance="simple"}
 A monitor's or protocol's params are written exactly as given, just as in an eval's log. Don't pass a secret as a param: a monitor that needs a credential should read it from its environment.

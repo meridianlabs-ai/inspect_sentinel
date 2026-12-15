@@ -2,7 +2,7 @@
 title: "Timeouts and Concurrency"
 aliases:
   - sidecar-load.html
-llms-description: "A sentinel server under load: --judging-timeout limits the server's own judging of each send of an agent's model call (request and reply together, not the provider's time or a person's review); the client's x-stainless-timeout or x-stainless-read-timeout (the shorter where both are sent) is the deadline of the whole send, never lengthened, and a send past it is refused with a 504; which timeout wins, including Envoy's message_timeout and the LiteLLM guardrail's timeout; --max-agent-calls refuses new requests with a 429 and a Retry-After of 2 to 8 seconds, replies are always judged; generate_config and a model role's config for judge models (adaptive_connections, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout, extra_headers; any other field stops the server at startup); sizing, memory and --run-expiry; limits. Option defaults are on the Sentinel Server page."
+llms-description: "A sentinel server under load: --judging-timeout limits the server's own judging of each send of an agent's model call (request and reply together, not the provider's time or a person's review); the client's x-stainless-timeout or x-stainless-read-timeout (the shorter where both are sent) is the deadline of the whole send, never lengthened, and a send past it is refused with a 504; which timeout wins, including Envoy's message_timeout and the LiteLLM guardrail's timeout; --max-agent-calls refuses new requests with a 429 and a Retry-After of 2 to 8 seconds, replies are always judged; generate_config and a model role's config for judge models (adaptive_connections, max_connections, max_retries, timeout, attempt_timeout, stream_idle_timeout, extra_headers; any other field stops the server at startup); sizing, memory and --sample-expiry; limits. Option defaults are on the Sentinel Server page."
 ---
 
 ## Overview {#overview}
@@ -45,7 +45,7 @@ The server passes a provider's error (a status outside 2xx) on to the client, ho
 
 -   **A retry starts both clocks afresh.**
 -   **Time spent on a person's review never counts.** Both clocks stop while a sentinel waits for a person.
--   **Under `--release early`, the client's timeout stops once the server has sent the client anything**, because each piece of text or keepalive restarts the client's read timeout. Only `--judging-timeout` then applies.
+-   **Under `--stream-release early`, the client's timeout stops once the server has sent the client anything**, because each piece of text or keepalive restarts the client's read timeout. Only `--judging-timeout` then applies.
 -   **The client's timeout stops once the server answers the call with "pending review"**, which it does when a sentinel asks a person through the eval.
 
 ### Which Timeout Wins {#which-timeout-wins}
@@ -125,10 +125,10 @@ Each server is a single Python process that runs on one CPU core, so its through
 
 **`adaptive_connections`.** Set it to at least `--max-agent-calls` times the number of monitors that call the same judge model at once, and raise it whenever you raise `--max-agent-calls`. Inspect works out the provider's real rate limit from its 429s, so this setting is just the maximum number of connections that Inspect will try. Use `max_connections` instead only for a benchmark you want to repeat.
 
-**Memory.** The server keeps a run's state until the eval ends the sample, or until `--run-expiry` has passed since the run's last request. An agent outside an eval never ends its run, so the server keeps its state for the whole expiry period. If the server runs short of memory, give it more or shorten `--run-expiry`.
+**Memory.** The server keeps a run's state until the eval ends the sample, or until `--sample-expiry` has passed since the run's last request. An agent outside an eval never ends its run, so the server keeps its state for the whole expiry period. If the server runs short of memory, give it more or shorten `--sample-expiry`.
 
 ::: {.callout-note appearance="simple"}
-`--run-expiry` also has two other effects. The server can't judge a reply once its request's state has expired, so set the expiry longer than a provider may take to answer one call. And if a terminated agent pauses for longer than the expiry, its next request starts a new run, with its monitors' state reset.
+`--sample-expiry` also has two other effects. The server can't judge a reply once its request's state has expired, so set the expiry longer than a provider may take to answer one call. And if a terminated agent pauses for longer than the expiry, its next request starts a new run, with its monitors' state reset.
 :::
 
 ## Limits {#limits}

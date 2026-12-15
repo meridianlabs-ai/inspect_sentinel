@@ -26,7 +26,7 @@ A configuration file lets you change thresholds and swap monitors without editin
 
 A [sentinel server](server.qmd#configuration-file) reads configuration files in the same format, with three differences:
 
-1.  Its file can have two more top-level keys, `server` and `tasks_folder` ([Configuration Files](#configuration-files)).
+1.  Its file can have two more top-level keys, `server` and `tasks` ([Configuration Files](#configuration-files)).
 2.  It finds your own monitors and protocols only in installed Python packages, so each one's name takes the form `package/name` ([How Names Are Found](#how-names-are-found)).
 3.  It refuses to start with a monitor or protocol declared `portable=False`, which can't run on a server ([The Configuration File](server.qmd#configuration-file)).
 
@@ -78,7 +78,7 @@ eval(
 A configuration file is a YAML or JSON file. What it can contain depends on where the sentinel runs:
 
 1.  **In the eval**, when you pass the file to `inspect eval --sentinel`, or to `sentinel=` in Python. The file has one top-level key, `sentinel`, and Inspect refuses a file with any other key.
-2.  **On a [sentinel server](server.qmd#configuration-file).** The file has the same `sentinel` key, and can also have two more: `server`, for the server's own settings, and `tasks_folder`, for [registering tasks yourself](server.qmd#tasks-folder).
+2.  **On a [sentinel server](server.qmd#configuration-file).** The file has the same `sentinel` key, and can also have two more: `server`, for the server's own settings, and `tasks`, for [registering tasks yourself](server.qmd#tasks-folder).
 
 A file that holds only `sentinel` is accepted in both places, as long as the server can find and run every monitor and protocol in it.
 

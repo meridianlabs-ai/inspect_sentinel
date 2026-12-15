@@ -71,7 +71,7 @@ A step is a model call or a tool call at one stage. At the generate stages, each
 | `action` | The step's final decision. An escalation that no protocol handled shows as `terminate`, because Inspect turns it into one. `None` where no protocol decided. |
 | `judged`, `reason` | Whether the step was judged and, where it wasn't, why. |
 | `audit` | Whether a report asked for an audit. |
-| `trimmed` | Whether the server sent the eval only what Inspect needs to act on (`--no-eval-results`). |
+| `trimmed` | Whether the server sent the eval only what Inspect needs to act on (`--withhold-results`). |
 | `timestamp`, `completed`, `working_time` | The root's times. `None` where the log has none. |
 | `recorded` | When the log's first record of the step began. |
 | `human_reviews` | The questions the step asked a person: a list of dicts with the `id`, when it was `asked` and `answered`, the `decision`, its `resolution` and, where it was cancelled, the `reason`. |
@@ -133,7 +133,7 @@ A [record log](logging.qmd#a-period) has runs that don't belong to any eval, so 
 
 Coverage is the share of the steps that reached a sentinel that it judged. It tells you nothing about an action that reached the model or the tools some other way, without passing the sentinel. If the log doesn't show whether a step was judged, the step is left out of the share and counted separately:
 
-- **Withheld.** A server started with `--no-eval-results` sends an eval only its decisions, without the steps it didn't judge and without times. Those decisions are rows of the table, with `trimmed` set, and don't count towards coverage. The server's [record log](logging.qmd) contains every step, and when you read the record log, those steps do count.
+- **Withheld.** A server started with `--withhold-results` sends an eval only its decisions, without the steps it didn't judge and without times. Those decisions are rows of the table, with `trimmed` set, and don't count towards coverage. The server's [record log](logging.qmd) contains every step, and when you read the record log, those steps do count.
 - **Unknown.** Some servers don't report whether they withhold their results, and some logs from older versions of Inspect don't record the steps that weren't judged. Neither can show whether a step was judged, so their steps don't count towards coverage.
 
 Where no step counts, `coverage_rate` is `None`. That isn't the same as zero coverage.
