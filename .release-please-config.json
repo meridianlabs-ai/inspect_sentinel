@@ -3,6 +3,7 @@
   "packages": {
     ".": {
       "changelog-sections": [
+        { "type": "security", "section": "Security" },
         { "type": "feat", "section": "Features" },
         { "type": "fix", "section": "Bug Fixes" },
         { "type": "perf", "section": "Performance Improvements" },
