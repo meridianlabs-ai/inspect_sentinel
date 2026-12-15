@@ -156,11 +156,16 @@ def _from_eval(
     id: str = "x",
     irid: str = "irid-1",
     then: list[dict[str, Any]] | None = None,
+    *,
+    stream: bool = False,
     **sample: Any,
 ) -> Request:
-    # a request as an Inspect eval sends it: signed, and carrying its `x-irid`
+    # a request as an Inspect eval sends it: signed, and carrying its `x-irid`,
+    # asking for a stream if `stream`
+    asks: dict[str, Any] = {"stream": True} if stream else {}
     return replace(
-        request(id, then=then or ()), headers=inspect_headers(irid=irid, **sample)
+        request(id, then=then or (), **asks),
+        headers=inspect_headers(irid=irid, **sample),
     )
 
 
@@ -1064,6 +1069,23 @@ async def test_a_judged_reply_has_the_providers_headers_without_those_of_one_hop
     # response, so the provider's are dropped too
     assert "date" not in got.headers and "server" not in got.headers
     assert got.headers["content-length"] == str(len(got.content))
+
+
+@pytest.mark.anyio
+async def test_a_judged_stream_saved_with_two_content_types_is_fetched_as_a_stream() -> (
+    None
+):
+    handler = _at_turns()
+    events = anthropic_recorded("single-tool-call")
+    # two `content-type` entries, as a proxy hands them over joined into one
+    joined = {"content-type": "application/json, text/event-stream"}
+    async with _serving(handler) as client:
+        await _approved(
+            handler, client, replace(reply(events, content_type=STREAM), headers=joined)
+        )
+        got = await _judged_reply(client)
+
+    assert (got.headers["content-type"], got.content) == ("text/event-stream", events)
 
 
 @pytest.mark.anyio
@@ -2766,7 +2788,7 @@ async def test_a_streamed_turn_is_asked_about_whole_and_its_stream_is_kept() -> 
     handler = _at_turns()
     events = anthropic_recorded("single-tool-call")
     async with _serving(handler) as client:
-        assert isinstance(await handler.request(_from_eval()), Pass)
+        assert isinstance(await handler.request(_from_eval(stream=True)), Pass)
         assert await handler.reply(reply(events, content_type=STREAM)) is PENDING
         (question,) = await _list_pending(client)
         await _answer(client, question["id"], "approve")
@@ -4947,9 +4969,11 @@ def _refused(answered: httpx.Response, *said: str) -> None:
 
 
 async def _approved(handler: Handler, client: httpx.AsyncClient, held: Reply) -> None:
-    # The sentinel asks a person about the call in the reply `held`. The
-    # person approves, and the call is decided.
-    assert isinstance(await handler.request(_from_eval()), Pass)
+    # The sentinel asks a person about the call in the reply `held`, which the
+    # request asked for as it is: as a stream, or whole. The person approves,
+    # and the call is decided.
+    asked = _from_eval(stream=held.content_type == STREAM)
+    assert isinstance(await handler.request(asked), Pass)
     assert await handler.reply(held) is PENDING
     (question,) = await _list_pending(client)
     await _answer(client, question["id"], "approve")

@@ -111,7 +111,7 @@ class JudgeReplyParams(BaseModel):
     )
 
 
-_RELEASE = "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole."
+_RELEASE = "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing, which it is set to do and does only for a request that asked for a stream and is not a compaction. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole."
 
 
 class PassRequestResult(BaseModel):
@@ -309,10 +309,19 @@ async def _judge(
         answer = await judging
         if what == "reply":
             return _reply_result(answer)
-        # a compaction's reply is never released early
-        release = (
-            "whole" if given.format == "openai-responses-compact" else handler.release
-        )
+        # A reply is released early only as a stream its request asked for: a
+        # compaction's reply is read whole, and a stream that answers a request
+        # for a whole reply is held and sent no keepalives. The request is
+        # looked up only where the answer turns on it, so that a refusal is
+        # never lost to a lookup it has no use for.
+        release: Literal["whole", "early"] = "whole"
+        if (
+            handler.release == "early"
+            and not isinstance(answer, Refuse)
+            and given.format != "openai-responses-compact"
+            and await handler.asked_for_stream(given.id)
+        ):
+            release = "early"
         return _request_result(answer, release)
     except Exception as ex:
         raise _not_judged(ex, what, id) from None

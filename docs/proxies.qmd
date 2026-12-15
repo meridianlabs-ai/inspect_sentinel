@@ -204,6 +204,7 @@ With `--stream-release early`, the server passes the text and reasoning that com
 -   **Text that has gone out can't be recalled.** If the sentinel ends the run, the server fails the turn, but the client already has the turn's opening text. Use `whole` if the sentinel's decisions must be able to withhold that text too.
 -   **A refusal after text has gone out is an error event** in the stream, not a status ([What the Caller Sees](#what-the-caller-sees)).
 -   **The server sends the client keepalives** after each `--keepalive` seconds of silence, so that nothing between the client and the server closes the quiet connection. Provider SDKs ignore the keepalives.
+-   **Only a stream the request asked for is released early.** A stream that answers a request without `stream: true` is held back whole and sent no keepalives, and is then refused as a reply the server can't read.
 -   **Inspect evals and `record_log_fallback: fail_closed` both require `whole`.**
 
 ::: {.callout-note appearance="simple"}

@@ -1386,12 +1386,15 @@ async def _rpc(client: httpx.AsyncClient, method: str, **params: Any) -> Entry:
 # out of service, which its endpoints enforce as each answer leaves ---
 
 
-def _asks(id: str, **more: Any) -> dict[str, Any]:
+def _asks(id: str, *, stream: bool = False, **more: Any) -> dict[str, Any]:
+    # the parameters of a `judge_request` call, whose request asks for its
+    # reply as a stream if `stream`
+    asks: dict[str, Any] = {"stream": True} if stream else {}
     return {
         "id": id,
         "provider": "anthropic",
         "model": "claude-test",
-        "body": json.loads(request(id).body),
+        "body": json.loads(request(id, **asks).body),
     } | more
 
 
@@ -1556,7 +1559,9 @@ async def test_a_reply_stream_hands_on_only_a_refusal_once_the_log_has_failed(
     )
     with anyio.fail_after(10):
         async with _proxy(handler) as client:
-            assert "result" in await _rpc(client, "judge_request", **_asks("x"))
+            assert "result" in await _rpc(
+                client, "judge_request", **_asks("x", stream=True)
+            )
             await _rpc(
                 client,
                 "begin_reply",

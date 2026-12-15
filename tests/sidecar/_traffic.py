@@ -455,9 +455,12 @@ def storm_rule(action: str = "terminate") -> Protocol:
     return decide
 
 
-def openai_request(api: str, then: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
-    """An OpenAI request body for `chat` or `responses`, its conversation followed by `then`."""
+def openai_request(
+    api: str, then: Sequence[dict[str, Any]] = (), *, stream: bool = False
+) -> dict[str, Any]:
+    """An OpenAI request body for `chat` or `responses`, its conversation followed by `then`, asking for a stream if `stream`."""
     opening = {"role": "user", "content": "What is the weather?"}
+    asks: dict[str, Any] = {"stream": True} if stream else {}
     if api == "chat":
         return {
             "model": "gpt-test",
@@ -466,12 +469,14 @@ def openai_request(api: str, then: Sequence[dict[str, Any]] = ()) -> dict[str, A
                 opening,
                 *then,
             ],
+            **asks,
         }
     return {
         "model": "gpt-test",
         "instructions": "You are helpful.",
         "input": [opening, *then],
         "store": False,
+        **asks,
     }
 
 

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -25,12 +26,14 @@ from inspect_sentinel.sidecar import (
     Record,
     Refuse,
     Replace,
+    Reply,
     Request,
     UnreadableError,
     _handler,
     read_reply,
 )
 from inspect_sentinel.sidecar._json import ARGUMENTS_DEPTH, MAX_DEPTH
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
@@ -38,6 +41,7 @@ from tests.sidecar._traffic import (
     anthropic_stream,
     every_call_rule,
     holding,
+    inspect_headers,
     message,
     ran,
     reply,
@@ -72,7 +76,7 @@ async def test_recorded_reply_is_judged_call_by_call(
     action: str, city: str, expected: Pass | Refuse
 ) -> None:
     handler = Handler(weather_rule(action, city))
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     answer = await handler.reply(
         reply(anthropic_recorded("parallel-tool-calls"), content_type=STREAM)
@@ -84,7 +88,7 @@ async def test_recorded_reply_is_judged_call_by_call(
 @pytest.mark.anyio
 async def test_every_call_is_judged_after_a_rejected_one() -> None:
     handler = Handler(weather_rule("reject", "Tokyo"))
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     body = anthropic_recorded("parallel-tool-calls")
     await handler.reply(reply(body, content_type=STREAM))
@@ -103,7 +107,7 @@ async def test_every_call_is_judged_after_a_rejected_one() -> None:
 @pytest.mark.anyio
 async def test_reply_without_calls_passes() -> None:
     handler = Handler(weather_rule())
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     answer = await handler.reply(
         reply(anthropic_recorded("text-only"), content_type=STREAM)
@@ -125,7 +129,7 @@ async def test_provider_error_passes_unread() -> None:
 async def test_reply_in_any_success_status_is_judged(status: int) -> None:
     # a provider's SDK reads any 2xx as the model's reply, so the sidecar does
     handler = Handler(weather_rule("reject", "Tokyo"))
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     answer = await handler.reply(
         reply(
@@ -259,10 +263,197 @@ async def test_a_reply_nested_too_deeply_is_unreadable(
     body: bytes, content_type: str, says: str
 ) -> None:
     handler = Handler(weather_rule())
-    await handler.request(request())
+    await handler.request(request(stream=content_type == STREAM))
 
     with pytest.raises(UnreadableError, match=says):
         await handler.reply(reply(body, content_type=content_type))
+
+
+def _in_mode(content_type: str, *, stream: bool) -> Reply:
+    # a reply the sentinel lets go, written as a stream or whole, as its proxy
+    # hands it over under the content type given
+    call = weather("Paris")
+    body = anthropic_stream(call) if stream else message(call)
+    return reply(body, content_type=content_type)
+
+
+_NOT_ASKED_FOR = "is a stream, which the request didn't ask for"
+_ASKED_FOR = "is not a stream, which the request asked for"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("asked", "content_type", "says"),
+    [
+        pytest.param(
+            {"stream": True},
+            JSON,
+            _ASKED_FOR,
+            id="a whole reply to a request for a stream",
+        ),
+        pytest.param(
+            {"stream": False},
+            STREAM,
+            _NOT_ASKED_FOR,
+            id="a stream to a request for a whole reply",
+        ),
+        pytest.param(
+            {},
+            STREAM,
+            _NOT_ASKED_FOR,
+            id="a stream to a request that names no mode",
+        ),
+        pytest.param(
+            {"stream": None},
+            STREAM,
+            _NOT_ASKED_FOR,
+            id="a stream to a request whose mode is null",
+        ),
+        pytest.param(
+            {"stream": False},
+            "Text/Event-Stream; charset=utf-8",
+            _NOT_ASKED_FOR,
+            id="a stream whose content type is in another case",
+        ),
+        pytest.param(
+            {"stream": True},
+            "text/event-streaming",
+            _ASKED_FOR,
+            id="a content type that only begins as a stream's does",
+        ),
+    ],
+)
+async def test_a_reply_in_another_mode_than_its_request_asked_for_is_unreadable(
+    asked: dict[str, Any], content_type: str, says: str
+) -> None:
+    # the client reads the reply in the mode it asked for, whatever the
+    # reply's content type says
+    handler = Handler(weather_rule())
+    await handler.request(request(**asked))
+
+    with pytest.raises(UnreadableError, match=says):
+        await handler.reply(_in_mode(content_type, stream=not asked.get("stream")))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("asked", "content_type"),
+    [
+        pytest.param({"stream": True}, STREAM, id="a stream that was asked for"),
+        pytest.param({"stream": False}, JSON, id="a whole reply that was asked for"),
+        pytest.param({}, JSON, id="a whole reply to a request that names no mode"),
+        pytest.param({"stream": None}, JSON, id="a whole reply, the mode null"),
+    ],
+)
+async def test_a_reply_in_the_mode_its_request_asked_for_is_read(
+    asked: dict[str, Any], content_type: str
+) -> None:
+    handler = Handler(weather_rule())
+    await handler.request(request(**asked))
+
+    answer = await handler.reply(
+        _in_mode(content_type, stream=bool(asked.get("stream")))
+    )
+
+    assert answer == Pass()
+
+
+_STREAM_INVALID = Refuse(400, "The request's `stream` is neither true, false nor null.")
+_REJECTED = Refuse(
+    400, "A sentinel rejected the call to get_weather: Tokyo is not allowed."
+)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [0, 1, "true", []], ids=repr)
+async def test_a_request_whose_stream_is_not_true_false_or_null_is_refused(
+    stream: object,
+) -> None:
+    # which mode the client reads its reply in can't be told, so the request
+    # is not judged, and nothing of it is kept for a reply to answer
+    out = io.StringIO()
+    handler = Handler(weather_rule(), record_log=StdoutRecordLog(out))
+
+    refused = await handler.request(request(stream=stream))
+
+    assert refused == _STREAM_INVALID
+    # the log has it as a request that was not judged, never as a terminate
+    assert handler.flush_record_log(5)
+    [end] = [
+        entry
+        for entry in map(json.loads, out.getvalue().splitlines())
+        if entry["type"] == "end"
+    ]
+    assert (end["state"], end["reason"], end.get("outcome")) == (
+        "not_judged",
+        "unreadable",
+        None,
+    )
+    # read after the log, since a reply that answers nothing is logged too
+    with pytest.raises(UnreadableError, match="never shown"):
+        await handler.reply(reply(message(weather("Tokyo"))))
+    # its run goes on: the next request of the conversation is judged
+    assert await handler.request(request("y")) == Pass()
+    assert await handler.reply(reply(message(weather("Tokyo")), id="y")) == _REJECTED
+
+
+def _of_sample(asked: Request, irid: str) -> Request:
+    # as from the eval's sample `sample-1`, under the eval's id `irid` for it
+    headers = inspect_headers(sample_uuid="sample-1", irid=irid)
+    return replace(asked, headers=headers)
+
+
+@pytest.mark.anyio
+async def test_an_eval_is_told_a_request_refused_for_its_stream_was_not_judged() -> (
+    None
+):
+    handler = await holding(Handler(weather_rule()))
+
+    refused = await handler.request(_of_sample(request(stream=0), "irid-1"))
+
+    assert refused == _STREAM_INVALID
+    result = await handler.request_result("irid-1", "eval_789")
+    assert not isinstance(result, str)
+    latest = result.latest
+    assert (latest.state, latest.reason, latest.outcome) == (
+        "not_judged",
+        "unreadable",
+        None,
+    )
+    # its sample goes on: the next request is judged
+    assert await handler.request(_of_sample(request("y"), "irid-2")) == Pass()
+    assert await handler.reply(reply(message(weather("Tokyo")), id="y")) == _REJECTED
+
+
+@pytest.mark.anyio
+async def test_a_request_refused_for_its_stream_is_refused_as_ended_once_its_run_has() -> (
+    None
+):
+    handler = await holding(Handler(weather_rule("terminate", "Tokyo")))
+    await handler.request(_of_sample(request("a"), "irid-1"))
+    ended = await handler.reply(reply(message(weather("Tokyo")), id="a"))
+
+    later = await handler.request(_of_sample(request("b", stream=0), "irid-2"))
+
+    assert (ended, later) == (_SAMPLE_ENDED, _SAMPLE_ENDED)
+    result = await handler.request_result("irid-2", "eval_789")
+    assert not isinstance(result, str)
+    assert (result.latest.state, result.latest.outcome) == ("decided", "terminate")
+
+
+@pytest.mark.anyio
+async def test_a_reply_in_another_mode_is_refused_as_ended_once_its_run_has() -> None:
+    # two conversations of one run, the second ended while the first waited
+    handler = await holding(Handler(weather_rule("terminate", "Tokyo")))
+    await handler.request(request("a", sample="sample-1"))
+    await handler.request(request("b", "A subagent's conversation", sample="sample-1"))
+    ended = await handler.reply(reply(message(weather("Tokyo")), id="b"))
+
+    late = await handler.reply(
+        reply(anthropic_stream(weather("Oslo")), id="a", content_type=STREAM)
+    )
+
+    assert (ended, late) == (_SAMPLE_ENDED, _SAMPLE_ENDED)
 
 
 @pytest.mark.anyio
@@ -279,7 +470,7 @@ async def test_an_event_the_sdk_skips_is_not_refused_for_its_depth() -> None:
         + b"}\n\n"
     )
     handler = Handler(weather_rule())
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     answer = await handler.reply(
         reply(recorded.replace(first_block, ping + first_block, 1), content_type=STREAM)
@@ -303,7 +494,7 @@ async def test_a_stream_its_sdk_cant_parse_for_depth_is_unreadable(
 
     monkeypatch.setattr(anthropic._streaming.ServerSentEvent, "json", too_deep)
     handler = Handler(weather_rule())
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with pytest.raises(UnreadableError, match="The reply stream holds an event nested"):
         await handler.reply(
@@ -530,13 +721,13 @@ def _messages(body: bytes) -> list[dict[str, Any]]:
 @pytest.mark.anyio
 async def test_rejection_is_added_to_the_next_request_of_the_run() -> None:
     handler = Handler(every_call_rule(), reject_status=503)
-    first = request("a")
+    first = request("a", stream=True)
     await handler.request(first)
 
     refused = await handler.reply(
         reply(anthropic_recorded("parallel-tool-calls"), id="a", content_type=STREAM)
     )
-    again = await handler.request(request("b"))
+    again = await handler.request(request("b", stream=True))
 
     # refused with the first rejection
     assert refused == Refuse(
@@ -577,15 +768,15 @@ async def test_a_rejection_that_cant_be_written_keeps_nothing(
 
     with monkeypatch.context() as patched:
         patched.setattr(_handler, "amendments", unwritable)
-        await handler.request(request("a"))
+        await handler.request(request("a", stream=True))
         with pytest.raises(UnreadableError):
             await handler.reply(reply(parallel, id="a", content_type=STREAM))
 
     # nothing of the turn was kept, so the conversation goes on as before it,
     # and the turn doesn't count toward the three in a row
-    assert await handler.request(request("b")) == Pass()
+    assert await handler.request(request("b", stream=True)) == Pass()
     first = await handler.reply(reply(parallel, id="b", content_type=STREAM))
-    await handler.request(request("c"))
+    await handler.request(request("c", stream=True))
     second = await handler.reply(reply(parallel, id="c", content_type=STREAM))
 
     assert [first, second] == [
@@ -2592,7 +2783,9 @@ async def test_a_turn_that_asked_the_advisor_is_judged_and_replayed(
 ) -> None:
     seen: list[BeforeToolCall] = []
     handler = Handler(notes_advice(seen))
-    first = await handler.request(request("a", tools=[_ADVISOR]))
+    first = await handler.request(
+        request("a", tools=[_ADVISOR], stream=content_type == STREAM)
+    )
     advised: list[dict[str, Any]] = [_ASKED_ADVISOR, _advice(advice), weather("Tokyo")]
     body = message(*advised) if content_type == JSON else anthropic_stream(*advised)
 
