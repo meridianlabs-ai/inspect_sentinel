@@ -717,14 +717,15 @@ class Handler:
         self._operations_with_provider: dict[str, _Operation] = {}
         if self._entries is not None:
             settings: dict[str, Any] = {
-                "release": release,
+                # under the names `sentinel serve` gives them
+                "stream_release": release,
                 "reject_status": reject_status,
                 "judging_timeout": judging_timeout,
                 "max_agent_calls": max_agent_calls,
-                "eval_results": eval_results,
+                "withhold_results": not eval_results,
                 "strictness": strictness,
                 "review_timeout": review_timeout,
-                "run_header": self._run_header,
+                "agent_session_header": self._run_header,
                 "record_log_fallback": record_log_fallback,
                 "keepalive": keepalive,
                 "timestamp_window": timestamp_window,
