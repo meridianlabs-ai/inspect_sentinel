@@ -1,6 +1,6 @@
 # Sidecar load test
 
-Our own measurement of how a sidecar copes with many agent model calls at once. It is internal: it is not part of the package, and CI does not run it. The figures in [design/sidecar.md](../../design/sidecar.md), section 10, and on the docs page [Sidecar Under Load](../../docs/sidecar-load.qmd) come from it. Run it again before changing the defaults of `--max-agent-calls` or `adaptive_connections`, or after a change to how the sidecar reads or judges traffic.
+Our own measurement of how a sidecar copes with many agent model calls at once. It is internal: it is not part of the package, and CI does not run it. The figures in [design/sidecar.md](../../design/sidecar.md), section 10, and on the docs page [Timeouts and Concurrency](../../docs/timeouts-concurrency.qmd) come from it. Run it again before changing the defaults of `--max-agent-calls` or `adaptive_connections`, or after a change to how the sidecar reads or judges traffic.
 
 Nothing is spent: the judge model is a stand-in that answers after a fixed delay, so no provider is called and no rate limit is reached.
 

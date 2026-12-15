@@ -9,7 +9,7 @@ It is set in LiteLLM's config, beside `guardrail`, `mode` and `default_on`:
 - `api_base`: the sidecar's address for proxies, as `https://<sentinel host>:<port>`. Required.
 - `unreachable_fallback`: `fail_closed` refuses a call when the sidecar gives no usable answer, and `fail_open` lets it through. `fail_closed` unless set, which is LiteLLM's own default.
 - `timeout`: how many seconds the sidecar may take to answer, counted for a streamed reply from when the sidecar has the whole of it, and only while the guardrail is waiting for the sidecar rather than for its caller to read. No limit unless set, because a sentinel may ask a person.
-- `sidecar_headers`: request headers the sidecar is shown besides Inspect's own, as a list of names, or prefixes ending in `*`. None unless set.
+- `sentinel_headers`: request headers the sentinel is shown besides Inspect's own, as a list of names, or prefixes ending in `*`. None unless set. `sidecar_headers`, its name before 0.5.0, is still read for one release, with a warning.
 - `max_reply_bytes`: the largest reply that is held to be judged. 32 MiB unless set.
 
 Which requests reach the class is LiteLLM's own choice: `default_on`, or a request or key that names the guardrail.
@@ -301,7 +301,8 @@ class LiteLLMGuardrail(CustomGuardrail):
         api_base: The sidecar's address for proxies. The path of the methods this calls is added to it.
         unreachable_fallback: `fail_closed` refuses a call when the sidecar gives no usable answer, and `fail_open` lets it through.
         timeout: How many seconds the sidecar may take to answer, counted for a streamed reply from when the sidecar has the whole of it, and only while the guardrail is waiting for the sidecar rather than for its caller to read. No limit when None.
-        sidecar_headers: Request headers the sidecar is shown besides Inspect's own, as names, or prefixes ending in `*`. A comma-separated string is read as a list.
+        sentinel_headers: Request headers the sentinel is shown besides Inspect's own, as names, or prefixes ending in `*`. A comma-separated string is read as a list.
+        sidecar_headers: The old name of `sentinel_headers`, read for one release, with a warning.
         max_reply_bytes: The largest reply that is held to be judged.
         **kwargs: LiteLLM's own settings for a guardrail, which it passes to every one.
 
@@ -315,12 +316,13 @@ class LiteLLMGuardrail(CustomGuardrail):
         api_base: str | None = None,
         unreachable_fallback: str = "fail_closed",
         timeout: float | None = None,
+        sentinel_headers: str | Iterable[str] | None = None,
         sidecar_headers: str | Iterable[str] | None = None,
         max_reply_bytes: int = _MAX_REPLY_BYTES,
         **kwargs: Any,
     ) -> None:
         if not api_base:
-            raise ValueError("api_base must say where the sentinel sidecar listens.")
+            raise ValueError("api_base must say where the sentinel server listens.")
         if unreachable_fallback not in ("fail_closed", "fail_open"):
             raise ValueError(
                 f"unreachable_fallback is 'fail_closed' or 'fail_open', not {unreachable_fallback!r}."
@@ -339,7 +341,17 @@ class LiteLLMGuardrail(CustomGuardrail):
         self._url = self._base + _PATH
         self._let_through = unreachable_fallback == "fail_open"
         self._timeout = aiohttp.ClientTimeout(total=timeout)
-        self._shown_headers = _listed(sidecar_headers)
+        key = "sentinel_headers"
+        if sidecar_headers is not None:
+            if sentinel_headers is not None:
+                raise ValueError(
+                    "sidecar_headers is the deprecated name of sentinel_headers: give only sentinel_headers."
+                )
+            logger.warning(
+                "sidecar_headers is deprecated, and will be removed in a later release: use sentinel_headers."
+            )
+            key, sentinel_headers = "sidecar_headers", sidecar_headers
+        self._shown_headers = _listed(sentinel_headers, key)
         self._max_reply_bytes = max_reply_bytes
         # made on first use, when LiteLLM's event loop is running
         self._session: aiohttp.ClientSession | None = None
@@ -669,11 +681,11 @@ class LiteLLMGuardrail(CustomGuardrail):
                     )
             except (aiohttp.ClientError, asyncio.TimeoutError) as ex:
                 logger.warning(
-                    "The sentinel sidecar could not be reached (%s).", type(ex).__name__
+                    "The sentinel server could not be reached (%s).", type(ex).__name__
                 )
                 return Response(
                     content=json.dumps(
-                        {"error": "The sentinel sidecar could not be reached."}
+                        {"error": "The sentinel server could not be reached."}
                     ),
                     status_code=502,
                     media_type=_JSON,
@@ -766,7 +778,7 @@ class LiteLLMGuardrail(CustomGuardrail):
     def _unanswered(self) -> None:
         # the sidecar gave no usable answer, and the reason is already logged
         if not self._let_through:
-            raise HTTPException(503, "The sentinel sidecar gave no usable answer.")
+            raise HTTPException(503, "The sentinel server gave no usable answer.")
 
     async def _ask_about_reply(
         self,
@@ -1052,7 +1064,7 @@ class _Relay:
                 # the reply can't go on unjudged from where it is
                 yield _refused_mid_stream(
                     self._context,
-                    HTTPException(503, "The sentinel sidecar gave no usable answer."),
+                    HTTPException(503, "The sentinel server gave no usable answer."),
                     self._format,
                 )
                 return
@@ -1323,17 +1335,17 @@ class _Relay:
         self._room.set()
 
 
-def _listed(headers: str | Iterable[str] | None) -> tuple[str, ...]:
+def _listed(headers: str | Iterable[str] | None, key: str) -> tuple[str, ...]:
     names = headers.split(",") if isinstance(headers, str) else list(headers or ())
     patterns = tuple(str(name).strip().lower() for name in names if str(name).strip())
     for pattern in patterns:
         if not re.fullmatch(r"[a-z0-9_-]+\*?", pattern):
             raise ValueError(
-                f"sidecar_headers takes header names, or prefixes ending in '*', not {pattern!r}."
+                f"{key} takes header names, or prefixes ending in '*', not {pattern!r}."
             )
         if any(_covers(pattern, name) for name in _CREDENTIALS):
             raise ValueError(
-                f"sidecar_headers may not list {pattern!r}, which would show the sidecar a credential."
+                f"{key} may not list {pattern!r}, which would show the sentinel server a credential."
             )
     return patterns
 
@@ -1370,7 +1382,7 @@ async def _answer_chunks(answer: aiohttp.ClientResponse) -> AsyncIterator[bytes]
         # cuts the stream short instead of ending it. A client reads that as a
         # failed connection.
         logger.warning(
-            "The sentinel sidecar's stream ended before its end (%s).",
+            "The sentinel server's stream ended before its end (%s).",
             type(ex).__name__,
         )
         raise
@@ -1866,8 +1878,8 @@ def _refusal(answer: dict[str, Any]) -> HTTPException:
     ):
         # a refusal that can't be carried out as asked still refuses,
         # whatever `unreachable_fallback` says of a failure
-        logger.warning("The sentinel sidecar's refusal could not be read.")
-        return HTTPException(503, "The sentinel sidecar's refusal could not be read.")
+        logger.warning("The sentinel server's refusal could not be read.")
+        return HTTPException(503, "The sentinel server's refusal could not be read.")
     retry_after = answer.get("retry_after")
     if isinstance(retry_after, int) and not isinstance(retry_after, bool):
         # the sidecar is judging as many calls as it takes at once, and says
@@ -1947,5 +1959,5 @@ def _error_code(status: int) -> str:
 def _failed(reason: str) -> SidecarError:
     # the reason is one of this module's own short strings, never anything a
     # request, a reply or the sidecar's answer held
-    logger.warning("The sentinel sidecar gave no usable answer (%s).", reason)
+    logger.warning("The sentinel server gave no usable answer (%s).", reason)
     return SidecarError(reason)

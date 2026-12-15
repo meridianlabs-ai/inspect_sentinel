@@ -73,7 +73,7 @@ from inspect_sentinel.sidecar._sign import TIMESTAMP_WINDOW
 from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._wire import UnreadableError
 from tests._http import Server
-from tests.sidecar._cli import exit_status, serve_handler, serve_options
+from tests.sidecar._cli import exit_status, passed_on, serve_handler, serve_options
 from tests.sidecar._traffic import (
     STREAM,
     Gate,
@@ -1605,11 +1605,11 @@ def test_a_record_log_that_fails_closed_needs_replies_held_whole(
         _logged(
             weather_rule(), out=io.StringIO(), fallback="fail_closed", release="early"
         )
-    given = ["--sentinel", str(config), "--release", "early"]
+    given = ["--sentinel", str(config), "--stream-release", "early"]
     assert exit_status(serve_command, given) == 2
-    assert "needs --release whole" in capsys.readouterr().err
+    assert "needs --stream-release whole" in capsys.readouterr().err
     # held whole, and released early where the sidecar carries on, are taken
-    assert serve_options("--sentinel", str(config))["release"] == "whole"
+    assert passed_on("--sentinel", str(config)).building["release"] == "whole"
     _logged(weather_rule(), out=io.StringIO(), release="early")
 
 

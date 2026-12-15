@@ -259,7 +259,7 @@ def _edit_chat_calls(
             function, dict
         ):
             raise UnreadableError(
-                f"The call {id!r} is not a function call, whose arguments this sidecar can change."
+                f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
             )
         arguments = json.dumps(edits.modified[id].arguments)
         kept.append(
@@ -303,7 +303,7 @@ def _edit_chunks(events: list[StreamEvent], edits: Edits) -> bytes:
     for index, id in ids.items():
         if id in edits.modified and _fragments_kind(events, index) != "function":
             raise UnreadableError(
-                f"The call {id!r} is not a function call, whose arguments this sidecar can change."
+                f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
             )
     check_found(ids.values(), edits)
     started: set[int] = set()
@@ -405,7 +405,7 @@ def _edit_output(output: list[object], edits: Edits, found: list[str]) -> list[o
             entry = cast("dict[str, Any]", item)
             if entry.get("type") != "function_call":
                 raise UnreadableError(
-                    f"The call {id!r} is not a function call, whose arguments this sidecar can change."
+                    f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
                 )
             found.append(id)
             item = {**entry, "arguments": json.dumps(edits.modified[id].arguments)}
@@ -493,7 +493,7 @@ def _edit_responses_stream(
                 item = cast("dict[str, Any]", item) if isinstance(item, dict) else {}
                 if item.get("type") != "function_call":
                     raise UnreadableError(
-                        f"The call {modified[index]!r} is not a function call, whose arguments this sidecar can change."
+                        f"The call {modified[index]!r} is not a function call, whose arguments this sentinel server can change."
                     )
                 added = kind == "response.output_item.added" and index in deltas
                 data["item"] = {**item, "arguments": "" if added else arguments}
@@ -627,7 +627,7 @@ def _check_streamed_call(
             heard.append(str(data.get(field)))
         else:
             raise UnreadableError(
-                f"The edited reply stream gives a call's details in a {kind!r} event, which this sidecar can't check."
+                f"The edited reply stream gives a call's details in a {kind!r} event, which this sentinel server can't check."
             )
     if not field:
         return
@@ -727,15 +727,15 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
         or request.get("conversation") is not None
     ):
         raise UnreadableError(
-            "The request continues a conversation the provider keeps, which this sidecar is not shown."
+            "The request continues a conversation the provider keeps, which this sentinel server is not shown."
         )
     if request.get("prompt") is not None:
         raise UnreadableError(
-            "The request names a prompt the provider keeps, whose text this sidecar is not shown."
+            "The request names a prompt the provider keeps, whose text this sentinel server is not shown."
         )
     if request.get("background"):
         raise UnreadableError(
-            "The request asks for a reply that is fetched later, which this sidecar would not be shown."
+            "The request asks for a reply that is fetched later, which this sentinel server would not be shown."
         )
     entries: object = request.get("input")
     if isinstance(entries, str):

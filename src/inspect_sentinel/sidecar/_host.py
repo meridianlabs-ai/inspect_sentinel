@@ -170,14 +170,14 @@ def judge_model_settings(
         accepted = ", ".join(JUDGE_MODEL_SETTINGS)
         if name not in GenerateConfig.model_fields:
             raise ValueError(
-                f"{where}: {name!r} is not a setting of a model's calls. The sidecar takes {accepted}."
+                f"{where}: {name!r} is not a setting of a model's calls. The sentinel server takes {accepted}."
             )
         why = _NOT_AN_OPERATORS.get(
             name,
             "a setting that changes what a judge model generates changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged",
         )
         raise ValueError(
-            f"{where}: the sidecar doesn't take {name!r} for a judge model: {why}. It takes {accepted}."
+            f"{where}: the sentinel server doesn't take {name!r} for a judge model: {why}. It takes {accepted}."
         )
     if isinstance(settings, GenerateConfig):
         return settings
@@ -392,7 +392,7 @@ class SidecarHost:
             return resolved.model, self._settings.merge(resolved.settings)
         if model is None:
             raise ValueError(
-                f"The sidecar has no model for role {asked!r}. Configure one, or pass model=."
+                f"The sentinel server has no model for role {asked!r}. Configure one, or pass model=."
             )
         return get_model(model), self._settings
 
@@ -411,7 +411,7 @@ class SidecarHost:
             if monitor not in self._warned:
                 self._warned.add(monitor)
                 logger.warning(
-                    "%s set max_connections or adaptive_connections on a call to %s. The sidecar's operator sets a judge model's connections, in generate_config or the model's role, so the call's own were dropped.",
+                    "%s set max_connections or adaptive_connections on a call to %s. The sentinel server's operator sets a judge model's connections, in generate_config or the model's role, so the call's own were dropped.",
                     f"The monitor at {monitor!r}" if monitor else "A monitor",
                     model,
                 )
@@ -439,13 +439,14 @@ class SidecarHost:
         check_choices(step, choices)
         decision = "reject" if "reject" in choices else "terminate"
         logger.warning(
-            "No person can be asked from the sidecar, so the %s stage of %s was answered %s.",
+            "No person can be asked from the sentinel server, so the %s stage of %s was answered %s.",
             stage(step),
             asked_about(step),
             decision,
         )
         return HumanAnswer(
-            decision=decision, reason="No person can be asked from the sidecar yet."
+            decision=decision,
+            reason="No person can be asked from the sentinel server yet.",
         )
 
     async def fetch(

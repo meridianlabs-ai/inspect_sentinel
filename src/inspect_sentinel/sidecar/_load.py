@@ -269,6 +269,6 @@ def busy() -> Refuse:
     """The refusal for a request that arrives while the sidecar is judging as many calls as it takes at once. A client's SDK tries again after the delay, and Inspect takes it for a rate limit, so an eval slows itself down."""
     return Refuse(
         429,
-        "The sentinel sidecar is judging as many model calls as it takes at once, so it did not judge this request. Send it again after the delay in Retry-After.",
+        "The sentinel server is judging as many model calls as it takes at once, so it did not judge this request. Send it again after the delay in Retry-After.",
         retry_after=random.randint(*RETRY_AFTER),
     )

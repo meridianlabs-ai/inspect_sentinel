@@ -12,6 +12,7 @@ import importlib
 import importlib.metadata
 import inspect
 import json
+import logging
 import os
 import re
 import subprocess
@@ -66,7 +67,7 @@ _USER: Any = importlib.import_module("litellm.proxy._types").UserAPIKeyAuth(
 
 _QUESTION = {"role": "user", "content": "What is the weather?"}
 _REFUSAL = {"action": "refuse", "status": 403, "message": "Not allowed."}
-_UNANSWERED = (503, "The sentinel sidecar gave no usable answer.")
+_UNANSWERED = (503, "The sentinel server gave no usable answer.")
 
 
 def stream_events(body: bytes) -> list[dict[str, Any]]:
@@ -366,7 +367,7 @@ def _sidecar(
             "weather_rule",
             "--port",
             "0",
-            "--release",
+            "--stream-release",
             release,
             *(
                 ["--max-body-bytes", str(max_body_bytes)]
@@ -817,7 +818,7 @@ def test_calls_the_guardrail_makes_fit_the_schema_file(
     stream_calls: list[Any] = []
 
     with _serving(_scripted(calls, passed, passed, streamed=stream_calls)) as url:
-        guardrail = _make(monkeypatch, url, sidecar_headers=["x-hawk-*"])
+        guardrail = _make(monkeypatch, url, sentinel_headers=["x-hawk-*"])
         _exchange(guardrail, on, _data(on, headers), streamed)
 
     # a streamed reply is handed over as a reply stream, whose every call fits
@@ -1139,7 +1140,7 @@ def test_the_sdks_timeout_and_retry_count_reach_the_sidecar_whatever_is_listed(
     }
 
     with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
-        guardrail = _make(monkeypatch, url, sidecar_headers=listed)
+        guardrail = _make(monkeypatch, url, sentinel_headers=listed)
         asyncio.run(
             guardrail.async_pre_call_hook(
                 _USER, None, _data(_CHAT, headers), "acompletion"
@@ -1784,14 +1785,14 @@ def test_sidecar_that_takes_longer_than_the_time_set_gives_no_usable_answer(
         pytest.param({"unreachable_fallback": "maybe"}, "fail_closed", id="fallback"),
         pytest.param({"event_hook": "pre_call"}, "post_call", id="shown no replies"),
         pytest.param({"event_hook": ["post_call"]}, "pre_call", id="shown no requests"),
-        pytest.param({"sidecar_headers": ["a b"]}, "'a b'", id="not a header name"),
+        pytest.param({"sentinel_headers": ["a b"]}, "'a b'", id="not a header name"),
         pytest.param(
-            {"sidecar_headers": "x-irid, Authorization"},
+            {"sentinel_headers": "x-irid, Authorization"},
             "credential",
             id="a credential",
         ),
         pytest.param(
-            {"sidecar_headers": ["x-*"]}, "credential", id="a prefix over a credential"
+            {"sentinel_headers": ["x-*"]}, "credential", id="a prefix over a credential"
         ),
     ],
 )
@@ -1800,6 +1801,39 @@ def test_setting_that_makes_no_sense_stops_the_guardrail_being_made(
 ) -> None:
     with pytest.raises(ValueError, match=says):
         _make(monkeypatch, "http://sidecar", **settings)
+
+
+def test_the_shown_headers_old_name_still_names_them_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="inspect_sentinel_litellm")
+
+    old = _make(monkeypatch, "http://sidecar", sidecar_headers=["x-hawk-*"])
+
+    [warning] = [
+        r.getMessage() for r in caplog.records if r.name == "inspect_sentinel_litellm"
+    ]
+    assert "deprecated" in warning and "sentinel_headers" in warning
+    caplog.clear()
+    new = _make(monkeypatch, "http://sidecar", sentinel_headers=["x-hawk-*"])
+    # the new name warns of nothing, and the two show the same headers
+    assert [r for r in caplog.records if r.name == "inspect_sentinel_litellm"] == []
+    assert old._shown_headers == new._shown_headers == ("x-hawk-*",)
+    # an entry that makes no sense is refused under the name it was given by
+    with pytest.raises(ValueError, match="^sidecar_headers takes"):
+        _make(monkeypatch, "http://sidecar", sidecar_headers=["a b"])
+
+
+def test_the_shown_headers_given_by_both_names_stop_the_guardrail_being_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="give only sentinel_headers"):
+        _make(
+            monkeypatch,
+            "http://sidecar",
+            sentinel_headers=["x-team"],
+            sidecar_headers=["x-team"],
+        )
 
 
 def test_litellm_finds_the_stream_method_on_the_class_itself(
@@ -2223,7 +2257,7 @@ def test_eval_route_answers_502_when_the_sidecar_cannot_be_reached(
     answered = asyncio.run(call())
 
     assert answered.status_code == 502
-    assert answered.json() == {"error": "The sentinel sidecar could not be reached."}
+    assert answered.json() == {"error": "The sentinel server could not be reached."}
 
 
 @pytest.mark.parametrize(
@@ -2969,7 +3003,7 @@ def test_a_turn_ended_after_a_call_went_out_raises_in_the_sdk(
     with pytest.raises(openai.APIError) as raised:
         _read_by_the_sdk(_CHAT, _as_litellm_writes(_CHAT, let_go, data))
 
-    assert "ended this run" in str(raised.value)
+    assert "ended this session" in str(raised.value)
 
 
 def _stand_in(answer: Callable[[str, dict[str, Any]], Any]) -> Starlette:

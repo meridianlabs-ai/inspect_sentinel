@@ -1,6 +1,6 @@
 ---
 title: Reference
-description: Python API reference for the inspect_sentinel package.
+llms-description: Python API reference for the inspect_sentinel package.
 reference: inspect_sentinel
 ---
 

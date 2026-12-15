@@ -1435,7 +1435,7 @@ async def test_results_can_be_withheld() -> None:
         registered = await _call(client, "register_task", _REGISTRATION)
 
     assert withheld["error"]["code"] == METHOD_NOT_FOUND
-    assert "doesn't send results" in withheld["error"]["message"]
+    assert "withholds its results" in withheld["error"]["message"]
     assert "result" in registered
 
 
@@ -2153,7 +2153,7 @@ async def test_a_registration_with_a_stale_timestamp_is_unauthorized() -> None:
     assert answered["error"]["code"] == UNAUTHORIZED
     # how far off, so an operator sees a clock problem
     assert "40" in answered["error"]["message"]
-    assert "seconds behind the sidecar's clock" in answered["error"]["message"]
+    assert "seconds behind the sentinel server's clock" in answered["error"]["message"]
 
 
 # each method but `register_task`, with its params besides the eval's proof

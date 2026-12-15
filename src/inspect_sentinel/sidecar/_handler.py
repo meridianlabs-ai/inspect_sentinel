@@ -221,7 +221,7 @@ PENDING = Refuse(
 
 # Refusals for a request or a reply whose judging was stopped with nothing decided, or
 # whose model call was closed before it arrived.
-_RUN_OVER = Refuse(400, "This run ended while the request waited for a person.")
+_RUN_OVER = Refuse(400, "This sample ended while the request waited for a person.")
 _CANCELLED = Refuse(
     400, "The eval cancelled this model call while it waited for a person."
 )
@@ -231,7 +231,7 @@ _CLOSED = Refuse(
 )
 _OTHER_REQUEST = Refuse(
     400,
-    f"A different request with this {REQUEST_ID} is, or was, paused for a person's review. This request does not match it, so the sidecar did not judge it.",
+    f"A different request with this {REQUEST_ID} is, or was, paused for a person's review. This request does not match it, so the sentinel server did not judge it.",
 )
 _OVER = Refuse(
     400,
@@ -239,26 +239,26 @@ _OVER = Refuse(
 )
 _RESEND_TOO_LATE = Refuse(
     504,
-    "This try of the model call ran out of the time its client said it waits before the sidecar could send it on. The call still waits to be sent again.",
+    "This try of the model call ran out of the time its client said it waits before the sentinel server could send it on. The call still waits to be sent again.",
 )
 FAILED_TRY = "x-sentinel-failed-try"
 """The header the sidecar adds when the judged-reply path returns a provider's error. Its value is the number of the failed try. The sidecar's own refusals never carry it, so an eval can tell a provider's error from a refusal by the sidecar."""
 
 _NO_CALL_NAMED = Refuse(
     400,
-    f"The request has no {INSPECT_CONTEXT} header, so the sidecar cannot tell which model call's judged reply to return.",
+    f"The request has no {INSPECT_CONTEXT} header, so the sentinel server cannot tell which model call's judged reply to return.",
 )
 _NO_JUDGED_REPLY = Refuse(
     400,
-    f"This sidecar holds no reply for a model call of the eval with this {REQUEST_ID}. Either no person was asked about the call, or the sidecar no longer keeps what it held for it. An eval gets a call's state with request_result.",
+    f"This sentinel server holds no reply for a model call of the eval with this {REQUEST_ID}. Either no person was asked about the call, or the sentinel server no longer keeps what it held for it. An eval gets a call's state with request_result.",
 )
 _NOT_ENDED = Refuse(
     400,
-    "This model call has not ended, so the sidecar holds no reply for the eval yet. An eval gets the call's state with request_result.",
+    "This model call has not ended, so the sentinel server holds no reply for the eval yet. An eval gets the call's state with request_result.",
 )
 _NOT_GOING_ON = Refuse(
     400,
-    "This model call ended without its turn going ahead, so the sidecar holds no reply for the eval. An eval gets the call's result with request_result.",
+    "This model call ended without its turn going ahead, so the sentinel server holds no reply for the eval. An eval gets the call's result with request_result.",
 )
 
 # A model call a person was asked about is kept after it has ended, with its reply, for
@@ -293,7 +293,7 @@ _NOT_KEPT = frozenset(
 
 _UNDER_REVIEW = Refuse(
     503,
-    "A tool's result in this request is waiting for a person's review, which another model call of the sample asked for. The sidecar did not judge this request. A resend is judged once the review has ended.",
+    "A tool's result in this request is waiting for a person's review, which another model call of the sample asked for. The sentinel server did not judge this request. A resend is judged once the review has ended.",
 )
 """The refusal for a request that holds a tool's result which a person is reviewing for another model call of the same sample. The status is 503 because a client resends a request by itself after a 503."""
 
@@ -305,7 +305,7 @@ _ANOTHER_EVALS = Refuse(
 # what inspect_ai tells the model of a rejected call that has no message
 _REJECTED = "Tool call not approved."
 _NOT_RUN = "This call was not run, because another call in the same turn was rejected."
-_ENDED = "This call was not run, because a sentinel ended the run."
+_ENDED = "This call was not run, because a sentinel stopped the agent."
 
 
 @dataclass(frozen=True)
@@ -635,7 +635,7 @@ class Handler:
             )
         if max_agent_calls < 1:
             raise ValueError(
-                f"The sidecar judges at least one agent model call at once, not {max_agent_calls}."
+                f"The sentinel server judges at least one agent model call at once, not {max_agent_calls}."
             )
         if keepalive is not None and not keepalive > 0:
             raise ValueError(
@@ -796,7 +796,7 @@ class Handler:
         """The error for an answer the gate stopped, which says that the record log failed and what the sidecar does about it."""
         log = self._entries.id if self._entries is not None else ""
         return RecordLogError(
-            f"The record log {log} lost an entry, or didn't write one in time, so the sidecar hands on nothing that lets a call go on until it restarts (record_log_fallback: fail_closed)."
+            f"The record log {log} lost an entry, or didn't write one in time, so the sentinel server hands on nothing that lets a call go on until it restarts (record_log_fallback: fail_closed)."
         )
 
     def flush_record_log(self, timeout: float | None = None) -> bool:
@@ -1594,7 +1594,7 @@ class Handler:
             self.sweep()
 
     def sweep(self) -> tuple[int, int]:
-        """Close or forget the model calls a person was asked about that have been kept for the state's expiry (`--run-expiry`). A handler that is serving calls this itself, every minute.
+        """Close or forget the model calls a person was asked about that have been kept for the state's expiry (`--sample-expiry`). A handler that is serving calls this itself, every minute.
 
         A call that is waiting for a resend or for the provider's reply, and that nothing has named for the expiry, is closed. `request_result` then reports it as not judged, with the reason `expired`, and it is never reopened. The expiry measures only how long the sidecar has had no contact about the call. It says nothing of whether the client has gone: a client that is still there asks about the call or sends a try of it, and either keeps the call. A call with an open question is never closed here, however long the person takes: a question closes when its own time is up (`--review-timeout`), or never.
 
@@ -1617,7 +1617,7 @@ class Handler:
                 and now - operation.last_heard >= expiry
             ):
                 logger.info(
-                    "The sidecar closed the model call %s of the eval %s. It waited at %s, and no try, lookup or reply arrived for it in %s seconds.",
+                    "The sentinel server closed the model call %s of the eval %s. It waited at %s, and no try, lookup or reply arrived for it in %s seconds.",
                     operation.request_id,
                     operation.eval_id,
                     attempt.state,
@@ -1957,7 +1957,7 @@ class Handler:
     def _kept(self, eval_id: str, outcome: Registered) -> None:
         """Raise for a registration, or an eval's secret, that the state didn't keep.
 
-        A token is kept for `--run-expiry` after the eval was last named, apart from the registration that made it, which may expire sooner or, for a task registered beforehand, take no room at all. So the tokens are bounded on their own, by the same number as the tasks registered by evals, and nothing kept is dropped to make room: a kept token guards the records of the eval's runs for as long as they are kept.
+        A token is kept for `--sample-expiry` after the eval was last named, apart from the registration that made it, which may expire sooner or, for a task registered beforehand, take no room at all. So the tokens are bounded on their own, by the same number as the tasks registered by evals, and nothing kept is dropped to make room: a kept token guards the records of the eval's runs for as long as they are kept.
 
         Raises:
             UnauthorizedError: If the handler keeps another secret for the eval.
@@ -1969,11 +1969,11 @@ class Handler:
             )
         if outcome == "tokens_full":
             raise RegistrationsFullError(
-                f"This sidecar already keeps the {self._max_task_registrations} tasks registered by evals that it takes, or the tokens of as many evals. One is taken again once a kept task or token expires."
+                f"This sentinel server already keeps the {self._max_task_registrations} tasks registered by evals that it takes, or the tokens of as many evals. One is taken again once a kept task or token expires."
             )
         if outcome == "full":
             raise RegistrationsFullError(
-                f"This sidecar already keeps the {self._max_task_registrations} tasks registered by evals that it takes. One is taken again once a kept task expires."
+                f"This sentinel server already keeps the {self._max_task_registrations} tasks registered by evals that it takes. One is taken again once a kept task expires."
             )
 
     async def keep_eval_token(self, eval_id: str, token: str) -> None:
@@ -2037,7 +2037,7 @@ class Handler:
         eval_id = signed.sample.eval_id
         kept = await self._state.eval_token(eval_id, renew=False)
         if kept is None:
-            return f"This sidecar holds no registration of the eval {eval_id!r}, as after a restart, so it can't check the request's {INSPECT_CONTEXT} header. The eval registers its task again."
+            return f"This sentinel server holds no registration of the eval {eval_id!r}, as after a restart, so it can't check the request's {INSPECT_CONTEXT} header. The eval registers its task again."
         problem = unproven(
             kept,
             request_values(signed.sample, signed.request_id, signed.timestamp),
@@ -2408,7 +2408,7 @@ class Handler:
             return None
         if not self._runtime_task_registration:
             raise RegistrationError(
-                "This sidecar takes no tasks registered by an eval."
+                "This sentinel server takes no tasks registered by an eval."
             )
         granted = min(expiry if expiry is not None else TASK_EXPIRY, self._task_expiry)
         kept = RegisteredTask(registration)
@@ -2461,12 +2461,12 @@ class Handler:
         kept = await self._state.registration(eval_id, task)
         if kept is None:
             raise UnknownTaskError(
-                f"This sidecar holds no registration of the task {task!r} by the eval {eval_id!r}. Register the task, then complete the sample's registration."
+                f"This sentinel server holds no registration of the task {task!r} by the eval {eval_id!r}. Register the task, then complete the sample's registration."
             )
         if sample.sample_id not in kept.sample_ids:
             if self._strictness == "registered_only":
                 raise RegistrationError(
-                    f"This sidecar takes only the samples a task's registration names, and the registration of {task!r} doesn't name the sample {sample.sample_id!r}."
+                    f"This sentinel server takes only the samples a task's registration names, and the registration of {task!r} doesn't name the sample {sample.sample_id!r}."
                 )
         if run is not None:
             ended = await self._state.peek_run(_run_key(True, run))
@@ -2482,7 +2482,7 @@ class Handler:
 
     def _full(self, task: str, held: int) -> RegistrationsFullError:
         return RegistrationsFullError(
-            f"The registration of {task!r} would hold {held} bytes, and this sidecar keeps no more than {self._max_registration_bytes} for a task: its registration, and the facts of each sample with a run in progress."
+            f"The registration of {task!r} would hold {held} bytes, and this sentinel server keeps no more than {self._max_registration_bytes} for a task: its registration, and the facts of each sample with a run in progress."
         )
 
     def _view(self, call: ToolCall, run: Run) -> ToolCallView:
@@ -2507,7 +2507,7 @@ class Handler:
             if kept is None:
                 if self._strictness != "open":
                     raise UnregisteredSampleError(
-                        f"This sidecar judges only the requests of tasks it holds, and holds no task {sample.task!r} of the eval {sample.eval_id!r}."
+                        f"This sentinel server judges only the requests of tasks it holds, and holds no task {sample.task!r} of the eval {sample.eval_id!r}."
                     )
                 return None
             found = kept.eval_context(sample)
@@ -2517,14 +2517,14 @@ class Handler:
                 # completes the registration of each run doesn't come here: a
                 # run whose task was registered again meanwhile can.
                 raise UnregisteredSampleError(
-                    f"This sidecar freed the facts of the sample {sample.sample_id!r} of {sample.task!r} when its last run in progress ended, and this run hasn't completed the sample's registration since."
+                    f"This sentinel server freed the facts of the sample {sample.sample_id!r} of {sample.task!r} when the last of its epochs in progress ended, and this epoch hasn't completed the sample's registration since."
                 )
             if self._strictness == "registered_only":
                 # a run whose sample's facts were freed goes on with those it
                 # found, as it does where the sidecar is less strict
                 if found is None and not (holds and sample.sample_id in kept.freed):
                     raise UnregisteredSampleError(
-                        f"This sidecar judges only the samples it holds, and the registration of {sample.task!r} isn't complete for the sample {sample.sample_id!r}."
+                        f"This sentinel server judges only the samples it holds, and the registration of {sample.task!r} isn't complete for the sample {sample.sample_id!r}."
                     )
                 if not 1 <= sample.epoch <= kept.registration.epochs:
                     raise UnregisteredSampleError(
@@ -2539,7 +2539,7 @@ class Handler:
         found = fixed.eval_context(sample)
         if found is None:
             raise UnregisteredSampleError(
-                f"The task {sample.task!r} is registered with this sidecar beforehand, without the sample {sample.sample_id!r}."
+                f"The task {sample.task!r} is registered with this sentinel server beforehand, without the sample {sample.sample_id!r}."
             )
         return found
 
@@ -2556,7 +2556,7 @@ class Handler:
     ) -> Answer:
         if sample is None and self._strictness == "registered_only":
             raise UnregisteredSampleError(
-                f"This sidecar judges only the requests of samples it holds, and the request has no {INSPECT_CONTEXT} header."
+                f"This sentinel server judges only the requests of samples it holds, and the request has no {INSPECT_CONTEXT} header."
             )
         proxy = ProxyContext(
             provider=request.provider,
@@ -2700,7 +2700,7 @@ class Handler:
         # judged as of a call that didn't run.
         if _edit_lost(run, conversation, edited, client):
             raise UnreadableError(
-                "The request holds a call this sidecar changed or took out, after earlier entries of its conversation changed, so which call ran can't be told."
+                "The request holds a call this sentinel server changed or took out, after earlier entries of its conversation changed, so which call ran can't be told."
             )
         amended = await amend_request(
             request.provider,
@@ -2924,7 +2924,7 @@ class Handler:
             return Pass()
         if held is None:
             raise UnreadableError(
-                f"The reply {reply.id!r} answers a request this sidecar was never shown, or no longer keeps."
+                f"The reply {reply.id!r} answers a request this sentinel server was never shown, or no longer keeps."
             )
         run = await self._state.run(held.run)
         conversation = run.conversations.setdefault(held.conversation, Conversation())
@@ -3028,7 +3028,7 @@ class Handler:
         except UnreadableError as ex:
             if not rejected:
                 raise ModifyError(
-                    "The sentinel changed a call this sidecar can't change in the reply."
+                    "The sentinel changed a call this sentinel server can't change in the reply."
                 ) from ex
             # the reply couldn't be edited as the sentinel decided, so the turn
             # is refused whole, as it was before calls could be taken out
@@ -3711,7 +3711,9 @@ class Handler:
 
     def _end(self, held: Held, run: Run, where: str) -> Refuse:
         held.exchange.ended = True
-        refusal = Refuse(400, f"A sentinel ended this run {where}.")
+        # an eval's run is one of its samples; any other is an agent's session
+        ended = "sample" if held.named else "session"
+        refusal = Refuse(400, f"A sentinel ended this {ended} {where}.")
         run.in_a_row.pop(held.sample_attempt, None)
         if held.named:
             # a judgment that outlived its attempt ends only that attempt,
