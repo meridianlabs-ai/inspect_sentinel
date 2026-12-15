@@ -89,7 +89,7 @@ async def test_request_ended_before_the_model_is_called_is_not_sent(
 
     # an escalate nobody takes ends the run, as at any stage
     assert answer == Refuse(
-        400, "A sentinel ended this run before the model was called."
+        400, "A sentinel ended this session before the model was called."
     )
     with pytest.raises(UnreadableError, match="never shown"):
         await handler.reply(reply(message(weather("Oslo"))))
@@ -102,7 +102,7 @@ async def test_reply_ended_after_the_model_answered_is_not_passed_on() -> None:
 
     answer = await handler.reply(reply(message(weather("Oslo"))))
 
-    assert answer == Refuse(400, "A sentinel ended this run at the model's reply.")
+    assert answer == Refuse(400, "A sentinel ended this session at the model's reply.")
     records = await handler.records("x")
     assert records is not None
     # the run ended before any call in the reply was judged

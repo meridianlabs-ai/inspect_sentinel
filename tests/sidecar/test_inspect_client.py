@@ -524,7 +524,7 @@ async def test_a_request_of_an_ended_run_is_refused_with_no_steps() -> None:
     # the sample is the run, however its conversations open
     assert (
         answer.message
-        == "A sentinel ended this run at the result of the call to get_weather."
+        == "A sentinel ended this sample at the result of the call to get_weather."
     )
     assert await _judged(handler) == {"version": 1, "outcome": "terminate", "steps": []}
 
@@ -608,7 +608,8 @@ async def test_a_header_that_cant_be_read_is_refused(value: str) -> None:
     )
 
     assert answer == Refuse(
-        400, "The request's x-inspect-context header isn't one this sidecar can read."
+        400,
+        "The request's x-inspect-context header isn't one this sentinel server can read.",
     )
 
 
@@ -2290,7 +2291,8 @@ async def test_a_header_without_its_credentials_is_unreadable(left_out: str) -> 
     answer = await handler.request(_sent(header, "x", "irid-x"))
 
     assert answer == Refuse(
-        400, "The request's x-inspect-context header isn't one this sidecar can read."
+        400,
+        "The request's x-inspect-context header isn't one this sentinel server can read.",
     )
     assert not await _kept(handler, "irid-x")
 
@@ -2398,7 +2400,7 @@ async def test_a_header_is_accepted_only_within_the_window(
     else:
         assert isinstance(answer, Refuse) and answer.status == 400
         way = "behind" if off < 0 else "ahead of"
-        assert f"301 seconds {way} the sidecar's clock" in answer.message
+        assert f"301 seconds {way} the sentinel server's clock" in answer.message
         assert not await _kept(handler, "irid-x")
 
 

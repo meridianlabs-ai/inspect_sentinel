@@ -23,7 +23,7 @@ def sentinel() -> None:
 
 def _command(called: str, module: str, attribute: str) -> click.Command:
     # A command that serves or makes certificates is defined beside the code
-    # it runs, which needs the `sidecar` extra. Where the extra isn't
+    # it runs, which needs the `server` extra. Where the extra isn't
     # installed the command is still listed, and says what it needs, so that
     # `sentinel --help` works on every install. `called` is the command as it
     # is typed after `sentinel`, such as `envoy certs`.
@@ -34,21 +34,21 @@ def _command(called: str, module: str, attribute: str) -> click.Command:
             # a module of this package that can't be found is a fault here,
             # not a missing extra
             raise
-        return _needs_sidecar_extra(called, ex)
+        return _needs_server_extra(called, ex)
 
 
-def _needs_sidecar_extra(called: str, error: ImportError) -> click.Command:
-    install = "pip install 'inspect_sentinel[sidecar]'"
+def _needs_server_extra(called: str, error: ImportError) -> click.Command:
+    install = "pip install 'inspect_sentinel[server]'"
 
     def refuse() -> None:
         raise click.ClickException(
-            f"`sentinel {called}` needs the `sidecar` extra: {install} ({error})."
+            f"`sentinel {called}` needs the `server` extra: {install} ({error})."
         )
 
     return click.Command(
         called.split()[-1],
         callback=refuse,
-        help=f"Needs the `sidecar` extra: {install}.",
+        help=f"Needs the `server` extra: {install}.",
         # it says what it needs whatever options it is given, `--help` included
         context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
         add_help_option=False,
@@ -62,7 +62,7 @@ sentinel.add_command(
 
 @sentinel.group("envoy", cls=_CommandsAsAdded)
 def envoy() -> None:
-    """Set up Envoy in front of the sidecar."""
+    """Set up Envoy in front of the sentinel server."""
 
 
 # writing Envoy's configuration needs no extra

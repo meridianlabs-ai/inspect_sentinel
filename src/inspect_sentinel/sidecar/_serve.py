@@ -42,7 +42,7 @@ from ._tls import ServerTls, read_tls
 
 
 def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
-    # The file's `server` stanza and `tasks_folder` are the defaults of the
+    # The file's `server` stanza and `tasks` are the defaults of the
     # options they name, which click puts under the command line. The option's
     # own value is then what to build the sentinel from: `config` itself, or
     # the `sentinel` of a file that holds more than a sentinel.
@@ -169,39 +169,42 @@ _ENDPOINTS = "inspect_sentinel.endpoints"
     help="Whether post-quantum TLS key exchange is preferred or required.",
 )
 @click.option(
-    "--release",
+    "--stream-release",
     type=click.Choice(["whole", "early"]),
-    default="whole",
-    help="Hold a streamed reply until it is judged (whole), or pass on the text before its first tool call (early).",
+    default=None,
+    help="Hold a streamed reply until it is judged (whole, the default), or pass on the text before its first tool call (early).",
 )
+@click.option("--release", type=click.Choice(["whole", "early"]), hidden=True)
 @click.option(
     "--strictness",
     type=click.Choice(["open", "known_tasks", "registered_only"]),
     default="open",
-    help="Which requests are refused when the sidecar can't place them.",
+    help="Refuse requests that are not from a registered sample: never (open), when they name an unknown task (known_tasks), or always (registered_only).",
 )
 @click.option(
-    "--eval-results/--no-eval-results",
-    default=True,
-    help="Send an Inspect eval each step's explanations, metadata and records, or only the decisions.",
+    "--withhold-results/--no-withhold-results",
+    default=None,
+    help="Send an Inspect eval only each step's decision, withholding its explanations, metadata and records, which are sent by default.",
 )
+@click.option("--eval-results/--no-eval-results", default=None, hidden=True)
 @click.option(
     "--runtime-task-registration/--no-runtime-task-registration",
     default=True,
-    help="Take the tasks an eval registers at task init.",
+    help="Let evals register their tasks as they start. When this is off, only the tasks in the tasks folder are registered.",
 )
 @click.option(
-    "--run-header",
+    "--agent-session-header",
     default=None,
     metavar="NAME",
-    help="A request header whose value names the run, e.g. x-claude-code-session-id.",
+    help="A request header whose value names an agent's session, e.g. x-claude-code-session-id.",
 )
+@click.option("--run-header", default=None, hidden=True)
 @click.option(
     "--review-timeout",
     type=float,
     default=None,
     metavar="SECONDS",
-    help="How long a question waits for a person's answer before it expires. No expiry by default.",
+    help="How long a question waits for a person's answer. If it is not answered in that time, the sentinel acts as if the person had answered reject, or terminate if reject was not offered. There is no limit by default.",
 )
 @click.option(
     "--generate-config",
@@ -216,21 +219,21 @@ _ENDPOINTS = "inspect_sentinel.endpoints"
     type=float,
     default=KEEPALIVE_SECONDS,
     metavar="SECONDS",
-    help="Under --release early, how long a held stream is quiet before a keepalive is sent. 0 for none.",
+    help="Under --stream-release early, how long a held stream is quiet before a keepalive is sent. 0 for none.",
 )
 @click.option(
     "--judging-timeout",
     type=float,
     default=JUDGING_TIMEOUT,
     metavar="SECONDS",
-    help="How long the sidecar may spend judging one try of a model call. inf for no limit.",
+    help="How long the server may spend judging one try of a model call. Use inf for no limit.",
 )
 @click.option(
     "--max-agent-calls",
     type=int,
     default=MAX_AGENT_CALLS,
     metavar="COUNT",
-    help="How many agent model calls are judged at once. More are refused with a 429.",
+    help="How many agent model calls are judged in parallel. More requests are refused with a 429.",
 )
 @click.option(
     "--max-body-bytes",
@@ -254,18 +257,22 @@ _ENDPOINTS = "inspect_sentinel.endpoints"
     help="How many tasks registered by evals, and evals' tokens, are kept at once.",
 )
 @click.option(
-    "--run-expiry",
+    "--sample-expiry",
     type=float,
-    default=RUN_EXPIRY,
+    default=None,
+    # None, so that the body can tell it from a value given, and shown as
+    # what it stands for
+    show_default=str(RUN_EXPIRY),
     metavar="SECONDS",
-    help="How long a run's state is kept once no request names it.",
+    help="How long the server keeps a sample, or an agent's session, that no request has named. An eval's token is kept for the same time after the eval's last request.",
 )
+@click.option("--run-expiry", type=float, hidden=True)
 @click.option(
     "--timestamp-window",
     type=float,
     default=TIMESTAMP_WINDOW,
     metavar="SECONDS",
-    help="How far the timestamp of an eval's request may be from the sidecar's clock.",
+    help="How far the timestamp of an eval's request may be from the server's clock.",
 )
 @click.pass_context
 def serve_command(
@@ -286,10 +293,13 @@ def serve_command(
     tls_key: str | None,
     tls_client_ca: str | None,
     tls_post_quantum: Literal["preferred", "required"],
-    release: Literal["whole", "early"],
+    stream_release: Literal["whole", "early"] | None,
+    release: Literal["whole", "early"] | None,
     strictness: Literal["open", "known_tasks", "registered_only"],
-    eval_results: bool,
+    withhold_results: bool | None,
+    eval_results: bool | None,
     runtime_task_registration: bool,
+    agent_session_header: str | None,
     run_header: str | None,
     review_timeout: float | None,
     generate_config: str | dict[str, Any] | None,
@@ -299,21 +309,59 @@ def serve_command(
     max_body_bytes: int,
     task_expiry: float,
     max_task_registrations: int,
-    run_expiry: float,
+    sample_expiry: float | None,
+    run_expiry: float | None,
     timestamp_window: float,
 ) -> None:
-    """Run a sentinel in a sidecar, beside a model proxy."""
+    """Run a sentinel server beside a model proxy."""
     refuse_swallowed_options(ctx)
+    if release is not None:
+        # the old name of --stream-release, and of `stream_release` in the
+        # stanza, for one release, as --run-header is
+        logging.getLogger("uvicorn.error").warning(
+            "--release, and `release` in the server stanza, are deprecated, and will be removed in a later release: use --stream-release, or `stream_release`."
+        )
+        if stream_release is None:
+            stream_release = release
+    stream_release = stream_release or "whole"
+    if run_expiry is not None:
+        # the old name of --sample-expiry, and of `sample_expiry` in the
+        # stanza, for one release, as --run-header is
+        logging.getLogger("uvicorn.error").warning(
+            "--run-expiry, and `run_expiry` in the server stanza, are deprecated, and will be removed in a later release: use --sample-expiry, or `sample_expiry`."
+        )
+        if sample_expiry is None:
+            sample_expiry = run_expiry
+    sample_expiry = RUN_EXPIRY if sample_expiry is None else sample_expiry
     if (
         record_log is not None
         and record_log_fallback == "fail_closed"
-        and release == "early"
+        and stream_release == "early"
     ):
         # as the handler would refuse, said before anything is loaded
         raise click.UsageError(
-            "--record-log-fallback fail_closed needs --release whole: text released early has gone out before its entries are written.",
+            "--record-log-fallback fail_closed needs --stream-release whole: text released early has gone out before its entries are written.",
             ctx,
         )
+    if run_header is not None:
+        # the old name of --agent-session-header, and of `agent_session_header`
+        # in the stanza, for one release: the stanza's is this option's
+        # default, so a command line still wins over a file, and the new name
+        # wins wherever it is given
+        logging.getLogger("uvicorn.error").warning(
+            "--run-header, and `run_header` in the server stanza, are deprecated, and will be removed in a later release: use --agent-session-header, or `agent_session_header`."
+        )
+        if agent_session_header is None:
+            agent_session_header = run_header
+    if eval_results is not None:
+        # the old name of --withhold-results, the other way round, and of
+        # `withhold_results` in the stanza, for one release, as --run-header is
+        logging.getLogger("uvicorn.error").warning(
+            "--eval-results and --no-eval-results, and `eval_results` in the server stanza, are deprecated, and will be removed in a later release: use --withhold-results, or `withhold_results`, which say the opposite: --no-eval-results is --withhold-results, and `eval_results: false` is `withhold_results: true`."
+        )
+        if withhold_results is None:
+            withhold_results = not eval_results
+    eval_results = not withhold_results
     # before the sentinel, and any code of its, is loaded
     entries = reserve_standard_output() if record_log == "stdout" else None
     handler = handler_from_options(
@@ -321,7 +369,7 @@ def serve_command(
         model_role=model_role,
         generate_config=generate_config,
         tasks_folder=tasks_folder,
-        release=release,
+        release=stream_release,
         keepalive=keepalive,
         reject_status=reject_status,
         judging_timeout=judging_timeout,
@@ -334,8 +382,8 @@ def serve_command(
         task_expiry=task_expiry,
         max_task_registrations=max_task_registrations,
         timestamp_window=timestamp_window,
-        run_header=run_header,
-        run_expiry=run_expiry,
+        run_header=agent_session_header,
+        run_expiry=sample_expiry,
         record_log=record_log,
         record_log_fallback=record_log_fallback,
         record_log_stream=entries,
@@ -421,16 +469,24 @@ class ServerSettings(BaseModel):
     reject_status: int | None = None
     judging_timeout: float | None = None
     max_agent_calls: int | None = None
+    withhold_results: bool | None = None
+    # the old name of `withhold_results`, the other way round, for one release
     eval_results: bool | None = None
     runtime_task_registration: bool | None = None
     strictness: Literal["open", "known_tasks", "registered_only"] | None = None
     task_expiry: float | None = None
     max_task_registrations: int | None = None
     max_body_bytes: int | None = None
+    sample_expiry: float | None = None
+    # the old name of `sample_expiry`, for one release
     run_expiry: float | None = None
     timestamp_window: float | None = None
     review_timeout: float | None = None
+    agent_session_header: str | None = None
+    # the old name of `agent_session_header`, for one release
     run_header: str | None = None
+    stream_release: Literal["whole", "early"] | None = None
+    # the old name of `stream_release`, for one release
     release: Literal["whole", "early"] | None = None
     keepalive: float | None = None
     record_log: Literal["stdout"] | None = None
@@ -471,7 +527,7 @@ def _role_option(role: str, model: str | dict[str, Any]) -> str:
 
 
 def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | None]:
-    """Read a configuration file: the sentinel, the `server` stanza and the `tasks_folder`.
+    """Read a configuration file: the sentinel, the `server` stanza and the tasks folder, `tasks`.
 
     Args:
         config: A YAML or JSON configuration file, or the registered name of a monitor or protocol.
@@ -480,7 +536,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
         What to build the sentinel from, which is `config` itself unless the file holds more than a sentinel; the `server` stanza's settings, or None; and the tasks folder as the file names it, or None.
 
     Raises:
-        ValueError: If the file has keys other than `sentinel`, `server` and `tasks_folder`, or its stanza holds a setting the server doesn't have.
+        ValueError: If the file has keys other than `sentinel`, `server` and `tasks`, gives a setting both by its name and by its deprecated one, or its stanza holds a setting the server doesn't have.
     """
     path = Path(config)
     if not path.is_file():
@@ -497,7 +553,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     content = cast("dict[str, Any]", content)
     if "sentinel" not in content or not set(content) <= _KEYS:
         raise ValueError(
-            f"{config}: a configuration file holds `sentinel`, and may hold `server` and `tasks_folder`, and nothing else."
+            f"{config}: a configuration file holds `sentinel`, and may hold `server` and `tasks`, and nothing else."
         )
     try:
         settings = ServerSettings.model_validate(content.get("server") or {})
@@ -511,13 +567,44 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
         raise ValueError(
             f"{config}: the server stanza doesn't fit: {problems}"
         ) from None
-    folder = content.get("tasks_folder")
-    if folder is not None and not isinstance(folder, str):
-        raise ValueError(f"{config}: `tasks_folder` is a folder's path.")
+    if {"run_header", "agent_session_header"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `run_header` is the deprecated name of `agent_session_header`: give only `agent_session_header`."
+        )
+    if {"run_expiry", "sample_expiry"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `run_expiry` is the deprecated name of `sample_expiry`: give only `sample_expiry`."
+        )
+    if {"release", "stream_release"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `release` is the deprecated name of `stream_release`: give only `stream_release`."
+        )
+    if {"eval_results", "withhold_results"} <= settings.model_fields_set:
+        raise ValueError(
+            f"{config}: `eval_results` is the deprecated name of `withhold_results`, the other way round: give only `withhold_results`."
+        )
+    key = "tasks"
+    if "tasks_folder" in content:
+        # the old name of `tasks`, for one release
+        if "tasks" in content:
+            raise ValueError(
+                f"{config}: `tasks_folder` is the deprecated name of `tasks`: give only `tasks`."
+            )
+        key = "tasks_folder"
+        logging.getLogger("uvicorn.error").warning(
+            "%s: `tasks_folder` is deprecated, and will be removed in a later release: name the tasks folder with `tasks`.",
+            config,
+        )
+    folder = content.get(key)
+    # `tasks:` with no value is refused, rather than read as no folder; the
+    # old name reads it as no folder, as it did before it was deprecated
+    empty_old_key = key == "tasks_folder" and folder is None
+    if key in content and not isinstance(folder, str) and not empty_old_key:
+        raise ValueError(f"{config}: `{key}` is a folder's path.")
     return content["sentinel"], settings, folder
 
 
-_KEYS = frozenset({"sentinel", "server", "tasks_folder"})
+_KEYS = frozenset({"sentinel", "server", "tasks", "tasks_folder"})
 
 
 def handler_from_options(
@@ -593,8 +680,8 @@ def handler_from_options(
     if eval_only:
         raise ValueError(
             f"The sentinel holds {', '.join(eval_only)}, declared `portable=False`, which runs only in an eval's process. "
-            "No sample runs in a sidecar, so what it reaches for there, such as `sandbox()`, `store()` or `transcript()`, isn't the eval's. "
-            "Take it out of this sidecar's sentinel, or make it portable."
+            "No sample runs in a sentinel server, so what it reaches for there, such as `sandbox()`, `store()` or `transcript()`, isn't the eval's. "
+            "Take it out of this server's sentinel, or make it portable."
         )
     return Handler(
         built,
@@ -872,7 +959,7 @@ _STDERR = 2
 class _Unavailable(io.TextIOBase):
     # standard output that wasn't open when the sidecar started
     def write(self, s: str) -> int:
-        raise OSError("Standard output wasn't open when the sidecar started.")
+        raise OSError("Standard output wasn't open when the sentinel server started.")
 
 
 def _config(

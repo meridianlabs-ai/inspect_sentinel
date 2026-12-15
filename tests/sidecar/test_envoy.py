@@ -1018,7 +1018,7 @@ def test_turn_ended_after_text_went_out_raises_in_the_sdk(
     with pytest.raises(error) as raised:
         _ask(stack, api, True)
 
-    assert "ended this run" in str(raised.value)
+    assert "ended this session" in str(raised.value)
 
 
 @protocol

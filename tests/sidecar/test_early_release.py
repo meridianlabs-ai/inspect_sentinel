@@ -271,7 +271,7 @@ async def test_a_turn_ended_after_content_went_out_raises_in_the_sdk(
 
     assert isinstance(outputs[0], Release) and isinstance(outputs[-1], ErrorEvent)
     raised = _read_with_sdk(name, _sent(outputs))
-    assert "ended this run" in str(raised)
+    assert "ended this sample" in str(raised)
     # the eval asks what was decided
     result = await handler.request_result("request_456", "eval_789")
     assert not isinstance(result, str)

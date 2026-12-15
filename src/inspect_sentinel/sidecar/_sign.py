@@ -97,7 +97,7 @@ def unproven(
     if abs(behind) > window:
         way = "behind" if behind > 0 else "ahead of"
         far = f"{abs(behind)} seconds" if abs(behind) < 10**12 else "far"
-        return f"{what} timestamp is {far} {way} the sidecar's clock, more than the {window:g} seconds allowed. If the eval sent it just now, the eval's clock and the sidecar's differ."
+        return f"{what} timestamp is {far} {way} the sentinel server's clock, more than the {window:g} seconds allowed. If the eval sent it just now, the eval's clock and the sentinel server's differ."
 
     # A mac is hex, so anything else is refused before it is compared. The
     # comparison fails closed: if the sent values can't be signed at all, the

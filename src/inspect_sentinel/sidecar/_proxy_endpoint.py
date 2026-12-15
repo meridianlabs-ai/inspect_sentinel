@@ -79,12 +79,12 @@ class JudgeRequestParams(BaseModel):
     )
     sdk_headers: dict[str, str] = Field(
         default_factory=dict[str, str],
-        description="The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sidecar reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
+        description="The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sentinel server reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
     )
     body: dict[str, Any] = Field(description="The request's JSON body.")
     proxy_call_id: str | None = Field(
         default=None,
-        description="The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sidecar writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sidecar tells nothing apart by it. A sidecar older than this field ignores it, as it does any field it doesn't know.",
+        description="The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sentinel server writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sentinel server tells nothing apart by it. A sentinel server older than this field ignores it, as it does any field it doesn't know.",
     )
 
 
@@ -111,7 +111,7 @@ class JudgeReplyParams(BaseModel):
     )
 
 
-_RELEASE = "How the sidecar will release this request's reply if the reply is streamed. `whole`: the sidecar holds the reply until the sentinel has judged it. `early`: the sidecar releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sidecar that leaves it out holds replies whole."
+_RELEASE = "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole."
 
 
 class PassRequestResult(BaseModel):
@@ -151,7 +151,7 @@ class RefuseResult(BaseModel):
     retry_after: int | None = Field(
         default=None,
         ge=0,
-        description="How many seconds the caller is asked to wait before it sends the request again. A proxy hook sends it as the error's `Retry-After` header. It comes with the 429 of a request that arrived while the sidecar was judging as many model calls as it takes at once, which was not judged. Left out of any other refusal.",
+        description="How many seconds the caller is asked to wait before it sends the request again. A proxy hook sends it as the error's `Retry-After` header. It comes with the 429 of a request that arrived while the sentinel server was judging as many model calls as it takes at once, which was not judged. Left out of any other refusal.",
     )
 
 
@@ -168,11 +168,11 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     JUDGING_TIMEOUT: (
         "judging_timeout",
-        f"The sentinel didn't finish judging within the sidecar's `--judging-timeout`, which counts only the judging of the call's request and reply, and was cancelled. {_NOT_JUDGED} After a release, the stream ends with an `error_event` whose `not_judged` is `judging_timeout`. A hook set to pass unjudged replies can still do so if only keepalives went out. The caller's own SDK timeout is the deadline of the whole try, the provider's time included: when it runs out before a request, or a reply in a 2xx status to a request the sidecar still holds, is judged, the answer is a 504 refusal and not this error, or, where a first part of the reply was handed over after it ran out, an `error_event` with no `not_judged` reason. An approved resend whose caller's timeout runs out before dispatch receives a 504 refusal too. The call stays at `awaiting_resend`.",
+        f"The sentinel didn't finish judging within the sentinel server's `--judging-timeout`, which counts only the judging of the call's request and reply, and was cancelled. {_NOT_JUDGED} After a release, the stream ends with an `error_event` whose `not_judged` is `judging_timeout`. A hook set to pass unjudged replies can still do so if only keepalives went out. The caller's own SDK timeout is the deadline of the whole try, the provider's time included: when it runs out before a request, or a reply in a 2xx status to a request the sentinel server still holds, is judged, the answer is a 504 refusal and not this error, or, where a first part of the reply was handed over after it ran out, an `error_event` with no `not_judged` reason. An approved resend whose caller's timeout runs out before dispatch receives a 504 refusal too. The call stays at `awaiting_resend`.",
     ),
     UNREGISTERED: (
         "unregistered",
-        f"The request names a sample that a task registered with the sidecar beforehand doesn't hold, so it is not part of the eval that was registered. {_NOT_JUDGED}",
+        f"The request names a sample that a task registered with the sentinel server beforehand doesn't hold, so it is not part of the eval that was registered. {_NOT_JUDGED}",
     ),
     UNKNOWN_STREAM: (
         "unknown_stream",
@@ -180,7 +180,7 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     UNLOGGED: (
         "unlogged",
-        f"The sidecar's record log lost an entry, or didn't write one in time, and the sidecar was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. {_NOT_JUDGED}",
+        f"The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. {_NOT_JUDGED}",
     ),
 }
 

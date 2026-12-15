@@ -297,7 +297,7 @@ class EntryWriter:
                 if time.monotonic() >= deadline:
                     self._failed = True
                     self._tell(
-                        "The record log %s didn't write the entries up to %d within %s seconds. It is taken as failed until the sidecar restarts, though the entries may yet be written.",
+                        "The record log %s didn't write the entries up to %d within %s seconds. It is taken as failed until the sentinel server restarts, though the entries may yet be written.",
                         self.id,
                         awaited,
                         WRITTEN_WAIT,
@@ -398,7 +398,7 @@ class EntryWriter:
                         sequence,
                         type(failure).__name__,
                         failure,
-                        "It is taken as failed, and the sidecar is out of service until it restarts."
+                        "It is taken as failed, and the sentinel server is out of service until it restarts."
                         if self.fallback == "fail_closed"
                         else "Calls go ahead without their entries.",
                     )

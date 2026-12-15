@@ -380,7 +380,7 @@ def test_a_certificate_about_to_expire_is_warned_of_in_the_log_and_the_health_ch
     # a probe still passes, since a restart wouldn't renew the certificate
     assert answered.status_code == 200
     assert answered.text.startswith(
-        "ok\nA TLS certificate the sidecar serves or trusts expires at "
+        "ok\nA TLS certificate that the sentinel server serves or trusts expires at "
     )
     # anyone who reaches /health reads it, so it names no file
     assert str(soon) not in answered.text
@@ -397,7 +397,7 @@ def test_a_trusted_ca_about_to_expire_is_warned_of(
     assert warning is not None
     assert f"The TLS certificate in {soon / CA_FILE} expires at" in warning
     # the CAs are read at startup: a new one needs a restart
-    assert "Restart the sidecar" in warning
+    assert "Restart the sentinel server" in warning
     assert served.warning(datetime.now(timezone.utc) - timedelta(days=30)) is None
     expired = served.warning(datetime.now(timezone.utc) + timedelta(days=6)) or ""
     assert "expired at" in expired
@@ -922,7 +922,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
                 "anthropic": "http://provider",
                 "openai": None,
             },
-            "none of them uses it",
+            "None of them uses it",
         ),
         ({"post_quantum": "require"}, "preferred or required"),
     ],
@@ -943,7 +943,9 @@ def test_envoy_tls_settings_that_cant_be_written(
         envoy_config(**settings)  # type: ignore[arg-type] # each a file's path
 
 
-@pytest.mark.parametrize("option", ["--sidecar-tls", "--sidecar-ca"])
+@pytest.mark.parametrize(
+    "option", ["--server-tls", "--server-ca", "--sidecar-tls", "--sidecar-ca"]
+)
 def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
     generated = subprocess.run(
         [sys.executable, "-m", "inspect_sentinel.sidecar.envoy", option, ""],
@@ -953,6 +955,8 @@ def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
 
     assert generated.returncode == 2
     assert f"{option} is empty" in generated.stderr
+    # an old name refused is still told its new one
+    assert option.replace("--sidecar-", "--server-") in generated.stderr
     assert generated.stdout == ""
 
 

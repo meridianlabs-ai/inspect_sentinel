@@ -531,7 +531,7 @@ def _result_as(api: _Api, held: object | None, own: Amendment) -> list[Any]:
     written = api.result_as(held, own.call)
     if written is None:
         raise UnreadableError(
-            "The request holds a call that never ran other than with the rejection this sidecar wrote for it."
+            "The request holds a call that never ran other than with the rejection this sentinel server wrote for it."
         )
     return written
 
@@ -1066,7 +1066,7 @@ def check_found(found: Iterable[str], edits: Edits) -> None:
     missing = edits.targets - set(found)
     if missing:
         raise UnreadableError(
-            f"The reply has no call this sidecar can change with the id {sorted(missing)[0]!r}."
+            f"The reply has no call this sentinel server can change with the id {sorted(missing)[0]!r}."
         )
 
 

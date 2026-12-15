@@ -33,15 +33,15 @@ _ENVOY_NAME = "envoy"
 @click.command(
     "certs",
     context_settings={"show_default": True},
-    short_help="Make a CA and certificates for the sidecar and Envoy.",
-    help="Make a CA, the sidecar's certificate and Envoy's client certificate in FOLDER, for a deployment with no CA of its own.",
+    short_help="Make a CA and certificates for the sentinel server and Envoy.",
+    help="Make a CA, the sentinel server's certificate and Envoy's client certificate in FOLDER, for a deployment with no CA of its own.",
 )
 @click.argument("folder", metavar="FOLDER")
 @click.option(
     "--name",
     multiple=True,
     metavar="NAME",
-    help=f"A host name or IP address the sidecar's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
+    help=f"A host name or IP address that the sentinel server's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
 )
 @click.option(
     "--days",
@@ -93,7 +93,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
     end = start + timedelta(days=days)
     ca_key = ec.generate_private_key(ec.SECP384R1())
     ca_name = x509.Name(
-        [x509.NameAttribute(NameOID.COMMON_NAME, "inspect_sentinel sidecar CA")]
+        [x509.NameAttribute(NameOID.COMMON_NAME, "inspect_sentinel CA")]
     )
     ca = (
         x509.CertificateBuilder()
@@ -128,7 +128,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
         ca,
         ca_key,
         # a host name may be longer than a common name may be
-        "inspect_sentinel sidecar",
+        "inspect_sentinel server",
         names,
         ExtendedKeyUsageOID.SERVER_AUTH,
         start,
