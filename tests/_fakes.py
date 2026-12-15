@@ -253,8 +253,8 @@ class TimedRecord(NamedTuple):
     times: FunctionTimes | None
 
 
-class TimedListRecorder(ListRecorder):
-    """A `ListRecorder` that is also a `TimedRecorder`, keeping each record's times in `timed`, in the order made. A record's `name` is its function's, or its instance's where it names no function."""
+class TimedOnlyListRecorder(ListRecorder):
+    """A `ListRecorder` that is also a `TimedRecorder`, but not an `AbstainedRecorder`, as a recorder written before it is, keeping each record's times in `timed`, in the order made. A record's `name` is its function's, or its instance's where it names no function."""
 
     takes_times = True
 
@@ -323,6 +323,22 @@ class TimedListRecorder(ListRecorder):
         self.timed.append(
             TimedRecord("superseded", context.path, reported.function, times)
         )
+
+
+class TimedListRecorder(TimedOnlyListRecorder):
+    """A `TimedOnlyListRecorder` that is also an `AbstainedRecorder`: an `abstained` record's `name` is its function's."""
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self.timed.append(TimedRecord("abstained", context.path, function, times))
 
 
 def eval_context() -> EvalContext:

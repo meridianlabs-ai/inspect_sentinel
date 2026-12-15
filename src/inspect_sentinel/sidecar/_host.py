@@ -617,12 +617,29 @@ def stage(step: Step) -> Stage:
     return "tool_result"
 
 
+RecordKind: TypeAlias = Literal[
+    "record", "failed", "cancelled", "bypassed", "superseded", "abstained"
+]
+"""What the runner recorded, as its recorder's methods name it."""
+
+
+@dataclass(frozen=True)
+class Abstained:
+    """A function that returned None, and made no report, after making calls through `Host.fetch`."""
+
+    name: str
+    """The instance's name."""
+
+    function: str
+    """The name of the function that returned None."""
+
+
 @dataclass(frozen=True)
 class Record:
     """One thing the runner recorded while a sentinel judged a step."""
 
-    kind: Literal["record", "failed", "cancelled", "bypassed", "superseded"]
-    """What was recorded, as the runner's `Recorder` methods name it."""
+    kind: RecordKind
+    """What was recorded, as the runner's `Recorder` and `AbstainedRecorder` methods name it."""
 
     stage: Stage
     """The stage of the step."""
@@ -633,8 +650,8 @@ class Record:
     factory: str
     """Registry name of the instance's factory."""
 
-    detail: Reported[Report] | Failed | str
-    """The report or failure with its instance identity, or the instance name for a cancellation or bypass."""
+    detail: Reported[Report] | Failed | Abstained | str
+    """The report or failure with its instance identity, the instance and function for a function that abstained after making calls, or the instance name for a cancellation or bypass."""
 
     call: str | None = None
     """The id of the tool call, at a tool stage."""
@@ -649,7 +666,7 @@ class Record:
     """How many seconds it took, less the time it waited for a person in `human()`."""
 
     fetches: tuple[Fetched, ...] = ()
-    """The calls its function made through `Host.fetch`, in the order made, as the runner hands them over with the first record of the function's run."""
+    """The calls its function made through `Host.fetch`, in the order made, as the runner hands them over with the first record of the function's run. An `abstained` record always has at least one."""
 
 
 class ListRecorder:
@@ -715,13 +732,25 @@ class ListRecorder:
     ) -> None:
         self._add("superseded", context, factory, step, reported, times)
 
-    def _add(
+    def abstained(
         self,
-        kind: Literal["record", "failed", "cancelled", "bypassed", "superseded"],
         context: Context,
         factory: str,
         step: Step,
-        detail: Reported[Report] | Reported[Decision] | Failed | str,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._add("abstained", context, factory, step, Abstained(name, function), times)
+
+    def _add(
+        self,
+        kind: RecordKind,
+        context: Context,
+        factory: str,
+        step: Step,
+        detail: Reported[Report] | Reported[Decision] | Failed | Abstained | str,
         times: FunctionTimes | None,
     ) -> None:
         call = (

@@ -22,7 +22,7 @@ from ._inspect_client import (
     Judgment,
     judging_usage,
     judgment,
-    record_json,
+    records_json,
 )
 from ._json_rpc import (
     ANSWER_REFUSED,
@@ -301,7 +301,7 @@ class RequestResultResult(BaseModel):
     )
     recorded: list[dict[str, Any]] | None = Field(
         default=None,
-        description="What each monitor and protocol recorded, every attempt's in order. A record whose function called endpoints with `Host.fetch` holds the calls as `fetches`, in the order made: each with its `endpoint`, `method`, `attempts` and `time` in seconds, and its `status`, or its `error` where the call raised. Left out where the sentinel server doesn't send results.",
+        description="What each monitor and protocol recorded, every attempt's in order. A record whose function called endpoints with `Host.fetch` holds the calls as `fetches`, in the order made: each with its `endpoint`, `method`, `attempts` and `time` in seconds, and its `status`, or its `error` where the call raised. A function that returned None after calling endpoints has an `abstained` record, which holds its calls and no report. Left out where the sentinel server doesn't send results.",
     )
     judgment: Judgment | None = Field(
         default=None,
@@ -882,9 +882,7 @@ async def _answered(
             reason=latest.reason,
             outcome=latest.outcome,
             message=latest.message,
-            recorded=(
-                [record_json(record) for record in found.records] if results else None
-            ),
+            recorded=records_json(found.records) if results else None,
             judgment=(
                 judgment(
                     latest.judged,

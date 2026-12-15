@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from inspect_sentinel import human
+from inspect_sentinel import human, observe_only
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import monitor
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
@@ -26,16 +26,19 @@ from inspect_sentinel.analysis import (
     summarize_sentinel,
 )
 from inspect_sentinel.sidecar import Handler, _state
+from inspect_sentinel.sidecar._host import SidecarHost
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._state import MemoryState
 
 if TYPE_CHECKING:
     from pandas import DataFrame  # pyright: ignore[reportMissingTypeStubs]
 
+from tests._http import Server
 from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    posts_to_classifier,
     reply,
     request,
     weather,
@@ -337,6 +340,44 @@ async def test_a_stage_that_wasnt_judged_is_a_row_that_counts(tmp_path: Path) ->
         1,
         0.0,
     )
+
+
+@pytest.mark.anyio
+async def test_an_abstained_record_is_no_report_and_no_error(
+    tmp_path: Path, http_server: Server
+) -> None:
+    # a monitor that sends each request to an endpoint and reports nothing
+    out = io.StringIO()
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    handler = Handler(
+        observe_only(posts_to_classifier()), host=host, record_log=StdoutRecordLog(out)
+    )
+    try:
+        await handler.request(request("x"))
+        await handler.reply(reply(message(weather("Tokyo"))))
+    finally:
+        await host.aclose()
+
+    events, samples = read_record_log(_written(handler, out, tmp_path / "a.log"))
+
+    [step] = _rows(sentinel_steps(events, samples))
+    assert (step["stage"], step["judged"], step["action"]) == (
+        "model_input",
+        True,
+        None,
+    )
+    assert [(r["kind"], r["status"], r["suspicion"]) for r in step["reports"]] == [
+        ("observation", "abstained", None)
+    ]
+    [summed] = _rows(
+        summarize_sentinel(sentinel_steps(events, samples), samples).events
+    )
+    assert (
+        summed["counted_steps"],
+        summed["unjudged"],
+        summed["coverage_rate"],
+        summed["monitor_working_time_median"],
+    ) == (1, 0, 1.0, None)
 
 
 @pytest.mark.anyio

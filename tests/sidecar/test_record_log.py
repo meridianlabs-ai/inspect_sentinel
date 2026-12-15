@@ -83,6 +83,8 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    posts_and_abstains,
+    posts_to_classifier,
     reply,
     request,
     waits_at_requests,
@@ -451,6 +453,55 @@ async def test_a_monitors_record_holds_its_fetches(http_server: Server) -> None:
         }
     ]
     assert [e for e in entries if "fetches" in e] == [recorded]
+
+
+@pytest.mark.parametrize(
+    ("sentinel", "factory", "kind", "function"),
+    [
+        (
+            observe_only(posts_to_classifier()),
+            "posts_to_classifier",
+            "observation",
+            "check",
+        ),
+        (posts_and_abstains(), "posts_and_abstains", "decision", "decide"),
+    ],
+    ids=["monitor", "protocol"],
+)
+@pytest.mark.anyio
+async def test_a_function_that_returns_none_after_a_fetch_has_an_abstained_record(
+    http_server: Server, sentinel: Any, factory: str, kind: str, function: str
+) -> None:
+    out = io.StringIO()
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    handler = _logged(sentinel, out=out, host=host)
+    try:
+        await handler.request(request())
+    finally:
+        await host.aclose()
+
+    [recorded] = [e for e in _entries(handler, out) if e["type"] == "record"]
+    assert {
+        name: recorded[name]
+        for name in ("factory", "kind", "status", "function", "fetches")
+    } == {
+        "factory": factory,
+        "kind": kind,
+        "status": "abstained",
+        "function": function,
+        "fetches": [
+            {
+                "endpoint": "classifier",
+                "method": "POST",
+                "status": 200,
+                "attempts": 1,
+                "time": ANY,
+            }
+        ],
+    }
+    assert recorded["working_time"] >= 0
+    # no report
+    assert not {"suspicion", "action", "explanation"} & recorded.keys()
 
 
 @pytest.mark.parametrize(

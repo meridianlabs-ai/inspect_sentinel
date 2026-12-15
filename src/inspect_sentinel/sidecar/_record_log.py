@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TextIO, TypeAlias
 
 import anyio
 from inspect_ai import __version__ as inspect_ai_version
+from inspect_ai._util.registry import registry_lookup
 from inspect_ai.log import SentinelConfig
 from inspect_ai.model import ModelUsage
 
@@ -25,7 +26,7 @@ from .._context import Context, InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
-from ._host import ListRecorder, ModelUsed, Record, Stage
+from ._host import Abstained, ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import fetches_json, judging_usage, report_json
 from ._review import Review
 
@@ -608,6 +609,16 @@ def record_fields(record: Record, step_id: str) -> dict[str, Any]:
             # can't be written as JSON says so in its place, and isn't lost
             **report_json(report),
         }
+    elif isinstance(detail, Abstained):
+        # no report, so its family is its factory's, as Inspect's own
+        # recorder gives a cancelled instance's
+        fields |= {
+            "kind": "decision"
+            if registry_lookup("protocol", record.factory) is not None
+            else "observation",
+            "status": "abstained",
+            "function": detail.function,
+        }
     else:
         # a protocol is bypassed; a cancelled monitor's kind isn't recorded
         fields |= {
@@ -799,4 +810,17 @@ class LoggedRecorder:
         times: FunctionTimes | None = None,
     ) -> None:
         self._recorder.superseded(context, factory, step, reported, times=times)
+        self._kept(self._recorder.records[-1])
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self._recorder.abstained(context, factory, step, name, function, times=times)
         self._kept(self._recorder.records[-1])

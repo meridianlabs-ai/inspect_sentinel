@@ -126,11 +126,11 @@ The explanation is recorded in the log and never shown to the agent (see [Rules]
 
 ## Abstaining
 
-A monitor abstains by returning `None`. Nothing is recorded for that step, and the protocol running the monitor receives no observation from it.
+A monitor abstains by returning `None`. The protocol running the monitor receives no observation from it, and nothing is recorded for that step, unless the monitor called an endpoint with `context.host.fetch()` before it returned. A sentinel server then writes a record with status `abstained` to its [record log](logging.qmd), holding the monitor's calls and no observation, and a replay returns the calls in `ReplayReport.fetches`. An eval writes a sentinel event with status `abstained` to its log, for a monitor it runs itself and for one a sentinel server runs, from the Inspect version that adds `fetch()`.
 
 A monitor should abstain when the step is something it doesn't score, such as a tool it doesn't know or a step field that is `None`. Return `Observation.score(0.0)` when the monitor looked at the step and found nothing suspicious.
 
-The log shows the difference: an abstention records nothing, and a score of 0.0 records that the monitor scored the step. When every monitor abstains, `threshold()` records `proceed` with the explanation "no monitor reported".
+The log shows the difference: an abstention records no observation, and a score of 0.0 records that the monitor scored the step. When every monitor abstains, `threshold()` records `proceed` with the explanation "no monitor reported".
 
 ## Monitor Factories
 

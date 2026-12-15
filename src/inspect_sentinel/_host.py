@@ -407,7 +407,7 @@ class Host(HostNative):
 
         `fetch` raises `ValueError` for a call that is wrong however the endpoint is configured: a `timeout` that is not positive, a header that belongs to the host (`host`, `content-length`, `content-type`, `transfer-encoding`, `connection`), a header whose name cannot be sent or whose value is not ASCII or holds a line break or other control character, or a `params` name that the endpoint's URL already has.
 
-        A monitor that lets any of these propagate is recorded as failed by the runner; a protocol that lets one propagate fails its layer. Each call is recorded with the monitor or protocol function that made it, with its endpoint, method, status or error, attempts and time, but never its body, headers or query parameters; a call that raised `ValueError` was never made and is not recorded. Call it while the monitor or protocol runs; outside a step it raises `RuntimeError`.
+        A monitor that lets any of these propagate is recorded as failed by the runner; a protocol that lets one propagate fails its layer. Each call is recorded with the monitor or protocol function that made it, with its endpoint, method, status or error, attempts and time, but never its body, headers or query parameters; a call that raised `ValueError` was never made and is not recorded. A function that returns None after making a call is recorded as `abstained`, with its calls and no report, where the host's recorder takes that record (`AbstainedRecorder`); with a recorder that does not, its calls are not recorded. Call it while the monitor or protocol runs; outside a step it raises `RuntimeError`.
 
         Args:
             endpoint: A name from the host's configuration.
@@ -684,6 +684,36 @@ class TimedRecorder(Recorder, TypingProtocol):
         times: FunctionTimes | None = None,
     ) -> None:
         """As `Recorder.superseded`, with the times of the function that decided."""
+        ...
+
+
+@runtime_checkable
+class AbstainedRecorder(TimedRecorder, TypingProtocol):
+    """A `TimedRecorder` that also records a function that returned None after making calls through `Host.fetch`, so that those calls are recorded with the function that made them. Runner-facing; authors never call it.
+
+    It is a protocol of its own, apart from `TimedRecorder`, so that a recorder written before it still is a `TimedRecorder`. The runner calls `abstained` only on a recorder that has it and takes times. With a recorder that has no `abstained`, the calls of a function that returned None are not recorded.
+    """
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """Record that a function returned None, and made no report, after making at least one call through `Host.fetch`. A function that returned None and made no call is not recorded.
+
+        Args:
+            context: The child's context; its `path` identifies the instance.
+            factory: Registry name of the instance's factory, package prefix included, e.g. `inspect_sentinel/concurrent`: the code that ran.
+            step: The step the child examined.
+            name: The child's instance name.
+            function: The name of the function that returned None, as `Reported.function` names a function that reported.
+            times: The times of the function, with the calls it made.
+        """
         ...
 
 

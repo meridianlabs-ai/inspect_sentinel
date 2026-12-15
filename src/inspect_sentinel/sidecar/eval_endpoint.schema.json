@@ -2236,7 +2236,7 @@
             }
           ],
           "default": null,
-          "description": "What each monitor and protocol recorded, every attempt's in order. A record whose function called endpoints with `Host.fetch` holds the calls as `fetches`, in the order made: each with its `endpoint`, `method`, `attempts` and `time` in seconds, and its `status`, or its `error` where the call raised. Left out where the sentinel server doesn't send results.",
+          "description": "What each monitor and protocol recorded, every attempt's in order. A record whose function called endpoints with `Host.fetch` holds the calls as `fetches`, in the order made: each with its `endpoint`, `method`, `attempts` and `time` in seconds, and its `status`, or its `error` where the call raised. A function that returned None after calling endpoints has an `abstained` record, which holds its calls and no report. Left out where the sentinel server doesn't send results.",
           "title": "Recorded"
         },
         "judgment": {
@@ -2759,7 +2759,7 @@
             }
           ],
           "default": null,
-          "description": "What each monitor and protocol recorded for the step. Left out of a trimmed field.",
+          "description": "What each monitor and protocol recorded for the step. A function that returned None after calling endpoints with `Host.fetch` has an `abstained` record, which holds its calls and no report. Left out of a trimmed field.",
           "title": "Recorded"
         },
         "models": {
