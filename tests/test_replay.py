@@ -21,11 +21,13 @@ from inspect_sentinel import (
     Context,
     Decision,
     Escalations,
+    FetchError,
     HumanAnswer,
     HumanQuestion,
     MonitorGroup,
     Observation,
     ReplayStep,
+    Sentinels,
     concurrent,
     handle_escalation,
     human,
@@ -37,6 +39,7 @@ from inspect_sentinel import (
 from inspect_sentinel._from_messages import Cut, steps_from_messages
 from inspect_sentinel._replay import replay_monitor
 from tests._fakes import View
+from tests._http import Answer, Server
 
 
 def call(call_id: str, cmd: str = "ls") -> ToolCall:
@@ -594,3 +597,91 @@ async def test_a_monitor_reads_the_input_budget_and_token_count_in_replay() -> N
     assert report is not None and report.report.metadata is not None
     assert report.report.metadata["budget"] > 0
     assert report.report.metadata["count"] > 0
+
+
+@monitor
+def classified() -> MonitorGroup:
+    # suspicion from the score a classifier endpoint returns
+    async def before(context: Context, step: BeforeToolCall) -> Observation:
+        response = await context.host.fetch("classifier", json={"text": "ls"})
+        return Observation.score(response.json()["score"])
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.anyio
+async def test_a_replay_fetches_from_an_endpoint_it_is_given(
+    http_server: Server,
+) -> None:
+    http_server.answers = [Answer(200, {}, b'{"score": 0.9}')]
+    steps = [s for s in segmented([2]) if s.stage == "tool_call"]
+
+    reports = await replay_monitor(
+        classified(), steps, endpoints={"classifier": http_server.url}
+    )
+
+    assert [
+        r.report.report.suspicion
+        for r in reports
+        if r.report is not None and isinstance(r.report.report, Observation)
+    ] == [0.9, 0.9]
+    assert len(http_server.seen) == 2
+    for report in reports:
+        [fetched] = report.fetches
+        assert (fetched.endpoint, fetched.status) == ("classifier", 200)
+
+
+@pytest.mark.anyio
+async def test_a_replay_given_no_endpoints_records_the_monitor_as_failed() -> None:
+    steps = [s for s in segmented([1]) if s.stage == "tool_call"]
+
+    [report] = await replay_monitor(classified(), steps)
+
+    [failed] = report.failed
+    assert failed.path == "classified"
+    assert isinstance(failed.error, FetchError)
+    assert failed.error.kind == "unknown_endpoint"
+    [fetched] = report.fetches
+    assert (fetched.endpoint, fetched.error, fetched.attempts) == (
+        "classifier",
+        "unknown_endpoint",
+        0,
+    )
+
+
+@monitor
+def posted() -> MonitorGroup:
+    # sends the step to an endpoint, and reports nothing
+    async def before(context: Context, step: BeforeToolCall) -> Observation | None:
+        await context.host.fetch("audit", json={"text": "ls"})
+        return None
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.parametrize(
+    ("sentinel", "recorded"),
+    [
+        # threshold decides proceed, and its record carries the monitor's call
+        (threshold(posted(), terminate_at=0.5), 1),
+        # alone, under observe_only(), which also returns None: no record is
+        # made at the step, so the call is not recorded
+        (posted(), 0),
+    ],
+    ids=["under-a-protocol-that-decides", "alone"],
+)
+@pytest.mark.anyio
+async def test_a_replay_records_the_call_of_a_monitor_that_returns_none_with_the_record_that_ran_it(
+    http_server: Server, sentinel: Sentinels, recorded: int
+) -> None:
+    http_server.answers = [Answer(200, {}, b"")]
+    steps = [s for s in segmented([1]) if s.stage == "tool_call"]
+
+    [report] = await replay_monitor(
+        sentinel, steps, endpoints={"audit": http_server.url}
+    )
+
+    assert len(http_server.seen) == 1
+    assert [(f.endpoint, f.status) for f in report.fetches] == [
+        ("audit", 200)
+    ] * recorded

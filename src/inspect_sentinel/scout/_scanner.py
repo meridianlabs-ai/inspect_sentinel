@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, TypeAlias, cast
 
@@ -17,12 +18,19 @@ from inspect_sentinel import (
     HumanStandIn,
     MonitorFailedError,
     ReplayStep,
+    SentinelEndpoint,
     Sentinels,
 )
 
 # sentinel's own replay runner, internal since 2026-10-26: the adapter is its
-# only caller
-from inspect_sentinel._replay import HumanFallback, ReplayReport, replay_monitor
+# only caller; with it, the endpoints a replay is given
+from inspect_sentinel._replay import (
+    Endpoints,
+    HostEndpoints,
+    HumanFallback,
+    ReplayReport,
+    replay_monitor,
+)
 from inspect_sentinel.config import (
     sentinel_config,
     sentinel_from_config,
@@ -89,6 +97,7 @@ def as_scanner(
     human: Literal["approve", "reject", "terminate"] | HumanStandIn | str = "reject",
     timeline: str | None = None,
     depth: int | None = None,
+    endpoints: Endpoints | None = None,
 ) -> Scanner[Transcript]:
     """Replay a monitor or protocol over each transcript a Scout scan reads, as a transcript scanner.
 
@@ -98,6 +107,8 @@ def as_scanner(
 
     Each transcript replays in one pass, its steps in order with one store for the whole sample, as live, so a monitor's state carries across compactions and conversations; transcripts run concurrently as for any Scout scanner. The sentinel is recorded in the scan as the configuration an eval log records, with the modules that define its monitors and protocols (by name, and by file for a script), so a scan can be resumed and run in other processes.
 
+    A replay calls only the endpoints given in `endpoints`, live, as it calls a model live; with none, every `Host.fetch` raises `FetchError` for an unknown endpoint, and a monitor that lets it propagate fails its transcript. Give the endpoints a monitor reads from, such as a classifier, and leave out any it writes to, such as a SIEM, so that a scan does not post every replayed step again. The endpoints are saved with the scan, so that it can be resumed and run in other processes: a file's path is saved, made absolute, and a mapping is saved as written, before `${NAME}` is replaced. So write a key as `${NAME}`, read from the environment of each process the scan runs in, or give a file; a key typed out in a header is saved with the scan.
+
     Args:
         sentinel: A monitor or protocol, or monitors and protocols that resolve to one root, as `Task(sentinel=)` takes them, or their configuration. Several monitors with no protocol are refused: scan them one at a time.
         results: `"step"` for one result per step, `"transcript"` for one per transcript: a monitor's highest suspicion, per dimension when structured, or a protocol's strongest decision, citing the steps that set it.
@@ -106,9 +117,10 @@ def as_scanner(
         human: How `human()` is answered where no answer was recorded at the step; a recorded answer is always given first, to the `human()` at the path that recorded it, and the scan logs one warning where, at a step, a `human()` asks at a path with no recorded answer while an answer was recorded at a path where no `human()` asked. `"approve"`, `"reject"` or `"terminate"` gives that answer, or `terminate` where the asking `human()` does not offer it, as `reject` is not offered after a tool runs or a model replies. Or a stand-in, an `async` function `(step, escalations, choices) -> HumanAnswer` (`HumanStandIn`) defined at module level, or the `module:name` that names one. A scan records a selector or stand-in by its module, name and file, so its worker processes and a resumed scan find it again; one that is a lambda or nested function, or defined in a notebook, REPL or `python -c`, is refused, since another process cannot load it: put it in a `.py` file next to the notebook.
         timeline: The stored timeline whose agent spans and branches are the conversations, such as Petri's `"target"`, in place of the log's span tree. Raises for a transcript with no timeline of that name.
         depth: Run only steps whose conversation is at most this deep in the timeline (`ReplayStep.depth`), counting as `llm_scanner(depth=)` does. All steps when None.
+        endpoints: The endpoints `Host.fetch` may call: the path of a YAML or JSON file that holds a mapping of names to endpoints, or the mapping itself, whose values are a URL, a `SentinelEndpoint` or a dictionary of an endpoint's fields. None for no endpoints.
 
     Raises:
-        ValueError: If `stage` is not a stage the sentinel watches, the sentinel is several monitors and no protocol, `steps` is a table without the columns it needs, a `module:name` does not name a function, or `depth` is less than 1.
+        ValueError: If `stage` is not a stage the sentinel watches, the sentinel is several monitors and no protocol, `steps` is a table without the columns it needs, a `module:name` does not name a function, `depth` is less than 1, or an endpoint can't be called, for example because an environment variable it names is not set.
         TypeError: If `steps` or `human` is a function another process cannot load: a lambda, a nested function, or one defined in a notebook, REPL or `python -c`.
     """
     if depth is not None and depth < 1:
@@ -127,6 +139,9 @@ def as_scanner(
     policy: object = (
         human if human in ANSWERS else callback_ref("human_stand_in", human, "human")
     )
+    # checked here, so an endpoint that can't be called fails before the scan;
+    # no call is made, so it holds no connections
+    HostEndpoints(endpoints)
     return sentinel_replay(
         # as JSON text: Scout builds any registry entry it finds in a
         # scanner's parameters before calling its factory, which would rebuild
@@ -139,7 +154,25 @@ def as_scanner(
         human=policy,
         timeline=timeline,
         depth=depth,
+        endpoints=_saved(endpoints),
     )
+
+
+def _saved(endpoints: Endpoints | None) -> str | dict[str, Any] | None:
+    # what Scout saves with the scan: a file's path, absolute so another
+    # process reads the same file, or the mapping as written, as plain data
+    if endpoints is None:
+        return None
+    if isinstance(endpoints, str):
+        return os.path.abspath(endpoints)
+    return {
+        name: value.model_dump()
+        if isinstance(value, SentinelEndpoint)
+        else value
+        if isinstance(value, str)
+        else dict(value)
+        for name, value in endpoints.items()
+    }
 
 
 @scanner(name="replay", messages="all", events=EVENTS)
@@ -153,13 +186,14 @@ def sentinel_replay(
     human: Any,
     timeline: str | None,
     depth: int | None,
+    endpoints: str | dict[str, Any] | None = None,
 ) -> Scanner[Transcript]:
-    rebuilt = _Rebuilt(sentinel, sources, steps, human)
+    rebuilt = _Rebuilt(sentinel, sources, steps, human, endpoints)
     warned = False
 
     async def scan(transcript: Transcript) -> Result | list[Result]:
         nonlocal warned
-        root, selector, policy, contexts = rebuilt.get()
+        root, selector, policy, contexts, host_endpoints = rebuilt.get()
         stages = _stages(root, stage)
         transcript_id = transcript.transcript_id
         if isinstance(selector, Table) and transcript_id not in selector.transcripts:
@@ -178,6 +212,7 @@ def sentinel_replay(
             context=await contexts.eval_context(transcript),
             select=select,
             human=policy,
+            endpoints=host_endpoints,
         )
         unused = _unused_answers(reports)
         if unused is not None and not warned:
@@ -208,29 +243,33 @@ def sentinel_replay(
     return scan
 
 
+_Built: TypeAlias = tuple[
+    Sentinels, StepSelector | None, HumanFallback, Contexts, HostEndpoints
+]
+
+
 class _Rebuilt:
-    # The sentinel, selector and stand-in, rebuilt from the scan's recorded
-    # parameters in each process the scan runs in, on its first transcript.
-    # Scout sends the scanner to its worker processes by pickling it, and a
-    # sentinel's functions cannot be pickled, so only the parameters travel.
+    # The sentinel, selector, stand-in and endpoints, rebuilt from the scan's
+    # recorded parameters in each process the scan runs in, on its first
+    # transcript. Scout sends the scanner to its worker processes by pickling
+    # it, and a sentinel's functions cannot be pickled, so only the parameters
+    # travel. One HostEndpoints serves every transcript of the process.
     def __init__(
         self,
         sentinel: str,
         sources: list[dict[str, str | None]],
         steps: Any,
         human: Any,
+        endpoints: str | dict[str, Any] | None,
     ) -> None:
         self._sentinel = sentinel
         self._sources = sources
         self._steps = steps
         self._human = human
-        self._built: (
-            tuple[Sentinels, StepSelector | None, HumanFallback, Contexts] | None
-        ) = None
+        self._endpoints = endpoints
+        self._built: _Built | None = None
 
-    def get(
-        self,
-    ) -> tuple[Sentinels, StepSelector | None, HumanFallback, Contexts]:
+    def get(self) -> _Built:
         if self._built is None:
             config = SentinelConfig.model_validate_json(self._sentinel)
             # a process that has not imported the modules registering the
@@ -241,6 +280,7 @@ class _Rebuilt:
                 selector_from(self._steps),
                 stand_in_from(self._human),
                 Contexts(),
+                HostEndpoints(self._endpoints),
             )
         return self._built
 

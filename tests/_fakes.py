@@ -1,6 +1,7 @@
-from collections.abc import Generator, Sequence
+import json as json_module
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, TypeVar, overload
 
 from inspect_ai.model import (
@@ -16,6 +17,7 @@ from inspect_ai.util import Store
 from inspect_sentinel._context import Context, EvalContext
 from inspect_sentinel._host import (
     HostContext,
+    HostResponse,
     HumanAnswer,
     enter_layer,
     running_step,
@@ -73,6 +75,22 @@ class Offered(NamedTuple):
     config: GenerateConfig | None
 
 
+@dataclass(frozen=True)
+class Response:
+    # a HostResponse whose body is given as bytes
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+    attempts: int = 1
+
+    @property
+    def text(self) -> str:
+        return self.body.decode()
+
+    def json(self) -> Any:
+        return json_module.loads(self.body)
+
+
 class FakeHost:
     def __init__(
         self,
@@ -82,6 +100,7 @@ class FakeHost:
         eval: EvalContext | None = None,
         budget: int = 10**9,
         chars_per_token: int = 1,
+        responses: Sequence[HostResponse | BaseException] = (),
     ) -> None:
         self.eval = eval
         self.answers = list(answers)
@@ -97,6 +116,9 @@ class FakeHost:
         self.chars_per_token = chars_per_token
         self.budgets: list[tuple[str | None, str | None]] = []
         self.counted: list[str] = []
+        # what fetch returns or raises, in turn, and the calls it was given
+        self.responses = list(responses)
+        self.fetched: list[dict[str, Any]] = []
 
     async def input_budget(
         self,
@@ -149,6 +171,31 @@ class FakeHost:
             if self.outputs
             else ModelOutput.from_content(model="fake", content=self.completion)
         )
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        self.fetched.append(
+            {
+                "endpoint": endpoint,
+                "method": method,
+                "json": json,
+                "params": params,
+                "headers": headers,
+                "timeout": timeout,
+            }
+        )
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
 
 
 class Recorded(NamedTuple):

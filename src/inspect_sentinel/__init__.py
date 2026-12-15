@@ -5,8 +5,16 @@ A *monitor* observes a step of an agent's execution and reports a suspicion scor
 
 from ._context import Context, EvalContext, InspectSample, ProxyContext
 from ._decorators import monitor, protocol
+from ._endpoints import SentinelEndpoint
 from ._final import decide_final
-from ._host import Host, HumanAnswer, HumanChannel, HumanQuestion
+from ._host import (
+    FetchError,
+    Host,
+    HostResponse,
+    HumanAnswer,
+    HumanChannel,
+    HumanQuestion,
+)
 from ._portable import PortabilityError
 from ._preprocess import (
     AllMessages,
@@ -88,8 +96,10 @@ __all__ = [
     "Escalations",
     "EvalContext",
     "Failed",
+    "FetchError",
     "HiddenMessages",
     "Host",
+    "HostResponse",
     "HumanAnswer",
     "HumanDecision",
     "HumanQuestion",
@@ -112,6 +122,7 @@ __all__ = [
     "Reported",
     "Reports",
     "Sentinel",
+    "SentinelEndpoint",
     "Sentinels",
     "Step",
     "Suspicion",
