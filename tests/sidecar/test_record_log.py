@@ -350,6 +350,8 @@ def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
         out=out,
         host=SidecarHost({"monitor": "mockllm/monitor"}),
         reject_status=503,
+        # written as `withhold_results`, the other way round
+        eval_results=False,
         run_header="X-Session-Id",
         tasks={
             name: FileTask.model_validate({"task": name, "samples": []})
@@ -375,14 +377,14 @@ def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
     # as an eval's log records the sentinel
     assert start["sentinel_config"] == sentinel_config(sentinel).model_dump(mode="json")
     assert start["settings"] == {
-        "release": "whole",
+        "stream_release": "whole",
         "reject_status": 503,
         "judging_timeout": JUDGING_TIMEOUT,
         "max_agent_calls": MAX_AGENT_CALLS,
-        "eval_results": True,
+        "withhold_results": True,
         "strictness": "open",
         "review_timeout": None,
-        "run_header": "x-session-id",
+        "agent_session_header": "x-session-id",
         "record_log_fallback": "fail_open",
         "keepalive": KEEPALIVE_SECONDS,
         "timestamp_window": TIMESTAMP_WINDOW,

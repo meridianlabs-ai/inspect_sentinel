@@ -1,6 +1,6 @@
 ---
 title: "Proxies"
-llms-description: "Envoy: run the sentinel server with --envoy-port, write Envoy's configuration with python -m inspect_sentinel.sidecar.envoy (for Envoy 1.39.6; options --port 8080, --sidecar-port 8900, --shim-port 8902, --message-timeout up to and by default 3600 seconds, past which Envoy answers 504, so a person's review of a request is cut off at an hour; --envoy-header for headers the sentinel sees). LiteLLM: pip install inspect_sentinel_litellm, a guardrail entry with mode [pre_call, post_call], default_on, api_base, unreachable_fallback (fail_closed or fail_open), timeout, sidecar_headers; LiteLLM drops Retry-After on /v1/messages. A table of what Envoy, LiteLLM and an Inspect eval see when the server refuses, doesn't judge in time, or can't be reached, before and after a reply stream starts. --release whole or early, and --keepalive."
+llms-description: "Envoy: run the sentinel server with --envoy-port, write Envoy's configuration with python -m inspect_sentinel.sidecar.envoy (for Envoy 1.39.6; options --port 8080, --sidecar-port 8900, --shim-port 8902, --message-timeout up to and by default 3600 seconds, past which Envoy answers 504, so a person's review of a request is cut off at an hour; --envoy-header for headers the sentinel sees). LiteLLM: pip install inspect_sentinel_litellm, a guardrail entry with mode [pre_call, post_call], default_on, api_base, unreachable_fallback (fail_closed or fail_open), timeout, sidecar_headers; LiteLLM drops Retry-After on /v1/messages. A table of what Envoy, LiteLLM and an Inspect eval see when the server refuses, doesn't judge in time, or can't be reached, before and after a reply stream starts. --stream-release whole or early, and --keepalive."
 ---
 
 ## Overview {#overview}
@@ -173,7 +173,7 @@ Both proxies always pass the client's timeout headers, `x-stainless-timeout` and
 
 ## What the Caller Sees {#what-the-caller-sees}
 
-The server may refuse a call, fail to judge it in time, or be unreachable. This table shows what the caller gets in each case, as long as no part of the reply has been sent to the caller yet. Under the default, `--release whole`, that is always the case:
+The server may refuse a call, fail to judge it in time, or be unreachable. This table shows what the caller gets in each case, as long as no part of the reply has been sent to the caller yet. Under the default, `--stream-release whole`, that is always the case:
 
 | Who calls | Refused | Not judged in time | Sentinel server can't be reached |
 |---------------|-------------------|-------------------|-------------------|
@@ -187,19 +187,19 @@ When the server can't judge a call, Envoy answers with an error status. LiteLLM 
 
 Rejecting one tool call doesn't refuse the whole model call: the server takes that tool call out of the reply, and the model is told the reason on the next request.
 
-Under `--release early`, part of a reply may already have gone out to the caller. Because the HTTP status has already been sent, the caller learns of a refusal in a different way:
+Under `--stream-release early`, part of a reply may already have gone out to the caller. Because the HTTP status has already been sent, the caller learns of a refusal in a different way:
 
 | Who calls | Refused, or not judged, after the reply started |
 |---------------|------------------------------------------------|
 | Any agent, behind Envoy | An error event in the stream, or `response.failed` on `/responses`, which the provider's SDK raises as an error |
 | Any agent, behind LiteLLM | An error event in the stream, or `response.failed` on `/responses`. If only keepalives have gone out, the original reply can still go through if `unreachable_fallback` is `fail_open` |
-| An Inspect eval | Can't happen: Inspect won't connect to a sentinel server started with `--release early` |
+| An Inspect eval | Can't happen: Inspect won't connect to a sentinel server started with `--stream-release early` |
 
 ## Releasing Replies Early {#release}
 
-By default (`--release whole`), the server holds back each reply until the sentinel has checked it, then sends all of it to the client. The client receives nothing in the meantime, so a refusal can use a real HTTP status.
+By default (`--stream-release whole`), the server holds back each reply until the sentinel has checked it, then sends all of it to the client. The client receives nothing in the meantime, so a refusal can use a real HTTP status.
 
-With `--release early`, the server passes the text and reasoning that come before the turn's first tool call to the client as they arrive. It holds back the rest of the turn until the turn ends and the sentinel has judged it. This means a user of a chat agent sees the model's text appear as it is written, and the sentinel still judges whole turns.
+With `--stream-release early`, the server passes the text and reasoning that come before the turn's first tool call to the client as they arrive. It holds back the rest of the turn until the turn ends and the sentinel has judged it. This means a user of a chat agent sees the model's text appear as it is written, and the sentinel still judges whole turns.
 
 -   **Text that has gone out can't be recalled.** If the sentinel ends the run, the server fails the turn, but the client already has the turn's opening text. Use `whole` if the sentinel's decisions must be able to withhold that text too.
 -   **A refusal after text has gone out is an error event** in the stream, not a status ([What the Caller Sees](#what-the-caller-sees)).
@@ -207,7 +207,7 @@ With `--release early`, the server passes the text and reasoning that come befor
 -   **Inspect evals and `record_log_fallback: fail_closed` both require `whole`.**
 
 ::: {.callout-note appearance="simple"}
-Under `--release whole`, the client receives nothing of a reply, not even its status, until the sentinel has judged it. Some clients stop waiting sooner when nothing arrives. If Claude Code times out while the server is still holding a reply, raise `API_TIMEOUT_MS`, how long it waits for a reply's headers (10 minutes by default), and `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, how long it waits for the first byte of a streamed reply ([Claude Code's environment variables](https://code.claude.com/docs/en/env-vars)). A load balancer between the client and the proxy may also close a connection that is silent for too long.
+Under `--stream-release whole`, the client receives nothing of a reply, not even its status, until the sentinel has judged it. Some clients stop waiting sooner when nothing arrives. If Claude Code times out while the server is still holding a reply, raise `API_TIMEOUT_MS`, how long it waits for a reply's headers (10 minutes by default), and `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, how long it waits for the first byte of a streamed reply ([Claude Code's environment variables](https://code.claude.com/docs/en/env-vars)). A load balancer between the client and the proxy may also close a connection that is silent for too long.
 :::
 
 ## The Record Log and the Proxy's Logs {#record-log}
