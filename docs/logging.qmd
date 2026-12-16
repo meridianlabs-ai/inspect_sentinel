@@ -181,7 +181,7 @@ Every entry except `start` is about a call, and also has these fields:
 | `exchange` | The proxy's id for the request and its reply. |
 | `proxy_call_id` | The proxy's own id for the call, where it sent one. |
 | `eval_id`, `task`, `sample_id`, `epoch`, `sample_uuid`, `attempt`, `attempt_number`, `request_id` | For an eval's call: the sample that the call's `x-inspect-context` identifies, and the call's `x-irid`. Absent for other calls. |
-| `try_id` | For an eval's call: the server's id for this try of the call. The server counts tries across all calls, so a call's later tries have larger ids, but they aren't a count of the call's own tries. This differs from a `review` entry's `try_number`. |
+| `try_id` | For an eval's call: the server's id for this try of the call. The server counts tries across all calls, so a call's later tries have larger ids, but they aren't a count of the call's own tries. The resends of a call paused for a person are the exception: they keep the `try_id` of the try that paused the call, and each one the server passes on to the provider has its own `exchange`. This differs from a `review` entry's `try_number`. |
 | `stage`, `step_id` | For every type except `end`: the step that the entry is about. `step_id` is the tool call's id at a tool stage. At a generate stage it is the call's `x-irid`, or the `exchange` id where there is none. |
 
 There are five entry types:
