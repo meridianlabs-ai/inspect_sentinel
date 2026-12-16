@@ -21,6 +21,7 @@ from inspect_ai.model import (
     model_output_from_openai_responses,
 )
 
+from ._exchange import is_event_stream
 from ._inspect_ai import is_assistant_item
 from ._json import read_json
 from ._wire import (
@@ -44,7 +45,7 @@ async def read_reply(
     *,
     compaction: bool | None = None,
 ) -> ModelOutput:
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
         if compaction:
             raise UnreadableError(
                 "The compaction's reply is a stream, which it never is."
@@ -209,7 +210,7 @@ def edit_reply(
     Raises:
         UnreadableError: If the reply doesn't hold every call of `edits`, a call to change is not a function call, or an edited Responses stream doesn't hold together.
     """
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
         events = written_events(body)
         if chat is None:
             chat = any(

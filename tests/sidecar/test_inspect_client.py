@@ -101,9 +101,12 @@ _EXCHANGES = [
 
 def _exchange(name: str, id: str = "x") -> tuple[Request, Reply]:
     if name.startswith("anthropic"):
+        # each request asks for its reply in the mode the reply comes in
         if name.endswith("stream"):
+            asked = request(id, stream=True)
             content_type, body = STREAM, anthropic_recorded("parallel-tool-calls")
         else:
+            asked = request(id)
             content_type, body = (
                 JSON,
                 message(
@@ -112,7 +115,7 @@ def _exchange(name: str, id: str = "x") -> tuple[Request, Reply]:
                     weather("Lima", "toolu_3"),
                 ),
             )
-        return _from_inspect(request(id)), reply(body, id=id, content_type=content_type)
+        return _from_inspect(asked), reply(body, id=id, content_type=content_type)
     recorded = name.removeprefix("openai ")
     content_type, body = openai_recorded(recorded)
     asked = Request(
@@ -120,7 +123,9 @@ def _exchange(name: str, id: str = "x") -> tuple[Request, Reply]:
         provider="openai",
         model="gpt-test",
         user="user-1",
-        body=json.dumps(openai_request(recorded.split()[0])).encode(),
+        body=json.dumps(
+            openai_request(recorded.split()[0], stream=recorded.endswith("stream"))
+        ).encode(),
         headers=inspect_headers(),
     )
     answered = Reply(
@@ -1047,7 +1052,7 @@ async def test_a_stream_without_its_last_event_is_judged_and_goes_on() -> None:
         for event in sent.split(b"\n\n")
         if event and b"message_delta" not in event
     )
-    await handler.request(_from_inspect(request("a")))
+    await handler.request(_from_inspect(request("a", stream=True)))
 
     answer = await handler.reply(reply(cut, id="a", content_type=STREAM))
     # the turn was passed, so the conversation goes on from it

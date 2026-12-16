@@ -705,6 +705,8 @@ class Held:
     model: str
     format: Format
     """The API the request is written in, which later requests of the conversation are too."""
+    stream: bool
+    """Whether the request asked for its reply as a stream, which is how its client reads the reply, whatever the reply's content type says."""
     recorder: ListRecorder
     input: list[ChatMessage]
     """What the model was sent."""

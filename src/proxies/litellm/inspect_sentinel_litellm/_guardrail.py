@@ -1431,10 +1431,13 @@ def _body(data: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     # provider's key, or where to call, among the request's fields.
     own = {"litellm_metadata"} if "litellm_metadata" in data else {"metadata"}
     hidden = own | _NOT_SHOWN | set(all_litellm_params)
+    asked = cast("dict[str, Any]", sent)
+    # `stream` alone is the caller's own value: the caller reads its reply in
+    # the mode it asked for, whatever an earlier guardrail made of the field.
     return {
-        name: data[name]
-        for name in cast("dict[str, Any]", sent)
-        if name in data and name not in hidden
+        name: asked[name] if name == "stream" else data[name]
+        for name in asked
+        if (name in data or name == "stream") and name not in hidden
     }
 
 

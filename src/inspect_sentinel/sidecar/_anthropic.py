@@ -14,6 +14,7 @@ from inspect_ai.model import (
     model_output_from_anthropic,
 )
 
+from ._exchange import is_event_stream
 from ._inspect_ai import anthropic_message
 from ._json import ARGUMENTS_DEPTH, deeper_than
 from ._wire import (
@@ -72,7 +73,7 @@ _DELTAS = frozenset(
 
 
 async def read_reply(content_type: str, body: bytes) -> ModelOutput:
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
         message = _stream(body)
     else:
         message = _message(json_object(body, "reply"))
@@ -130,7 +131,7 @@ def edit_reply(content_type: str, body: bytes, edits: Edits) -> bytes:
     Raises:
         UnreadableError: If the reply doesn't hold every call of `edits` as a `tool_use` block, or is a stream whose `message_start` already holds content.
     """
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
         return _edit_stream(written_events(body), edits)
     reply = json_object(body, "reply")
     content: object = reply.get("content")

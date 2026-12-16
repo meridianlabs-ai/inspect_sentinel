@@ -36,8 +36,10 @@ from inspect_sentinel.sidecar._proxy_endpoint import (
 from inspect_sentinel.sidecar._registration import FileTask
 from tests.sidecar._traffic import (
     JSON,
+    STREAM,
     Gate,
     RecordingHandler,
+    anthropic_stream,
     holding,
     inspect_headers,
     message,
@@ -231,6 +233,24 @@ async def test_request_can_be_refused() -> None:
         "action": "refuse",
         "status": 400,
         "message": "A sentinel ended this session at the result of the call to get_weather.",
+    }
+
+
+@pytest.mark.anyio
+async def test_request_whose_stream_is_not_true_false_or_null_is_refused_and_no_error() -> (
+    None
+):
+    # an error is what a proxy set to let through what can't be judged passes on
+    body = _REQUEST["body"] | {"stream": 0}
+
+    async with _client() as client:
+        answered = await _call(client, "judge_request", _REQUEST | {"body": body})
+
+    assert "error" not in answered
+    assert answered["result"] == {
+        "action": "refuse",
+        "status": 400,
+        "message": "The request's `stream` is neither true, false nor null.",
     }
 
 
@@ -577,13 +597,32 @@ async def test_a_compactions_reply_is_held_whole_whatever_the_sidecar_releases()
         "body": {
             "model": "gpt-test",
             "input": [{"role": "user", "content": "What's the weather in Paris?"}],
+            # asked for as a stream, which alone would have it released early
+            "stream": True,
         },
     }
 
     async with _client(handler) as client:
         passed = await _call(client, "judge_request", compaction)
 
+    assert await handler.asked_for_stream("x") is True
     assert passed["result"] == {"action": "pass", "release": "whole"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("asked", "release"), [({"stream": True}, "early"), ({}, "whole")]
+)
+async def test_a_reply_is_released_early_only_to_a_request_that_asked_for_a_stream(
+    asked: dict[str, Any], release: str
+) -> None:
+    handler = Handler(weather_rule(), release="early")
+    request = _REQUEST | {"body": _REQUEST["body"] | asked}
+
+    async with _client(handler) as client:
+        passed = await _call(client, "judge_request", request)
+
+    assert passed["result"] == {"action": "pass", "release": release}
 
 
 @pytest.mark.anyio
@@ -592,14 +631,16 @@ async def test_a_passed_request_is_answered_with_how_its_reply_is_released(
     release: Literal["whole", "early"],
 ) -> None:
     handler = Handler(weather_rule("reject", "Oslo"), release=release)
-    turn = message(weather("Oslo", "toolu_1"), weather("Tokyo", "toolu_2"))
+    # a reply is released early only to a request that asked for a stream
+    first = _REQUEST | {"body": _REQUEST["body"] | {"stream": True}}
+    turn = anthropic_stream(weather("Oslo", "toolu_1"), weather("Tokyo", "toolu_2"))
     # The conversation's next request. It holds the turn as the client
     # received it, without the rejected call.
     edited = message(weather("Tokyo", "toolu_2"))
-    later = _REQUEST | {
+    later = first | {
         "id": "y",
         "body": {
-            **_REQUEST["body"],
+            **first["body"],
             "messages": [
                 *_REQUEST["body"]["messages"],
                 {"role": "assistant", "content": json.loads(edited)["content"]},
@@ -618,8 +659,8 @@ async def test_a_passed_request_is_answered_with_how_its_reply_is_released(
     }
 
     async with _client(handler) as client:
-        passed = await _call(client, "judge_request", _REQUEST)
-        reply = await _call(client, "judge_reply", _reply(turn))
+        passed = await _call(client, "judge_request", first)
+        reply = await _call(client, "judge_reply", _reply(turn, content_type=STREAM))
         replaced = await _call(client, "judge_request", later)
 
     # a `pass` and a `replace` both say how the reply will be released

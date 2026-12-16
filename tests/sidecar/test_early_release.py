@@ -65,7 +65,11 @@ _FORMAT_OF: dict[str, Format] = {
 def _exchange(name: str, *, inspect: bool) -> tuple[Request, Reply]:
     # a recorded reply calling get_weather for Paris, Tokyo and Lima at once
     if name == "anthropic":
-        asked = request(sample="sample_123") if inspect else request()
+        asked = (
+            request(sample="sample_123", stream=True)
+            if inspect
+            else request(stream=True)
+        )
         provider, body = "anthropic", anthropic_recorded("parallel-tool-calls")
     else:
         provider, (_, body) = "openai", openai_recorded(f"{name} stream")
@@ -74,7 +78,7 @@ def _exchange(name: str, *, inspect: bool) -> tuple[Request, Reply]:
             provider="openai",
             model="gpt-test",
             user="user-1",
-            body=json.dumps(openai_request(name)).encode(),
+            body=json.dumps(openai_request(name, stream=True)).encode(),
             headers=inspect_headers() if inspect else {},
         )
     return asked, Reply(
@@ -397,6 +401,149 @@ async def test_a_compaction_reply_streamed_is_refused_with_nothing_released() ->
     assert outputs == []
 
 
+@pytest.mark.anyio
+async def test_a_stream_the_request_did_not_ask_for_is_refused_with_nothing_released() -> (
+    None
+):
+    # The client asked for a whole reply and reads it as one, so a stream is
+    # never what it reads: none of it goes out early, its opening text included.
+    handler = Handler(noting([], "reject", "Tokyo"), release="early")
+    await handler.request(request(stream=False))
+    body = anthropic_stream({"type": "text", "text": "Looking."}, weather("Paris"))
+    stream = handler.reply_stream(_start(reply(body, content_type=STREAM)))
+    outputs: list[Output] = []
+    before_the_end: list[Output] | None = None
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with pytest.raises(ExceptionGroup) as raised, anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            for at in range(0, len(body), 61):
+                await stream.feed(body[at : at + 61])
+            # all of the stream has arrived, and whatever goes out as it
+            # arrives has gone, before the stream is told of its end
+            await anyio.wait_all_tasks_blocked()
+            before_the_end = list(outputs)
+            await stream.end()
+
+    assert raised.group_contains(
+        UnreadableError, match="a stream, which the request didn't ask for"
+    )
+    assert before_the_end == [] and outputs == []
+
+
+@pytest.mark.anyio
+async def test_a_stream_whose_request_is_not_known_is_refused_with_nothing_released() -> (
+    None
+):
+    # The handler was never shown a request by this id, so it can't say that
+    # the client asked for a stream: none of it goes out early, and the reply
+    # is refused once it has ended, as it is when held whole.
+    handler = Handler(noting([], "reject", "Tokyo"), release="early")
+    body = anthropic_stream({"type": "text", "text": "Looking."}, weather("Paris"))
+    stream = handler.reply_stream(_start(reply(body, content_type=STREAM)))
+    outputs: list[Output] = []
+    before_the_end: list[Output] | None = None
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with pytest.raises(ExceptionGroup) as raised, anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            for at in range(0, len(body), 61):
+                await stream.feed(body[at : at + 61])
+            await anyio.wait_all_tasks_blocked()
+            before_the_end = list(outputs)
+            await stream.end()
+
+    assert raised.group_contains(UnreadableError, match="was never shown")
+    assert before_the_end == [] and outputs == []
+
+
+@pytest.mark.anyio
+async def test_a_stream_the_request_did_not_ask_for_is_sent_no_keepalive() -> None:
+    # A keepalive sends the status, and this reply is refused once it has
+    # ended: held whole, it sends none, so that the refusal keeps its status.
+    _, reply = _exchange("anthropic", inspect=False)
+    handler = await holding(
+        Handler(slowly(0, "proceed"), release="early", keepalive=0.02)
+    )
+    await handler.request(request(stream=False))
+    stream = handler.reply_stream(_start(reply))
+    outputs: list[Output] = []
+    before_the_end: list[Output] | None = None
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with pytest.raises(ExceptionGroup) as raised, anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            await stream.feed(reply.body)
+            # time for several keepalives, were any to be sent
+            await anyio.sleep(0.2)
+            before_the_end = list(outputs)
+            await stream.end()
+
+    assert raised.group_contains(
+        UnreadableError, match="a stream, which the request didn't ask for"
+    )
+    assert before_the_end == [] and outputs == []
+
+
+@pytest.mark.anyio
+async def test_a_feed_waiting_on_a_stream_the_request_did_not_ask_for_stops_waiting() -> (
+    None
+):
+    # Until the stream is run it may yet go out as it arrives, so a feed past
+    # `max_pending_bytes` waits for output to drain. Held whole, the stream has
+    # none to drain: a feed left waiting would never hand over the rest.
+    handler = Handler(noting([], "reject", "Tokyo"), release="early")
+    await handler.request(request(stream=False))
+    body = anthropic_stream({"type": "text", "text": "Looking."}, weather("Paris"))
+    stream = handler.reply_stream(
+        _start(reply(body, content_type=STREAM)), max_pending_bytes=10
+    )
+    outputs: list[Output] = []
+    fed = False
+    waited = False
+
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    async def feed() -> None:
+        nonlocal fed
+        await stream.feed(body[:61])
+        await stream.feed(body[61:])
+        fed = True
+        await stream.end()
+
+    with pytest.raises(ExceptionGroup) as raised, anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(feed)
+            # the second feed is waiting before the stream is run
+            await anyio.wait_all_tasks_blocked()
+            waited = not fed
+            group.start_soon(stream.run)
+            group.start_soon(read)
+
+    assert waited and fed
+    assert raised.group_contains(
+        UnreadableError, match="a stream, which the request didn't ask for"
+    )
+    assert outputs == []
+
+
 @protocol
 def finished_turns() -> Protocol:
     """Look at each finished turn."""
@@ -435,10 +582,30 @@ async def test_a_sentinel_given_the_finished_turn_still_has_text_released_early(
     handler = await holding(Handler(finished_turns(), release="early"))
     await handler.request(asked)
 
-    outputs = await _streamed(handler.reply_stream(_start(reply)), reply.body, 61)
+    stream = handler.reply_stream(_start(reply))
+    outputs: list[Output] = []
+    before_the_end: list[Output] | None = None
 
-    # the text went out on its own, before the turn was judged
-    assert len(outputs) > 2 and b"tool_use" not in _sent(outputs[:1])
+    async def read() -> None:
+        async for output in stream:
+            outputs.append(output)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            group.start_soon(read)
+            for at in range(0, len(reply.body), 61):
+                await stream.feed(reply.body[at : at + 61])
+            # all of the stream has arrived, and whatever goes out as it
+            # arrives has gone, before the stream is told of its end
+            await anyio.wait_all_tasks_blocked()
+            before_the_end = list(outputs)
+            await stream.end()
+
+    # the text went out on its own, before the turn had ended or was judged
+    assert before_the_end and isinstance(before_the_end[0], Release)
+    assert b"text_delta" in _sent(before_the_end)
+    assert b"tool_use" not in _sent(before_the_end)
     assert _sent(outputs) == reply.body and outputs[-1] == Finished()
 
 
@@ -1011,7 +1178,7 @@ async def test_a_server_tool_answered_in_a_reply_released_early_is_read() -> Non
             ],
         },
     ]
-    await handler.request(request("b", then=then))
+    await handler.request(request("b", then=then, stream=True))
     result = {
         "type": "web_search_tool_result",
         "tool_use_id": "srvtoolu_1",

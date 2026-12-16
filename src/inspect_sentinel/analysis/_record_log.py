@@ -24,6 +24,9 @@ _PREFIX = "sentinel_event_"
 _VERSIONS = (1,)
 """The versions of the record log's entries this reader reads."""
 
+_TIMES = ("time", "timestamp", "completed", "asked", "answered", "resolved")
+"""An entry's fields that hold a time."""
+
 _STAGES = ("model_input", "model_output", "tool_call", "tool_result")
 
 _REPLY_STAGES = ("model_output", "tool_call")
@@ -181,6 +184,10 @@ def _entries(
                 if problem is not None:
                     unreadable.append(problem)
                     continue
+                # every time read as seconds, whichever version wrote it
+                for name in _TIMES:
+                    if isinstance(entry.get(name), str):
+                        entry[name] = _seconds(entry[name])
                 key = (entry["record_log"], entry["sequence"])
                 kept = read.setdefault(key, entry)
                 if kept != entry:
@@ -237,8 +244,28 @@ _LAST_TIME = 253402300799.0
 """The last second a time can be read as, in seconds since the epoch: the end of the year 9999."""
 
 
+def _seconds(value: object) -> float | None:
+    # a time in seconds since the epoch, as the log once wrote it, or from
+    # ISO 8601 in UTC, marked with `Z`, as it writes it now; None for anything
+    # else
+    if _is_number(value):
+        # compared before it is converted, as a whole number of any size can be
+        if not 0 <= cast("float", value) <= _LAST_TIME:
+            return None
+        seconds = float(cast("float", value))
+    elif isinstance(value, str) and value.endswith("Z"):
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        seconds = moment.timestamp()
+    else:
+        return None
+    return seconds if 0 <= seconds <= _LAST_TIME else None
+
+
 def _is_time(value: object) -> bool:
-    return _is_number(value) and 0 <= cast("float", value) <= _LAST_TIME
+    return _seconds(value) is not None
 
 
 def _is_suspicion(value: object) -> bool:

@@ -759,6 +759,22 @@ def request_format(provider: str, body: bytes, format: Format | None = None) -> 
     return _request_format(provider, json_object(body, "request"), format)
 
 
+def request_stream(body: bytes) -> bool | None:
+    """Whether a request asks for its reply as a stream. A request with no `stream`, or a null one, asks for a whole reply.
+
+    Returns:
+        True for a `stream` of true; False for false, null or none at all; None for a `stream` that is none of the three, such as 0 or `"true"`, which names no mode.
+
+    Raises:
+        UnreadableError: If the body is not a JSON object.
+    """
+    stream: object = json_object(body, "request").get("stream")
+    if stream is None:
+        return False
+    # a bool is an int, so 0 and 1 are told from false and true by type
+    return stream if isinstance(stream, bool) else None
+
+
 def call_texts(
     provider: str, body: bytes, format: Format | None = None
 ) -> dict[str, str]:

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, TypeAlias
 import anyio
 
 from ._errors import error_event, not_judged, refusal_for
-from ._exchange import Refuse, Replace, Reply, succeeded
+from ._exchange import Refuse, Replace, Reply, is_event_stream, succeeded
 from ._release import (
     AnthropicTurn,
     ChatTurn,
@@ -105,7 +105,7 @@ class ReplyStream:
 
     Feeding waits only for output that can drain: while more than `max_pending_bytes` of a reply that goes out as it arrives is waiting for the proxy to collect it. It never waits on what is held back to judge, which can only go out once more has been fed. Once the output has ended, bytes still fed are dropped.
 
-    A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status.
+    Under early release, only a stream whose request is held and asked for a stream is released as it arrives: any other is held whole, with no keepalives, and judged at its end. A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status.
 
     If the proxy stops before the end, it calls `abort`. A judgment already running goes on to the end, and its decision is kept for the run. A reply that ended before it was judged is recorded as cut off.
 
@@ -145,7 +145,7 @@ class ReplyStream:
         self._early = (
             succeeded(start.status)
             and handler.release == "early"
-            and start.content_type.startswith("text/event-stream")
+            and is_event_stream(start.content_type)
             # a compaction's reply is never a turn, and is held whole to be
             # refused if it is a stream
             and start.format != "openai-responses-compact"
@@ -186,14 +186,14 @@ class ReplyStream:
             self._over = True
             self._arrived.set()
             return
-        if self._early or not succeeded(self._start.status):
-            # output that goes out as it arrives drains, so feeding waits for it
-            while True:
-                self._drained = anyio.Event()
-                backlog = len(self._held) - self._consumed
-                if self._closed() or backlog < self._max_pending_bytes:
-                    break
-                await self._drained.wait()
+        # output that goes out as it arrives drains, so feeding waits for it,
+        # for as long as the reply is one that goes out so
+        while self._early or not succeeded(self._start.status):
+            self._drained = anyio.Event()
+            backlog = len(self._held) - self._consumed
+            if self._closed() or backlog < self._max_pending_bytes:
+                break
+            await self._drained.wait()
         if self._closed():
             return
         self._held += data
@@ -214,6 +214,7 @@ class ReplyStream:
     async def run(self) -> None:
         """Judge the reply as it is handed over, until its output has ended."""
         try:
+            await self._hold_unless_asked_for()
             await self._kept_alive()
         except Exception as ex:
             if self._aborted:
@@ -237,6 +238,20 @@ class ReplyStream:
                 yield output
         if self._raised is not None:
             raise self._raised
+
+    async def _hold_unless_asked_for(self) -> None:
+        # Only a stream that a known request asked for goes out as it arrives.
+        # The client of a request for a whole reply reads its reply whole, so a
+        # stream is never what it reads. A stream whose request isn't known,
+        # such as one no longer kept, can't be said to have been asked for.
+        # Each is held whole, and refused as unreadable when it is judged.
+        if not self._early:
+            return
+        if not await self._handler.asked_for_stream(self._start.id):
+            self._early = False
+            self._keepalive = None
+            # a feed that waits for output to drain has none to wait for now
+            self._drained.set()
 
     async def _kept_alive(self) -> None:
         # judging, with keepalives beside it until the output ends
