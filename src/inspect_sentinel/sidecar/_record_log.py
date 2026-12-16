@@ -531,7 +531,7 @@ _TOLD_WAITING = 100
 
 def _where(where: Where) -> dict[str, Any]:
     named: dict[str, Any] = {
-        "run": where.run,
+        "sample_key": where.run,
         "conversation": where.conversation,
         "exchange": where.exchange,
     }
