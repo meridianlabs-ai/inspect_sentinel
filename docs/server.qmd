@@ -285,7 +285,7 @@ ok
 ## Glossary {#glossary}
 
 -   **Sample and session.** A group of calls that share one copy of the sentinel's state. For an eval, it is a sample: one sample in one epoch. For an agent, it is a session: one conversation, or everything under one session id with `--agent-session-header`.
--   **Retry.** The client sends the same model call again, for example when a provider SDK retries after an error. Each send is timed separately. The record log numbers the sends with `try_id`.
+-   **Retry.** The client sends the same model call again, for example when a provider SDK retries after an error. Each send is timed separately. For an eval's call, the record log tells the tries apart by `try_id`, except the resends of a call paused for a person, which keep the `try_id` of the try that paused it. Each of those resends that the server passes on to the provider has its own `exchange`.
 -   **Attempt.** Inspect runs a sample again after an error. The new attempt belongs to the same sample, but the sentinel's state starts afresh.
 -   **`exchange`.** The id that the record log gives to one request and its reply, as the proxy handled them.
 -   **`x-irid`.** The header with Inspect's id for one model call, which the record log and data frames keep as `request_id`. It stays the same across retries.
