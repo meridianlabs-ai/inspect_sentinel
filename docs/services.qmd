@@ -16,7 +16,7 @@ The monitor names an *endpoint*, and never a URL. Whoever runs the monitor says 
 `fetch()` sends and receives JSON. It is also the only way for a [portable](monitors.qmd#portability) monitor to make an HTTP request.
 
 ::: {.callout-note appearance="simple"}
-`fetch()` needs Inspect Sentinel 0.5.0 or later. In an eval, it also needs a version of Inspect that provides it: with an older one, `fetch()` raises a `FetchError` whose `kind` is `unsupported`.
+`fetch()` needs Inspect Sentinel 0.5.0 or later. In an eval, it also needs a version of Inspect that provides it. An older one doesn't accept `sentinel_endpoints` or `--sentinel-endpoints`, and there `fetch()` raises a `FetchError` whose `kind` is `unsupported`.
 :::
 
 ## Basic Example
@@ -107,7 +107,7 @@ There is no argument for retries: the endpoint decides them ([Time Limits and Re
 
 `fetch()` returns a `HostResponse`:
 
-| Field | Description |
+| Member | Description |
 |---|---|
 | `status` | The HTTP status. |
 | `headers` | The response's headers. |
@@ -121,7 +121,7 @@ A protocol can call `fetch()` in the same way, through its own `context`.
 
 ### Errors {#errors}
 
-Any HTTP status is returned, even after retries: if a service answers 503 until the retries are used up, `fetch()` returns the last 503.
+An HTTP status is returned, even after retries: if a service answers 503 until the retries are used up, `fetch()` returns the last 503.
 
 `fetch()` raises `FetchError` when it has no response to return. The error's `kind` says why:
 
@@ -129,16 +129,16 @@ Any HTTP status is returned, even after retries: if a service answers 503 until 
 |---|---|
 | `unknown_endpoint` | No endpoint has that name. The message lists the names that exist. |
 | `method_not_allowed` | The endpoint doesn't allow the method. |
-| `connection` | The request couldn't be sent, or the connection broke, and the call was not retried or its retries were used up. |
-| `timeout` | The time limit passed. |
+| `connection` | The request couldn't be sent, or the connection broke, and the call wasn't sent again: a retry isn't allowed, the retries are used up, or the wait before the next one would pass the time limit. |
+| `timeout` | The time limit passed, even if an earlier attempt returned a status. |
 | `too_large` | The response's body is larger than 10 MiB. |
 | `unsupported` | The Inspect version running the eval has no `fetch()`. |
 
 A `FetchError` never contains a credential. Its message is made from the endpoint's name and its URL as written in the configuration.
 
-`fetch()` raises `ValueError` for a call that is wrong whatever the endpoint: a `timeout` that isn't positive, a header that can't be sent or that is set for every request (`host`, `content-length`, `content-type`, `transfer-encoding` and `connection`), or a `params` name that the endpoint's URL already has.
+`fetch()` raises `ValueError` for a call that is wrong whatever the endpoint: a `timeout` that isn't positive, a header that `fetch()` sets itself (`host`, `content-length`, `content-type`, `transfer-encoding` and `connection`), a header whose name or value can't be sent, or a `params` name that the endpoint's URL already has.
 
-If a monitor doesn't catch these errors, it is recorded as failed, like any monitor that raises ([Monitor Failures](monitors.qmd#monitor-failures)). To carry on without the service, catch the error and abstain:
+If a monitor doesn't catch these errors, it is recorded as failed, like any monitor that raises ([Monitor Failures](monitors.qmd#monitor-failures)). A protocol that doesn't catch them fails the step, like any protocol that raises. To carry on without the service, catch the error and abstain:
 
 ``` python
 from inspect_sentinel import FetchError
@@ -182,7 +182,7 @@ endpoints = {
 
 Write every key as `${NAME}`, in a URL or in a header's value. The name is replaced from the environment of the process that makes the calls: the eval, the sentinel server or the replay. If the variable isn't set, that process fails when it starts, with a message that names the endpoint and the variable, and not when the first call is made.
 
-What the logs keep of an endpoint follows from this:
+The logs keep this much of an endpoint:
 
 - **A header's value is never shown or recorded.** Only the header's name is.
 - **A URL is shown and recorded as you wrote it**, before `${NAME}` is replaced. A key written as `?key=${NAME}` is never shown. A key typed out in the URL is recorded as typed.
@@ -195,7 +195,7 @@ Each endpoint is also checked at the start: its URL must be `http` or `https` an
 
 ## Setting Endpoints {#setting-endpoints}
 
-Endpoints are set where model roles are set, and not in the sentinel's configuration. What a monitor does belongs with the monitor. Where it sends data belongs to the deployment, and differs between development and production.
+Endpoints are set where model roles are set, and not in the sentinel's configuration. The sentinel's configuration says what a monitor does. Where it sends data depends on where it runs, such as development or production, so it is set separately.
 
 ### In an Eval {#in-an-eval}
 
@@ -211,7 +211,7 @@ inspect eval classifier.py --sentinel-endpoints endpoints.yaml
 
 The endpoints given to `eval()` or on the command line are merged with the task's by name. If both have an endpoint of the same name, the task's is replaced.
 
-`eval_retry()` and `inspect eval-retry` read the endpoints from the log. The log holds no header values, so an endpoint that had headers must be given again, with `sentinel_endpoints` or `--sentinel-endpoints`. A retry that isn't given such an endpoint fails before it starts, and names the endpoint and its headers. See [Sentinels](https://inspect.aisi.org.uk/sentinel.html) in the Inspect documentation for the details.
+`eval_retry()` and `inspect eval-retry` read the endpoints from the log. The log holds no header values, so an endpoint that had headers must be given again on every retry, with `sentinel_endpoints` or `--sentinel-endpoints`, even if the task's code still sets it. The endpoint you give replaces the logged one whole, so give all of its fields. A retry that isn't given such an endpoint fails before it starts, and names the endpoint and its headers. See [Sentinels](https://inspect.aisi.org.uk/sentinel.html) in the Inspect documentation for the details.
 
 ### On a Sentinel Server {#on-a-server}
 
@@ -255,7 +255,7 @@ With no endpoints, which is the default, every `fetch()` raises `FetchError` wit
 
 A service's answer can change between the eval and the replay, so a replayed score can differ from the recorded one, as it can with a monitor model.
 
-Scout saves the scanner's arguments with the scan. A file is saved as its path, and a mapping as you wrote it, before `${NAME}` is replaced.
+Scout saves the scanner's arguments with the scan. A file is saved as its absolute path, and a mapping as you wrote it, before `${NAME}` is replaced.
 
 ## Time Limits and Retries {#retries}
 
@@ -269,14 +269,14 @@ A failed call is sent again up to `max_retries` times. Whether it is sent again 
 | The service answered 429 or 503, which by convention mean it didn't process the request. | Any method |
 | The service answered 502 or 504, or the connection broke after the request was sent, so the service may have processed it. | `GET`, and any method of an endpoint set `idempotent` |
 
-Any other status is returned at once. Before a retry, the call waits for the number of seconds in the response's `Retry-After` header, or else for 0.5 seconds, doubling each time up to 8. If the wait is longer than what is left of the time limit, the last response is returned instead.
+Any other status is returned at once. Before a retry, the call waits for the number of seconds in the response's `Retry-After` header, if that is a whole number, or else for 0.5 seconds, doubling each time up to 8. If the wait is longer than what is left of the time limit, the call ends there: the last response is returned, or a `FetchError` with the kind `connection` is raised if there was none.
 
-An attempt that connects and then gets no answer isn't retried. It uses the rest of the time limit, and `fetch()` then raises.
+Each attempt has up to 10 seconds to connect, and one that takes longer counts as a connection that couldn't be made. An attempt that connects and then gets no answer isn't retried. It uses the rest of the time limit, and `fetch()` then raises.
 
 How to set these depends on what the endpoint does:
 
 - **A classifier** is called with `POST`, and scoring the same text twice does no harm. Set `idempotent: true`, so that a 502 or a 504 is retried too.
-- **An event log** shouldn't receive the same event twice. The default of two retries only sends a `POST` again when the service reports that it didn't process the request. A gateway can answer 503 for a request its service did process, so if one duplicate matters, set `max_retries: 0`.
+- **An event log** shouldn't receive the same event twice. The default of two retries only sends a `POST` again when the request never arrived, or the service answers 429 or 503. A gateway can answer 503 for a request its service did process, so if one duplicate matters, set `max_retries: 0`.
 
 ## What Is Recorded {#what-is-recorded}
 
@@ -287,10 +287,10 @@ For each call, the record holds:
 | Field | Description |
 |---|---|
 | `endpoint` | The name the monitor asked for. |
-| `method` | The HTTP method. |
+| `method` | The HTTP method, in upper case. |
 | `status` | The status returned. `None` if `fetch()` raised. |
 | `error` | The `FetchError`'s `kind`, if `fetch()` raised. `cancelled` if the call was cancelled before it ended, for example because another protocol decided `terminate`. |
-| `attempts` | How many times the request was sent. |
+| `attempts` | How many times the request was sent. `0` for an unknown endpoint, a method that isn't allowed, and a cancelled call. |
 | `time` | How long the call took, in seconds, with its retries and waits. |
 
 **An eval** records the endpoints in `log.eval.sentinel_endpoints`: for each name, the URL as written, the methods, the time limit, the retries, `idempotent`, and the names of its headers. It records each call in `fetches` on the [`SentinelEvent`](transcript.qmd#sentinelevent) of the monitor or protocol function that made it:
@@ -310,6 +310,6 @@ for sample in log.samples or []:
 
 **A sentinel server** records its endpoints in the `start` entry of its [record log](logging.qmd#entries), and each call in `fetches` on the `record` entry of the function that made it. A connected eval receives the calls too, and writes them to its own log as above. The server's endpoints are in the record log only.
 
-**A function that returns `None` after making a call** has a record of its own, with the status `abstained`. It holds the function's calls and no observation or decision. So a monitor that posts each step to an event log and reports nothing still shows where it sent data. A function that returns `None` without making a call has no record ([Abstaining](monitors.qmd#abstaining)).
+**A function that returns `None` after making a call** has a record of its own, with the status `abstained`. It holds the function's calls and no observation or decision. So a monitor that posts each step to an event log and reports nothing still shows where it sent data. A function that returns `None` without making a call has no record ([Abstaining](monitors.qmd#abstaining)). The record log's entry names the function. In an eval's log, the event's `function` is `None`.
 
 A few calls leave no record: the calls of a protocol that raises, and a call that raised `ValueError`, which was never sent.

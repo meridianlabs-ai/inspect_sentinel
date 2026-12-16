@@ -237,7 +237,7 @@ inspect eval classifier.py --sentinel sentinel.yaml \
   --sentinel-endpoints endpoints.yaml
 ```
 
-In Python, pass `sentinel_endpoints` to `eval()` or `Task()`, as a mapping or as the file's path. See [Calling Services](services.qmd) for an endpoint's fields and how to write its credentials.
+In Python, pass `sentinel_endpoints` to `Task()`, `eval()` or `eval_set()`, as a mapping or as the file's path. See [Calling Services](services.qmd) for an endpoint's fields and how to write its credentials.
 
 ::: {.callout-note appearance="simple"}
 If the sentinel runs on a sentinel server, `--sentinel-endpoints` on `inspect eval` has no effect on it. The server's endpoints are set in its own configuration file ([On a Sentinel Server](services.qmd#on-a-server)).
