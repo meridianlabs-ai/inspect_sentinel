@@ -903,7 +903,7 @@ async def test_a_sample_the_eval_ended_stays_ended_for_a_new_attempt() -> None:
     )
 
     assert isinstance(answer, Refuse)
-    assert answer.message == "This run has ended."
+    assert answer.message == "This sample has ended."
 
 
 @protocol

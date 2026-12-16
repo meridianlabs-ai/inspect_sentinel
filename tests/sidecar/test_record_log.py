@@ -265,11 +265,11 @@ async def test_a_calls_entries_say_what_request_result_answers_with_the_same_tim
         for e in stages
     ] == result["stages"]
     assert [e.get("action") for e in stages] == [None, "reject"]
-    # each names its run, its eval, its sample, the call and the exchange
+    # each names its sample's key, its eval, its sample, the call and the exchange
     assert {
         (
             e["sentinel"],
-            e["run"],
+            e["sample_key"],
             e["eval_id"],
             e["sample_uuid"],
             e["sample_id"],
@@ -333,7 +333,7 @@ async def test_entries_about_a_sample_are_numbered_within_it_too() -> None:
     assert handler.flush_record_log(5)
     start, *entries = [json.loads(line) for line in out.getvalue().splitlines()]
     samples = [
-        (e.get("eval_id"), e["sample_uuid"] if e.get("eval_id") else e["run"])
+        (e.get("eval_id"), e["sample_uuid"] if e.get("eval_id") else e["sample_key"])
         for e in entries
     ]
     numbers: dict[tuple[Any, Any], list[int]] = {}
@@ -385,7 +385,7 @@ def test_a_log_starts_with_what_the_sidecar_runs_and_how() -> None:
     assert start["record_log"] == handler.record_log_id
     assert start["sentinel"] == handler.sentinel_name
     # it is about no call
-    assert not {"exchange", "run", "conversation"} & start.keys()
+    assert not {"exchange", "sample_key", "conversation"} & start.keys()
     assert start["versions"] == {
         "inspect_sentinel": inspect_sentinel.__version__,
         "inspect_ai": inspect_ai.__version__,
@@ -708,7 +708,9 @@ async def test_an_agent_with_no_eval_has_its_entries_in_the_log() -> None:
 
     entries = _entries(handler, out)
     assert all("eval_id" not in e and "request_id" not in e for e in entries)
-    assert {e["run"] for e in entries} == {f"opening:{entries[0]['conversation']}"}
+    assert {e["sample_key"] for e in entries} == {
+        f"opening:{entries[0]['conversation']}"
+    }
     assert [
         (e["exchange"], e["proxy_call_id"], e["stage"], e["judged"], e.get("reason"))
         for e in entries
@@ -1280,7 +1282,7 @@ async def test_a_request_found_to_name_another_evals_run_is_in_the_log_as_no_eva
         ("end", "unregistered"),
     ]
     # attributed to no eval, as it proved no run of its own
-    assert not any("eval_id" in e or "run" in e and e["run"] for e in entries)
+    assert not any("eval_id" in e or e.get("sample_key") for e in entries)
 
 
 @pytest.mark.anyio

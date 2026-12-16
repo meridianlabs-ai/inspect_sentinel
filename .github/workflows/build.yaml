@@ -73,6 +73,36 @@ jobs:
           versions: locked
           python-version: ${{ matrix.python-version }}
           extras: dev
+      # The Envoy tests run Envoy in Docker, and Docker Hub limits how often
+      # a runner may pull from it. So the image is kept in the Actions cache,
+      # and is pulled only when the tests name an image the cache doesn't
+      # hold. Without this step, every Envoy test asks Docker Hub for the
+      # image when the first pull fails.
+      - name: Name the Envoy image the tests run
+        id: envoy
+        run: .venv/bin/python -c 'from tests.sidecar._envoy import IMAGE; print(f"image={IMAGE}")' >> "$GITHUB_OUTPUT"
+      - name: Restore the Envoy image
+        id: envoy-image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/envoy-image.tar
+          key: envoy-image-${{ runner.os }}-${{ runner.arch }}-${{ steps.envoy.outputs.image }}
+      - name: Load the Envoy image
+        env:
+          IMAGE: ${{ steps.envoy.outputs.image }}
+          RESTORED: ${{ steps.envoy-image.outputs.cache-hit }}
+        run: |
+          if [ "$RESTORED" = "true" ]; then
+            docker load --input ~/envoy-image.tar
+            exit
+          fi
+          # Docker Hub first, then Google's mirror of it, which holds the
+          # same image under the same name.
+          docker pull "$IMAGE" || {
+            docker pull "mirror.gcr.io/$IMAGE"
+            docker tag "mirror.gcr.io/$IMAGE" "$IMAGE"
+          }
+          docker save --output ~/envoy-image.tar "$IMAGE"
       - name: Run tests
         run: .venv/bin/pytest
       - name: Minimize uv cache
@@ -81,14 +111,14 @@ jobs:
 
   # The LiteLLM guardrail is a package of its own, which runs in LiteLLM's
   # process and never beside this one, so it is tested and checked in an
-  # environment of its own for each LiteLLM version it supports. Raising a
-  # version takes a review by hand: see `LITELLM` in the Makefile.
+  # environment of its own with the LiteLLM version it is tested with. Raising
+  # that version takes a review by hand: see `LITELLM` in the Makefile.
   litellm-guardrail:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.14"]
-        litellm-version: ["1.83.0", "1.105.0"]
+        litellm-version: ["1.105.0"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

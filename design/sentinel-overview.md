@@ -114,7 +114,7 @@ class Context:
     """Instance path, e.g. `attempt/internet_attempt`. Empty at the top layer."""
 
     host: Host
-    """Interface to the host; inference and asking a person for now, `fetch` planned."""
+    """Interface to the host; inference, asking a person, and outbound JSON through named endpoints (`fetch`)."""
 
     eval: EvalContext | None
     """The task and sample being run. None outside an Inspect eval."""

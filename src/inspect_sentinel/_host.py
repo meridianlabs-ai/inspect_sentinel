@@ -435,12 +435,12 @@ class Host(HostNative):
 
         try:
             # looked up when called, so a host without fetch gives a FetchError
-            # and not an AttributeError; this lasts while inspect_sentinel's
-            # floor allows an inspect_ai without fetch
+            # and not an AttributeError; inspect_sentinel's floor is an
+            # inspect_ai with fetch, so this is an install that ignores the floor
             native = getattr(self._native, "fetch", None)
             if native is None:
                 raise FetchError(
-                    f"Host.fetch() could not call endpoint {endpoint!r}: this host has no fetch. Upgrade inspect_ai to a version that supports Host.fetch().",
+                    f"Host.fetch() could not call endpoint {endpoint!r}: this host has no fetch. Upgrade inspect_ai to 0.3.298 or later.",
                     kind="unsupported",
                 )
             response: HostResponse = await native(

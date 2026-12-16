@@ -1,6 +1,6 @@
 ---
 title: "Sentinel Server"
-llms-description: "python -m inspect_sentinel.sidecar --sentinel FILE runs a sentinel server beside a model proxy (Envoy or LiteLLM), which sends it each model request and reply. The configuration file holds `sentinel`, a `server` stanza whose keys are the command-line options with underscores (model_roles, generate_config, port, judging_timeout, max_agent_calls, stream_release, strictness, record_log and the rest; `envoy` and `tls` stanzas), and `tasks`. Table of every option and its default. An Inspect eval connects with --sentinel-proxy auto or required and a model base URL pointing at the proxy; the eval's --model-role and generate settings don't reach the server. --withhold-results withholds results from an eval. --strictness, the tasks folder and --no-runtime-task-registration for evals that can't be trusted. --agent-session-header for agents with no eval. GET /health. Glossary: run, retry, attempt, exchange, x-irid, not judged."
+llms-description: "python -m inspect_sentinel.sidecar --sentinel FILE runs a sentinel server beside a model proxy (Envoy or LiteLLM), which sends it each model request and reply. The configuration file holds `sentinel`, a `server` stanza whose keys are the command-line options with underscores (model_roles, generate_config, port, judging_timeout, max_agent_calls, stream_release, strictness, record_log and the rest; `envoy` and `tls` stanzas), and `tasks`. Table of every option and its default. An Inspect eval connects with --sentinel-proxy auto or required and a model base URL pointing at the proxy; the eval's --model-role and generate settings don't reach the server. --withhold-results withholds results from an eval. --strictness, the tasks folder and --no-runtime-task-registration for evals that can't be trusted. --agent-session-header for agents with no eval. GET /health. Glossary: sample and session, retry, attempt, exchange, x-irid, not judged."
 ---
 
 ## Overview {#overview}
@@ -39,6 +39,7 @@ Each key under `server` is one of the server's [command-line options](#options),
 | `--model-role` | A `model_roles` mapping. Each role's value is a model name, or a mapping with a `model` and a `config` ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)) |
 | `--envoy-port`, `--envoy-header` | An `envoy` stanza with `port` and `headers` |
 | `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-post-quantum` | A `tls` stanza with `cert`, `key`, `client_ca` and `post_quantum` |
+| No option | An `endpoints` mapping: the HTTP services that monitors may call with `context.host.fetch()` ([Calling Services](services.qmd#on-a-server)) |
 
 An option given on the command line overrides the same setting in the file. Relative paths for `tasks` and the `tls` files are relative to the configuration file's folder.
 
@@ -95,25 +96,25 @@ The server can't act on the agent directly. It can only pass on, edit or refuse 
 | `modify` | The reply, with the changed tool call. |
 | `reject` | The reply without the rejected tool call, so the agent never runs it. On the agent's next request, the server adds the call back with its rejection as the result, so the model sees why it didn't run. |
 | `reject` of every tool call in the reply | An error in the provider's format, with status `--reject-status` (400 by default). The server adds the rejected calls to the agent's next request, as above. |
-| `terminate` | An error with status 400, for this request and every later request of the run. |
+| `terminate` | An error with status 400, for this request and every later request of the session. |
 
 At every step it checks, a sentinel can `proceed`, `escalate` or `terminate`. For a tool call in a reply, before the agent runs it, a sentinel can also `modify` or `reject` the call ([The Four Stages](stages.qmd#the-four-stages)).
 
-The table has no row for `escalate` because the agent never sees one. An escalation passes the step to whatever comes next in your sentinel, such as `human()` or `handle_escalation()`, which answers with one of the other decisions. If nothing answers it, the run ends, as it does for a `terminate` ([Handling Escalations](human-decisions.qmd#handling-escalations)).
+The table has no row for `escalate` because the agent never sees one. An escalation passes the step to whatever comes next in your sentinel, such as `human()` or `handle_escalation()`, which answers with one of the other decisions. If nothing answers it, the session ends, as it does for a `terminate` ([Handling Escalations](human-decisions.qmd#handling-escalations)).
 
-Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the question itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise terminates the run.
+Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the question itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise ends the session.
 
 ::: {.callout-note appearance="simple"}
-If the sentinel rejects every tool call in three replies in a row, the server ends the run. A reply in which at least one tool call goes ahead resets the count.
+If the sentinel rejects every tool call in three replies in a row, the server ends the session. A reply in which at least one tool call goes ahead resets the count.
 :::
 
-### Runs {#sessions}
+### Sessions {#sessions}
 
-The server groups an agent's model calls into *runs*. The sentinel keeps separate state for each run, and a `terminate` ends one run. What counts as a run depends on how you start the server.
+The server groups an agent's model calls into *sessions*. The sentinel keeps separate state for each session, and a `terminate` ends one session. What counts as a session depends on how you start the server.
 
-**By default, a run is one conversation.** The server tells conversations apart by how they open: their system prompt and first user message. Two conversations that open identically count as the same run. A `terminate` ends only the run where it was decided.
+**By default, a session is one conversation.** The server tells conversations apart by how they open: their system prompt and first user message. Two conversations that open identically count as the same session. A `terminate` ends only the session where it was decided.
 
-**With `--agent-session-header`, a run is one session.** A session is everything the agent does under one session id, which can be several conversations, including its subagents'. Pass `--agent-session-header` the name of the request header that carries the id. Claude Code sends its session id in `x-claude-code-session-id`:
+**With `--agent-session-header`, a session follows the agent's session id.** It is everything the agent does under that id, which can be several conversations, including its subagents'. Pass `--agent-session-header` the name of the request header that carries the id. Claude Code sends its session id in `x-claude-code-session-id`:
 
 ``` bash
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
@@ -245,8 +246,8 @@ You can also set every option with a `server` key in the [configuration file](#c
 | `--reject-status` | 400 | The HTTP status the client gets when the sentinel rejects every tool call in a reply. |
 | `--judging-timeout` | 600 seconds | How long the sentinel may take to check each call ([The Time a Call May Take](timeouts-concurrency.qmd#the-time-a-call-may-take)). Use `inf` for no limit. |
 | `--max-agent-calls` | 60 | How many agent calls are judged at once ([How Many Calls at Once](timeouts-concurrency.qmd#how-many-calls-at-once)). |
-| `--sample-expiry` | 1 day | How long a run's state is kept after its last request. |
-| `--agent-session-header` | none | A request header whose value identifies an agent's run ([Monitoring Agents](#agents)). |
+| `--sample-expiry` | 1 day | How long a sample's or session's state is kept after its last request. |
+| `--agent-session-header` | none | A request header whose value identifies an agent's session ([Monitoring Agents](#agents)). |
 | `--review-timeout` | none | How long a question shown to a person in an eval waits for an answer. After that, the server gives the cautious answer: `reject` if allowed, otherwise `terminate`. |
 | `--withhold-results` | off | Withhold results from evals ([Withheld Results](#withheld-results)). |
 | `--strictness` | `open` | What happens to a request the server can't match to a task it knows ([Enforcing a Sentinel](#strictness)). |
@@ -284,9 +285,9 @@ ok
 
 ## Glossary {#glossary}
 
--   **Run.** A group of calls that share one copy of the sentinel's state. For an eval, a run is one sample in one epoch. For an agent, it is one conversation, or one session under `--agent-session-header`.
--   **Retry.** The client sends the same model call again, for example when a provider SDK retries after an error. Each send is timed separately. The record log numbers the sends with `try_id`.
--   **Attempt.** Inspect runs a sample again after an error. The new attempt belongs to the sample's existing run, but the sentinel's state starts afresh.
+-   **Sample and session.** A group of calls that share one copy of the sentinel's state. For an eval, it is a sample: one sample in one epoch. For an agent, it is a session: one conversation, or everything under one session id with `--agent-session-header`.
+-   **Retry.** The client sends the same model call again, for example when a provider SDK retries after an error. Each send is timed separately. For an eval's call, the record log tells the tries apart by `try_id`, except the resends of a call paused for a person, which keep the `try_id` of the try that paused it. Each of those resends that the server passes on to the provider has its own `exchange`.
+-   **Attempt.** Inspect runs a sample again after an error. The new attempt belongs to the same sample, but the sentinel's state starts afresh.
 -   **`exchange`.** The id that the record log gives to one request and its reply, as the proxy handled them.
 -   **`x-irid`.** The header with Inspect's id for one model call, which the record log and data frames keep as `request_id`. It stays the same across retries.
 -   **Not judged.** A call that the sentinel didn't reach a decision on, for example because it ran out of time. The server tells a connected eval why, as `not_judged` with a reason.
