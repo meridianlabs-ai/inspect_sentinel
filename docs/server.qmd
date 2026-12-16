@@ -175,6 +175,8 @@ Whoever runs the proxy chooses the server's sentinel, so that sentinel checks ev
 
 This works only if the machine that runs Inspect has no way to reach the model provider except through the proxy. So keep the provider's API keys in the proxy rather than on that machine. A LiteLLM gateway, for example, stores the keys itself.
 
+The proxy must also refuse model calls on routes the sentinel doesn't judge. The configuration that the Envoy helper writes does this by itself, and LiteLLM does it only with a route allow-list ([Serving Only What the Sentinel Judges](proxies.qmd#litellm-allowed-routes)).
+
 Each model request from a connected eval includes a signed header, `x-inspect-context`, that identifies the request's sample. The server always refuses a request whose signature it can't check or whose signature is wrong. `--strictness` sets what the server does with a request whose header points to a task the server doesn't know, and with a request that has no header:
 
 | `--strictness` | Header points to a task the server doesn't know | Has no `x-inspect-context` |

@@ -28,15 +28,54 @@ guardrails:
 | --- | --- |
 | `api_base` | the sentinel server's address. The sentinel server listens on port 8900 unless it is started with another |
 | `mode` | both `pre_call` and `post_call`. A sentinel judges the tool calls in a reply, so the guardrail has to be shown replies as well as requests |
-| `default_on` | `true` to judge every request. Without it, LiteLLM judges only a request or a key that names the guardrail |
+| `default_on` | `true` for LiteLLM to show the guardrail every request it shows a guardrail, whether or not the request or its key names this one, as far as the rest of LiteLLM's configuration allows. Without it, LiteLLM shows the guardrail only a request or a key that names it |
 | `unreachable_fallback` | optional: `fail_closed` refuses a call when the sentinel server gives no usable answer, and `fail_open` lets it through. A replaced request that LiteLLM can't take counts as no usable answer, and with `fail_open` its reply goes on unjudged. `fail_closed` unless set |
 | `timeout` | optional: how many seconds the sentinel server may take to answer. For a streamed reply, it counts from when the sentinel server has the whole reply, so neither a slow provider nor a caller slow to read is held to it. No limit unless set, because a sentinel may ask a person |
 | `sentinel_headers` | optional: request headers to show the sentinel besides Inspect's own, as a list of names, or prefixes ending in `*`. `sidecar_headers`, its name before 0.5.0, is still read for one release, with a warning |
 | `max_reply_bytes` | optional: the largest reply that is held to be judged. 32 MiB unless set |
+| `pass_unjudged` | optional: LiteLLM call types the guardrail doesn't judge that are let through unjudged, as a list of names, such as `aembedding` for `/v1/embeddings`. Naming a type the guardrail judges, such as `acompletion`, stops the guardrail being made, with an error. None unless set, so every call of a type it doesn't judge is refused |
+
+## Serving only what the sentinel judges
+
+LiteLLM serves some routes without showing a guardrail the request, so the guardrail can't refuse a call to one. They include the Assistants and threads routes (`/v1/assistants`, `/v1/threads/...`), `/queue/chat/completions`, which LiteLLM lets only a proxy admin call, and the `/azure/...` and `/vllm/...` pass-through routes when the request names one of the proxy's own models. Which routes they are depends on the LiteLLM version. So the guardrail can't by itself stop a client that chooses its own route. A route allow-list in LiteLLM does, and LiteLLM has two.
+
+### On each key given to a client
+
+Set `allowed_routes` when the key is made, with `/key/generate`. It needs LiteLLM's database, as every virtual key does.
+
+```json
+"allowed_routes": ["/v1/chat/completions", "/chat/completions", "/v1/messages", "/v1/responses", "/responses", "/sentinel"]
+```
+
+An entry admits its own path and any path under it, so `/v1/responses` admits `/v1/responses/compact`. LiteLLM answers a request to any other route that takes a key with a 403. `/sentinel` admits [the sentinel server's routes for evals](#the-sentinel-servers-routes-for-evals): leave it out when no Inspect eval goes through this LiteLLM. The list leaves two things open:
+
+- **The master key.** LiteLLM's master key is not bound by it. A client must never hold the master key.
+- **Token counting.** `/v1/messages/count_tokens` still answers, as a path under `/v1/messages`, and so does `/v1/responses/input_tokens` in LiteLLM 1.105. Token counting generates nothing.
+
+### For the whole proxy
+
+Set `general_settings.allowed_routes` in LiteLLM's config. It needs no database, and it binds every key, the master key included, so LiteLLM's admin routes, such as `/key/generate`, are refused too unless they are listed.
+
+```yaml
+general_settings:
+  allowed_routes:
+    - /v1/chat/completions
+    - /chat/completions
+    - /v1/messages
+    - /v1/responses
+    - /responses
+    - /v1/responses/compact
+    - /responses/compact
+    - /sentinel/info
+    - /sentinel/v1
+    - /sentinel/v1/judged-reply
+```
+
+It matches a request's path exactly, so each path is listed, and token counting is refused with every other route that takes a key. LiteLLM's public health probes (`/health/liveliness`, `/health/liveness`, `/health/readiness`) still answer, under either list, and generate nothing. The three `/sentinel/...` paths are the ones an Inspect eval uses: leave them out when none goes through this LiteLLM. LiteLLM labels this setting an Enterprise feature. With no licence set it logs that, and enforces the list all the same. Whether to use it without a licence is between the operator and LiteLLM.
 
 ## What it reads
 
-Requests to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes, and their replies, streamed or not. A request to another route goes on unread.
+Requests to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes, and their replies, streamed or not. A call of any other kind that LiteLLM shows the guardrail, such as one to `/v1/embeddings`, is refused with a message that names its LiteLLM call type, whatever `unreachable_fallback` says, unless `pass_unjudged` names that type. On an HTTP route the refusal is a 400. On a websocket, which is LiteLLM's realtime route and the websocket form of `/v1/responses`, LiteLLM accepts the socket, sends an error and closes it. A call let through that way is not judged, its reply is not shown to the sentinel, and the sentinel server's record log has no entry for it. LiteLLM serves some routes without showing the guardrail the request at all, which [a route allow-list](#serving-only-what-the-sentinel-judges) closes.
 
 A request on those routes is refused, whatever `unreachable_fallback` says, when it sets a field that LiteLLM rewrites the request from after the sentinel server has judged it, since the provider would be sent something the sentinel server never saw. These are `extra_body`, which the provider's SDK merges over the request; `ensure_alternating_roles` and the continue messages it inserts; the fields that load a stored prompt, such as `prompt_id`; `litellm_system_prompt`; the custom prompt template fields, such as `roles` and `final_prompt_value`; and `supports_system_message`. A client that calls through a provider's SDK sends none of them: the SDK merges its own `extra_body` into the request before sending it. A deployment that relies on LiteLLM's prompt management can't use it through the guardrail. The list is kept by hand for the LiteLLM version the guardrail is tested with, named under [What LiteLLM decides](#what-litellm-decides).
 
@@ -53,13 +92,13 @@ The guardrail begins handing a streamed reply over once its first chunk has come
 
 Each request and each reply that isn't streamed is one JSON-RPC 2.0 call to the sentinel server, `judge_request` or `judge_reply`. A streamed reply is a reply stream: `begin_reply`, a `reply_chunk` call for what has arrived each time the last one is answered, and `end_reply`, while a `next_release` call waits beside them for what to send the caller. A call carries the route's format, the model's name in LiteLLM, the user's id, the request's or the reply's body, and some of the request's headers:
 
-- An Inspect eval's own two, `x-inspect-context` and `x-irid`, which say which sample a request is for. The guardrail passes them on without reading them, and removes them from what LiteLLM sends the provider.
+- An Inspect eval's own two, `x-inspect-context` and `x-irid`, which say which sample a request is for. The guardrail passes them on without reading them, and removes them from what LiteLLM sends the provider. One call can still carry them to the provider: a call on a pass-through route set up with `forward_headers` that `pass_unjudged` lets through, because LiteLLM copies the caller's headers before the guardrail runs and sends the provider that copy.
 - Any listed in `sentinel_headers`.
 - The caller's SDK headers that say how long it waits and how often it has tried: `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count`. They go in a field of their own, `sdk_headers`, whatever `sentinel_headers` lists, so that the sentinel server judges a call for no longer than its caller waits. The sentinel is shown them only if `sentinel_headers` lists them too.
 
 A call never carries a credential, and it leaves out the notes LiteLLM keeps on the caller.
 
-Each exchange has an `id` the guardrail makes, a fresh UUID, and not LiteLLM's call id, which a caller can set. The guardrail writes it into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in `litellm_metadata` on a route that has it and in `metadata` on the others, keeping whatever else the caller put there and replacing a value the caller set under that name. The guardrail writes it before anything else, so a request it refuses itself carries it too. LiteLLM's logging callbacks then carry it for every call on a route the guardrail judges, and its spend logs for every such call but one refused on `/v1/messages`, whose spend-log row LiteLLM builds from `metadata` alone. `judge_request` also carries LiteLLM's call id, as `proxy_call_id`, which a sentinel server older than that field ignores. The sentinel server's [record log](https://meridianlabs-ai.github.io/inspect_sentinel/logging.html) holds both, so that a reader can find each call in LiteLLM's own logs ([Matching the Proxy's Log](https://meridianlabs-ai.github.io/inspect_sentinel/proxies.html#matching-the-proxys-log)).
+Each exchange has an `id` the guardrail makes, a fresh UUID, and not LiteLLM's call id, which a caller can set. The guardrail writes it into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in `litellm_metadata` on a route that has it and in `metadata` on the others, keeping whatever else the caller put there and replacing a value the caller set under that name. The guardrail writes it before anything else, so a request it refuses itself carries it too. LiteLLM's logging callbacks then carry it for every call on a route the guardrail judges, and its spend logs for every such call but one refused on `/v1/messages`, whose spend-log row LiteLLM builds from `metadata` alone. A call let through with `pass_unjudged` carries none: the guardrail removes one the caller set under that name. A call on a route LiteLLM shows no guardrail gets none from the guardrail either, but there the guardrail can't remove one the caller set. `judge_request` also carries LiteLLM's call id, as `proxy_call_id`, which a sentinel server older than that field ignores. The sentinel server's [record log](https://meridianlabs-ai.github.io/inspect_sentinel/logging.html) holds both, so that a reader can find each call in LiteLLM's own logs ([Matching the Proxy's Log](https://meridianlabs-ai.github.io/inspect_sentinel/proxies.html#matching-the-proxys-log)).
 
 A reply also carries the headers the provider sent with it, where LiteLLM kept them. On `/chat/completions` and `/responses` it keeps them with the reply or the stream, and on `/v1/messages` with its log of the call when Anthropic's own API served it. A stream that another callback has wrapped first carries none on the OpenAI routes. They never include a cookie, a credential or one of LiteLLM's own headers. The sentinel server keeps them with the reply of a model call that waited for a person, which an Inspect eval then reads as the provider's own.
 
@@ -100,7 +139,7 @@ Every client, an Inspect eval included, is sent the reply as the sentinel server
 
 An Inspect eval knows only the base URL of the model API it calls, which here is LiteLLM's. So the guardrail adds a route to LiteLLM's app: everything under `/sentinel/` is passed on to the sentinel server at `api_base`, which is where the eval talks to the sentinel server. Nothing else needs setting up.
 
-LiteLLM checks the caller's key on these routes as it does on its model routes, and a key that may call LiteLLM's OpenAI routes may call these too. The sentinel server is never sent the key.
+LiteLLM checks the caller's key on these routes as it does on its model routes, and a key that may call LiteLLM's OpenAI routes may call these too, unless its own `allowed_routes` list lacks `/sentinel`, or the proxy-wide `general_settings.allowed_routes` list lacks the eval paths ([Serving only what the sentinel judges](#serving-only-what-the-sentinel-judges)). The sentinel server is never sent the key.
 
 - **What the sentinel server is sent:** the request's body, its `content-type`, and Inspect's own `x-irid` and `x-inspect-context` headers. No other header of the caller's is passed on. The guardrail adds `accept-encoding: identity`, so that the sentinel server's answer comes uncompressed.
 - **What the eval is sent back:** the sentinel server's status, its headers and its body. The headers of one hop, such as `content-length` and `connection`, are LiteLLM's own. An event stream is passed on as it arrives.
@@ -113,4 +152,4 @@ The guardrail needs LiteLLM 1.105.0 or later, because earlier releases don't sho
 
 The fields it refuses were found by reading that version. A later LiteLLM can add a field that it rewrites a request from after the guardrail has run, and the guardrail lets that field through until its list is brought up to date. Where the sentinel server must judge exactly what the provider is sent, run the version it is tested with.
 
-LiteLLM writes the error a caller is sent when the guardrail refuses. With LiteLLM 1.105, a refusal has the sentinel's message and its status, as JSON, streamed or not. The one exception is a streamed `/responses` reply, which is answered with status 200 and a `response.failed` event that holds the message, and which the OpenAI SDK raises on.
+LiteLLM writes the error a caller is sent when the guardrail refuses. With LiteLLM 1.105, a refusal on an HTTP route has the sentinel's message and its status, as JSON, streamed or not. The one exception there is a streamed `/responses` reply, which is answered with status 200 and a `response.failed` event that holds the message, and which the OpenAI SDK raises on.

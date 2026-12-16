@@ -11,10 +11,11 @@ It is set in LiteLLM's config, beside `guardrail`, `mode` and `default_on`:
 - `timeout`: how many seconds the sidecar may take to answer, counted for a streamed reply from when the sidecar has the whole of it, and only while the guardrail is waiting for the sidecar rather than for its caller to read. No limit unless set, because a sentinel may ask a person.
 - `sentinel_headers`: request headers the sentinel is shown besides Inspect's own, as a list of names, or prefixes ending in `*`. None unless set. `sidecar_headers`, its name before 0.5.0, is still read for one release, with a warning.
 - `max_reply_bytes`: the largest reply that is held to be judged. 32 MiB unless set.
+- `pass_unjudged`: the LiteLLM call types the guardrail doesn't judge that are let through unjudged, as a list of names, such as `aembedding`. None unless set, so a call of any type the guardrail doesn't judge is refused.
 
-Which requests reach the class is LiteLLM's own choice: `default_on`, or a request or key that names the guardrail.
+With `default_on`, the guardrail runs on every request LiteLLM shows it, and no request, key or team opts out: it judges the kinds of call it judges, and refuses the rest, or passes those `pass_unjudged` names. Without `default_on`, which requests reach the class is LiteLLM's own choice: those of a request or key that names the guardrail.
 
-The guardrail makes its own id for each exchange on a route it judges, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. Before anything else, so that a request it refuses itself carries it too, it writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there, so that LiteLLM's logging callbacks and spend logs carry it. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`. The sidecar's record log holds both, so that a reader can find a call in LiteLLM's own logs by either.
+The guardrail makes its own id for each exchange on a route it judges, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. Before anything else, so that a request it refuses itself carries it too, it writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there, so that LiteLLM's logging callbacks and spend logs carry it. A call it doesn't judge has no exchange and so no id, and the guardrail takes out any value the caller set there. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`. The sidecar's record log holds both, so that a reader can find a call in LiteLLM's own logs by either.
 
 The guardrail also adds a route to LiteLLM's app, so that an Inspect eval reaches the sidecar's endpoint for evals at LiteLLM's own address. LiteLLM checks the caller's key, and the guardrail then passes everything under `/sentinel/` on to the sidecar. An eval also uses this route to fetch a reply that the sidecar held while a person decided: it sends the model call's request to `/sentinel/v1/judged-reply`, and the sidecar answers with the provider's reply and its headers. A streamed reply comes back as a stream.
 """
@@ -25,11 +26,13 @@ import asyncio
 import base64
 import binascii
 import collections
+import hmac
 import importlib
 import importlib.metadata
 import json
 import logging
 import re
+import secrets
 import sys
 import uuid
 from collections.abc import (
@@ -64,7 +67,10 @@ _RESPONSES = "openai-responses"
 _COMPACT = "openai-responses-compact"
 _CHAT = "openai-chat"
 # LiteLLM's name for the route a request came in on, and what a body on that
-# route is written in whichever provider serves the model: whose API, and which
+# route is written in whichever provider serves the model: whose API, and which.
+# These are the call types the guardrail judges. A call of any other type is
+# refused unless `pass_unjudged` names it, since LiteLLM would send it to a
+# provider with nothing judged.
 _APIS: dict[str, tuple[str, str]] = {
     "anthropic_messages": ("anthropic", "anthropic-messages"),
     "acompletion": ("openai", "openai-chat"),
@@ -100,10 +106,20 @@ _CREDENTIALS = frozenset(
         "x-litellm-api-key",
     }
 )
-# where what was told to the sidecar about a request is kept until its reply:
-# in LiteLLM's own record of the request, which lasts as long as the request
-# and is never sent to a provider
+# The five fields a guardrail keeps in LiteLLM's own record of a request, which
+# lasts as long as the request and is never sent to a provider. Each
+# guardrail's own name for a field is the name here and an id it makes for
+# itself (`_own`). Two sentinels on one LiteLLM are handed the same record, so
+# each keeps its own exchange where the other neither reads nor overwrites it.
+#
+# where what was told to the sidecar about a request is kept until its reply
 _KEPT = "inspect_sentinel"
+# where the guardrail's seal on what it kept is: a MAC of it, under a key that
+# no request holds. The guardrail acts on a kept exchange only under its own
+# seal, so that it acts on nothing a request made up. A seal is made for one
+# exchange's fields and seals no others. It doesn't say which record they
+# were kept in: LiteLLM's own copies of a record carry them too.
+_SEAL = "inspect_sentinel_seal"
 # where it is kept that the reply was handed over as a stream; the request's
 # own `stream` field is the caller's, and LiteLLM streams only for `True`
 _STREAMED = "inspect_sentinel_streamed"
@@ -295,7 +311,9 @@ class SidecarError(Exception):
 class LiteLLMGuardrail(CustomGuardrail):
     """Puts each of LiteLLM's model requests and replies to a sentinel sidecar.
 
-    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes. A request to another route goes on unread.
+    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes. A call of any other LiteLLM call type is refused, unless `pass_unjudged` names its type, and then it goes on unread.
+
+    A sentinel that is on by default, with LiteLLM's `default_on`, runs on every request LiteLLM shows it, and no request, key or team opts out. It judges the kinds of call above, and refuses the rest, or passes those `pass_unjudged` names. One that is not on by default is shown the requests LiteLLM chooses, those of a request or key that names it.
 
     Args:
         api_base: The sidecar's address for proxies. The path of the methods this calls is added to it.
@@ -304,6 +322,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         sentinel_headers: Request headers the sentinel is shown besides Inspect's own, as names, or prefixes ending in `*`. A comma-separated string is read as a list.
         sidecar_headers: The old name of `sentinel_headers`, read for one release, with a warning.
         max_reply_bytes: The largest reply that is held to be judged.
+        pass_unjudged: The LiteLLM call types the guardrail doesn't judge that are let through unjudged, as names, such as `aembedding`. A comma-separated string is read as a list. A call of any other type the guardrail doesn't judge is refused.
         **kwargs: LiteLLM's own settings for a guardrail, which it passes to every one.
 
     Raises:
@@ -316,9 +335,10 @@ class LiteLLMGuardrail(CustomGuardrail):
         api_base: str | None = None,
         unreachable_fallback: str = "fail_closed",
         timeout: float | None = None,
-        sentinel_headers: str | Iterable[str] | None = None,
-        sidecar_headers: str | Iterable[str] | None = None,
+        sentinel_headers: str | list[str] | tuple[str, ...] | None = None,
+        sidecar_headers: str | list[str] | tuple[str, ...] | None = None,
         max_reply_bytes: int = _MAX_REPLY_BYTES,
+        pass_unjudged: str | list[str] | tuple[str, ...] | None = None,
         **kwargs: Any,
     ) -> None:
         if not api_base:
@@ -353,6 +373,19 @@ class LiteLLMGuardrail(CustomGuardrail):
             key, sentinel_headers = "sidecar_headers", sidecar_headers
         self._shown_headers = _listed(sentinel_headers, key)
         self._max_reply_bytes = max_reply_bytes
+        self._pass_unjudged = _call_types(pass_unjudged)
+        # the setting lets through what the guardrail can't judge, and is no
+        # way to stop it judging what it can
+        judged = sorted(self._pass_unjudged & _APIS.keys())
+        if judged:
+            raise ValueError(
+                f"pass_unjudged may not list {judged[0]!r}, which is a call type the sentinel judges."
+            )
+        # what the guardrail seals a kept exchange with: made with it, and held
+        # nowhere else
+        self._seal_key = secrets.token_bytes(32)
+        # what names the guardrail's own fields in LiteLLM's record of a request
+        self._fields = secrets.token_hex(8)
         # made on first use, when LiteLLM's event loop is running
         self._session: aiohttp.ClientSession | None = None
         super().__init__(**kwargs)  # pyright: ignore[reportUnknownMemberType]
@@ -360,6 +393,16 @@ class LiteLLMGuardrail(CustomGuardrail):
         # else, such as a test that makes the class, there is no app to add to.
         if "litellm.proxy.proxy_server" in sys.modules:
             self.serve_eval_routes()
+
+    def get_disable_global_guardrail(self, data: Mapping[str, object]) -> bool:
+        """Answer LiteLLM that the request doesn't turn the sentinel off. A sentinel that is on by default runs on every request LiteLLM shows it, and no request, key or team opts out."""
+        return False
+
+    def get_opted_out_global_guardrails_from_metadata(
+        self, data: Mapping[str, object]
+    ) -> list[str]:
+        """Answer LiteLLM that no key or team has opted out of the sentinel, as no request, key or team opts out of one that is on by default."""
+        return []
 
     async def async_pre_call_hook(
         self,
@@ -371,12 +414,23 @@ class LiteLLMGuardrail(CustomGuardrail):
         """Put a request to the sidecar. LiteLLM sends on `data`, which is changed in place when the sidecar replaces the request.
 
         Raises:
-            HTTPException: The request is refused, by the sidecar, because it sets a field LiteLLM rewrites it from, such as `extra_body`, or because it has an MCP tool that LiteLLM's MCP gateway would run, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`. LiteLLM answers the caller with it in the error format of the route.
+            HTTPException: The request is refused, by the sidecar, because its call type is one the guardrail doesn't judge and `pass_unjudged` doesn't name, because it sets a field LiteLLM rewrites it from, such as `extra_body`, or because it has an MCP tool that LiteLLM's MCP gateway would run, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`. LiteLLM answers the caller with it in the error format of the route.
         """
         _withhold_inspect_headers(data)
         api = _APIS.get(call_type)
         if api is None:
-            return data
+            # A call with no exchange has no id, so LiteLLM's logs carry none
+            # for it, whatever the request held where the id goes.
+            _note_in_spend_logs(data, None)
+            if call_type in self._pass_unjudged:
+                return data
+            # LiteLLM would send the call to a provider with nothing judged.
+            # Refused whatever `unreachable_fallback` says, since the sidecar
+            # is never asked about it.
+            raise HTTPException(
+                400,
+                f"A call of type `{call_type}` isn't one the sentinel judges, so it is refused. To let such calls through unjudged, name `{call_type}` in the guardrail's `pass_unjudged` setting.",
+            )
         # LiteLLM's own id for the call is the caller's to set, so two requests
         # in flight could share it. The guardrail's own goes into LiteLLM's
         # logs first, so that a request refused here carries it too, and never
@@ -438,10 +492,11 @@ class LiteLLMGuardrail(CustomGuardrail):
         except SidecarError:
             self._unanswered()
             return data
-        record[_KEPT] = told
+        record[self._own(_KEPT)] = told
+        record[self._own(_SEAL)] = self._seal(told)
         # An older sidecar's answer has no `release`. Such a sidecar holds each
         # reply whole.
-        record[_RELEASE] = answer.get("release")
+        record[self._own(_RELEASE)] = answer.get("release")
         return data
 
     async def async_post_call_success_hook(
@@ -455,15 +510,15 @@ class LiteLLMGuardrail(CustomGuardrail):
         Raises:
             HTTPException: The reply is refused, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`.
         """
-        told = _told(data)
-        if told is None or _record(data).get(_STREAMED):
+        told = self._told(data)
+        if told is None or _record(data).get(self._own(_STREAMED)):
             # LiteLLM 1.83 shows a streamed reply here too, put together once
             # it has gone out, where it can't be stopped. The stream was judged
             # as it went, and the sidecar has let go of its request.
             return None
         # Set before the guardrail asks the sidecar, because a refusal of the
         # reply is raised, and LiteLLM then calls the failure hook with it.
-        _record(data)[_REPLIED] = True
+        _record(data)[self._own(_REPLIED)] = True
         try:
             answer = await self._ask_about_reply(
                 told, _JSON, _whole(response), _provider_headers(response, data)
@@ -491,7 +546,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         A reply refused while nothing has gone out is answered with an error event in place of the reply, which LiteLLM sends the caller as an error under the refusal's status. Once something has gone out, a refusal is an error event in the stream, which the provider's SDK raises on. Where the sidecar gives no usable answer, `unreachable_fallback` decides while nothing has gone out; after that, the reply ends with an error event, since what went out can't be matched to what LiteLLM yielded.
         """
         chunks = cast("AsyncIterator[Any]", response)
-        told = _told(request_data)
+        told = self._told(request_data)
         if told is None:
             async for chunk in chunks:
                 yield chunk
@@ -499,7 +554,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         # before the stream is read, since LiteLLM 1.83 shows the reply to the
         # success hook while its last chunk is read
         record = _record(request_data)
-        record[_STREAMED] = True
+        record[self._own(_STREAMED)] = True
         # LiteLLM passes in something to iterate, which may not be an iterator
         # itself. A separate task reads its first chunk, so that the guardrail
         # can stop waiting before the chunk arrives.
@@ -515,7 +570,7 @@ class LiteLLMGuardrail(CustomGuardrail):
                 # chunk gains nothing, so the guardrail waits for the chunk
                 # with no limit.
                 keepalive_expected = record.get(
-                    _RELEASE
+                    self._own(_RELEASE)
                 ) == "early" and _route_carries_keepalive(told["format"])
                 await asyncio.wait(
                     {first},
@@ -547,7 +602,7 @@ class LiteLLMGuardrail(CustomGuardrail):
                     # error, and that hook sends it to the sidecar as it does
                     # for a request that wasn't streamed. Clearing `_STREAMED`
                     # lets the hook do so.
-                    record.pop(_STREAMED, None)
+                    record.pop(self._own(_STREAMED), None)
                     raise failure
             # LiteLLM has the provider's headers only once it has made the
             # call, so a reply stream begun before the first chunk may have none.
@@ -584,18 +639,50 @@ class LiteLLMGuardrail(CustomGuardrail):
 
         LiteLLM answers the caller with its own error whatever the sidecar says. So this hook returns nothing, and a sidecar that gives no usable answer changes nothing.
         """
-        told = _told(request_data)
+        told = self._told(request_data)
         if told is None:
             return None
         record = _record(request_data)
-        if record.get(_STREAMED) or record.get(_REPLIED):
+        if record.get(self._own(_STREAMED)) or record.get(self._own(_REPLIED)):
             return None
-        record[_REPLIED] = True
+        record[self._own(_REPLIED)] = True
         if _caller_disconnected(original_exception):
             await self._report_no_reply_to_sidecar(told, _JSON)
         else:
             await self._report_error_to_sidecar(told, original_exception)
         return None
+
+    def _own(self, field: str) -> str:
+        return f"{field}_{self._fields}"
+
+    def _seal(self, told: dict[str, Any]) -> str:
+        written = json.dumps(told, sort_keys=True).encode()
+        return hmac.new(self._seal_key, written, "sha256").hexdigest()
+
+    def _told(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        # What the sidecar was told of the request this is the reply to, or
+        # None when it was told nothing and so can't be asked about the reply.
+        # Every hook that acts on a kept exchange reads it here, and only what
+        # this guardrail kept and sealed counts: LiteLLM also calls the hooks
+        # for a request no pre-call hook was shown, whose record is as it came.
+        record = data.get("proxy_server_request")
+        if not isinstance(record, dict):
+            return None
+        kept = cast("dict[str, Any]", record)
+        told, seal = kept.get(self._own(_KEPT)), kept.get(self._own(_SEAL))
+        if not isinstance(told, dict) or not isinstance(seal, str):
+            return None
+        # a seal is read only in the form `_seal` writes, so that no value a
+        # record holds in its place can fail to be compared
+        if not re.fullmatch(r"[0-9a-f]{64}", seal):
+            return None
+        told = cast("dict[str, Any]", told)
+        try:
+            own = self._seal(told)
+        except (TypeError, ValueError, RecursionError):
+            # not what `_seal` was given, so nothing this guardrail sealed
+            return None
+        return told if hmac.compare_digest(seal, own) else None
 
     async def aclose(self) -> None:
         """Close the connection to the sidecar."""
@@ -1335,9 +1422,39 @@ class _Relay:
         self._room.set()
 
 
-def _listed(headers: str | Iterable[str] | None, key: str) -> tuple[str, ...]:
-    names = headers.split(",") if isinstance(headers, str) else list(headers or ())
-    patterns = tuple(str(name).strip().lower() for name in names if str(name).strip())
+def _names(listed: object, key: str) -> list[str]:
+    # LiteLLM hands over a setting as its config's YAML reads. Only a string
+    # or a list of strings is read as names. A mapping's keys would name what
+    # an operator wrote `false` beside, and a truthy value would name nothing
+    # the operator meant.
+    if listed is None:
+        return []
+    held: object = listed.split(",") if isinstance(listed, str) else listed
+    names = (
+        list(cast("Iterable[Any]", held)) if isinstance(held, (list, tuple)) else None
+    )
+    if names is None or not all(isinstance(name, str) for name in names):
+        raise ValueError(
+            f"{key} takes a list of names, or one comma-separated string, not {listed!r}."
+        )
+    return [name.strip() for name in names if name.strip()]
+
+
+def _call_types(listed: object) -> frozenset[str]:
+    names = frozenset(_names(listed, "pass_unjudged"))
+    for name in sorted(names):
+        # Every call type LiteLLM has is written this way. A prefix is not
+        # read, so that each type let through unjudged is one the operator
+        # named.
+        if not re.fullmatch(r"[a-z0-9_]+", name):
+            raise ValueError(
+                f"pass_unjudged takes LiteLLM call types, such as 'aembedding', not {name!r}."
+            )
+    return names
+
+
+def _listed(headers: object, key: str) -> tuple[str, ...]:
+    patterns = tuple(name.lower() for name in _names(headers, key))
     for pattern in patterns:
         if not re.fullmatch(r"[a-z0-9_-]+\*?", pattern):
             raise ValueError(
@@ -1441,20 +1558,30 @@ def _body(data: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _note_in_spend_logs(data: dict[str, Any], id: str) -> None:
+def _note_in_spend_logs(data: dict[str, Any], id: str | None) -> None:
     # The guardrail's id for the exchange, in LiteLLM's `spend_logs_metadata`,
     # which LiteLLM's logging callbacks and its spend logs carry, so that the
     # sidecar's record log can be matched to them. It goes where LiteLLM keeps
     # its notes on the caller, as `_body` finds them, beside whatever else the
     # caller put there, and in place of a value the caller set under its name.
+    # A call with no exchange has no id, and only the caller's value is taken
+    # out.
     own = "litellm_metadata" if "litellm_metadata" in data else "metadata"
     notes = data.get(own)
     if not isinstance(notes, dict):
+        if id is None:
+            return
         notes = data[own] = {}
     notes = cast("dict[str, Any]", notes)
     spend = notes.get("spend_logs_metadata")
-    kept = cast("dict[str, Any]", spend) if isinstance(spend, dict) else {}
-    notes["spend_logs_metadata"] = {**kept, _SPEND_LOGS_ID: id}
+    kept = dict(cast("dict[str, Any]", spend)) if isinstance(spend, dict) else {}
+    if id is not None:
+        kept[_SPEND_LOGS_ID] = id
+    elif _SPEND_LOGS_ID in kept:
+        del kept[_SPEND_LOGS_ID]
+    else:
+        return
+    notes["spend_logs_metadata"] = kept
 
 
 def _withhold_inspect_headers(data: dict[str, Any]) -> None:
@@ -1620,16 +1747,6 @@ def _is_json_object(body: bytes) -> bool:
         return isinstance(json.loads(body.decode("utf-8")), dict)
     except ValueError:
         return False
-
-
-def _told(data: dict[str, Any]) -> dict[str, Any] | None:
-    # what the sidecar was told of the request this is the reply to, or None
-    # when it was told nothing and so can't be asked about the reply
-    record = data.get("proxy_server_request")
-    told = (
-        cast("dict[str, Any]", record).get(_KEPT) if isinstance(record, dict) else None
-    )
-    return cast("dict[str, Any]", told) if isinstance(told, dict) else None
 
 
 def _replace_request(data: dict[str, Any], sent: dict[str, Any], body: object) -> None:

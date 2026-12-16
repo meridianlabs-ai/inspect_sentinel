@@ -5,6 +5,7 @@ These tests run in an environment of their own, with one LiteLLM version, and im
 
 import asyncio
 import base64
+import copy
 import gzip
 import hashlib
 import hmac
@@ -236,6 +237,15 @@ def _data(
             "headers": headers or {},
             "body": {**body, on.notes: notes},
         },
+    }
+
+
+def _as_handed_over(data: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a request as it is now, to compare with what a guardrail leaves of it. LiteLLM's own objects in it are the same ones, since nothing else equals them."""
+    own = ("litellm_logging_obj", "secret_fields")
+    return {
+        name: value if name in own else copy.deepcopy(value)
+        for name, value in data.items()
     }
 
 
@@ -1786,30 +1796,330 @@ def test_reply_too_large_to_hold_is_not_put_to_the_sidecar(
         assert let_go == chunks
 
 
-def test_request_on_a_route_the_guardrail_does_not_read_goes_on_unasked(
-    monkeypatch: pytest.MonkeyPatch,
+# a call of a type the guardrail doesn't judge, which LiteLLM still shows it
+_EMBEDDING = _On(
+    "aembedding",
+    "openai",
+    "",
+    {"model": "a-model", "input": "hello"},
+    _chat_whole,
+    _chat_stream,
+)
+
+
+@pytest.mark.parametrize(
+    ("settings", "let_through"),
+    [
+        pytest.param(
+            {"pass_unjudged": ["image_generation", "aembedding"]},
+            True,
+            id="named in a list",
+        ),
+        pytest.param(
+            {"pass_unjudged": "image_generation, aembedding"},
+            True,
+            id="named in a comma-separated string",
+        ),
+        pytest.param({}, False, id="none named"),
+        pytest.param(
+            {"pass_unjudged": ["image_generation"]}, False, id="only another named"
+        ),
+    ],
+)
+def test_a_call_the_guardrail_does_not_judge_goes_on_unasked_only_where_its_type_is_named(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], let_through: bool
 ) -> None:
     calls: list[Any] = []
-    embedding = _On(
-        "aembedding",
-        "openai",
-        "",
-        {"model": "a-model", "input": "hello"},
-        _chat_whole,
-        _chat_stream,
-    )
-    data = _data(embedding)
+    data = _data(_EMBEDDING)
+    handed_over = _as_handed_over(data)
 
     with _serving(_scripted(calls)) as url:
-        guardrail = _make(monkeypatch, url)
-        whole = _exchange(guardrail, embedding, data, False)
-        streamed = _exchange(guardrail, embedding, data, True)
+        guardrail = _make(monkeypatch, url, **settings)
+        if let_through:
+            sent, reply = _exchange(guardrail, _EMBEDDING, data, False)
+            assert sent is data and reply is None
+            # nothing is noted in a request the sentinel was never shown
+            assert data == handed_over
+            streamed = _exchange(guardrail, _EMBEDDING, data, True)
+            assert [_written(chunk) for chunk in streamed[1]] == [
+                _written(chunk) for chunk in _chat_stream()
+            ]
+            assert data == handed_over
+        else:
+            with pytest.raises(HTTPException) as refused:
+                _exchange(guardrail, _EMBEDDING, data, False)
+            assert refused.value.status_code == 400
+            # the refusal says what to name, and where, to let the call through
+            detail = str(refused.value.detail)
+            assert "`aembedding`" in detail and "`pass_unjudged`" in detail
 
     assert calls == []
-    assert whole == (data, None)
-    assert [_written(chunk) for chunk in streamed[1]] == [
+
+
+@pytest.mark.parametrize("notes", ["litellm_metadata", "metadata"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({}, id="refused"),
+        pytest.param({"pass_unjudged": ["pass_through_endpoint"]}, id="let through"),
+    ],
+)
+def test_an_unjudged_call_is_not_taken_for_an_exchange_its_caller_forged(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], notes: str
+) -> None:
+    calls: list[Any] = []
+    # LiteLLM's pass-through route hands a guardrail the caller's own JSON
+    # body, so every field of it is the caller's to write: the record a
+    # guardrail keeps its exchange in, and the notes its id goes to the logs in
+    on = replace(_EMBEDDING, call_type="pass_through_endpoint", notes=notes)
+    data = _data(on)
+    data["proxy_server_request"]["inspect_sentinel"] = {
+        "id": "a caller's own",
+        "provider": "openai",
+        "format": "openai-chat",
+        "model": "a-model",
+        "user": None,
+    }
+    data[notes] = data[notes] | {
+        "spend_logs_metadata": {
+            "team": "a-team",
+            "inspect_sentinel_id": "a caller's own",
+        }
+    }
+    # only the id comes out: an exchange with no seal is nothing to act on
+    left = _as_handed_over(data)
+    left[notes]["spend_logs_metadata"] = {"team": "a-team"}
+
+    async def run(guardrail: Any) -> bool:
+        try:
+            try:
+                await guardrail.async_pre_call_hook(_USER, None, data, on.call_type)
+            except HTTPException as refused:
+                assert refused.status_code == 400
+                # LiteLLM calls the failure hook with the guardrail's refusal
+                await guardrail.async_post_call_failure_hook(data, refused, _USER)
+                return False
+            await guardrail.async_post_call_success_hook(data, _USER, on.whole())
+            async for _ in guardrail.async_post_call_streaming_iterator_hook(
+                _USER, _chunks(on.stream()), data
+            ):
+                pass
+            await guardrail.async_post_call_failure_hook(
+                data, _rate_limit_error(), _USER
+            )
+            return True
+        finally:
+            await guardrail.aclose()
+
+    with _serving(_scripted(calls)) as url:
+        let_through = asyncio.run(run(_make(monkeypatch, url, **settings)))
+
+    assert let_through == bool(settings)
+    # no hook took the forged exchange for one the sentinel was shown
+    assert calls == []
+    assert data == left
+
+
+def _kept_by_guardrails(data: dict[str, Any]) -> dict[str, Any]:
+    """A copy of the fields guardrails keep in LiteLLM's record of a request, each under a name of its guardrail's own."""
+    return {
+        name: copy.deepcopy(value)
+        for name, value in data["proxy_server_request"].items()
+        if name.startswith("inspect_sentinel")
+    }
+
+
+def _with_seal(kept: dict[str, Any], seal: str) -> dict[str, Any]:
+    return {
+        name: seal if name.startswith("inspect_sentinel_seal") else value
+        for name, value in kept.items()
+    }
+
+
+def _unsealed(kept: dict[str, Any]) -> dict[str, Any]:
+    return {
+        name: value
+        for name, value in kept.items()
+        if not name.startswith("inspect_sentinel_seal")
+    }
+
+
+def _sealed_by_hand(kept: dict[str, Any]) -> dict[str, Any]:
+    return _with_seal(kept, "0" * 64)
+
+
+def _sealed_with_what_is_no_seal(kept: dict[str, Any]) -> dict[str, Any]:
+    # text that can't be written as bytes
+    return _with_seal(kept, "\ud800" * 64)
+
+
+def _sealed_for_other_fields(kept: dict[str, Any]) -> dict[str, Any]:
+    return {
+        name: value | {"id": "another"} if isinstance(value, dict) else value
+        for name, value in kept.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("made_up", "by_the_guardrail_that_kept"),
+    [
+        pytest.param(_unsealed, True, id="an exchange with no seal"),
+        pytest.param(_sealed_by_hand, True, id="a seal of the request's own making"),
+        pytest.param(
+            _sealed_with_what_is_no_seal, True, id="a seal no guardrail writes"
+        ),
+        pytest.param(_sealed_for_other_fields, True, id="a real seal on other fields"),
+        pytest.param(dict, False, id="an exchange another guardrail kept"),
+    ],
+)
+def test_a_hook_acts_only_on_an_exchange_its_own_guardrail_kept(
+    monkeypatch: pytest.MonkeyPatch,
+    made_up: Callable[[dict[str, Any]], dict[str, Any]],
+    by_the_guardrail_that_kept: bool,
+) -> None:
+    calls: list[Any] = []
+    judged, carrying = _data(_CHAT), _data(_CHAT)
+    out: list[Any] = []
+
+    async def run(url: str) -> Any:
+        keeping = _make(monkeypatch, url)
+        asked = keeping if by_the_guardrail_that_kept else _make(monkeypatch, url)
+        try:
+            # an exchange as a guardrail really keeps one, for the names and
+            # the shape of it
+            await keeping.async_pre_call_hook(_USER, None, judged, _CHAT.call_type)
+            carrying["proxy_server_request"].update(
+                made_up(_kept_by_guardrails(judged))
+            )
+            # LiteLLM can call any of these for a request that no pre-call
+            # hook was shown
+            await asked.async_post_call_failure_hook(
+                carrying, _rate_limit_error(), _USER
+            )
+            async for chunk in asked.async_post_call_streaming_iterator_hook(
+                _USER, _chunks(_CHAT.stream()), carrying
+            ):
+                out.append(chunk)
+            return await asked.async_post_call_success_hook(
+                carrying, _USER, _CHAT.whole()
+            )
+        finally:
+            await keeping.aclose()
+            await asked.aclose()
+
+    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+        reply = asyncio.run(run(url))
+
+    # the sentinel was asked about the one request it was shown, and no more
+    assert [call["method"] for call in calls] == ["judge_request"]
+    assert reply is None
+    assert [_written(chunk) for chunk in out] == [
         _written(chunk) for chunk in _chat_stream()
     ]
+
+
+@pytest.mark.parametrize(
+    ("streamed", "refusing"),
+    [
+        pytest.param(False, None, id="a whole reply both pass"),
+        pytest.param(True, None, id="a streamed reply both pass"),
+        pytest.param(False, 0, id="a whole reply the first refuses"),
+        pytest.param(False, 1, id="a whole reply the second refuses"),
+    ],
+)
+def test_two_sentinels_on_one_litellm_each_judge_their_own_exchange(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool, refusing: int | None
+) -> None:
+    passed = _result({"action": "pass"})
+    calls: tuple[list[Any], list[Any]] = ([], [])
+    replies = [_result(_REFUSAL) if refusing == n else passed for n in (0, 1)]
+    # LiteLLM hands every guardrail the same request, and so the same record
+    data = _data(_CHAT, streamed=streamed)
+
+    async def run(*sentinels: Any) -> list[Any]:
+        try:
+            for sentinel in sentinels:
+                await sentinel.async_pre_call_hook(_USER, None, data, _CHAT.call_type)
+            if not streamed:
+                for sentinel in sentinels:
+                    await sentinel.async_post_call_success_hook(
+                        data, _USER, _CHAT.whole()
+                    )
+                return []
+            chunks: Any = _chunks(_CHAT.stream())
+            for sentinel in sentinels:
+                chunks = sentinel.async_post_call_streaming_iterator_hook(
+                    _USER, chunks, data
+                )
+            return [chunk async for chunk in chunks]
+        finally:
+            for sentinel in sentinels:
+                await sentinel.aclose()
+
+    with (
+        _serving(_scripted(calls[0], passed, replies[0])) as first,
+        _serving(_scripted(calls[1], passed, replies[1])) as second,
+    ):
+        sentinels = (
+            _make(monkeypatch, first, guardrail_name="first"),
+            _make(monkeypatch, second, guardrail_name="second"),
+        )
+        out: list[Any] = []
+        if refusing is None:
+            out = asyncio.run(run(*sentinels))
+        else:
+            with pytest.raises(HTTPException) as refused:
+                asyncio.run(run(*sentinels))
+            assert refused.value.status_code == 403
+
+    # LiteLLM asks no later guardrail about a reply an earlier one refused
+    asked = [
+        ["judge_request", "judge_reply"],
+        ["judge_request"] if refusing == 0 else ["judge_request", "judge_reply"],
+    ]
+    assert [[call["method"] for call in made] for made in calls] == asked
+    # each sentinel server is asked about the reply under its own exchange's id
+    ids = [{call["params"]["id"] for call in made} for made in calls]
+    assert len(ids[0]) == len(ids[1]) == 1 and ids[0] != ids[1]
+    if streamed:
+        assert [_written(chunk) for chunk in out] == [
+            _written(chunk) for chunk in _chat_stream()
+        ]
+
+
+@pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        "atext_completion",
+        "pass_through_endpoint",
+        "allm_passthrough_route",
+        "agenerate_content",
+        "_arealtime",
+        "aembedding",
+        # one no LiteLLM has yet
+        "a_call_type_litellm_adds_later",
+    ],
+)
+def test_a_call_of_a_type_the_guardrail_does_not_judge_is_refused_unasked(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, fallback: str
+) -> None:
+    calls: list[Any] = []
+    unjudged = replace(_EMBEDDING, call_type=call_type)
+
+    # refused, even where LiteLLM is set to let through what wasn't judged
+    with _serving(_scripted(calls)) as url:
+        with pytest.raises(HTTPException) as refused:
+            _exchange(
+                _make(monkeypatch, url, unreachable_fallback=fallback),
+                unjudged,
+                _data(unjudged),
+                False,
+            )
+
+    assert refused.value.status_code == 400
+    assert f"`{call_type}`" in str(refused.value.detail)
+    assert calls == []
 
 
 def test_sidecar_that_takes_longer_than_the_time_set_gives_no_usable_answer(
@@ -1846,6 +2156,38 @@ def test_sidecar_that_takes_longer_than_the_time_set_gives_no_usable_answer(
         pytest.param(
             {"sentinel_headers": ["x-*"]}, "credential", id="a prefix over a credential"
         ),
+        pytest.param(
+            {"pass_unjudged": ["aembedding", "acompletion"]},
+            "'acompletion'",
+            id="a judged call type let through unjudged",
+        ),
+        pytest.param(
+            {"pass_unjudged": "aembedding, text completion"},
+            "'text completion'",
+            id="not a call type",
+        ),
+        pytest.param(
+            {"pass_unjudged": ["a*"]}, "call types", id="a prefix of call types"
+        ),
+        # a mapping's keys are not names: `false` beside one must not name it
+        pytest.param(
+            {"pass_unjudged": {"aembedding": False}},
+            "^pass_unjudged takes a list",
+            id="a mapping of call types that says false",
+        ),
+        pytest.param(
+            {"pass_unjudged": ["aembedding", True]},
+            "^pass_unjudged takes a list",
+            id="a list holding what is not a name",
+        ),
+        pytest.param(
+            {"pass_unjudged": False}, "^pass_unjudged takes a list", id="a bare bool"
+        ),
+        pytest.param(
+            {"sentinel_headers": {"x-team": False}},
+            "^sentinel_headers takes a list",
+            id="a mapping of headers that says false",
+        ),
     ],
 )
 def test_setting_that_makes_no_sense_stops_the_guardrail_being_made(
@@ -1853,6 +2195,62 @@ def test_setting_that_makes_no_sense_stops_the_guardrail_being_made(
 ) -> None:
     with pytest.raises(ValueError, match=says):
         _make(monkeypatch, "http://sidecar", **settings)
+
+
+def test_a_sentinel_answers_litellm_that_nothing_opts_out_of_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail = _make(monkeypatch, "http://sidecar")
+
+    assert guardrail.get_disable_global_guardrail({}) is False
+    assert guardrail.get_opted_out_global_guardrails_from_metadata({}) == []
+
+
+_EVENTS: Any = importlib.import_module("litellm.types.guardrails").GuardrailEventHooks
+
+
+@pytest.mark.parametrize("event", ["pre_call", "post_call"])
+def test_no_request_key_or_team_opts_out_of_a_sentinel_that_is_on_by_default(
+    monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    base: Any = importlib.import_module(
+        "litellm.integrations.custom_guardrail"
+    ).CustomGuardrail
+
+    def turned_off(self: Any, data: dict[str, Any]) -> bool:
+        return True
+
+    def opted_out(self: Any, data: dict[str, Any]) -> list[str]:
+        return ["sentinel"]
+
+    # what LiteLLM's own guardrail class would answer for an opt-out. Not
+    # every LiteLLM has the second.
+    monkeypatch.setattr(base, "get_disable_global_guardrail", turned_off)
+    monkeypatch.setattr(
+        base,
+        "get_opted_out_global_guardrails_from_metadata",
+        opted_out,
+        raising=False,
+    )
+    as_registered: dict[str, Any] = {
+        "guardrail_name": "sentinel",
+        "event_hook": ["pre_call", "post_call"],
+        "default_on": True,
+    }
+
+    # those answers stop a guardrail that leaves them to LiteLLM
+    assert base(**as_registered).should_run_guardrail({}, _EVENTS(event)) is False
+    sentinel = _make(monkeypatch, "http://sidecar", **as_registered)
+    assert sentinel.should_run_guardrail({}, _EVENTS(event)) is True
+
+
+@pytest.mark.parametrize("event", ["pre_call", "post_call"])
+def test_a_sentinel_that_is_not_on_by_default_is_not_run_for_a_request_that_does_not_name_it(
+    monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    sentinel = _make(monkeypatch, "http://sidecar", default_on=False)
+
+    assert sentinel.should_run_guardrail({}, _EVENTS(event)) is False
 
 
 def test_the_shown_headers_old_name_still_names_them_with_a_warning(
@@ -2129,19 +2527,34 @@ def test_openai_compaction_is_judged_as_a_responses_request(
 _INSPECT = {"X-Inspect-Context": '{"version": 1}', "x-irid": "request-1"}
 
 
-@pytest.mark.parametrize("call_type", ["acompletion", "aembedding"])
+@pytest.mark.parametrize(
+    ("call_type", "settings"),
+    [
+        pytest.param("acompletion", {}, id="judged"),
+        pytest.param(
+            "aembedding", {"pass_unjudged": ["aembedding"]}, id="let through unjudged"
+        ),
+        pytest.param("aembedding", {}, id="refused unjudged"),
+    ],
+)
 @pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
 def test_inspect_headers_never_reach_the_provider(
-    monkeypatch: pytest.MonkeyPatch, call_type: str, fallback: str
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    settings: dict[str, Any],
+    fallback: str,
 ) -> None:
     # LiteLLM sends a caller's `x-` headers on to the provider, in `headers`,
     # when its operator says to. Whether or not the sidecar answers, and
-    # whether or not the route is read, Inspect's own are not sent on.
+    # whether the call is judged, let through unjudged or refused, Inspect's
+    # own are not sent on.
     data = _data(_CHAT, _INSPECT)
     data["headers"] = {**_INSPECT, "x-other": "kept"}
     data["extra_headers"] = {"x-irid": "request-1", "x-other": "kept"}
     # nothing listens here
-    guardrail = _make(monkeypatch, "http://127.0.0.1:9", unreachable_fallback=fallback)
+    guardrail = _make(
+        monkeypatch, "http://127.0.0.1:9", unreachable_fallback=fallback, **settings
+    )
 
     async def run() -> None:
         try:
@@ -4195,7 +4608,7 @@ def test_a_failure_of_a_request_the_sidecar_never_let_through_is_not_reported_to
     refused, unread = _data(_CHAT), _data(_CHAT)
 
     async def run(url: str) -> None:
-        guardrail = _make(monkeypatch, url)
+        guardrail = _make(monkeypatch, url, pass_unjudged=["aembedding"])
         try:
             # a request the sidecar refused
             with pytest.raises(HTTPException) as raised:
@@ -4203,7 +4616,7 @@ def test_a_failure_of_a_request_the_sidecar_never_let_through_is_not_reported_to
                     _USER, None, refused, _CHAT.call_type
                 )
             await guardrail.async_post_call_failure_hook(refused, raised.value, _USER)
-            # and one on a route the guardrail doesn't read
+            # and one of a type the guardrail let through unjudged
             await guardrail.async_pre_call_hook(_USER, None, unread, "aembedding")
             await guardrail.async_post_call_failure_hook(
                 unread, _rate_limit_error(), _USER

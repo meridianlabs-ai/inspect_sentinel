@@ -47,7 +47,7 @@ A sentinel server can do two things that a sentinel in the eval can't:
 
 1.  **It oversees agents that run outside an eval.** This works for any agent that calls Anthropic's API, such as Claude Code, or OpenAI's API, such as Codex. You don't change the agent: you set its API base URL to the proxy's address. The monitors and protocols you developed in an eval then apply to its model calls and tool calls. See [Monitoring Agents](server.qmd#agents).
 
-2.  **It enforces a sentinel on eval traffic.** The person who runs the proxy chooses the sentinel, not the person who writes or runs the eval. So the sentinel checks every eval whose model calls go through the proxy, including an eval where a researcher forgot to add a sentinel. And because the sentinel doesn't run on the machine that runs Inspect, it keeps checking the eval's model calls even if that machine is compromised and the eval's own sentinel is turned off. See [Monitoring Evals](server.qmd#evals).
+2.  **It enforces a sentinel on eval traffic.** The person who runs the proxy chooses the sentinel, not the person who writes or runs the eval. So the sentinel checks every eval whose model calls go through the proxy, including an eval where a researcher forgot to add a sentinel. And because the sentinel doesn't run on the machine that runs Inspect, it keeps checking the eval's model calls even if that machine is compromised and the eval's own sentinel is turned off. For this, the proxy must refuse model calls on routes the sentinel doesn't judge, which LiteLLM does only with a route allow-list ([Serving Only What the Sentinel Judges](proxies.qmd#litellm-allowed-routes)). See [Monitoring Evals](server.qmd#evals).
 
 In both cases, one server can oversee many agents and evals at once.
 
