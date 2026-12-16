@@ -125,7 +125,7 @@ summary = summarize_sentinel(sentinel_steps(events, samples), samples)
 
 Don't also filter the events by their own times (`timestamp`, or `recorded`). If you did, a sample whose steps were filtered out would still be in `stats`, so `events` and `stats` would cover different steps. And a server's call whose steps were all filtered out would count in `missing_calls`.
 
-A [record log](logging.qmd#a-period) has sessions that don't belong to any eval, so you choose its period by when each sample's entries were written.
+A [record log](logging.qmd#a-period) can have sessions that don't belong to any eval, so you choose its period by when each sample's entries were written.
 
 ## Reading the Measures
 
