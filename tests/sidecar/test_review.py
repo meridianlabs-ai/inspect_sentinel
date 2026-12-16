@@ -437,7 +437,16 @@ async def test_a_question_is_in_the_record_log_as_asked_and_as_it_ended() -> Non
             "resolution",
             "resolved",
         )
-    } == {name: value for name, value in review.items() if name != "call"}
+    } == {
+        # the log writes a time in UTC, where the result gives it in seconds
+        name: datetime.fromtimestamp(value, timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+        if name in ("asked", "answered", "resolved")
+        else value
+        for name, value in review.items()
+        if name != "call"
+    }
     assert ended["step_id"] == review["call"]
     assert (ended["request_id"], ended["exchange"]) == ("irid-1", "x")
     # the call was then judged as the answer said

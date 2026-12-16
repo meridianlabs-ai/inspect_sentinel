@@ -1,10 +1,12 @@
 """The sidecar's record log: an entry for each record, each stage's outcome and each question, written as each happens."""
 
 import base64
+import datetime
 import io
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
@@ -189,15 +191,26 @@ async def _request_result(handler: Handler, irid: str = "irid-1") -> dict[str, A
     return result
 
 
+_UTC = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z"
+"""A time as the log writes it: ISO 8601 in UTC, to the microsecond."""
+
+
+def _at(seconds: float) -> datetime.datetime:
+    # a time `request_result` gives in seconds, as a moment
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
+
+
 def _as_recorded(entry: Entry) -> tuple[Any, ...]:
     # what a record entry and a record of `request_result` both say
+    assert re.fullmatch(_UTC, entry["timestamp"])
+    assert re.fullmatch(_UTC, entry["completed"])
     return (
         entry["path"],
         entry["factory"],
         entry["function"],
         entry["step_id"] if entry["stage"].startswith("tool") else None,
-        entry["timestamp"],
-        entry["completed"],
+        datetime.datetime.fromisoformat(entry["timestamp"]),
+        datetime.datetime.fromisoformat(entry["completed"]),
         entry["working_time"],
     )
 
@@ -223,8 +236,8 @@ async def test_a_calls_entries_say_what_request_result_answers_with_the_same_tim
             r["factory"],
             r["function"],
             r.get("call"),
-            r["timestamp"],
-            r["completed"],
+            _at(r["timestamp"]),
+            _at(r["completed"]),
             r["working_time"],
         )
         for r in result["recorded"]
