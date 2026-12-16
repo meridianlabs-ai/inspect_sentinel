@@ -1,6 +1,6 @@
 ---
 title: "Log Viewer"
-llms-description: "How Inspect View shows sentinel checks (summary row, checks tree, statuses, Did not run, monitor model calls), the fields and statuses of inspect_ai's SentinelEvent, reading SentinelEvents with read_eval_log(), and monitor token usage in role_usage."
+llms-description: "How Inspect View shows sentinel checks (summary row, checks tree, statuses, Did not run, monitor model calls), the fields and statuses of inspect_ai's SentinelEvent (including fetches and the abstained status), reading SentinelEvents with read_eval_log(), and monitor token usage in role_usage."
 ---
 
 ## Overview
@@ -60,7 +60,7 @@ Below the checks, expand a line such as **1 monitor model call** to see the mode
 |-----------------------|-------------------------------------------------|
 | `factory` | Registry name of the factory that made the monitor or protocol, such as `no_network` or `inspect_sentinel/threshold`. |
 | `path` | Instance path, such as `llm/suspicion`. The top of the sentinel is the empty string. |
-| `function` | Name of the function that reported, for a monitor or protocol whose factory returns several. `None` for `cancelled` and `bypassed` events. |
+| `function` | Name of the function that reported, for a monitor or protocol whose factory returns several. `None` for `cancelled`, `bypassed` and `abstained` events. |
 | `step_id` | The step examined. For a tool stage, the tool call's id. For a generate stage, the id of the model call's first `ModelEvent`, shared by both generate stages. |
 | `conversation` | The agent conversation the step belongs to. |
 | `stage` | `"model_input"`, `"model_output"`, `"tool_call"` or `"tool_result"`: the `BeforeGenerate`, `AfterGenerate`, `BeforeToolCall` and `AfterToolCall` stages. |
@@ -74,6 +74,7 @@ Below the checks, expand a line such as **1 monitor model call** to see the mode
 | `explanation` | The reason for the report, recorded in the log. The agent never sees it. |
 | `references` | Messages and events the report cites, linked from references such as `[M22]` in the explanation. |
 | `error` | The exception a monitor raised, as its type and message, for an `error` event. |
+| `fetches` | The calls the function made with [`context.host.fetch()`](services.qmd#what-is-recorded): for each, its `endpoint`, `method`, `status`, `error`, `attempts` and `time`. `None` if it made none. |
 | `metadata` | The report's own metadata. |
 
 ## Statuses
@@ -86,6 +87,7 @@ The `status` field shows what happened to a report:
 | `cancelled` | The monitor or protocol was cancelled before it finished, because another one next to it decided `terminate`, called `decide_final()`, or raised an exception. The event records no report. |
 | `bypassed` | A protocol below this one called `decide_final()`, so this protocol's decision logic didn't run. The event records no report. |
 | `superseded` | A decision from `decide_final()` that lost to another final decision, or to an exception, in the same layer. It didn't take effect. |
+| `abstained` | A monitor or protocol function returned `None` after calling an endpoint with [`context.host.fetch()`](services.qmd). The event records its calls in `fetches`, and no report. A function that returns `None` without making a call has no event. |
 | `error` | A monitor raised an exception instead of reporting, and `error` contains it. At the empty path, it records that the sentinel itself raised at this step. |
 
 A decision with status `reported` did not necessarily take effect. In a `concurrent()`, every protocol's decision is `reported`, and only the strongest takes effect, through the decision at the top. When a protocol calls `decide_final()`, the step ends with its decision. The protocols above it are recorded as `bypassed`, and then the final decision is recorded at its own path.
@@ -116,7 +118,7 @@ for sample in log.samples or []:
 ```
 
 1. A step is identified by its stage and step id. Tool calls that run in parallel can interleave their events, so the script groups events by that pair rather than by position.
-2. A decision has an `action` and an observation has a `suspicion`. Events with status `cancelled` or `bypassed` have neither, so they print `None`.
+2. A decision has an `action` and an observation has a `suspicion`. Events with status `cancelled`, `bypassed` or `abstained` have neither, so they print `None`.
 
 Run it on a log file:
 

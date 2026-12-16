@@ -39,6 +39,7 @@ Each key under `server` is one of the server's [command-line options](#options),
 | `--model-role` | A `model_roles` mapping. Each role's value is a model name, or a mapping with a `model` and a `config` ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)) |
 | `--envoy-port`, `--envoy-header` | An `envoy` stanza with `port` and `headers` |
 | `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-post-quantum` | A `tls` stanza with `cert`, `key`, `client_ca` and `post_quantum` |
+| No option | An `endpoints` mapping: the HTTP services that monitors may call with `context.host.fetch()` ([Calling Services](services.qmd#on-a-server)) |
 
 An option given on the command line overrides the same setting in the file. Relative paths for `tasks` and the `tls` files are relative to the configuration file's folder.
 
