@@ -16,7 +16,7 @@ The monitor names an *endpoint*, and never a URL. Whoever runs the monitor says 
 `fetch()` sends and receives JSON. It is also the only way for a [portable](monitors.qmd#portability) monitor to make an HTTP request.
 
 ::: {.callout-note appearance="simple"}
-`fetch()` needs Inspect Sentinel 0.5.0 or later. In an eval, it also needs a version of Inspect that provides it. An older one doesn't accept `sentinel_endpoints` or `--sentinel-endpoints`, and there `fetch()` raises a `FetchError` whose `kind` is `unsupported`.
+`fetch()` needs Inspect Sentinel 0.5.0 or later. In an eval, it also needs Inspect 0.3.298 or later. An older Inspect doesn't accept `sentinel_endpoints` or `--sentinel-endpoints`, and there `fetch()` raises a `FetchError` whose `kind` is `unsupported`.
 :::
 
 ## Basic Example
@@ -132,7 +132,7 @@ An HTTP status is returned, even after retries: if a service answers 503 until t
 | `connection` | The request couldn't be sent, or the connection broke, and the call wasn't sent again: a retry isn't allowed, the retries are used up, or the wait before the next one would pass the time limit. |
 | `timeout` | The time limit passed, even if an earlier attempt returned a status. |
 | `too_large` | The response's body is larger than 10 MiB. |
-| `unsupported` | The Inspect version running the eval has no `fetch()`. |
+| `unsupported` | The Inspect version running the eval has no `fetch()`: it is older than 0.3.298. |
 
 A `FetchError` never contains a credential. Its message is made from the endpoint's name and its URL as written in the configuration.
 

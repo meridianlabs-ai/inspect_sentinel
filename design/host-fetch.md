@@ -1,6 +1,6 @@
 # `Host.fetch`
 
-Status: design, 2026-12-11. Items 1 and 2 of [What lands, in order](#what-lands-in-order) are built: the contract, the sidecar and replay in inspect_sentinel, and the eval's host in inspect_ai. Item 3, the docs, is written; the inspect_ai release it names is not yet out. Where building it settled something or changed it, the text says so, and [Left to the builder](#left-to-the-builder) records what was decided.
+Status: design, 2026-12-11. Items 1 and 2 of [What lands, in order](#what-lands-in-order) are built: the contract, the sidecar and replay in inspect_sentinel, and the eval's host in inspect_ai. Item 3 is the docs, with the floor raised to inspect_ai 0.3.298, the release that has `fetch`. Where building it settled something or changed it, the text says so, and [Left to the builder](#left-to-the-builder) records what was decided.
 
 A monitor often needs a service that is not a model: a classifier served over HTTP, a domain allowlist, a risk score, a SIEM (a security team's central event log). `fetch` lets a monitor call such a service through `context.host`.
 
@@ -117,7 +117,7 @@ An HTTP status is returned, not raised. A 404 or a 500 comes back in `status`, a
 | `connection` | The request could not be sent, or the connection broke, and it is not sent again: the retry table does not allow it, the retries are used up, or the wait would pass the time limit. A response body that cannot be decoded is also a `connection` error. |
 | `timeout` | The time limit passed. This is raised even where an earlier attempt returned a status. |
 | `too_large` | The response's body is larger than 10 MiB, counted as it is read and after it is decompressed. A compressed response is decompressed by the client a chunk at a time, so one chunk can grow in memory past 10 MiB before the call is stopped. This is a known limit and is not fixed here. |
-| `unsupported` | The host has no `fetch`: an inspect_ai older than the one that adds it. The message says to upgrade inspect_ai. |
+| `unsupported` | The host has no `fetch`: an inspect_ai older than the one that adds it. The message says to upgrade inspect_ai to 0.3.298 or later. |
 
 A `FetchError` never contains a credential. Its message is made only from the endpoint's name, the URL as the operator wrote it and fixed words for its kind, never from the HTTP client's own error, whose text and request can hold the full URL and the headers. The `timeout`, `connection` and `too_large` errors are raised with no other exception attached.
 
