@@ -1354,6 +1354,106 @@ async def test_a_sample_s_totals_count_each_step_once() -> None:
     }
 
 
+async def _sample_result(handler: Handler, **params: Any) -> dict[str, Any]:
+    eval = await _eval(handler, "sample_result")
+    async with _client(handler) as client:
+        answered = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | params | eval
+        )
+    result: dict[str, Any] = answered["result"]
+    return result
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("late", "reported", "body"),
+    [
+        (("b", "irid-2"), "unknown", None),
+        (("b", "irid-1"), "held", None),
+        # refused, where a proxy may let through a request that can't be read
+        (("b", "irid-2"), "unknown", b"not json"),
+    ],
+    ids=[
+        "a request under a new id",
+        "a resend of a request that was counted",
+        "a request that can't be read",
+    ],
+)
+async def test_a_closed_attempt_takes_no_later_request_and_its_counts_are_final(
+    late: tuple[str, str], reported: str, body: bytes | None
+) -> None:
+    # A request can reach the sidecar after its eval scored the attempt: one
+    # a proxy held while its client gave up, or an SDK's retry on its way.
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    judged = await _request_result(handler, "irid-1")
+
+    closed = await _sample_result(handler, close_attempt="attempt_1")
+    arrives = _asked(*late)
+    refused = await handler.request(
+        arrives if body is None else replace(arrives, body=body)
+    )
+    after = await _sample_result(handler)
+
+    assert closed["final"] is True
+    # the eval closed it, and no sentinel ended it
+    assert closed["outcome"] == "proceed"
+    assert closed["steps"]["model_input"]["total"] == 1
+    assert isinstance(refused, Refuse) and refused.status == 400
+    assert after == closed
+    # nothing of the late request is kept: its id reads as it did before it
+    assert (await _request_result(handler, late[1]))["records"] == reported
+    assert await _request_result(handler, "irid-1") == judged
+
+
+@pytest.mark.anyio
+async def test_an_attempt_closed_with_a_request_at_its_provider_isnt_final_yet() -> (
+    None
+):
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+
+    closed = await _sample_result(handler, close_attempt="attempt_1")
+    reply_passed_on = await handler.reply(reply(_message("Oslo"), id="a"))
+    after = await _sample_result(handler)
+
+    assert closed["final"] is False
+    assert isinstance(reply_passed_on, Refuse)
+    # final once the reply was refused, with the step that wasn't judged
+    assert after["final"] is True
+    assert "model_output" not in closed["steps"]
+    assert after["steps"]["model_output"] == {
+        "total": 1,
+        "judged": 0,
+        "unjudged": {"completed": 1},
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("closes", "then"),
+    [
+        ("attempt_2", {}),
+        ("attempt_1", {"attempt": "attempt_2", "attempt_number": 2}),
+    ],
+    ids=["an attempt the sidecar isn't at", "the attempt before a retry"],
+)
+async def test_closing_an_attempt_leaves_any_other_open(
+    closes: str, then: dict[str, Any]
+) -> None:
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+
+    await _sample_result(handler, close_attempt=closes)
+    taken = await handler.request(_asked("b", "irid-2", **then))
+    after = await _sample_result(handler)
+
+    assert taken == Pass()
+    assert after["final"] is False
+
+
 @pytest.mark.anyio
 async def test_a_request_refused_because_its_run_ended_is_in_the_sample_s_totals() -> (
     None

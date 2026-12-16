@@ -216,7 +216,7 @@ class ReviewRecord(BaseModel):
         | None
     ) = Field(
         default=None,
-        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `completed`: the eval ended the sample, after it finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended, by a sentinel's `terminate` or after three rejected turns in a row. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
+        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `completed`: the eval ended the sample, or closed the attempt as it scored it for the last time, after it finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended, by a sentinel's `terminate` or after three rejected turns in a row. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
     )
     resolved: float | None = Field(
         default=None, description="When the wait ended, in seconds since the epoch."
@@ -263,7 +263,7 @@ class StageRecord(BaseModel):
     judged: bool = Field(description="Whether the sentinel judged the step.")
     reason: str | None = Field(
         default=None,
-        description="Why the step wasn't judged: one of the reasons of `not_judged`, `completed` or `terminated`. `completed`: the eval ended the sample before the step was judged, after the sample finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended before the step was judged, by a sentinel's `terminate` or after three rejected turns in a row. The step that ended the sample was judged, and has no `reason`. Left out for a step that was judged.",
+        description="Why the step wasn't judged: one of the reasons of `not_judged`, `completed` or `terminated`. `completed`: the eval ended the sample, or closed the attempt as it scored it for the last time, before the step was judged, after the sample finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended before the step was judged, by a sentinel's `terminate` or after three rejected turns in a row. The step that ended the sample was judged, and has no `reason`. Left out for a step that was judged.",
     )
 
 
@@ -344,6 +344,10 @@ class SampleResultParams(EvalCall):
     sample_uuid: str = Field(
         description="The sample's uuid, as `x-inspect-context` gives it: one sample in one epoch, the same across the sample's retries."
     )
+    close_attempt: str | None = Field(
+        default=None,
+        description="The attempt the eval is scoring for the last time, as the `attempt` in its requests' `x-inspect-context`, sent once the attempt sends no more requests. If the answer is of that attempt, the sentinel server closes it: it refuses a request of the attempt that arrives later, as one a proxy held or a client's retry does, and counts none, and it stops whatever of the attempt waited for a person, as `end_sample` does. A later attempt at the sample begins open. The answer's `final` says whether anything of the attempt was still in progress.",
+    )
 
 
 class StepCountsRecord(BaseModel):
@@ -393,6 +397,10 @@ class SampleResultResult(BaseModel):
     human_reviews: HumanReviewCountsRecord | None = Field(
         default=None,
         description="The questions the sentinel asked a person over the sample's latest attempt, by how each ended.",
+    )
+    final: bool = Field(
+        default=False,
+        description="Whether the outcome, the store and the counts are the attempt's last. True once the eval closed the attempt (`close_attempt`) and nothing of it is still in progress, so no later answer about the attempt differs. False for an attempt that isn't closed, and for a closed one with a request the sentinel server still judges or whose reply it still awaits: a later call may then answer with other counts. A sentinel server from before `close_attempt` ignores it and sends no `final`.",
     )
 
 
@@ -952,7 +960,9 @@ async def _answered(
         )
     if isinstance(given, SampleResultParams):
         run = (
-            await handler.sample_result(given.sample_uuid, given.eval_id)
+            await handler.sample_result(
+                given.sample_uuid, given.eval_id, given.close_attempt
+            )
             if holds
             else None
         )
@@ -980,6 +990,7 @@ async def _answered(
                 timed_out=totals.human_reviews.timed_out,
                 cancelled=totals.human_reviews.cancelled,
             ),
+            final=run.final,
         )
     if isinstance(given, EndSampleParams):
         return EndSampleResult(

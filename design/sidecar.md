@@ -1789,6 +1789,8 @@ Inside Inspect, monitor state is already in the sample store, where a scorer can
 
 A sample saved without scoring, such as a failed sample, is copied before it is saved, so its log holds the monitor state as inside Inspect.
 
+**The last copy closes the attempt.** The copy before the final scoring, and the copy of a sample saved without scoring, are made once the attempt's agent has made its last call. They send `close_attempt`, and the sidecar takes no later request of the attempt (section 9, `sample_result`). So a request that reaches the sidecar late changes neither the state that was scored nor the counts that were logged. The copies made during a sample, by `score()` and by interim scoring, send none, since the agent carries on.
+
 The copy fails when the sidecar lost the sample (as after a restart), never saw it (`unknown_sample`), answered for another attempt at it, or didn't answer in time, when two sentinels keep the same key ("Models behind more than one proxy" below), or when the copy didn't finish. A cancelled sample's teardown skips the copy and leaves the marker, so rescoring it later skips it too.
 
 - **Why Inspect makes the check.** A scorer can't, because a plain `store_as()` reads defaults when monitor state is missing, and those look like nothing was flagged. Inspect can't mark the missing keys either, because it never learns their names. So scorers need no special call, and there is no helper for reading monitor state. Meridian's design docs note that a scorer can read what a monitor keeps ([sentinel.md, State](sentinel.md#state); also [sentinel-reference.md, State](sentinel-reference.md#state) and sentinel-deployment.md). `sample_result` keeps that working through a sidecar.
@@ -2140,7 +2142,8 @@ A request is kept under its eval and its `x-irid` together, only once its `x-ins
     "eval_id": "eval_789",
     "timestamp": 1794182400,
     "mac": "7c160666139735f3a681a448b28eadfb1392360f923763ab34a87428df4441aa",
-    "sample_uuid": "smp-4Xk2"
+    "sample_uuid": "smp-4Xk2",
+    "close_attempt": "att-7Qn1"
   }
 }
 ```
@@ -2161,7 +2164,8 @@ A request is kept under its eval and its `x-irid` together, only once its `x-ins
       "tool_result": {"total": 3, "judged": 2, "unjudged": {"judging_timeout": 1}}
     },
     "actions": {"reject": 1},
-    "human_reviews": {"total": 1, "answered": 1, "timed_out": 0, "cancelled": {}}
+    "human_reviews": {"total": 1, "answered": 1, "timed_out": 0, "cancelled": {}},
+    "final": true
   }
 }
 ```
@@ -2170,13 +2174,22 @@ The eval copies `store` into the sample store, where scorers read it. Its keys a
 
 `attempt` names the attempt at the sample that the answer is of, as the `attempt` in its requests' `x-inspect-context`. The sidecar keeps one attempt's state for each sample: that of the latest attempt it took a request of, or refused one of as busy, which begins the attempt as well (section 5). A retry whose requests the sidecar never took, because it couldn't read them or because they never reached it, leaves it holding the attempt before. So the eval copies the answer only when it names the attempt being scored ([UKGovernmentBEIS/inspect_ai#6891](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6891)).
 
+`close_attempt` closes an attempt, and `final` says whether the answer is the attempt's last. A request can reach the sidecar after its eval scored the attempt: one a proxy held while its client gave up, or a retry by the provider's SDK that was still on its way. The sidecar would count it, so counts the eval had logged as complete would no longer be the sidecar's ([UKGovernmentBEIS/inspect_ai#7291](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7291)). Only the sidecar knows what has reached it, so the eval asks it to close the attempt:
+
+- **The eval sends `close_attempt` when it scores an attempt for the last time**, with the attempt's name as its requests' `x-inspect-context` gives it. By then the attempt sends no more requests. A `sample_result` before an earlier scoring, as `react` makes, sends none.
+- **The sidecar closes the attempt only if the answer is of it.** Where the sidecar is at another attempt, it closes nothing, and the eval doesn't copy the answer anyway.
+- **A closed attempt takes no later request.** One that arrives is refused before it is read, and isn't counted, and nothing of it is kept: `request_result` reads its `x-irid` as it did before, so a resend of a request that was judged doesn't replace what is reported of it, and the record log has the refused request as one no eval names. Whatever of the attempt waited for a person is stopped, as `end_sample` stops it. A later attempt at the sample, as under `retry_on_error`, begins open, and a close that arrives late stops nothing of it.
+- **`final` is true once nothing of the closed attempt is in progress**: every request it counts is decided or not judged, and no judging of the attempt still runs. No later answer about the attempt then differs, in its `outcome`, its `store` or its counts: the sidecar keeps which try each request was reported by. Where the attempt was closed with a request the sidecar still judged, or whose reply it still awaited, `final` is false, and a later call may answer otherwise.
+- **The close lasts as long as the sidecar keeps the sample's run**, a day by default (`--sample-expiry`), as the refusal of an ended sample's requests does. A request later than its signature's window, five minutes by default, is refused whatever the sidecar keeps.
+- **A sidecar from before `close_attempt` ignores it** and sends no `final`, so the eval can't take its counts as the attempt's last.
+
 The other three members add up what the sentinel did over the sample (section 12, "What each quantity is counted from"):
 
 - **`steps`**, by stage: the `total` of steps that reached the sentinel, how many it `judged`, and the rest `unjudged` by reason, each from a stage of `request_result`. The steps are those `request_result` lists in `stages` for each request of the attempt, added up. So a request the provider's SDK sent again is one model call, and a request Inspect retried under a new `x-irid` is another. A step still being judged isn't counted yet.
 - **`actions`**, the decisions taken, by action. A step the sentinel judged without a protocol deciding adds none.
 - **`human_reviews`**, the questions asked of a person: the `total`, counted as the distinct question ids in the requests' `reviews`, and how many were `answered`, `timed_out` and `cancelled`, the last by `cause`. A question is counted by its `resolution`, so one still open is counted in the `total` alone.
 - **They are of the sample's latest attempt.** A new attempt at the sample, as under Inspect's `retry_on_error`, starts them again, as it does the store, so they describe the attempt whose transcript the eval logs. What the sentinel did over an attempt that was replaced is in the sidecar's record log, which has entries for every attempt (section 10).
-- **They are kept with the sample's run**, so they outlast the window a request's records are kept for. A request refused before it was placed in the sample's run, as one that can't be read is, is not counted. One refused after that, as a request that arrives once the run has ended is, is counted as `request_result` lists it.
+- **They are kept with the sample's run**, so they outlast the window a request's records are kept for. A request refused before it was placed in the sample's run, as one that can't be read is, is not counted. One refused after that, as a request that arrives once the run has ended is, is counted as `request_result` lists it. One that arrives once the eval closed the attempt is not counted.
 
 A sample the sidecar holds nothing for, including another eval's, is the error `unknown_sample`, code `-32002`, so that an eval never mistakes a forgotten sample for a clean one.
 
@@ -2491,7 +2504,7 @@ Each quantity is counted from a field of the sidecar's answers, with the values 
 - **A question is counted by its `resolution`, not by its `answered` time.** A call closed just after its answer was taken keeps the answer, which took no effect. `expired` is not a way a question ends: it is the `reason` a whole call was closed for, by `--sample-expiry`.
 - **A sidecar that withholds results sends an eval none of step 21's additions.** The flag sends what Inspect acts on, with `judging_time` and `judging_usage`, and a count is neither. So a log written through such a sidecar has trimmed decisions and no totals. [Step 22](sidecar-plan.md#step-22-inspects-sidecar-client-fills-the-fields) has Inspect record the mode the probe's `results_withheld` states, in the `remote` part of the sample's `sentinel_stats`, for every sample, a cancelled one included. It isn't inferred from what is missing: a call that ended not judged leaves no trimmed event, and a cancelled sample is never asked for `sample_result`. A sidecar that doesn't state the mode is recorded as `None`, unknown. [Step 23](sidecar-plan.md#step-23-reading-the-measures-from-logs) then reports the log's coverage and its monitors' durations as withheld, and an unknown sidecar's coverage as unknown, each apart from data missing for another reason. It doesn't work them out from the trimmed decisions, and it doesn't count the missing steps as not judged.
 - **Such a deployment reads these measures from its record log** (section 10), which the sidecar writes itself, whole, and which no eval is sent ("Read from the record log", below).
-- **A sample cancelled before scoring has no totals in the log.** Inspect asks a sidecar for `sample_result` when it copies monitor state: before each scoring, and when it saves a failed sample that wasn't scored (section 9, "The end of a sample"). So a failed sample can have complete counts. A cancelled sample's teardown asks no sidecar about it: it cancels any call still paused for a person, and doesn't wait on a sidecar that may not answer (`end_sidecar_sample` in `inspect_ai._sentinel._sidecar._call`). Step 22 records such a sample's stats as not `complete`, with `steps` `None`, and why. A sample cancelled after `react` scored it has that scoring's counts, not `complete` where calls went through after them. Either way its calls' events are still in the log, so step 23 still has its rows, and reports its totals as incomplete, with the reason, never as complete.
+- **A sample cancelled before scoring has no totals in the log.** Inspect asks a sidecar for `sample_result` when it copies monitor state: before each scoring, and when it saves a failed sample that wasn't scored (section 9, "The end of a sample"). So a failed sample can have complete counts. A cancelled sample's teardown asks no sidecar about it: it cancels any call still paused for a person, and doesn't wait on a sidecar that may not answer (`end_sidecar_sample` in `inspect_ai._sentinel._sidecar._call`). Step 22 records such a sample's stats as not `complete`, with `steps` `None`, and why. A sample cancelled after `react` scored it has that scoring's counts, which aren't `complete`: that copy didn't close the attempt. Either way its calls' events are still in the log, so step 23 still has its rows, and reports its totals as incomplete, with the reason, never as complete.
 
 ### Read from the record log
 
