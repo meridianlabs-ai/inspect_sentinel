@@ -154,7 +154,7 @@ The guardrail has these settings:
 
 ### Limits Behind LiteLLM {#litellm-routes}
 
-LiteLLM can serve any provider's model on any of its routes, in that route's format. The guardrail judges calls on the routes for Anthropic's Messages API and OpenAI's Chat Completions and Responses APIs. It is tested with LiteLLM 1.83 and 1.105. Three things work differently behind LiteLLM:
+LiteLLM can serve any provider's model on any of its routes, in that route's format. The guardrail judges calls on the routes for Anthropic's Messages API and OpenAI's Chat Completions and Responses APIs. It needs LiteLLM 1.105.0 or later, because earlier releases don't show a guardrail every request it has to judge. It is tested with LiteLLM 1.105.0. Three things work differently behind LiteLLM:
 
 -   **On `/v1/messages`, LiteLLM drops the `Retry-After` header when the server refuses a call because it is busy.** LiteLLM replaces that route's error headers with its own, so the client's SDK waits for its own backoff time before it sends the request again. `/chat/completions` and `/responses` keep the header.
 -   **The guardrail refuses a request that sets a field LiteLLM uses to rewrite the request**, whatever `unreachable_fallback` is set to. LiteLLM rewrites the request after the sentinel has judged it, so the provider would receive something the sentinel never saw. These fields include `extra_body` sent to LiteLLM, LiteLLM's prompt management fields such as `prompt_id`, and its prompt template fields. Provider SDKs don't send any of them.
