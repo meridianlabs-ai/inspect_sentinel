@@ -1,6 +1,6 @@
 # `Host.fetch`
 
-Status: design, 2026-12-11. Item 1 of [What lands, in order](#what-lands-in-order), the contract, the sidecar and replay in inspect_sentinel, is built. Items 2 and 3 are not. Where building it settled something or changed it, the text says so, and [Left to the builder](#left-to-the-builder) records what was decided.
+Status: design, 2026-12-11. Items 1 and 2 of [What lands, in order](#what-lands-in-order) are built: the contract, the sidecar and replay in inspect_sentinel, and the eval's host in inspect_ai. Item 3, the docs, is written; the inspect_ai release it names is not yet out. Where building it settled something or changed it, the text says so, and [Left to the builder](#left-to-the-builder) records what was decided.
 
 A monitor often needs a service that is not a model: a classifier served over HTTP, a domain allowlist, a risk score, a SIEM (a security team's central event log). `fetch` lets a monitor call such a service through `context.host`.
 
@@ -410,7 +410,7 @@ The work spans two repositories, which depend on each other in a fixed way: insp
    - `SidecarHost.fetch`, `RunHost.fetch`, and `endpoints` in the `server` stanza
    - the record log's `endpoints` and `fetches`, and `fetches` in what `request_result` returns
    - `endpoints` on `replay_monitor()` and `as_scanner()`, and `ReplayReport.fetches`
-2. **inspect_ai: the eval's host.**
+2. **inspect_ai: the eval's host.** Built.
    - `_HostNative.fetch`
    - `sentinel_endpoints` on `Task`, `eval()`, `eval_set()` and `eval_retry()`, and `--sentinel-endpoints` on their commands
    - `EvalSpec.sentinel_endpoints` and `SentinelEvent.fetches`, written for a monitor in the eval and read from a sidecar's records

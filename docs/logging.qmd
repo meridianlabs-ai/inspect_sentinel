@@ -188,8 +188,8 @@ There are five entry types:
 
 | Type | Written | Key fields |
 |-----------|-----------------------------|-------------------------------------|
-| `start` | Once, as the first entry, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings` (below). |
-| `record` | For each record a monitor or protocol made. | The record's [`SentinelEvent` fields](transcript.qmd#sentinelevent), such as `factory`, `path`, `kind`, `status`, `suspicion`, `action` and `error`. `timestamp`, `completed` and `working_time`, the same times that a connected eval receives. A monitor or protocol function that returned `None` after calling an endpoint with `context.host.fetch()` has a `record` entry with `status` `abstained`, its `kind` (`observation` for a monitor, `decision` for a protocol), its `function` and its calls in `fetches`, and no report. A connected eval receives it too, and writes it to its log as a sentinel event with status `abstained`. |
+| `start` | Once, as the first entry, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings`, `endpoints` (below). |
+| `record` | For each record a monitor or protocol made. | The record's [`SentinelEvent` fields](transcript.qmd#sentinelevent), such as `factory`, `path`, `kind`, `status`, `suspicion`, `action` and `error`. `timestamp`, `completed` and `working_time`, the same times that a connected eval receives. `fetches`: the calls the function made with [`context.host.fetch()`](services.qmd#what-is-recorded), each with its `endpoint`, `method`, `status`, `error`, `attempts` and `time`; absent if it made none. A monitor or protocol function that returned `None` after making a call has a `record` entry with `status` `abstained`, its `kind` (`observation` for a monitor, `decision` for a protocol), its `function` and its calls in `fetches`, and no report. A connected eval receives it too, and writes it to its log as a sentinel event with status `abstained`. |
 | `stage` | For each stage's outcome. | `judged`; `reason` where not judged; `action` where a protocol decided. `models`: each judge model called, by `model` and `role`, in the order first called. |
 | `review` | When a question for a person is asked, and again when it ends. | `id`, `try_number`, `asked`; then `decision`, `reason`, `answered`, `resolution`, `cause` and `resolved`. A question asked through a channel has `channel`, and `try_number` null. |
 | `end` | Once, when a call (or an eval's retry of it) has ended and the sentinel has finished with it. | `state` and the fields below. |
@@ -204,6 +204,7 @@ Statuses and reasons have the meanings that [The Transcript](transcript.qmd#stat
 | `host` | The name of the machine or container. |
 | `sentinel_config` | The sentinel as an eval's log records it: each monitor and protocol by its registered name, with its params. A file path in a param is written as given. |
 | `settings` | The server's settings as configured, such as `stream_release`, `judging_timeout`, `withhold_results`, `strictness`, `record_log_fallback` and `keepalive`. A time setting of null means no limit; for `keepalive`, null sends no keepalives. `tasks` lists the tasks registered beforehand by name. |
+| `endpoints` | The server's [endpoints](services.qmd#on-a-server) by name: each one's `url` as written, before `${NAME}` is replaced, its `methods`, `timeout`, `max_retries` and `idempotent`, and the names of its `headers`, never their values. Absent if the server has none. |
 
 ::: {.callout-warning appearance="simple"}
 A monitor's or protocol's params are written exactly as given, just as in an eval's log. Don't pass a secret as a param: a monitor that needs a credential should read it from its environment.

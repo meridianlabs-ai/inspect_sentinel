@@ -1,6 +1,6 @@
 ---
 title: "Replay"
-llms-description: "as_scanner() replays a monitor or protocol over Inspect logs as an Inspect Scout scanner (one result per step per stage; stage=, results=, steps=, human=, timeline=, depth=); measuring a monitor with observe_only(), score percentiles and precision/recall from scan_results_df(); @monitor(version=); step selectors and human stand-ins as plain module-level functions; as_reader() for read mode, and compare_decisions() to compare its decisions with a replay's; replay_check() and replay_check_differences(); what a replayed step holds; older logs (turns inferred from the span tree), transcripts replayed from messages, and stored timelines."
+llms-description: "as_scanner() replays a monitor or protocol over Inspect logs as an Inspect Scout scanner (one result per step per stage; stage=, results=, steps=, human=, endpoints=, timeline=, depth=); measuring a monitor with observe_only(), score percentiles and precision/recall from scan_results_df(); @monitor(version=); step selectors and human stand-ins as plain module-level functions; as_reader() for read mode, and compare_decisions() to compare its decisions with a replay's; replay_check() and replay_check_differences(); what a replayed step holds; older logs (turns inferred from the span tree), transcripts replayed from messages, and stored timelines."
 ---
 
 ## Overview
@@ -55,6 +55,8 @@ python replay_suspicion.py
 ```
 
 You can also open the scan in Scout View with `scout view`. Each result's explanation starts with a link to its step, such as `Step [E12]: ...`, so you can go from a score to the tool call it scored. A label like `[M3]` cites a message, and a label like `[E12]` cites an event (see [Citations](#citations)).
+
+A monitor that calls an HTTP service with `context.host.fetch()` needs its endpoints too: pass `as_scanner(..., endpoints=...)`. A replay calls only the endpoints you give it, and none by default ([Calling Services](services.qmd#in-a-replay)).
 
 The scan chooses the monitor model the same way an eval does, but uses the scan's `model_roles` and `model` instead of the eval's. If the monitor passes a model name and no role, the scan uses that model. Otherwise it uses the model for the monitor's role (`monitor` by default), and if that role isn't configured, it uses the scan's `model` and logs a warning. The monitor's model usage counts toward the scan's usage.
 
