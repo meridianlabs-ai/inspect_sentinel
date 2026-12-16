@@ -25,7 +25,6 @@ from typing import Any, Literal, NamedTuple
 
 import anyio
 import anyio.abc
-from inspect_ai._util.constants import NO_CONTENT
 from inspect_ai._util.registry import registry_info, registry_unqualified_name
 from inspect_ai.model import (
     ChatMessage,
@@ -2706,8 +2705,10 @@ class Handler:
         # A point this request doesn't continue from is kept for the requests
         # that do: a run's key is shared by conversations that open alike. A
         # client that was handed a rejected turn, as an Inspect eval is in the
-        # judgment it asked for, may already have put it back itself.
-        holds = {_digest(message) for message in messages}
+        # judgment it asked for, may already have put it back itself. Only an
+        # eval is handed the turn, so only its turn is known by its calls.
+        by_calls = sample is not None
+        holds = {_digest(message, by_calls) for message in messages}
         continued = [
             rejected
             for rejected in conversation.rejected
@@ -2717,14 +2718,18 @@ class Handler:
             rejected.sent: turns
             for rejected in continued
             if rejected.added
-            and (turns := [t for t in rejected.turns if _digest(t[0]) not in holds])
+            and (
+                turns := [
+                    t for t in rejected.turns if _digest(t[0], by_calls) not in holds
+                ]
+            )
         }
         # the rejections of refused turns the client put back itself
         refused = {
             id: amendment
             for rejected in continued
             for turn, written in zip(rejected.turns, rejected.written, strict=True)
-            if _digest(turn[0]) in holds
+            if _digest(turn[0], by_calls) in holds
             for id, amendment in written.items()
         }
         edited = [
@@ -4222,18 +4227,17 @@ def _opening(messages: Sequence[ChatMessage]) -> str:
     return digest.hexdigest()[:16]
 
 
-def _digest(message: ChatMessage) -> str:
+def _digest(message: ChatMessage, by_calls: bool = False) -> str:
     # What makes two messages the same turn. A reply the sidecar read, and the
     # same reply sent back in a later request, are read with different ids,
     # sources and provider details, so only what the turn says is compared.
-    # The text is compared as inspect_ai would write it back, because an eval
-    # sends a turn back written by inspect_ai. It writes a newline before the
-    # text of a Chat Completions turn that holds reasoning, and NO_CONTENT for
-    # a turn with no text to a provider that takes no empty turn. So the space
-    # around the text is left out, and NO_CONTENT is read as no text.
-    text = message.text.strip()
-    if text == NO_CONTENT:
-        text = ""
+    # With `by_calls`, a turn with calls is known by its calls alone, as a
+    # conversation holds each call id once. That is for a request from an
+    # Inspect eval, which is handed a rejected turn and sends it back written
+    # by inspect_ai. The turn's text then doesn't always read as the reply's
+    # did: inspect_ai writes a newline before the text of a Chat Completions
+    # turn that holds reasoning and a placeholder for an empty turn, and its
+    # reader moves a later turn's text into a turn that had none.
     calls = [
         [call.id, call.function, call.arguments]
         for call in (
@@ -4242,6 +4246,7 @@ def _digest(message: ChatMessage) -> str:
         or []
     ]
     result = message.tool_call_id if isinstance(message, ChatMessageTool) else None
+    text = "" if by_calls and calls else message.text
     return hashlib.sha256(
         json.dumps(
             [message.role, text, calls, result], sort_keys=True, default=str

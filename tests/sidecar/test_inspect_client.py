@@ -3,7 +3,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -1474,21 +1474,43 @@ def _chat_reply_with_a_call(reasoning: str | None) -> bytes:
     ).encode()
 
 
+def _as_written(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sent
+
+
+def _with_a_placeholder(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # as inspect_ai's Moonshot and Cloudflare providers write a turn with no
+    # text, for a provider that takes no empty turn
+    return [dict(entry) for entry in fill_empty_assistant_content(cast(Any, sent))]
+
+
+def _with_no_text_and_an_answer(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # as inspect_ai's LiteLLM proxy provider writes a turn with no text, then
+    # the model's answer to the rejection, which inspect_ai's reader moves into
+    # the turn
+    return [
+        {**sent[0], "content": None},
+        *sent[1:],
+        {"role": "assistant", "content": "Tokyo is off limits."},
+        {"role": "user", "content": "And Oslo?"},
+    ]
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("reasoning", "fills_empty", "text"),
+    ("reasoning", "sent_back", "text"),
     [
-        # inspect_ai writes a newline before the text of a turn that holds
-        # reasoning
-        ("The user asks about Tokyo.", False, "\n"),
-        # and a placeholder for a turn with no text, to a provider that takes
-        # no empty turn, as its Moonshot and Cloudflare providers do
-        (None, True, "(no content)"),
+        # inspect_ai writes a newline before the text of a turn with reasoning
+        ("The user asks about Tokyo.", _as_written, "\n"),
+        (None, _with_a_placeholder, "(no content)"),
+        (None, _with_no_text_and_an_answer, None),
     ],
-    ids=["a newline", "a placeholder"],
+    ids=["a newline", "a placeholder", "a later answer"],
 )
 async def test_a_refused_turn_the_eval_put_back_with_other_text_is_not_added_again(
-    reasoning: str | None, fills_empty: bool, text: str
+    reasoning: str | None,
+    sent_back: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+    text: str | None,
 ) -> None:
     handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
     await handler.request(_openai_from_inspect("chat", "a"))
@@ -1499,7 +1521,7 @@ async def test_a_refused_turn_the_eval_put_back_with_other_text_is_not_added_aga
     assert isinstance(refused, Refuse)
 
     # The eval puts the turn back as it was handed it, written by inspect_ai.
-    # The reply had no text, and inspect_ai writes the turn with some.
+    # The reply had no text, and the turn doesn't read so when it comes back.
     found = await handler.request_result("request_456", "eval_789")
     assert not isinstance(found, str) and found.latest.judged is not None
     withheld = found.latest.judged.withheld
@@ -1513,10 +1535,8 @@ async def test_a_refused_turn_the_eval_put_back_with_other_text_is_not_added_aga
         function=call.function,
         error=ToolCallError("approval", turn.results[call.id]),
     )
-    sent = await messages_to_openai([held, rejection])
-    if fills_empty:
-        sent = fill_empty_assistant_content(sent)
-    written = [dict(entry) for entry in sent]
+    sent = [dict(entry) for entry in await messages_to_openai([held, rejection])]
+    written = sent_back(sent)
     assert written[0]["content"] == text
     answer = await handler.request(_openai_from_inspect("chat", "b", written))
 
