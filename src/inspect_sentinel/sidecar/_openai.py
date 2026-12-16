@@ -332,7 +332,11 @@ def _edit_chunks(events: list[StreamEvent], edits: Edits) -> bytes:
                     call["function"] = function
                     if not function:
                         del call["function"]
-                    if set(call) == {"index"}:
+                    # A fragment that held only arguments now says nothing. An
+                    # OpenAI-compatible server may repeat the call's type on
+                    # every fragment, and the SDK reads no fragment of a
+                    # function call that has no function.
+                    if set(call) <= {"index", "type"}:
                         continue
                 started.add(index)
                 kept.append(call)
