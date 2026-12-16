@@ -414,7 +414,7 @@ If the result is an empty dataframe, replay gave the monitor what it received li
 
 If the replay's `metadata.turns` is `"recorded"`, rows are matched by transcript, conversation, stage and step. A read-mode row's step is its `metadata.replay_step_id`, so an agent bridge's checks are compared with the replayed steps of the calls they checked (see [Bridged Agents](#bridged-agents)). Any other transcript (replayed with `timeline`, from an older log, or from messages) may have conversations that read mode doesn't, so its rows are matched by transcript, stage and step only. If two rows on one side then share a key (as happens when two agents' calls share an id), `replay_check_differences()` raises an error rather than compare the wrong rows.
 
-Replay gives the monitor the sample's final metadata, so if a solver changed the metadata during the run, earlier steps show an `eval` difference.
+Replay gives the monitor the sample's final metadata, so if a solver changed the metadata during the sample, earlier steps show an `eval` difference.
 
 `replay_check()` digests a message list by its length and last message, so it misses an edit in the middle of the list.
 
@@ -458,7 +458,7 @@ A check and its paired step don't always have the same input. If the live sentin
 Checks are never paired by order or position. A check is `"only recorded"` when the log doesn't tie it to one replayed step, for example when:
 
 - the model proposed the call id more than once in the conversation, for example by reusing an id, or because a request filter generated several candidates or passed on an earlier response again. Nothing in the log says which proposal the check was for;
-- replay built no step for the call at the check's stage, because the model's response contains the call id more than once, the model call used the monitor role's model (e.g. a call made by a request filter), or no later request included the result (as when the sentinel ended the run at that result);
+- replay built no step for the call at the check's stage, because the model's response contains the call id more than once, the model call used the monitor role's model (e.g. a call made by a request filter), or no later request included the result (as when the sentinel ended the sample at that result);
 - the bridge passed the call to the agent under a new id, as it does when the model reuses an id for a different call. Replay identifies those steps by the new id, which read mode doesn't match;
 - another check at the same stage points to the same step, as when the bridge checks a result again.
 

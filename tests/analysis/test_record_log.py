@@ -228,7 +228,7 @@ async def test_a_steps_last_stage_entry_says_what_it_came_to(tmp_path: Path) -> 
     later = judged | {
         "sequence": len(entries) + 1,
         "judged": False,
-        "reason": "sample_ended",
+        "reason": "completed",
     }
     del later["action"]
     logged.write_text("\n".join(json.dumps(e) for e in [*entries, later]) + "\n")
@@ -237,7 +237,7 @@ async def test_a_steps_last_stage_entry_says_what_it_came_to(tmp_path: Path) -> 
 
     # one row, not judged, without the decision that took no effect
     assert [(s["stage"], s["action"], s["judged"], s["reason"]) for s in steps] == [
-        ("tool_call", None, False, "sample_ended")
+        ("tool_call", None, False, "completed")
     ]
 
 
@@ -319,6 +319,35 @@ async def test_a_log_with_times_in_seconds_reads_as_the_same(
     )
 
     assert _steps(read_record_log(old)) == _steps(read_record_log(written))
+
+
+@pytest.mark.anyio
+async def test_a_log_naming_the_sample_key_run_reads_as_the_same(
+    tmp_path: Path,
+) -> None:
+    out = io.StringIO()
+    handler = await _agent_with_no_eval(out)
+    written = _written(handler, out, tmp_path / "written.log")
+    # as the server wrote it before the field was named `sample_key`
+    old = tmp_path / "old.log"
+    old.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "run" if name == "sample_key" else name: value
+                    for name, value in json.loads(line).items()
+                }
+            )
+            + "\n"
+            for line in written.read_text().splitlines()
+        )
+    )
+    assert '"run": "opening:' in old.read_text()
+
+    new, before = read_record_log(written), read_record_log(old)
+
+    assert _steps(before) == _steps(new)
+    assert _rows(before.samples) == _rows(new.samples)
 
 
 def test_a_record_log_of_no_entries_gives_no_rows(tmp_path: Path) -> None:
@@ -566,12 +595,12 @@ async def test_an_entry_missing_marks_only_its_own_sample(
     out = io.StringIO()
     handler = await _two_sessions(out, at_once=True)
     lines = _written(handler, out, tmp_path / "whole.log").read_text().splitlines()
-    runs = [json.loads(line).get("run") for line in lines]
-    assert runs.index("header:s-2") < len(runs) - 1 - runs[::-1].index("header:s-1")
+    keys = [json.loads(line).get("sample_key") for line in lines]
+    assert keys.index("header:s-2") < len(keys) - 1 - keys[::-1].index("header:s-1")
     own = [
         line
-        for line, run in zip(lines, runs, strict=True)
-        if run == f"header:{session}"
+        for line, key in zip(lines, keys, strict=True)
+        if key == f"header:{session}"
     ]
 
     whole = read_record_log(tmp_path / "whole.log")
@@ -791,20 +820,20 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
     broken: list[dict[str, Any]] = [
         # a run no eval names, by a key that can't be one
         {k: v for k, v in end.items() if not k.startswith(("eval", "request", "try"))}
-        | {"run": [], "sample_uuid": None, "sequence": first["sequence"]},
+        | {"sample_key": [], "sample_uuid": None, "sequence": first["sequence"]},
         {**stage, "action": ["proceed"], "sequence": stage["sequence"]},
         {**record, "timestamp": 1e20, "sequence": record["sequence"]},
         {**record, "suspicion": "high", "sequence": record["sequence"]},
         # a try of no call's, by a number that can't be one
         {k: v for k, v in end.items() if not k.startswith(("eval", "request"))}
-        | {"try_id": [], "run": "opening:x", "sequence": first["sequence"]},
+        | {"try_id": [], "sample_key": "opening:x", "sequence": first["sequence"]},
         # a time too large to be a number of seconds
         {**record, "completed": 10**400, "sequence": record["sequence"]},
         # a version that isn't one
         {**stage, "version": True, "sequence": stage["sequence"]},
         # a record of no eval's, whose call can't be one
         {k: v for k, v in record.items() if not k.startswith(("eval", "try"))}
-        | {"request_id": [], "run": "opening:x", "sequence": record["sequence"]},
+        | {"request_id": [], "sample_key": "opening:x", "sequence": record["sequence"]},
         # a question whose try's number isn't one, which would make its try
         # the one a person was asked about
         {
@@ -830,7 +859,7 @@ async def test_entries_with_fields_that_cant_be_read_are_passed_over(
             for k, v in end.items()
             if not k.startswith(("eval", "request", "try", "sample_"))
         }
-        | {"run": None, "sample_sequence": 1, "sequence": end["sequence"]},
+        | {"sample_key": None, "sample_sequence": 1, "sequence": end["sequence"]},
     ]
     mixed = tmp_path / "mixed.log"
     mixed.write_text("\n".join([*map(json.dumps, broken), *lines]) + "\n")

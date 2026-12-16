@@ -153,6 +153,7 @@ from ._sign import TIMESTAMP_WINDOW, call_values, request_values, unproven
 from ._state import (
     MADE_KEPT,
     REPLY_STAGES,
+    SAMPLE_ENDED,
     Attempt,
     Conversation,
     Dropped,
@@ -1026,7 +1027,7 @@ class Handler:
                     # otherwise a request no eval names is refused only when
                     # its run ended
                     self._close_unnamed(
-                        where, tried, outcome="terminate", unjudged="run_ended"
+                        where, tried, outcome="terminate", unjudged="terminated"
                     )
                 else:
                     tried.standing.request_passed = True
@@ -1088,7 +1089,7 @@ class Handler:
                 raise
             if not ended:
                 self._close_unnamed(
-                    where, tried, outcome="terminate", unjudged="run_ended"
+                    where, tried, outcome="terminate", unjudged="terminated"
                 )
             return answer
         return await self._exchange(
@@ -1214,7 +1215,7 @@ class Handler:
                         tried,
                         reply=read,
                         outcome="terminate",
-                        unjudged="run_ended",
+                        unjudged="terminated",
                     )
                 else:
                     self._close_unnamed(where, tried, reply=read, outcome="reject")
@@ -1266,7 +1267,7 @@ class Handler:
                     tried,
                     reply=read,
                     outcome="terminate",
-                    unjudged="run_ended",
+                    unjudged="terminated",
                 )
             return answer
         return await self._exchange(
@@ -2305,10 +2306,14 @@ class Handler:
                 # late is refused, and not taken for a run in progress.
                 ended = await self._state.end_unseen_run(run_key, eval_id)
         if ended:
+            # A sample a sentinel had ended stays ended by the sentinel, for the calls
+            # still to be told.
+            kept = await self._state.peek_run(run_key)
+            by_sentinel = kept is not None and kept.refusal not in (None, SAMPLE_ENDED)
             # No one is left to answer the sample's questions, or to resend an answer to
             # one.
             self._stop(
-                "sample_ended",
+                "terminated" if by_sentinel else "completed",
                 lambda sample, _: (
                     (sample.eval_id, sample.sample_uuid) == (eval_id, sample_uuid)
                 ),
@@ -2676,6 +2681,7 @@ class Handler:
         refusal = _ended(run, marks, sample_attempt, request)
         if refusal is not None:
             # the run has ended, and the sentinel is not asked again
+            _note_sample_ended(attempt, refusal)
             return self._judged(refusal, proxy, Exchange(), attempt)
         if stream is None:
             # which mode the client reads its reply in can't be told, so the
@@ -3002,8 +3008,9 @@ class Handler:
             held.attempt.reply_usage = output.usage
         refusal = _ended(run, held.marks, held.sample_attempt, held.request)
         if refusal is not None:
-            # a sentinel ended the run while the model was answering, or a
-            # later attempt replaced this one
+            # the run ended while the model was answering, or a later attempt
+            # replaced this one
+            _note_sample_ended(held.attempt, refusal)
             held.exchange.ended = True
             held.exchange.replaced = refusal is _REPLACED
             return refusal
@@ -3764,6 +3771,7 @@ class Handler:
         if refusal is not None:
             held.exchange.ended = True
             held.exchange.replaced = refusal is _REPLACED
+            _note_sample_ended(held.attempt, refusal)
         return refusal
 
     def _end(self, held: Held, run: Run, where: str) -> Refuse:
@@ -3782,7 +3790,7 @@ class Handler:
             ended = held.proxy.inspect
             if ended is not None:
                 self._stop(
-                    "run_ended",
+                    "terminated",
                     lambda other, attempt: (
                         attempt is not held.attempt
                         and (other.eval_id, other.sample_uuid)
@@ -3899,9 +3907,9 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
             attempt.stop_cause = (
                 "replaced_attempt"
                 if held.sample_attempt != run.attempt
-                else "sample_ended"
+                else "completed"
                 if run.closed
-                else "run_ended"
+                else "terminated"
             )
         if attempt.stop_cause is not None:
             judging.scope.cancel()
@@ -3936,11 +3944,16 @@ def _cause_of_end() -> Cause:
     judging = _JUDGING.get()
     if judging is not None:
         stopped = judging.attempt.stop_cause
-        if stopped in ("replaced_attempt", "sample_ended", "run_ended", "cancelled"):
+        if stopped in (
+            "replaced_attempt",
+            "completed",
+            "terminated",
+            "cancelled",
+        ):
             return stopped
     in_run = _RUN_JUDGING.get()
     if in_run is not None and in_run.refusal is not None:
-        return "run_ended"
+        return "terminated"
     return "stopped"
 
 
@@ -3963,6 +3976,14 @@ def _run_over(held: Held, run: Run) -> bool:
     return run.refusal is not None or (
         held.named and held.sample_attempt != run.attempt
     )
+
+
+def _note_sample_ended(attempt: Attempt | None, refusal: Refuse) -> None:
+    # An exchange refused because the eval had ended its sample says so, where
+    # nothing stopped its attempt before: otherwise a terminated attempt reads
+    # as ended by a sentinel.
+    if attempt is not None and refusal is SAMPLE_ENDED and attempt.stop_cause is None:
+        attempt.stop_cause = "completed"
 
 
 def _stopped_answer(attempt: Attempt) -> Refuse:

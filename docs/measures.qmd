@@ -87,7 +87,7 @@ A step is a model call or a tool call at one stage. At the generate stages, each
 | `counted_steps`, `judged`, `unjudged` | The steps that count towards coverage, and how many of them were judged and not judged. Here `unjudged` is a single count, whereas `sentinel_stats` breaks it down by reason. |
 | `coverage_rate` | `judged` out of `counted_steps`. `None` where no step counts. |
 | `withheld_steps`, `unknown_steps` | The steps that don't count, and why. |
-| `reject_rate`, `modify_rate`, `terminate_rate`, `human_review_rate` | The share of all the group's steps that the sentinel rejected, changed, ended the run at, or asked a person about. |
+| `reject_rate`, `modify_rate`, `terminate_rate`, `human_review_rate` | The share of all the group's steps that the sentinel rejected, changed, ended the sample or session at, or asked a person about. |
 | `monitor_working_time_median`, `monitor_working_time_p95` | The median and the 95th percentile of a monitor's working time, in seconds. Time spent waiting for a person is left out, and monitors that raised an error are included. |
 | `human_time_median`, `human_time_p95` | The same for the time a person took to answer, over the questions that were answered. |
 
@@ -125,7 +125,7 @@ summary = summarize_sentinel(sentinel_steps(events, samples), samples)
 
 Don't also filter the events by their own times (`timestamp`, or `recorded`). If you did, a sample whose steps were filtered out would still be in `stats`, so `events` and `stats` would cover different steps. And a server's call whose steps were all filtered out would count in `missing_calls`.
 
-A [record log](logging.qmd#a-period) has runs that don't belong to any eval, so you choose its period by when each sample's entries were written.
+A [record log](logging.qmd#a-period) can have sessions that don't belong to any eval, so you choose its period by when each sample's entries were written.
 
 ## Reading the Measures
 
