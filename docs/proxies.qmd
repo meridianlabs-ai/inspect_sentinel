@@ -94,7 +94,7 @@ Whether a connection waits for a person's answer depends on where the question i
 -   **In an Inspect eval's own approval prompt,** no connection waits, so Envoy's limit doesn't apply. The eval carries on once the person has answered.
 -   **Through a team's own channel (`human(channel=...)`),** the connection stays open until the person answers. Behind Envoy, a question about a request waits at most an hour (`--message-timeout`). The agent's SDK may give up sooner: Anthropic's and OpenAI's wait 10 minutes by default.
 
-An agent that isn't an Inspect eval has no approval prompt, so without a channel, `human()` rejects the step at once, or ends the run if rejecting isn't offered.
+An agent that isn't an Inspect eval has no approval prompt, so without a channel, `human()` rejects the step at once, or ends the session if rejecting isn't offered.
 :::
 
 ## LiteLLM {#litellm}
@@ -201,7 +201,7 @@ By default (`--stream-release whole`), the server holds back each reply until th
 
 With `--stream-release early`, the server passes the text and reasoning that come before the turn's first tool call to the client as they arrive. It holds back the rest of the turn until the turn ends and the sentinel has judged it. This means a user of a chat agent sees the model's text appear as it is written, and the sentinel still judges whole turns.
 
--   **Text that has gone out can't be recalled.** If the sentinel ends the run, the server fails the turn, but the client already has the turn's opening text. Use `whole` if the sentinel's decisions must be able to withhold that text too.
+-   **Text that has gone out can't be recalled.** If the sentinel ends the session, the server fails the turn, but the client already has the turn's opening text. Use `whole` if the sentinel's decisions must be able to withhold that text too.
 -   **A refusal after text has gone out is an error event** in the stream, not a status ([What the Caller Sees](#what-the-caller-sees)).
 -   **The server sends the client keepalives** after each `--keepalive` seconds of silence, so that nothing between the client and the server closes the quiet connection. Provider SDKs ignore the keepalives.
 -   **Only a stream the request asked for is released early.** A stream that answers a request without `stream: true` is held back whole and sent no keepalives, and is then refused as a reply the server can't read.

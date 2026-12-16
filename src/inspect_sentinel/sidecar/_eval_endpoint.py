@@ -208,15 +208,15 @@ class ReviewRecord(BaseModel):
     cause: (
         Literal[
             "replaced_attempt",
-            "sample_ended",
-            "run_ended",
+            "completed",
+            "terminated",
             "cancelled",
             "stopped",
         ]
         | None
     ) = Field(
         default=None,
-        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the sample at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
+        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `completed`: the eval ended the sample, after it finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended, by a sentinel's `terminate` or after three rejected turns in a row. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
     )
     resolved: float | None = Field(
         default=None, description="When the wait ended, in seconds since the epoch."
@@ -263,7 +263,7 @@ class StageRecord(BaseModel):
     judged: bool = Field(description="Whether the sentinel judged the step.")
     reason: str | None = Field(
         default=None,
-        description="Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where the eval or a sentinel ended its sample before it was judged. Left out for a step that was judged.",
+        description="Why the step wasn't judged: one of the reasons of `not_judged`, `completed` or `terminated`. `completed`: the eval ended the sample before the step was judged, after the sample finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended before the step was judged, by a sentinel's `terminate` or after three rejected turns in a row. The step that ended the sample was judged, and has no `reason`. Left out for a step that was judged.",
     )
 
 

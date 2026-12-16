@@ -594,12 +594,12 @@ async def test_a_question_abandoned_while_its_entry_waits_is_closed_in_the_log()
     ] == [
         ("review", None),
         ("review", "cancelled"),
-        ("stage", "sample_ended"),
+        ("stage", "completed"),
         ("end", "decided"),
     ]
     assert [e["cause"] for e in entries if e["type"] == "review"] == [
         None,
-        "sample_ended",
+        "completed",
     ]
 
 
@@ -3311,7 +3311,7 @@ async def test_ending_the_sample_closes_its_calls_and_their_questions() -> None:
         result = await _result(client)
         assert (result["state"], result["outcome"]) == ("decided", "terminate")
         (review,) = result["reviews"]
-        assert (review["resolution"], review["cause"]) == ("cancelled", "sample_ended")
+        assert (review["resolution"], review["cause"]) == ("cancelled", "completed")
 
 
 @pytest.mark.anyio
@@ -3472,7 +3472,7 @@ async def test_a_run_a_sentinel_ends_closes_its_other_calls() -> None:
         result = await _result(client)
     assert (result["state"], result["outcome"]) == ("decided", "terminate")
     (review,) = result["reviews"]
-    assert (review["resolution"], review["cause"]) == ("cancelled", "run_ended")
+    assert (review["resolution"], review["cause"]) == ("cancelled", "terminated")
 
 
 @pytest.mark.anyio
