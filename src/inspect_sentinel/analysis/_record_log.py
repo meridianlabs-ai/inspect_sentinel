@@ -88,7 +88,7 @@ class RecordLogFrames(NamedTuple):
     """An event for each record a monitor or protocol made, and for each step that wasn't judged, with the columns `events_df()` reads with `EventInfo + EventTiming + SentinelEventColumns`. Of an eval's call, the events of the steps `request_result` reports for it."""
 
     samples: DataFrame
-    """A row for each sample, and for each run no eval names, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions. Two more say what the log can't vouch for: `missing_entries`, how many of its entries were lost, as the numbers its entries have among its own show, and `unfinished_calls`, how many of its calls have no entry saying how they ended. Where either isn't 0, the sample's stats are not `complete`, and its steps' coverage is unknown. `first_entry_at` and `last_entry_at` say when the first and the last entry about its calls were written, a discarded try's included, in UTC, to choose the samples of a period by: a run no eval names has no eval whose creation could say when it was. `log_read_from` is the number of its log's first entry read, which is 1 where the log was read from its start, and more where it was read from partway through, as after a log system kept only its recent part. `began_before_read` says the sample's entries began before that: it is counted from its entries read, and is still `complete`, as the entries before weren't lost, only not read, so a reader that needs a sample's counts whole leaves out those where it is true. `log_unplaced_entries` is how many entries its log's own numbers show were lost that no sample's numbers place, as a sample's last calls lost whole, which mark no sample: where it isn't 0, a sample may be missing its last calls though it reads as `complete`, and the reader warns of it."""
+    """A row for each sample, and for each session of an agent outside an eval, with the columns `samples_df()` reads with `SampleSentinelStats`: `log`, `eval_id`, `sample_id` and `sentinel_stats`, which holds the counts of its steps, its decisions and its questions. Two more say what the log can't vouch for: `missing_entries`, how many of its entries were lost, as the numbers its entries have among its own show, and `unfinished_calls`, how many of its calls have no entry saying how they ended. Where either isn't 0, the sample's stats are not `complete`, and its steps' coverage is unknown. `first_entry_at` and `last_entry_at` say when the first and the last entry about its calls were written, a discarded try's included, in UTC, to choose the samples of a period by: an agent's session has no eval whose creation could say when it was. `log_read_from` is the number of its log's first entry read, which is 1 where the log was read from its start, and more where it was read from partway through, as after a log system kept only its recent part. `began_before_read` says the sample's entries began before that: it is counted from its entries read, and is still `complete`, as the entries before weren't lost, only not read, so a reader that needs a sample's counts whole leaves out those where it is true. `log_unplaced_entries` is how many entries its log's own numbers show were lost that no sample's numbers place, as a sample's last calls lost whole, which mark no sample: where it isn't 0, a sample may be missing its last calls though it reads as `complete`, and the reader warns of it."""
 
 
 def read_record_log(
@@ -97,7 +97,7 @@ def read_record_log(
 ) -> RecordLogFrames:
     """Read a sentinel sidecar's record log, for `sentinel_steps()` and `summarize_sentinel()`.
 
-    The frames give an eval's call the rows an eval's log would, and rows for the calls of an agent with no eval, and of an eval the sidecar withheld its results from, which no eval's log holds. Of a call's tries, the rows are those of the try `request_result` reports, which the log's entry for how each try ended says, with the results of tools an earlier try judged, as `request_result` keeps them. A generate is named by its call's `x-irid`, as the sidecar never learns Inspect's own id for it, so two calls of one generate that Inspect retried, each under its own `x-irid`, are two rows where an eval's log has one. An agent with no eval has a generate named by the proxy's id for its exchange. A run no eval names has `eval_id` `None`, and the sidecar's name for the run as `sample_id`. Every row's `log` is the id of the record log, one for each time the sidecar started.
+    The frames give an eval's call the rows an eval's log would, and rows for the calls of an agent with no eval, and of an eval the sidecar withheld its results from, which no eval's log holds. Of a call's tries, the rows are those of the try `request_result` reports, which the log's entry for how each try ended says, with the results of tools an earlier try judged, as `request_result` keeps them. A generate is named by its call's `x-irid`, as the sidecar never learns Inspect's own id for it, so two calls of one generate that Inspect retried, each under its own `x-irid`, are two rows where an eval's log has one. An agent with no eval has a generate named by the proxy's id for its exchange. An agent's session outside an eval has `eval_id` `None`, and its `sample_key` as `sample_id`. Every row's `log` is the id of the record log, one for each time the sidecar started.
 
     A sample the log can't vouch for, because its entries' numbers among its own show some were lost, or a call of it has no entry saying how it ended, has stats that aren't `complete`, and steps whose coverage is unknown: they are counted apart from the steps that were or weren't judged.
 
@@ -180,6 +180,9 @@ def _entries(
                 if isinstance(entry, str):
                     unreadable.append(entry)
                     continue
+                if "run" in entry:
+                    # the name the sample's key was written under before
+                    entry.setdefault("sample_key", entry.pop("run"))
                 problem = _problem(entry)
                 if problem is not None:
                     unreadable.append(problem)
@@ -324,12 +327,14 @@ def _problem(entry: dict[str, Any]) -> str | None:
     if not _is_time(entry.get("time")):
         return f"a {kind} entry has no time"
     wrong = _optional(
-        _is_text, entry, "run", "conversation", "proxy_call_id", "request_id"
+        _is_text, entry, "sample_key", "conversation", "proxy_call_id", "request_id"
     )
     if wrong is not None:
         return f"a {kind} entry's {wrong} isn't text"
     number, began = entry.get("sample_sequence"), entry.get("sample_began")
-    about_sample = entry.get("eval_id") is not None or entry.get("run") is not None
+    about_sample = (
+        entry.get("eval_id") is not None or entry.get("sample_key") is not None
+    )
     if about_sample != (number is not None or began is not None):
         return f"a {kind} entry has a number in a sample only where it names none"
     if about_sample and not (
@@ -460,12 +465,12 @@ def _missing(
 
 
 def _sample(entry: dict[str, Any]) -> tuple[Any, Any, Any]:
-    # the log, the eval, and the sample, or for a run no eval names its key
+    # the log, the eval, and the sample, or for an agent's session its key
     eval_id = entry.get("eval_id")
     return (
         entry["record_log"],
         eval_id,
-        entry.get("sample_uuid") if eval_id is not None else entry.get("run"),
+        entry.get("sample_uuid") if eval_id is not None else entry.get("sample_key"),
     )
 
 
