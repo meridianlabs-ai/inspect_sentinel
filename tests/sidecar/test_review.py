@@ -3472,7 +3472,7 @@ async def test_a_run_a_sentinel_ends_closes_its_other_calls() -> None:
         result = await _result(client)
     assert (result["state"], result["outcome"]) == ("decided", "terminate")
     (review,) = result["reviews"]
-    assert (review["resolution"], review["cause"]) == ("cancelled", "run_ended")
+    assert (review["resolution"], review["cause"]) == ("cancelled", "ended_by_sentinel")
 
 
 @pytest.mark.anyio

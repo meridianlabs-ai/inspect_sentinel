@@ -2533,7 +2533,7 @@
               "enum": [
                 "replaced_attempt",
                 "sample_ended",
-                "run_ended",
+                "ended_by_sentinel",
                 "cancelled",
                 "stopped"
               ],
@@ -2544,7 +2544,7 @@
             }
           ],
           "default": null,
-          "description": "Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the sample at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
+          "description": "Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `ended_by_sentinel`: a sentinel ended the sample at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
           "title": "Cause"
         },
         "resolved": {
@@ -2844,7 +2844,7 @@
             }
           ],
           "default": null,
-          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where the eval or a sentinel ended its sample before it was judged. Left out for a step that was judged.",
+          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `ended_by_sentinel` where the eval or a sentinel ended its sample before it was judged. Left out for a step that was judged.",
           "title": "Reason"
         }
       },

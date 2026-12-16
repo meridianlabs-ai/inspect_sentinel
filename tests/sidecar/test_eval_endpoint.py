@@ -56,7 +56,7 @@ from inspect_sentinel.sidecar._registration import (
     UnregisteredSampleError,
 )
 from inspect_sentinel.sidecar._serve import apps
-from inspect_sentinel.sidecar._state import MemoryState
+from inspect_sentinel.sidecar._state import MemoryState, Run
 from tests._http import Server
 from tests.sidecar._traffic import (
     TOKEN,
@@ -593,7 +593,7 @@ async def test_a_reply_that_arrives_after_its_run_ended_was_not_judged() -> None
 
     assert (await _request_result(handler, "irid-1"))["stages"] == [
         {"stage": "model_input", "judged": True},
-        {"stage": "model_output", "judged": False, "reason": "run_ended"},
+        {"stage": "model_output", "judged": False, "reason": "ended_by_sentinel"},
     ]
 
 
@@ -1381,13 +1381,13 @@ async def test_a_request_refused_because_its_run_ended_is_in_the_sample_s_totals
     assert first["result"]["steps"]["model_input"] == {
         "total": 2,
         "judged": 1,
-        "unjudged": {"run_ended": 1},
+        "unjudged": {"ended_by_sentinel": 1},
     }
-    refused = [{"stage": "model_input", "judged": False, "reason": "run_ended"}]
+    refused = [{"stage": "model_input", "judged": False, "reason": "ended_by_sentinel"}]
     assert (await _request_result(handler, "irid-1"))["stages"] == refused
     assert (await _request_result(handler, "irid-2"))["stages"] == refused
     assert again["result"]["steps"] == {
-        "model_input": {"total": 2, "judged": 0, "unjudged": {"run_ended": 2}}
+        "model_input": {"total": 2, "judged": 0, "unjudged": {"ended_by_sentinel": 2}}
     }
 
 
@@ -1435,7 +1435,7 @@ async def test_a_sample_never_seen_has_no_result() -> None:
 
 @pytest.mark.anyio
 async def test_a_sample_its_eval_ended_is_dropped_and_refused_from_then_on() -> None:
-    handler = await holding(Handler(counts_lookups()))
+    handler = await holding(Handler([counts_lookups(), watches_the_model()]))
     await handler.request(_asked("x"))
 
     eval = await _eval(handler, "end_sample")
@@ -1464,8 +1464,13 @@ async def test_a_sample_its_eval_ended_is_dropped_and_refused_from_then_on() -> 
         for answered in (not_its, ended, again, never, never_again)
     ] == ["unknown", "ended", "ended", "unknown", "unknown"]
     assert result["error"]["code"] == UNKNOWN_SAMPLE
-    assert isinstance(later, Refuse)
-    assert (await _request_result(handler, "irid-2"))["outcome"] == "terminate"
+    assert isinstance(later, Refuse) and later.message == "This sample has ended."
+    late = await _request_result(handler, "irid-2")
+    assert late["outcome"] == "terminate"
+    # the eval ended the sample, not a sentinel
+    assert late["stages"] == [
+        {"stage": "model_input", "judged": False, "reason": "sample_ended"}
+    ]
     # a run the sidecar never saw is left as it was, not refused from then on
     assert not isinstance(unseen, Refuse)
 
@@ -1604,7 +1609,7 @@ def test_calls_in_these_tests_fit_the_schema_file() -> None:
 
 @pytest.mark.anyio
 async def test_a_reply_in_flight_when_its_eval_ended_the_run_is_refused() -> None:
-    handler = await holding(Handler(counts_lookups()))
+    handler = await holding(Handler([counts_lookups(), watches_the_model()]))
     await handler.request(_asked("x"))
     await handler.end_sample("sample_123", "eval_789")
 
@@ -1615,6 +1620,49 @@ async def test_a_reply_in_flight_when_its_eval_ended_the_run_is_refused() -> Non
     assert await handler.sample_result("sample_123", "eval_789") is None
     result = await _request_result(handler)
     assert (result["state"], result["outcome"]) == ("decided", "terminate")
+    # the eval ended the sample, not a sentinel
+    assert result["stages"] == [
+        {"stage": "model_input", "judged": True},
+        {"stage": "model_output", "judged": False, "reason": "sample_ended"},
+    ]
+
+
+class _HoldsRuns(MemoryState):
+    # once told to, holds each look at a run until it is let go
+    holding: anyio.Event | None = None
+    held: anyio.Event | None = None
+
+    async def run(self, key: str) -> Run:
+        if self.holding is not None and self.held is not None:
+            self.held.set()
+            await self.holding.wait()
+        return await super().run(key)
+
+
+@pytest.mark.anyio
+async def test_a_reply_judged_as_its_eval_ends_a_sample_a_sentinel_ended_says_the_sentinel() -> (
+    None
+):
+    state = _HoldsRuns()
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule("terminate", "Tokyo")], state=state)
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.request(_asked("b", "irid-2"))
+    # a sentinel ends the sample while the first call is with the provider
+    await handler.reply(reply(_message("Tokyo"), id="b"))
+    state.holding, state.held = anyio.Event(), anyio.Event()
+    async with anyio.create_task_group() as group:
+        # the first call's reply has begun to be judged when the eval ends the sample
+        group.start_soon(handler.reply, reply(_message("Oslo"), id="a"))
+        await state.held.wait()
+        await handler.end_sample("sample_123", "eval_789")
+        state.holding.set()
+
+    assert (await _request_result(handler, "irid-1"))["stages"] == [
+        {"stage": "model_input", "judged": True},
+        {"stage": "model_output", "judged": False, "reason": "ended_by_sentinel"},
+    ]
 
 
 # made in each test, as an event belongs to the event loop it is made in:

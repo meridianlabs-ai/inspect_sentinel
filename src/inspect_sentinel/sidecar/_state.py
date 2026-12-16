@@ -64,7 +64,7 @@ NotJudged: TypeAlias = Literal[
 """Why a request or its reply was not judged."""
 
 Stopped: TypeAlias = Literal[
-    "replaced_attempt", "sample_ended", "run_ended", "cancelled", "expired"
+    "replaced_attempt", "sample_ended", "ended_by_sentinel", "cancelled", "expired"
 ]
 """Why nobody waits for an attempt at a request any longer: a later attempt at its sample began, the eval ended its sample, a sentinel ended its run, the eval cancelled the request while it was paused for a person, or the request expired. A request expires when it has waited to be resent, or waited for its reply, for as long as the sidecar keeps a run that no request names."""
 
@@ -104,7 +104,7 @@ class Standing:
     """Where an attempt stands, as far as its steps go. The attempt keeps it up to date as its state changes."""
 
     unjudged: str | None = None
-    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `run_ended` or `sample_ended` where its run or sample ended. None while the attempt goes on, and where everything it reached was judged."""
+    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `ended_by_sentinel` or `sample_ended` where its run or sample ended. None while the attempt goes on, and where everything it reached was judged."""
 
     request_passed: bool = False
     """Whether the attempt's request was passed on to the provider, so that what it reaches next is its reply."""
@@ -334,8 +334,8 @@ class Attempt:
             return self.reason
         if self.state == "decided" and self.outcome == "terminate":
             # its run was ended, by its own decision or before it was judged
-            ended = self.stop_cause in ("sample_ended", "run_ended")
-            return self.stop_cause if ended else "run_ended"
+            ended = self.stop_cause in ("sample_ended", "ended_by_sentinel")
+            return self.stop_cause if ended else "ended_by_sentinel"
         return None
 
     def decide(self, outcome: Outcome, message: str | None = None) -> None:
@@ -358,6 +358,10 @@ class Attempt:
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
         self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
+
+
+SAMPLE_ENDED = Refuse(400, "This sample has ended.")
+"""What each later request or reply of a sample the eval ended is refused with, where no sentinel had ended it first."""
 
 
 _STANDS_BY = frozenset({"state", "reason", "outcome", "stop_cause"})
@@ -1087,7 +1091,7 @@ class MemoryState:
         run.closed = True
         if run.refusal is None:
             # held by any request or reply of the run still being judged
-            run.refusal = Refuse(400, "This run has ended.")
+            run.refusal = SAMPLE_ENDED
         if self._ended.get(key) is None:
             self._ended.put(
                 key, Run(refusal=run.refusal, closed=True, eval_id=run.eval_id)
@@ -1097,9 +1101,7 @@ class MemoryState:
     async def end_unseen_run(self, key: str, eval_id: str) -> bool:
         if await self.peek_run(key) is not None:
             return False
-        ended = Run(
-            refusal=Refuse(400, "This run has ended."), closed=True, eval_id=eval_id
-        )
+        ended = Run(refusal=SAMPLE_ENDED, closed=True, eval_id=eval_id)
         self._ended.put(key, ended)
         return True
 
