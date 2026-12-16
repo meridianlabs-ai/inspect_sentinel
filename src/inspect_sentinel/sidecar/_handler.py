@@ -2730,10 +2730,15 @@ class Handler:
                 ]
             )
         }
-        # the rejections of refused turns the client put back itself
+        # The rejections of refused turns the client put back itself. An eval
+        # may drop or rewrite earlier entries of its conversation and keep a
+        # refused turn, as when it trims the conversation. Its request then
+        # continues from no point the turn is kept at, so an eval's turn is
+        # looked for at every point of its conversation: the conversation
+        # holds each call id once, so the turn's calls say which turn it is.
         refused = {
             id: amendment
-            for rejected in continued
+            for rejected in (conversation.rejected if by_calls else continued)
             for turn, written in zip(rejected.turns, rejected.written, strict=True)
             if _digest(turn[0], by_calls) in holds
             for id, amendment in written.items()

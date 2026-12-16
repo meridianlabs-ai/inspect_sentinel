@@ -1452,6 +1452,62 @@ async def test_a_refused_turn_that_the_eval_holds_redacted_goes_back_as_made() -
     assert _calls_sent(answer.body) == [("toolu_1", {"location": "Tokyo"})]
 
 
+async def _refused_tokyo_after_paris(handler: Handler) -> list[dict[str, Any]]:
+    # A lookup of Paris runs, then a lookup of Tokyo is refused. Returns the
+    # refused turn as the eval holds it: the call without its arguments.
+    await handler.request(_from_inspect(request("a")))
+    await handler.reply(reply(message(weather("Paris", "toolu_0")), id="a"))
+    paris = ran("Paris", "Sunny.", "toolu_0")
+    await handler.request(_from_inspect(request("b", then=paris)))
+    refused = await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="b"))
+    assert isinstance(refused, Refuse)
+    return [{"role": "assistant", "content": [_redacted("toolu_1")]}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("earlier", "sent"),
+    [
+        # the earlier turn and its result are dropped, as `trim_messages` drops them
+        (None, [("toolu_1", {"location": "Tokyo"})]),
+        # an earlier result is rewritten, as inspect_ai's `CompactionEdit` clears one
+        (
+            "(summarised)",
+            [("toolu_0", {"location": "Paris"}), ("toolu_1", {"location": "Tokyo"})],
+        ),
+    ],
+    ids=["trimmed", "an earlier result rewritten"],
+)
+async def test_a_refused_turn_the_eval_kept_after_earlier_entries_changed_is_not_judged(
+    earlier: str | None, sent: list[tuple[str, Any]]
+) -> None:
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    turn = await _refused_tokyo_after_paris(handler)
+
+    kept = [] if earlier is None else ran("Paris", earlier, "toolu_0")
+    rejection = _refused_turn_put_back("Tokyo is not allowed.")[1]
+    answer = await handler.request(
+        _from_inspect(request("c", then=[*kept, *turn, rejection]))
+    )
+
+    # the run isn't ended at a result for Tokyo, and the turn is sent once, as made
+    assert isinstance(answer, Replace)
+    assert _calls_sent(answer.body) == sent
+
+
+@pytest.mark.anyio
+async def test_another_result_for_a_refused_call_kept_after_a_trim_is_unreadable() -> (
+    None
+):
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    turn = await _refused_tokyo_after_paris(handler)
+
+    # a result that isn't the rejection, for a call that never ran
+    result = _refused_turn_put_back("Rain.")[1]
+    with pytest.raises(UnreadableError, match="never ran"):
+        await handler.request(_from_inspect(request("c", then=[*turn, result])))
+
+
 def _chat_reply_with_a_call(reasoning: str | None) -> bytes:
     # A Chat Completions reply from an OpenAI-compatible server: a call and no
     # text, with the model's reasoning in a field of its own if it gave any.
