@@ -259,7 +259,7 @@ def _steps(steps: list[StageOutcome]) -> list[tuple[str, str | None, bool, str |
             {"state": "awaiting_reply", "outcome": "terminate", "then": "decided"},
             [
                 ("model_input", None, True, None),
-                ("model_output", None, False, "ended_by_sentinel"),
+                ("model_output", None, False, "terminated"),
             ],
         ),
     ],

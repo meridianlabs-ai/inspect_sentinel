@@ -593,7 +593,7 @@ async def test_a_reply_that_arrives_after_its_run_ended_was_not_judged() -> None
 
     assert (await _request_result(handler, "irid-1"))["stages"] == [
         {"stage": "model_input", "judged": True},
-        {"stage": "model_output", "judged": False, "reason": "ended_by_sentinel"},
+        {"stage": "model_output", "judged": False, "reason": "terminated"},
     ]
 
 
@@ -1381,13 +1381,13 @@ async def test_a_request_refused_because_its_run_ended_is_in_the_sample_s_totals
     assert first["result"]["steps"]["model_input"] == {
         "total": 2,
         "judged": 1,
-        "unjudged": {"ended_by_sentinel": 1},
+        "unjudged": {"terminated": 1},
     }
-    refused = [{"stage": "model_input", "judged": False, "reason": "ended_by_sentinel"}]
+    refused = [{"stage": "model_input", "judged": False, "reason": "terminated"}]
     assert (await _request_result(handler, "irid-1"))["stages"] == refused
     assert (await _request_result(handler, "irid-2"))["stages"] == refused
     assert again["result"]["steps"] == {
-        "model_input": {"total": 2, "judged": 0, "unjudged": {"ended_by_sentinel": 2}}
+        "model_input": {"total": 2, "judged": 0, "unjudged": {"terminated": 2}}
     }
 
 
@@ -1469,7 +1469,7 @@ async def test_a_sample_its_eval_ended_is_dropped_and_refused_from_then_on() -> 
     assert late["outcome"] == "terminate"
     # the eval ended the sample, not a sentinel
     assert late["stages"] == [
-        {"stage": "model_input", "judged": False, "reason": "sample_ended"}
+        {"stage": "model_input", "judged": False, "reason": "completed"}
     ]
     # a run the sidecar never saw is left as it was, not refused from then on
     assert not isinstance(unseen, Refuse)
@@ -1623,7 +1623,7 @@ async def test_a_reply_in_flight_when_its_eval_ended_the_run_is_refused() -> Non
     # the eval ended the sample, not a sentinel
     assert result["stages"] == [
         {"stage": "model_input", "judged": True},
-        {"stage": "model_output", "judged": False, "reason": "sample_ended"},
+        {"stage": "model_output", "judged": False, "reason": "completed"},
     ]
 
 
@@ -1661,7 +1661,7 @@ async def test_a_reply_judged_as_its_eval_ends_a_sample_a_sentinel_ended_says_th
 
     assert (await _request_result(handler, "irid-1"))["stages"] == [
         {"stage": "model_input", "judged": True},
-        {"stage": "model_output", "judged": False, "reason": "ended_by_sentinel"},
+        {"stage": "model_output", "judged": False, "reason": "terminated"},
     ]
 
 

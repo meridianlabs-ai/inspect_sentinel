@@ -228,7 +228,7 @@ async def test_a_steps_last_stage_entry_says_what_it_came_to(tmp_path: Path) -> 
     later = judged | {
         "sequence": len(entries) + 1,
         "judged": False,
-        "reason": "sample_ended",
+        "reason": "completed",
     }
     del later["action"]
     logged.write_text("\n".join(json.dumps(e) for e in [*entries, later]) + "\n")
@@ -237,7 +237,7 @@ async def test_a_steps_last_stage_entry_says_what_it_came_to(tmp_path: Path) -> 
 
     # one row, not judged, without the decision that took no effect
     assert [(s["stage"], s["action"], s["judged"], s["reason"]) for s in steps] == [
-        ("tool_call", None, False, "sample_ended")
+        ("tool_call", None, False, "completed")
     ]
 
 

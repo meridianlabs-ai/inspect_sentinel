@@ -1027,7 +1027,7 @@ class Handler:
                     # otherwise a request no eval names is refused only when
                     # its run ended
                     self._close_unnamed(
-                        where, tried, outcome="terminate", unjudged="ended_by_sentinel"
+                        where, tried, outcome="terminate", unjudged="terminated"
                     )
                 else:
                     tried.standing.request_passed = True
@@ -1089,7 +1089,7 @@ class Handler:
                 raise
             if not ended:
                 self._close_unnamed(
-                    where, tried, outcome="terminate", unjudged="ended_by_sentinel"
+                    where, tried, outcome="terminate", unjudged="terminated"
                 )
             return answer
         return await self._exchange(
@@ -1215,7 +1215,7 @@ class Handler:
                         tried,
                         reply=read,
                         outcome="terminate",
-                        unjudged="ended_by_sentinel",
+                        unjudged="terminated",
                     )
                 else:
                     self._close_unnamed(where, tried, reply=read, outcome="reject")
@@ -1267,7 +1267,7 @@ class Handler:
                     tried,
                     reply=read,
                     outcome="terminate",
-                    unjudged="ended_by_sentinel",
+                    unjudged="terminated",
                 )
             return answer
         return await self._exchange(
@@ -2313,7 +2313,7 @@ class Handler:
             # No one is left to answer the sample's questions, or to resend an answer to
             # one.
             self._stop(
-                "ended_by_sentinel" if by_sentinel else "sample_ended",
+                "terminated" if by_sentinel else "completed",
                 lambda sample, _: (
                     (sample.eval_id, sample.sample_uuid) == (eval_id, sample_uuid)
                 ),
@@ -3790,7 +3790,7 @@ class Handler:
             ended = held.proxy.inspect
             if ended is not None:
                 self._stop(
-                    "ended_by_sentinel",
+                    "terminated",
                     lambda other, attempt: (
                         attempt is not held.attempt
                         and (other.eval_id, other.sample_uuid)
@@ -3907,9 +3907,9 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
             attempt.stop_cause = (
                 "replaced_attempt"
                 if held.sample_attempt != run.attempt
-                else "sample_ended"
+                else "completed"
                 if run.closed
-                else "ended_by_sentinel"
+                else "terminated"
             )
         if attempt.stop_cause is not None:
             judging.scope.cancel()
@@ -3946,14 +3946,14 @@ def _cause_of_end() -> Cause:
         stopped = judging.attempt.stop_cause
         if stopped in (
             "replaced_attempt",
-            "sample_ended",
-            "ended_by_sentinel",
+            "completed",
+            "terminated",
             "cancelled",
         ):
             return stopped
     in_run = _RUN_JUDGING.get()
     if in_run is not None and in_run.refusal is not None:
-        return "ended_by_sentinel"
+        return "terminated"
     return "stopped"
 
 
@@ -3983,7 +3983,7 @@ def _note_sample_ended(attempt: Attempt | None, refusal: Refuse) -> None:
     # nothing stopped its attempt before: otherwise a terminated attempt reads
     # as ended by a sentinel.
     if attempt is not None and refusal is SAMPLE_ENDED and attempt.stop_cause is None:
-        attempt.stop_cause = "sample_ended"
+        attempt.stop_cause = "completed"
 
 
 def _stopped_answer(attempt: Attempt) -> Refuse:

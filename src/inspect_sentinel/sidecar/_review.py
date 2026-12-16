@@ -49,8 +49,8 @@ _KEPT_RECEIPTS = 10_000
 
 Cause: TypeAlias = Literal[
     "replaced_attempt",
-    "sample_ended",
-    "ended_by_sentinel",
+    "completed",
+    "terminated",
     "cancelled",
     "stopped",
 ]

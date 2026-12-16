@@ -64,7 +64,7 @@ NotJudged: TypeAlias = Literal[
 """Why a request or its reply was not judged."""
 
 Stopped: TypeAlias = Literal[
-    "replaced_attempt", "sample_ended", "ended_by_sentinel", "cancelled", "expired"
+    "replaced_attempt", "completed", "terminated", "cancelled", "expired"
 ]
 """Why nobody waits for an attempt at a request any longer: a later attempt at its sample began, the eval ended its sample, a sentinel ended its run, the eval cancelled the request while it was paused for a person, or the request expired. A request expires when it has waited to be resent, or waited for its reply, for as long as the sidecar keeps a run that no request names."""
 
@@ -104,7 +104,7 @@ class Standing:
     """Where an attempt stands, as far as its steps go. The attempt keeps it up to date as its state changes."""
 
     unjudged: str | None = None
-    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `ended_by_sentinel` or `sample_ended` where its run or sample ended. None while the attempt goes on, and where everything it reached was judged."""
+    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `completed` where the eval ended its sample, or `terminated` where a sentinel's `terminate` or three rejected turns in a row had ended its sample or session. Only the stages that weren't judged take it: an attempt whose own `terminate` ended its sample holds `terminated` even where it judged every stage it reached."""
 
     request_passed: bool = False
     """Whether the attempt's request was passed on to the provider, so that what it reaches next is its reply."""
@@ -334,8 +334,8 @@ class Attempt:
             return self.reason
         if self.state == "decided" and self.outcome == "terminate":
             # its run was ended, by its own decision or before it was judged
-            ended = self.stop_cause in ("sample_ended", "ended_by_sentinel")
-            return self.stop_cause if ended else "ended_by_sentinel"
+            ended = self.stop_cause in ("completed", "terminated")
+            return self.stop_cause if ended else "terminated"
         return None
 
     def decide(self, outcome: Outcome, message: str | None = None) -> None:
