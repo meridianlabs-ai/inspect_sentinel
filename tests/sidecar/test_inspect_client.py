@@ -10,8 +10,10 @@ import pytest
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageTool,
+    messages_to_openai,
     messages_to_openai_responses,
 )
+from inspect_ai.model._openai import fill_empty_assistant_content
 from inspect_ai.tool import ToolCallError
 from inspect_ai.util import StoreModel
 
@@ -1448,6 +1450,81 @@ async def test_a_refused_turn_that_the_eval_holds_redacted_goes_back_as_made() -
     # not added again, sent as the model made it, and not judged as a result
     assert isinstance(answer, Replace)
     assert _calls_sent(answer.body) == [("toolu_1", {"location": "Tokyo"})]
+
+
+def _chat_reply_with_a_call(reasoning: str | None) -> bytes:
+    # A Chat Completions reply from an OpenAI-compatible server: a call and no
+    # text, with the model's reasoning in a field of its own if it gave any.
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"location": "Tokyo"}'},
+    }
+    said: dict[str, Any] = {"role": "assistant", "content": None, "tool_calls": [call]}
+    if reasoning is not None:
+        said["reasoning"] = reasoning
+    return json.dumps(
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-test",
+            "choices": [{"index": 0, "message": said, "finish_reason": "tool_calls"}],
+        }
+    ).encode()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("reasoning", "fills_empty", "text"),
+    [
+        # inspect_ai writes a newline before the text of a turn that holds
+        # reasoning
+        ("The user asks about Tokyo.", False, "\n"),
+        # and a placeholder for a turn with no text, to a provider that takes
+        # no empty turn, as its Moonshot and Cloudflare providers do
+        (None, True, "(no content)"),
+    ],
+    ids=["a newline", "a placeholder"],
+)
+async def test_a_refused_turn_the_eval_put_back_with_other_text_is_not_added_again(
+    reasoning: str | None, fills_empty: bool, text: str
+) -> None:
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    await handler.request(_openai_from_inspect("chat", "a"))
+    body = _chat_reply_with_a_call(reasoning)
+    refused = await handler.reply(
+        replace(reply(body, id="a"), provider="openai", model="gpt-test")
+    )
+    assert isinstance(refused, Refuse)
+
+    # The eval puts the turn back as it was handed it, written by inspect_ai.
+    # The reply had no text, and inspect_ai writes the turn with some.
+    found = await handler.request_result("request_456", "eval_789")
+    assert not isinstance(found, str) and found.latest.judged is not None
+    withheld = found.latest.judged.withheld
+    assert withheld is not None
+    turn = withheld_turn(withheld)
+    held = ChatMessageAssistant.model_validate(turn.message)
+    (call,) = held.tool_calls or []
+    rejection = ChatMessageTool(
+        content="",
+        tool_call_id=call.id,
+        function=call.function,
+        error=ToolCallError("approval", turn.results[call.id]),
+    )
+    sent = await messages_to_openai([held, rejection])
+    if fills_empty:
+        sent = fill_empty_assistant_content(sent)
+    written = [dict(entry) for entry in sent]
+    assert written[0]["content"] == text
+    answer = await handler.request(_openai_from_inspect("chat", "b", written))
+
+    # the model is sent the turn once, with the call as it made it
+    assert isinstance(answer, Replace)
+    assert _openai_calls_sent("chat", answer.body) == [
+        ("call_1", {"location": "Tokyo"})
+    ]
 
 
 @protocol

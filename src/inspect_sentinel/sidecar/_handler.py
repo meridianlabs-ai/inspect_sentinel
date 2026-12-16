@@ -25,6 +25,7 @@ from typing import Any, Literal, NamedTuple
 
 import anyio
 import anyio.abc
+from inspect_ai._util.constants import NO_CONTENT
 from inspect_ai._util.registry import registry_info, registry_unqualified_name
 from inspect_ai.model import (
     ChatMessage,
@@ -4225,6 +4226,14 @@ def _digest(message: ChatMessage) -> str:
     # What makes two messages the same turn. A reply the sidecar read, and the
     # same reply sent back in a later request, are read with different ids,
     # sources and provider details, so only what the turn says is compared.
+    # The text is compared as inspect_ai would write it back, because an eval
+    # sends a turn back written by inspect_ai. It writes a newline before the
+    # text of a Chat Completions turn that holds reasoning, and NO_CONTENT for
+    # a turn with no text to a provider that takes no empty turn. So the space
+    # around the text is left out, and NO_CONTENT is read as no text.
+    text = message.text.strip()
+    if text == NO_CONTENT:
+        text = ""
     calls = [
         [call.id, call.function, call.arguments]
         for call in (
@@ -4235,7 +4244,7 @@ def _digest(message: ChatMessage) -> str:
     result = message.tool_call_id if isinstance(message, ChatMessageTool) else None
     return hashlib.sha256(
         json.dumps(
-            [message.role, message.text, calls, result], sort_keys=True, default=str
+            [message.role, text, calls, result], sort_keys=True, default=str
         ).encode()
     ).hexdigest()
 

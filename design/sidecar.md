@@ -364,7 +364,7 @@ Inside an eval, a rejected tool call is not run. The other calls run, the reject
 3. On every later request of that conversation, the sidecar puts the rejected call back into the model's message, with the rejection as its tool result beside the client's other results. These are the entries Inspect adds in its own process, rendered by inspect_ai in the request's format. Nothing else changes. The request is written out again as JSON, so it equals the original as data, but not byte for byte.
 4. The model sees its own call and the rejection, and goes on from there.
 
-When every call is rejected, the reply is withheld and the turn refused ("Refusing a turn", above). On the next request of that conversation, the sidecar adds the model's message, with each call's rejection as its result.
+When every call is rejected, the reply is withheld and the turn refused ("Refusing a turn", above). On the next request of that conversation, the sidecar adds the model's message, with each call's rejection as its result. A client that put the turn back itself, as an Inspect eval does, is not sent it again. The sidecar knows the turn by its calls and its text. It compares the text as inspect_ai writes a turn back: without the space around it, and with inspect_ai's placeholder for an empty turn, `(no content)`, read as no text. inspect_ai writes a newline before the text of a Chat Completions turn that holds reasoning, and the placeholder for a turn with no text to a provider that takes no empty turn.
 
 ```text
 agent  -->  sidecar  -->  model      a request
