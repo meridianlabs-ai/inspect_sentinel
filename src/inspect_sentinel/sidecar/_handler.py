@@ -66,6 +66,7 @@ from ._exchange import (
     Replace,
     Reply,
     Request,
+    is_event_stream,
     succeeded,
 )
 from ._history import (
@@ -196,6 +197,7 @@ from ._wire import (
     read_request,
     request_format,
     request_marks,
+    request_stream,
     unredacted,
 )
 
@@ -296,6 +298,12 @@ _UNDER_REVIEW = Refuse(
     "A tool's result in this request is waiting for a person's review, which another model call of the sample asked for. The sentinel server did not judge this request. A resend is judged once the review has ended.",
 )
 """The refusal for a request that holds a tool's result which a person is reviewing for another model call of the same sample. The status is 503 because a client resends a request by itself after a 503."""
+
+# Refused rather than raised as unreadable, though it is recorded as an
+# unreadable request is: a proxy set to let through what can't be judged
+# passes on a request whose judging raised, and with no request held its
+# reply would go unjudged too.
+_STREAM_INVALID = Refuse(400, "The request's `stream` is neither true, false nor null.")
 
 _ANOTHER_EVALS = Refuse(
     400,
@@ -608,7 +616,7 @@ class Handler:
             task_expiry: The longest a task an eval registered is kept once no request has named it, in seconds, whatever the registration asks.
             max_task_registrations: How many tasks registered by evals are kept at once, and how many evals' tokens. A registration past it is refused. It also bounds the evals whose tokens are kept, with runtime registration on or off: a token is kept until no request has named its eval for the run expiry, so an eval that has finished holds a place until then.
             max_registration_bytes: The most a task registered by an eval holds, in bytes of JSON: its registration, the facts of each sample whose registration is complete, and each sample id a sample's registration added. A sample's registration past it fails. It defaults to the largest request body, which is what a task's whole registration could hold when it came in one call.
-            release: How a streamed reply is passed on. `whole`, the default, holds every reply until the sentinel has judged it. `early` passes on the text and reasoning that come before the turn's first tool call as they arrive, holds the rest of the turn, and judges it once the turn has ended, as `whole` does. The sentinel is given the whole turn either way.
+            release: How a streamed reply is passed on. `whole`, the default, holds every reply until the sentinel has judged it. `early` passes on the text and reasoning that come before the turn's first tool call as they arrive, holds the rest of the turn, and judges it once the turn has ended, as `whole` does. Only a stream its request asked for is released early. The sentinel is given the whole turn either way.
             keepalive: Under early release, the longest a client is sent nothing while a streamed reply is held, in seconds, after which it is sent a keepalive, an SSE comment that every provider SDK skips. The keepalive sends the status, so a turn refused after it is refused with an error event in the stream. None sends no keepalives.
             timestamp_window: How far, in seconds, the `timestamp` of an Inspect eval's model request or call to the endpoint for evals may be from this process's clock. One further is refused, so a `mac` copied from a log is of no use once the window has passed.
             review_timeout: How long, in seconds, a question waits for a person's answer before it expires, when a sentinel asks a person during a run an Inspect eval names. The eval lists the question with `list_pending_questions` and answers it with `answer_question`. The sidecar answers an expired question with caution: `reject` if that was offered, otherwise `terminate`. The judging then continues. None, the default, means no expiry, because a person may take days. The time a question is open doesn't count against `judging_timeout`, nor against the client's own timeout.
@@ -887,6 +895,8 @@ class Handler:
 
         A request of a run that a sentinel has ended is refused, and the sentinel is not asked again. For a run no eval names, that is a request which continues the conversation the run was ended in.
 
+        A request whose `stream` is neither true, false nor null is refused with a 400, rather than raised as one that can't be read, so that no proxy lets it through unjudged. The sentinel is not asked, nothing of the request is kept for a reply, and its run goes on. An eval is told so by `request_result`, as not judged for the reason `unreadable`.
+
         Args:
             request: The request, as the proxy handed it over.
 
@@ -1009,8 +1019,12 @@ class Handler:
                 raise
             if attempt is None or signed is None:
                 ended = True
-                if isinstance(answer, Refuse):
-                    # a request no eval names is refused only when its run ended
+                if answer is _STREAM_INVALID:
+                    # never judged, so not a terminate
+                    self._close_unnamed(where, tried, unjudged="unreadable")
+                elif isinstance(answer, Refuse):
+                    # otherwise a request no eval names is refused only when
+                    # its run ended
                     self._close_unnamed(
                         where, tried, outcome="terminate", unjudged="run_ended"
                     )
@@ -1055,6 +1069,8 @@ class Handler:
                     operation.last_heard = time.monotonic()
             elif answer is _UNDER_REVIEW:
                 attempt.not_judged("result_under_review")
+            elif answer is _STREAM_INVALID:
+                attempt.not_judged("unreadable")
             elif attempt.judged is not None and attempt.judged.replaced:
                 attempt.not_judged("replaced_attempt")
             else:
@@ -1091,7 +1107,7 @@ class Handler:
             released: The start of the reply, as the client has already been sent it, for a reply released early. A reply edited in a way that changes it can't be sent, and is not judged.
 
         Raises:
-            UnreadableError: If the reply can't be read, or answers a request this handler was never shown or no longer keeps.
+            UnreadableError: If the reply can't be read, or answers a request this handler was never shown or no longer keeps. A reply in another mode than its request asked for, a stream answering a request for a whole reply or the reverse, can't be read.
             ModifyError: If the sentinel decides `modify` of a call the sidecar can't change, and rejects none of the turn's calls.
             JudgingTimeoutError: If the sentinel didn't finish within what judging the request left of the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, which the provider's time counts against too, the reply is refused with a 504 instead.
         """
@@ -1656,19 +1672,30 @@ class Handler:
         """
         budget = self._replies_judged.get(id)
         if budget is None:
-            held = await self._state.peek_held(id)
-            if held is None:
-                # a model call a person was asked about keeps its own copy of the
-                # request that is with the provider
-                operation = self._operations_with_provider.get(id)
-                with_provider = (
-                    operation.with_provider if operation is not None else None
-                )
-                if with_provider is not None and with_provider[0] == id:
-                    held = with_provider[1]
+            held = await self._awaiting_reply(id)
             budget = held.budget if held is not None else None
         if budget is not None:
             budget.reply_released()
+
+    async def asked_for_stream(self, id: str) -> bool:
+        """Whether a request is held for an exchange's reply and asked for a stream, by the proxy's id for the exchange.
+
+        False when the request asked for a whole reply, and when this handler was never shown a request for the id or no longer keeps it.
+        """
+        held = await self._awaiting_reply(id)
+        return held is not None and held.stream
+
+    async def _awaiting_reply(self, id: str) -> Held | None:
+        # the request an exchange's reply answers, which stays kept
+        held = await self._state.peek_held(id)
+        if held is None:
+            # a model call a person was asked about keeps its own copy of the
+            # request that is with the provider
+            operation = self._operations_with_provider.get(id)
+            with_provider = operation.with_provider if operation is not None else None
+            if with_provider is not None and with_provider[0] == id:
+                held = with_provider[1]
+        return held
 
     async def _exchange(
         self,
@@ -2569,6 +2596,11 @@ class Handler:
         opening = _opening(
             await read_opening(request.provider, request.body, request.format)
         )
+        # The client reads its reply in the mode its own request asked for, so
+        # the mode is read from the body as the client sent it, whatever the
+        # sidecar sends on in its place. A `stream` that names no mode is
+        # refused below, once the run is known not to have ended.
+        stream = request_stream(request.body)
         # an Inspect eval names the run: its sample, across retries
         named = sample is not None
         # For a request no eval names, a header may name the run, such as an
@@ -2645,6 +2677,10 @@ class Handler:
         if refusal is not None:
             # the run has ended, and the sentinel is not asked again
             return self._judged(refusal, proxy, Exchange(), attempt)
+        if stream is None:
+            # which mode the client reads its reply in can't be told, so the
+            # request is not judged, not held for a reply, and not sent on
+            return _STREAM_INVALID
         # the attempt's store, taken before anything below awaits, since a
         # retry may replace the run's store meanwhile
         store = run.store
@@ -2754,6 +2790,7 @@ class Handler:
             where=where,
             tried=tried,
             asked=request.format,
+            stream=stream,
             budget=budget,
             call=call,
         )
@@ -2927,7 +2964,26 @@ class Handler:
             raise UnreadableError(
                 f"The reply {reply.id!r} answers a request this sentinel server was never shown, or no longer keeps."
             )
+        # The client reads its reply in the mode its own request asked for,
+        # whatever the content type says or a proxy sends the provider in the
+        # request's place, so a reply judged in the other mode would not be
+        # the reply the client reads.
         run = await self._state.run(held.run)
+        if (
+            # a compaction's reply is read as one, and refused if it is a stream
+            _reply_format(held, reply) != "openai-responses-compact"
+            and is_event_stream(reply.content_type) != held.stream
+        ):
+            # an ended run refuses the reply as ended, which no proxy's
+            # fallback passes as it may an unreadable reply
+            refusal = self._ended_meanwhile(held, run)
+            if refusal is not None:
+                return refusal
+            raise UnreadableError(
+                "The reply is a stream, which the request didn't ask for."
+                if not held.stream
+                else "The reply is not a stream, which the request asked for."
+            )
         conversation = run.conversations.setdefault(held.conversation, Conversation())
         # what the reply is read from, which an edit of it is read back from
         start = conversation.noted
@@ -4076,7 +4132,7 @@ def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:
         headers,
         answer.body if isinstance(answer, Replace) else reply.body,
         format,
-        "event-stream" in reply.content_type.lower(),
+        is_event_stream(reply.content_type),
     )
 
 

@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ._errors import UnauthorizedError
-from ._exchange import Refuse
+from ._exchange import Refuse, is_event_stream
 from ._handler import MAX_RESULT_WAIT, Handler, JudgedReply, RequestResult
 from ._http import discard_within, read_within
 from ._inspect_client import (
@@ -1036,7 +1036,7 @@ def _judged_reply_response(judged: JudgedReply) -> Response:
     # length of its own, because the sidecar left out the reply's hop-by-hop
     # headers, such as `content-length`, when it began to hold the reply.
     headers = dict(judged.headers)
-    if judged.stream and "event-stream" not in headers.get("content-type", "").lower():
+    if judged.stream and not is_event_stream(headers.get("content-type", "")):
         headers["content-type"] = "text/event-stream"
     return Response(content=judged.body, status_code=judged.status, headers=headers)
 

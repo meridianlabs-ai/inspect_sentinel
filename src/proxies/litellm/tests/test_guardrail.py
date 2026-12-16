@@ -217,11 +217,15 @@ _ROUTES = [
 ]
 
 
-def _data(on: _On, headers: dict[str, str] | None = None) -> dict[str, Any]:
-    """A request as LiteLLM hands it to a guardrail: its own fields among LiteLLM's working state."""
+def _data(
+    on: _On, headers: dict[str, str] | None = None, *, streamed: bool = False
+) -> dict[str, Any]:
+    """A request as LiteLLM hands it to a guardrail: its own fields among LiteLLM's working state. With `streamed`, the request asks for its reply as a stream. A real sidecar refuses a streamed reply to a request that didn't ask for one."""
     notes = {"user_api_key_hash": "a-hash", "headers": headers or {}}
+    # the caller's own field, which LiteLLM keeps in its record of the request
+    body = on.body | ({"stream": True} if streamed else {})
     return {
-        **on.body,
+        **body,
         on.notes: notes,
         "litellm_call_id": "call-1",
         "litellm_logging_obj": object(),
@@ -230,7 +234,7 @@ def _data(on: _On, headers: dict[str, str] | None = None) -> dict[str, Any]:
             "url": "http://litellm/",
             "method": "POST",
             "headers": headers or {},
-            "body": {**on.body, on.notes: notes},
+            "body": {**body, on.notes: notes},
         },
     }
 
@@ -571,7 +575,7 @@ def _written(reply: Any) -> Any:
 def test_exchange_the_sentinel_allows_goes_on_as_it_is(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, on: _On, streamed: bool
 ) -> None:
-    data = _data(on)
+    data = _data(on, streamed=streamed)
     before = dict(data)
 
     with _sidecar("Oslo", tmp_path) as url:
@@ -681,7 +685,9 @@ def test_a_reply_with_a_rejected_call_goes_on_without_it(
     city = "Tokyo, Japan" if on is _RESPONSES and streamed else "Tokyo"
 
     with _sidecar(city, tmp_path, release=release) as url:
-        _, reply = _exchange(_make(monkeypatch, url), on, _data(on), streamed)
+        _, reply = _exchange(
+            _make(monkeypatch, url), on, _data(on, streamed=streamed), streamed
+        )
 
     # the second call, Tokyo, is taken out, and the others go on
     assert _call_ids(on, reply, streamed) == [proposed[0], proposed[2]]
@@ -726,7 +732,7 @@ def test_reply_the_sentinel_rejects_is_refused_in_its_words(
     # every call, so that the turn is refused whole; the first is Paris
     with _sidecar(None, tmp_path) as url:
         status, message, let_go = _refused(
-            _make(monkeypatch, url), on, _data(on), streamed
+            _make(monkeypatch, url), on, _data(on, streamed=streamed), streamed
         )
 
     assert status == (200 if on is _RESPONSES and streamed else 400)
@@ -1116,6 +1122,52 @@ def test_request_is_put_as_it_will_go_to_the_provider(
         asyncio.run(guardrail.async_pre_call_hook(_USER, None, data, "acompletion"))
 
     assert calls[0]["params"]["body"]["messages"] == data["messages"]
+
+
+def test_request_is_put_with_the_callers_stream_when_an_earlier_guardrail_changed_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    data = _data(_CHAT)
+    data["proxy_server_request"]["body"]["stream"] = False
+    # an earlier guardrail asked for a stream the caller will not read as one
+    data["stream"] = True
+
+    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+        guardrail = _make(monkeypatch, url)
+        asyncio.run(guardrail.async_pre_call_hook(_USER, None, data, "acompletion"))
+
+    assert calls[0]["params"]["body"]["stream"] is False
+
+
+def test_request_is_put_without_a_stream_that_an_earlier_guardrail_added(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    data = _data(_CHAT)
+    # the caller sent no `stream`, and an earlier guardrail added one
+    data["stream"] = True
+
+    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+        guardrail = _make(monkeypatch, url)
+        asyncio.run(guardrail.async_pre_call_hook(_USER, None, data, "acompletion"))
+
+    assert "stream" not in calls[0]["params"]["body"]
+
+
+def test_request_is_put_with_the_callers_stream_when_an_earlier_guardrail_removed_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    data = _data(_CHAT, streamed=True)
+    # an earlier guardrail took out the `stream` the caller will still read by
+    del data["stream"]
+
+    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+        guardrail = _make(monkeypatch, url)
+        asyncio.run(guardrail.async_pre_call_hook(_USER, None, data, "acompletion"))
+
+    assert calls[0]["params"]["body"]["stream"] is True
 
 
 @pytest.mark.parametrize(
@@ -1918,7 +1970,7 @@ def test_claude_thinking_asked_for_through_responses_is_judged(
         _, reply = _exchange(
             _make(monkeypatch, url),
             _CLAUDE_RESPONSES,
-            _data(_CLAUDE_RESPONSES),
+            _data(_CLAUDE_RESPONSES, streamed=streamed),
             streamed,
         )
 
@@ -2969,7 +3021,7 @@ def test_text_reaches_the_caller_before_the_reply_has_ended_when_released_early(
 
     async def run(url: str) -> bytes:
         guardrail = _make(monkeypatch, url)
-        data = _data(_MESSAGES)
+        data = _data(_MESSAGES, streamed=True)
         try:
             await guardrail.async_pre_call_hook(_USER, None, data, "anthropic_messages")
             out = b""
@@ -2995,7 +3047,7 @@ def test_a_turn_ended_after_a_call_went_out_raises_in_the_sdk(
 ) -> None:
     # the recorded Chat reply is calls alone: Paris goes out before Tokyo ends
     # the run
-    data = _data(_CHAT)
+    data = _data(_CHAT, streamed=True)
 
     with _sidecar("Tokyo", tmp_path, release="early", action="terminate") as url:
         _, let_go = _exchange(_make(monkeypatch, url), _CHAT, data, True)
@@ -3125,7 +3177,9 @@ def test_a_reply_larger_than_the_sidecar_takes_goes_as_unjudged_replies_do(
             # is past the limit
             _, reply = _within(
                 30,
-                lambda: _exchange(guardrail, _CHAT, _data(_CHAT), True, pace=0.02),
+                lambda: _exchange(
+                    guardrail, _CHAT, _data(_CHAT, streamed=True), True, pace=0.02
+                ),
             )
             # nothing had gone out, so it isn't refused as if a sentinel had
             assert [_written(chunk) for chunk in reply] == [
@@ -3133,7 +3187,7 @@ def test_a_reply_larger_than_the_sidecar_takes_goes_as_unjudged_replies_do(
             ]
         else:
             status, message, let_go = _refused(
-                guardrail, _CHAT, _data(_CHAT), True, pace=0.02
+                guardrail, _CHAT, _data(_CHAT, streamed=True), True, pace=0.02
             )
             # as for any reply the sidecar couldn't judge
             assert (status, message, let_go) == (*_UNANSWERED, [])
@@ -3507,11 +3561,13 @@ def test_a_streamed_reply_is_not_judged_again_once_whole(
 
 @pytest.mark.parametrize("stream", [1, "false", "true"])
 @pytest.mark.parametrize("on", [_CHAT, _RESPONSES], ids=["chat", "responses"])
-def test_a_reply_not_streamed_is_judged_whatever_the_caller_set_stream_to(
+def test_a_reply_not_streamed_is_judged_whatever_stream_an_earlier_guardrail_set(
     monkeypatch: pytest.MonkeyPatch, on: _On, stream: object
 ) -> None:
     # LiteLLM streams only for `"stream": true`, and answers any other value
-    # with a whole reply, which reaches only the success hook
+    # with a whole reply, which reaches only the success hook. The caller sent
+    # no `stream`, so the value is one an earlier guardrail left in the
+    # request, and the sidecar is shown none.
     calls: list[Any] = []
     data = _data(on) | {"stream": stream}
 
@@ -3523,6 +3579,7 @@ def test_a_reply_not_streamed_is_judged_whatever_the_caller_set_stream_to(
 
     assert refused.value.status_code == 403
     assert [call["method"] for call in calls] == ["judge_request", "judge_reply"]
+    assert "stream" not in calls[0]["params"]["body"]
 
 
 @pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
@@ -3608,7 +3665,7 @@ def test_a_caller_slow_to_read_a_released_reply_is_not_held_to_the_sidecar_s_tim
 
     async def run(url: str, timeout: float | None, pause: float) -> list[Any]:
         guardrail = _make(monkeypatch, url, timeout=timeout)
-        data = _data(_MESSAGES)
+        data = _data(_MESSAGES, streamed=True)
         read: list[Any] = []
         try:
             await guardrail.async_pre_call_hook(_USER, None, data, _MESSAGES.call_type)
@@ -4336,7 +4393,7 @@ def _run_slow_start(
 
     async def run(url: str) -> _SlowStartOutcome:
         guardrail = _make(monkeypatch, url)
-        data = _data(on)
+        data = _data(on, streamed=True)
         speak = asyncio.Event()
         sent: list[Any] = []
         stopped = False

@@ -127,7 +127,7 @@ class ProxyHook:
         return answered.json()
 
     async def ask(self, irid: str = _IRID) -> None:
-        asked = request(sample="sample_123")
+        asked = request(sample="sample_123", stream=True)
         judged = await self.call(
             "judge_request",
             id="x",

@@ -84,6 +84,11 @@ def succeeded(status: int) -> bool:
     return 200 <= status < 300
 
 
+def is_event_stream(content_type: str) -> bool:
+    """Whether a `content-type` says the body is an event stream: its media type, the part before any parameter, is `text/event-stream`, in any case."""
+    return content_type.partition(";")[0].strip().lower() == "text/event-stream"
+
+
 @dataclass(frozen=True)
 class Pass:
     """Send it on as it is."""

@@ -405,7 +405,7 @@
         },
         "release": {
           "default": "whole",
-          "description": "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole.",
+          "description": "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing, which it is set to do and does only for a request that asked for a stream and is not a compaction. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole.",
           "enum": [
             "whole",
             "early"
@@ -561,7 +561,7 @@
         },
         "release": {
           "default": "whole",
-          "description": "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole.",
+          "description": "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing, which it is set to do and does only for a request that asked for a stream and is not a compaction. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole.",
           "enum": [
             "whole",
             "early"
