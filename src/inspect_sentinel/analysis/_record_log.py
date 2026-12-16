@@ -21,8 +21,8 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 _PREFIX = "sentinel_event_"
 
-_VERSIONS = (1, 2)
-"""The versions of the record log's entries this reader reads. Version 1 wrote times as seconds since the epoch, and version 2 as ISO 8601 in UTC."""
+_VERSIONS = (1,)
+"""The versions of the record log's entries this reader reads."""
 
 _TIMES = ("time", "timestamp", "completed", "asked", "answered", "resolved")
 """An entry's fields that hold a time."""
@@ -245,8 +245,9 @@ _LAST_TIME = 253402300799.0
 
 
 def _seconds(value: object) -> float | None:
-    # a time in seconds since the epoch, as version 1 wrote it, or from ISO 8601
-    # in UTC, which version 2 marks with `Z`; None for anything else
+    # a time in seconds since the epoch, as the log once wrote it, or from
+    # ISO 8601 in UTC, marked with `Z`, as it writes it now; None for anything
+    # else
     if _is_number(value):
         # compared before it is converted, as a whole number of any size can be
         if not 0 <= cast("float", value) <= _LAST_TIME:

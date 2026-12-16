@@ -34,8 +34,8 @@ from ._review import Review
 if TYPE_CHECKING:
     from ._state import SampleNumbers
 
-RECORD_LOG_VERSION = 2
-"""The version of the record log's entries, which every entry carries as `version`. Version 2 writes times as ISO 8601 in UTC, where version 1 wrote seconds since the epoch."""
+RECORD_LOG_VERSION = 1
+"""The version of the record log's entries, which every entry carries as `version`."""
 
 
 def _utc(seconds: float | None) -> str | None:

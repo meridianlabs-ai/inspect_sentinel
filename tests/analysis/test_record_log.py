@@ -263,7 +263,7 @@ async def test_a_record_log_is_read_among_other_lines_and_other_logs(
         '{"not": "an entry"}',
         lines[0],
         others[0],
-        json.dumps({**json.loads(lines[1]), "version": 3}),
+        json.dumps({**json.loads(lines[1]), "version": 2}),
         json.dumps(
             {k: v for k, v in json.loads(others[0]).items() if k != "step_id"}
             | {"type": "review", "sequence": 999}
@@ -290,7 +290,7 @@ async def test_a_record_log_is_read_among_other_lines_and_other_logs(
 
 
 @pytest.mark.anyio
-async def test_a_version_1_log_with_times_in_seconds_reads_as_the_same(
+async def test_a_log_with_times_in_seconds_reads_as_the_same(
     tmp_path: Path,
 ) -> None:
     out = io.StringIO()
@@ -300,15 +300,14 @@ async def test_a_version_1_log_with_times_in_seconds_reads_as_the_same(
     written.write_text(out.getvalue())
 
     def in_seconds(entry: dict[str, Any]) -> dict[str, Any]:
-        # as version 1 wrote it: each time in seconds since the epoch
-        return {"version": 1} | {
+        # as the log once wrote it: each time in seconds since the epoch
+        return {
             name: datetime.fromisoformat(value).timestamp()
             if name
             in ("time", "timestamp", "completed", "asked", "answered", "resolved")
             and isinstance(value, str)
             else value
             for name, value in entry.items()
-            if name != "version"
         }
 
     old = tmp_path / "old.log"

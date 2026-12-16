@@ -308,7 +308,7 @@ async def test_entries_are_numbered_from_one_in_one_log() -> None:
     assert entries[0]["type"] == "start"
     assert [e["sequence"] for e in entries] == list(range(1, len(entries) + 1))
     assert {e["record_log"] for e in entries} == {handler.record_log_id}
-    assert {e["version"] for e in entries} == {2}
+    assert {e["version"] for e in entries} == {1}
 
 
 @pytest.mark.anyio
