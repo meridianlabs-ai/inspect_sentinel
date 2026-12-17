@@ -3,14 +3,25 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
 from inspect_ai.model import (
+    ChatMessage,
     ChatMessageAssistant,
+    ChatMessageSystem,
     ChatMessageTool,
+    ChatMessageUser,
+    messages_to_openai,
     messages_to_openai_responses,
+)
+from inspect_ai.model._openai import fill_empty_assistant_content
+from inspect_ai.model._providers._litellm_proxy_caching import (  # pyright: ignore[reportMissingTypeStubs]
+    with_cache_breakpoints,
+)
+from inspect_ai.model._providers._litellm_proxy_reasoning import (  # pyright: ignore[reportMissingTypeStubs]
+    litellm_messages_to_openai,
 )
 from inspect_ai.tool import ToolCallError
 from inspect_ai.util import StoreModel
@@ -1448,6 +1459,253 @@ async def test_a_refused_turn_that_the_eval_holds_redacted_goes_back_as_made() -
     # not added again, sent as the model made it, and not judged as a result
     assert isinstance(answer, Replace)
     assert _calls_sent(answer.body) == [("toolu_1", {"location": "Tokyo"})]
+
+
+async def _refused_tokyo_after_paris(handler: Handler) -> list[dict[str, Any]]:
+    # A lookup of Paris runs, then a lookup of Tokyo is refused. Returns the
+    # refused turn as the eval holds it: the call without its arguments.
+    await handler.request(_from_inspect(request("a")))
+    await handler.reply(reply(message(weather("Paris", "toolu_0")), id="a"))
+    paris = ran("Paris", "Sunny.", "toolu_0")
+    await handler.request(_from_inspect(request("b", then=paris)))
+    refused = await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="b"))
+    assert isinstance(refused, Refuse)
+    return [{"role": "assistant", "content": [_redacted("toolu_1")]}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("earlier", "sent"),
+    [
+        # the earlier turn and its result are dropped, as `trim_messages` drops them
+        (None, [("toolu_1", {"location": "Tokyo"})]),
+        # an earlier result is rewritten, as inspect_ai's `CompactionEdit` clears one
+        (
+            "(summarised)",
+            [("toolu_0", {"location": "Paris"}), ("toolu_1", {"location": "Tokyo"})],
+        ),
+    ],
+    ids=["trimmed", "an earlier result rewritten"],
+)
+async def test_a_refused_turn_the_eval_kept_after_earlier_entries_changed_is_not_judged(
+    earlier: str | None, sent: list[tuple[str, Any]]
+) -> None:
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    turn = await _refused_tokyo_after_paris(handler)
+
+    kept = [] if earlier is None else ran("Paris", earlier, "toolu_0")
+    rejection = _refused_turn_put_back("Tokyo is not allowed.")[1]
+    answer = await handler.request(
+        _from_inspect(request("c", then=[*kept, *turn, rejection]))
+    )
+
+    # the run isn't ended at a result for Tokyo, and the turn is sent once, as made
+    assert isinstance(answer, Replace)
+    assert _calls_sent(answer.body) == sent
+
+
+@pytest.mark.anyio
+async def test_another_result_for_a_refused_call_kept_after_a_trim_is_unreadable() -> (
+    None
+):
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    turn = await _refused_tokyo_after_paris(handler)
+
+    # a result that isn't the rejection, for a call that never ran
+    result = _refused_turn_put_back("Rain.")[1]
+    with pytest.raises(UnreadableError, match="never ran"):
+        await handler.request(_from_inspect(request("c", then=[*turn, result])))
+
+
+def _chat_reply_with_a_call(reasoning: str | None) -> bytes:
+    # A Chat Completions reply from an OpenAI-compatible server: a call and no
+    # text, with the model's reasoning in a field of its own if it gave any.
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"location": "Tokyo"}'},
+    }
+    said: dict[str, Any] = {"role": "assistant", "content": None, "tool_calls": [call]}
+    if reasoning is not None:
+        said["reasoning"] = reasoning
+    return json.dumps(
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-test",
+            "choices": [{"index": 0, "message": said, "finish_reason": "tool_calls"}],
+        }
+    ).encode()
+
+
+def _as_written(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sent
+
+
+def _with_a_placeholder(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # as inspect_ai's Moonshot and Cloudflare providers write a turn with no
+    # text, for a provider that takes no empty turn
+    return [dict(entry) for entry in fill_empty_assistant_content(cast(Any, sent))]
+
+
+def _with_no_text_and_an_answer(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # as inspect_ai's LiteLLM proxy provider writes a turn with no text, then
+    # the model's answer to the rejection, which inspect_ai's reader moves into
+    # the turn
+    return [
+        {**sent[0], "content": None},
+        *sent[1:],
+        {"role": "assistant", "content": "Tokyo is off limits."},
+        {"role": "user", "content": "And Oslo?"},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("reasoning", "sent_back", "text"),
+    [
+        # inspect_ai writes a newline before the text of a turn with reasoning
+        ("The user asks about Tokyo.", _as_written, "\n"),
+        (None, _with_a_placeholder, "(no content)"),
+        (None, _with_no_text_and_an_answer, None),
+    ],
+    ids=["a newline", "a placeholder", "a later answer"],
+)
+async def test_a_refused_turn_the_eval_put_back_with_other_text_is_not_added_again(
+    reasoning: str | None,
+    sent_back: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+    text: str | None,
+) -> None:
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    await handler.request(_openai_from_inspect("chat", "a"))
+    body = _chat_reply_with_a_call(reasoning)
+    refused = await handler.reply(
+        replace(reply(body, id="a"), provider="openai", model="gpt-test")
+    )
+    assert isinstance(refused, Refuse)
+
+    # The eval puts the turn back as it was handed it, written by inspect_ai.
+    # The reply had no text, and the turn doesn't read so when it comes back.
+    found = await handler.request_result("request_456", "eval_789")
+    assert not isinstance(found, str) and found.latest.judged is not None
+    withheld = found.latest.judged.withheld
+    assert withheld is not None
+    turn = withheld_turn(withheld)
+    held = ChatMessageAssistant.model_validate(turn.message)
+    (call,) = held.tool_calls or []
+    rejection = ChatMessageTool(
+        content="",
+        tool_call_id=call.id,
+        function=call.function,
+        error=ToolCallError("approval", turn.results[call.id]),
+    )
+    sent = [dict(entry) for entry in await messages_to_openai([held, rejection])]
+    written = sent_back(sent)
+    assert written[0]["content"] == text
+    answer = await handler.request(_openai_from_inspect("chat", "b", written))
+
+    # the model is sent the turn once, with the call as it made it
+    assert isinstance(answer, Replace)
+    assert _openai_calls_sent("chat", answer.body) == [
+        ("call_1", {"location": "Tokyo"})
+    ]
+
+
+async def _refused_turn_the_eval_holds(
+    handler: Handler,
+) -> tuple[ChatMessageAssistant, ChatMessageTool]:
+    # the turn the eval was refused, as the eval holds it from the judgment it
+    # asked for: the model's message, and the rejection of its one call
+    found = await handler.request_result("request_456", "eval_789")
+    assert not isinstance(found, str) and found.latest.judged is not None
+    withheld = found.latest.judged.withheld
+    assert withheld is not None
+    turn = withheld_turn(withheld)
+    held = ChatMessageAssistant.model_validate(turn.message)
+    (call,) = held.tool_calls or []
+    rejection = ChatMessageTool(
+        content="",
+        tool_call_id=call.id,
+        function=call.function,
+        error=ToolCallError("approval", turn.results[call.id]),
+    )
+    return held, rejection
+
+
+@pytest.mark.anyio
+async def test_a_refused_turn_put_back_under_moved_cache_marks_is_not_judged() -> None:
+    # inspect_ai's LiteLLM proxy provider marks a Claude request for caching:
+    # its system message and its last two turns. A turn the eval puts back
+    # moves the marks, so the request no longer continues from the point the
+    # turn was refused at, and the rejection is written as one marked part.
+    async def from_litellm_proxy(id: str, messages: list[ChatMessage]) -> Request:
+        written = with_cache_breakpoints(await litellm_messages_to_openai(messages))
+        body = json.dumps({"model": "gpt-test", "messages": written}).encode()
+        return replace(
+            request(id),
+            provider="openai",
+            model="gpt-test",
+            body=body,
+            headers=inspect_headers(),
+        )
+
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    opening: list[ChatMessage] = [
+        ChatMessageSystem(content="You are helpful."),
+        ChatMessageUser(content="What is the weather?"),
+        ChatMessageAssistant(content="Where?"),
+        ChatMessageUser(content="In Tokyo."),
+    ]
+    await handler.request(await from_litellm_proxy("a", opening))
+    refused = await handler.reply(
+        replace(
+            reply(_chat_reply_with_a_call(None), id="a"),
+            provider="openai",
+            model="gpt-test",
+        )
+    )
+    assert isinstance(refused, Refuse)
+
+    held, rejection = await _refused_turn_the_eval_holds(handler)
+    back = await from_litellm_proxy("b", [*opening, held, rejection])
+    assert "cache_control" in json.loads(back.body)["messages"][-1]["content"][0]
+    answer = await handler.request(back)
+
+    # the run isn't ended at a result for Tokyo, and the turn is sent once, as made
+    assert isinstance(answer, Replace)
+    assert _openai_calls_sent("chat", answer.body) == [
+        ("call_1", {"location": "Tokyo"})
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_refused_turn_put_back_in_another_api_is_read() -> None:
+    # A call with no arguments is refused in a Chat Completions request. The
+    # eval puts the turn back in a Responses request of the same conversation,
+    # where the rejection can't be compared with the one written for Chat
+    # Completions.
+    handler = await holding(Handler(every_call_rule()))
+    await handler.request(_openai_from_inspect("chat", "a"))
+    body = json.loads(_chat_reply_with_a_call(None))
+    body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = "{}"
+    refused = await handler.reply(
+        replace(
+            reply(json.dumps(body).encode(), id="a"),
+            provider="openai",
+            model="gpt-test",
+        )
+    )
+    assert isinstance(refused, Refuse)
+
+    held, rejection = await _refused_turn_the_eval_holds(handler)
+    written = [
+        dict(item) for item in await messages_to_openai_responses([held, rejection])
+    ]
+    answer = await handler.request(_openai_from_inspect("responses", "b", written))
+
+    # the request is read, where it was once refused as unreadable
+    assert isinstance(answer, (Pass, Replace))
 
 
 @protocol

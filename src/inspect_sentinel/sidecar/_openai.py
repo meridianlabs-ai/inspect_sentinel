@@ -332,7 +332,11 @@ def _edit_chunks(events: list[StreamEvent], edits: Edits) -> bytes:
                     call["function"] = function
                     if not function:
                         del call["function"]
-                    if set(call) == {"index"}:
+                    # A fragment that held only arguments now says nothing. An
+                    # OpenAI-compatible server may repeat the call's type on
+                    # every fragment, and the SDK reads no fragment of a
+                    # function call that has no function.
+                    if set(call) <= {"index", "type"}:
                         continue
                 started.add(index)
                 kept.append(call)
@@ -864,9 +868,18 @@ def chat_call_of(element: object) -> tuple[str | None, object, object, object]:
 
 
 def chat_result_of(element: object) -> tuple[str | None, object]:
+    # The whole message, but for the cache mark inspect_ai's LiteLLM proxy
+    # provider moves. To mark a result, it writes the result's text as one
+    # text part that holds the mark, so such a part is read as its text.
     message = cast("dict[str, Any]", element) if isinstance(element, dict) else {}
     if message.get("role") != "tool":
         return None, None
+    content: object = message.get("content")
+    parts = cast("list[object]", content) if isinstance(content, list) else []
+    if len(parts) == 1 and isinstance(parts[0], dict):
+        part = cast("dict[str, Any]", parts[0])
+        if part.keys() == {"type", "text", "cache_control"} and part["type"] == "text":
+            message = {**message, "content": part["text"]}
     return _id(message, "tool_call_id"), message
 
 

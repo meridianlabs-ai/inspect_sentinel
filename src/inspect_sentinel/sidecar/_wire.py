@@ -693,7 +693,13 @@ def held_rejections(
             id = said[0]
             if id is None or id not in written:
                 continue
-            if said != _told(api, written[id]):
+            told = _told(api, written[id])
+            if told[0] is None:
+                # The turn was refused in a request written in another API,
+                # and this one can't read the rejection as it was written.
+                # The turn is not told from one whose calls ran.
+                continue
+            if said != told:
                 raise UnreadableError(
                     "The request holds a result for a call of a refused turn, which never ran."
                 )
