@@ -8,7 +8,7 @@ A **monitor** observes a step of an agent's execution and reports a suspicion sc
 pip install inspect-sentinel
 ```
 
-It requires Python 3.11 or later and `inspect-ai` 0.3.295 or later. The sidecar needs the `sidecar` extra (`pip install "inspect-sentinel[sidecar]"`), and the `envoy` extra behind Envoy. The LiteLLM guardrail is its own package, in [`src/proxies/litellm`](src/proxies/litellm/).
+It requires Python 3.11 or later and `inspect-ai` 0.3.295 or later. The sidecar needs the `sidecar` extra and the extra for each provider whose traffic it reads (`pip install "inspect-sentinel[sidecar,anthropic,openai]"`), and the `envoy` extra behind Envoy. The LiteLLM guardrail is its own package, in [`src/proxies/litellm`](src/proxies/litellm/).
 
 The package is under active design. The design documents are in [`design/`](design/); start with [`sentinel-overview.md`](design/sentinel-overview.md).
 
