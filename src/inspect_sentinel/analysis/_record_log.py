@@ -284,6 +284,13 @@ def _is_bool(value: object) -> bool:
     return isinstance(value, bool)
 
 
+def _is_ids(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        _is_text(key) and _is_text(id)
+        for key, id in cast("dict[object, object]", value).items()
+    )
+
+
 def _is_duration(value: object) -> bool:
     return _is_number(value) and cast("float", value) >= 0
 
@@ -359,6 +366,8 @@ def _problem(entry: dict[str, Any]) -> str | None:
             return "an end entry's outcome or reason isn't text"
         if _optional(_is_bool, entry, "operation") is not None:
             return "an end entry's operation isn't true or false"
+        if _optional(_is_ids, entry, "issued_call_ids") is not None:
+            return "an end entry's issued call ids aren't ids by id"
         return None
     if entry.get("stage") not in _STAGES or not _is_text(entry.get("step_id")):
         return f"a {kind} entry has no step"
@@ -534,6 +543,10 @@ class _Try:
             if replies
             else None
         )
+        # A tool call the eval holds under an id the sidecar issued, as it
+        # holds each call of a turn it was refused, is named by that id, as
+        # the eval's log names it. The entries name it by the model's own.
+        issued: dict[str, str] = (end or {}).get("issued_call_ids") or {}
         # A step is named by its stage and id: calls of one reply that share
         # an id, which no provider's reply should have, are read as one step.
         order: list[tuple[str, str]] = []
@@ -541,6 +554,8 @@ class _Try:
         for entry in self.entries:
             if entry["type"] == "end":
                 continue
+            if entry["stage"].startswith("tool") and entry["step_id"] in issued:
+                entry = {**entry, "step_id": issued[entry["step_id"]]}
             if entry["stage"] in _REPLY_STAGES and entry["exchange"] != reply_exchange:
                 continue
             key = (entry["stage"], entry["step_id"])

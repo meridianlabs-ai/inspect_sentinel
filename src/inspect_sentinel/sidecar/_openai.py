@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from inspect_ai.model import (
@@ -332,7 +332,11 @@ def _edit_chunks(events: list[StreamEvent], edits: Edits) -> bytes:
                     call["function"] = function
                     if not function:
                         del call["function"]
-                    if set(call) == {"index"}:
+                    # A fragment that held only arguments now says nothing. An
+                    # OpenAI-compatible server may repeat the call's type on
+                    # every fragment, and the SDK reads no fragment of a
+                    # function call that has no function.
+                    if set(call) <= {"index", "type"}:
                         continue
                 started.add(index)
                 kept.append(call)
@@ -864,14 +868,42 @@ def chat_call_of(element: object) -> tuple[str | None, object, object, object]:
 
 
 def chat_result_of(element: object) -> tuple[str | None, object]:
+    # The whole message, but for the cache mark inspect_ai's LiteLLM proxy
+    # provider moves. To mark a result, it writes the result's text as one
+    # text part that holds the mark, so such a part is read as its text.
     message = cast("dict[str, Any]", element) if isinstance(element, dict) else {}
     if message.get("role") != "tool":
         return None, None
+    content: object = message.get("content")
+    parts = cast("list[object]", content) if isinstance(content, list) else []
+    if len(parts) == 1 and isinstance(parts[0], dict):
+        part = cast("dict[str, Any]", parts[0])
+        if part.keys() == {"type", "text", "cache_control"} and part["type"] == "text":
+            message = {**message, "content": part["text"]}
     return _id(message, "tool_call_id"), message
 
 
 def chat_results_in(entry: object) -> list[object]:
     return [entry] if chat_result_of(entry)[0] is not None else []
+
+
+def chat_renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # the message with each of its calls, and the call a tool message is the
+    # result of, named by the id it is renamed to
+    if not isinstance(entry, dict):
+        return entry
+    message = dict(cast("dict[str, Any]", entry))
+    if chat_call_ids(message):
+        message["tool_calls"] = [
+            {**cast("dict[str, Any]", call), "id": ids[id]}
+            if (id := _id(call, "id")) is not None and id in ids
+            else call
+            for call in cast("list[object]", message["tool_calls"])
+        ]
+    result = chat_result_of(message)[0]
+    if result is not None and result in ids:
+        message["tool_call_id"] = ids[result]
+    return message
 
 
 def chat_pick(rendered: list[Any], id: str) -> tuple[Any, tuple[Any, ...]]:
@@ -938,6 +970,14 @@ def responses_result_of(element: object) -> tuple[str | None, object]:
 
 def responses_results_in(entry: object) -> list[object]:
     return [entry] if responses_result_of(entry)[0] is not None else []
+
+
+def responses_renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # a call's item, or its output's, naming the call by the id it is renamed to
+    id = _call_id(entry) or responses_result_of(entry)[0]
+    if id is None or id not in ids:
+        return entry
+    return {**cast("dict[str, Any]", entry), "call_id": ids[id]}
 
 
 def responses_put_back_from_plain(call: object) -> bool:

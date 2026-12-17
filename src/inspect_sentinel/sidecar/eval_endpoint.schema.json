@@ -3112,7 +3112,7 @@
       "properties": {
         "message": {
           "additionalProperties": true,
-          "description": "The model's message, as Inspect writes a `ChatMessageAssistant`, every call in it included, each redacted call with its id and function only, and each changed call as it ran.",
+          "description": "The model's message, as Inspect writes a `ChatMessageAssistant`, every call in it included, each redacted call with its id and function only, and each changed call as it ran. Where the outcome is `reject`, the turn holds each call under an id the sentinel server issued, not the model's own id, and everything else in the answer names the call by that id.",
           "title": "Message",
           "type": "object"
         },
