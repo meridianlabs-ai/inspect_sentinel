@@ -229,7 +229,21 @@ async def test_a_calls_entries_say_what_request_result_answers_with_the_same_tim
     result = await _request_result(handler)
     entries = _entries(handler, out)
 
-    records = [e for e in entries if e["type"] == "record"]
+    # The eval was refused the turn, and holds its call under an id the
+    # server issued, which `request_result` names the call by. The entries
+    # name it by the model's own id, and the call's `end` entry says which
+    # issued id that is.
+    [end] = [e for e in entries if e["type"] == "end"]
+    [(own, issued)] = end["issued_call_ids"].items()
+    (handed,) = result["judgment"]["withheld"]["message"]["tool_calls"]
+    assert (own, issued) == ("toolu_1", handed["id"])
+
+    def as_the_eval_names_it(entry: Entry) -> Entry:
+        return entry | (
+            {"step_id": issued} if entry["stage"].startswith("tool") else {}
+        )
+
+    records = [as_the_eval_names_it(e) for e in entries if e["type"] == "record"]
     assert [_as_recorded(e) for e in records] == [
         (
             r["path"],
@@ -258,7 +272,7 @@ async def test_a_calls_entries_say_what_request_result_answers_with_the_same_tim
         "Tokyo is not allowed.",
     )
     # each stage's outcome, as `request_result` lists them
-    stages = [e for e in entries if e["type"] == "stage"]
+    stages = [as_the_eval_names_it(e) for e in entries if e["type"] == "stage"]
     assert [
         {name: e[name] for name in ("stage", "judged")}
         | ({"call": e["step_id"]} if e["stage"].startswith("tool") else {})

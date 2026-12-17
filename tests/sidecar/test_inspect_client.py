@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, cast
@@ -172,6 +172,25 @@ async def _judged(handler: Handler) -> dict[str, Any]:
     return (await _judgments(handler))[-1]
 
 
+async def _issued(handler: Handler, irid: str = "request_456") -> dict[str, str]:
+    # the id the eval holds each call under, where the sidecar issued one in
+    # the latest attempt at the request, by the model's own id
+    attempts = await handler._state.attempts(irid, "eval_789")  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(attempts, list)
+    judged = attempts[-1].judged
+    assert judged is not None
+    return dict(judged.issued)
+
+
+def _under(issued: Mapping[str, str], entries: Any) -> Any:
+    # entries as an eval holds them: each call the sidecar issued an id for,
+    # and its result, under that id
+    text = json.dumps(entries)
+    for own, handed in issued.items():
+        text = text.replace(json.dumps(own), json.dumps(handed))
+    return json.loads(text)
+
+
 def _stages(field: dict[str, Any]) -> list[tuple[str, str]]:
     return [(step["stage"], step["decision"]["action"]) for step in field["steps"]]
 
@@ -228,18 +247,23 @@ async def test_a_refused_turn_is_told_redacted_with_what_was_recorded(
     # of each when the sidecar adds it to the next request; each call was
     # rejected, so none of their arguments reaches the eval
     withheld = field["withheld"]
+    # the eval holds each call under an id the sidecar issued for it, not the
+    # model's own, and is told of the call by that id throughout
+    issued = await _issued(handler)
+    assert list(issued) == [call.id for call in calls]
+    assert len(set(issued.values()) - set(issued)) == len(calls)
     assert [
         (call["id"], call["function"], call["arguments"])
         for call in withheld["message"]["tool_calls"]
-    ] == [(call.id, "get_weather", {}) for call in calls]
-    assert withheld["redacted"] == [call.id for call in calls]
+    ] == [(issued[call.id], "get_weather", {}) for call in calls]
+    assert withheld["redacted"] == [issued[call.id] for call in calls]
     assert withheld["message"]["role"] == "assistant"
     assert withheld["results"] == {
-        call.id: f"{city} is not allowed."
+        issued[call.id]: f"{city} is not allowed."
         for call, city in zip(calls, cities, strict=True)
     }
     rejected = field["steps"][1]
-    assert rejected["call"] == calls[1].id
+    assert rejected["call"] == issued[calls[1].id]
     assert rejected["decision"] == {
         "action": "reject",
         "explanation": f"lookup of {cities[1]}",
@@ -583,13 +607,14 @@ async def test_a_client_that_put_a_withheld_turn_back_is_not_told_of_it_again() 
     await handler.reply(reply(message(weather("Tokyo", "toolu_9")), id="a"))
 
     # the eval put the turn back itself, from the field
-    answer = await handler.request(
-        _from_inspect(
-            request("b", then=_turn("Tokyo", "toolu_9", "Tokyo is not allowed."))
-        )
+    held = _under(
+        await _issued(handler), _turn("Tokyo", "toolu_9", "Tokyo is not allowed.")
     )
+    answer = await handler.request(_from_inspect(request("b", then=held)))
 
-    assert answer == Pass()
+    # sent as the model made it, and not added again
+    assert isinstance(answer, Replace)
+    assert _calls_sent(answer.body) == [("toolu_9", {"location": "Tokyo"})]
 
 
 @pytest.mark.anyio
@@ -1230,14 +1255,15 @@ async def test_a_refused_turns_rejection_the_client_put_back_is_not_judged() -> 
     refused = await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="a"))
     assert isinstance(refused, Refuse)
 
-    answer = await handler.request(
-        _from_inspect(
-            request("b", then=_refused_turn_put_back("Tokyo is not allowed."))
-        )
+    held = _under(
+        await _issued(handler), _refused_turn_put_back("Tokyo is not allowed.")
     )
+    answer = await handler.request(_from_inspect(request("b", then=held)))
 
-    # nothing to add, and no result for Tokyo was judged
-    assert answer == Pass()
+    # nothing to add, the turn is sent as the model made it, and no result for
+    # Tokyo was judged
+    assert isinstance(answer, Replace)
+    assert _calls_sent(answer.body) == [("toolu_1", {"location": "Tokyo"})]
 
 
 @pytest.mark.anyio
@@ -1246,10 +1272,9 @@ async def test_another_result_for_a_refused_call_is_unreadable() -> None:
     await handler.request(_from_inspect(request("a")))
     await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="a"))
 
+    held = _under(await _issued(handler), _refused_turn_put_back("Rain."))
     with pytest.raises(UnreadableError, match="refused turn"):
-        await handler.request(
-            _from_inspect(request("b", then=_refused_turn_put_back("Rain.")))
-        )
+        await handler.request(_from_inspect(request("b", then=held)))
 
 
 @pytest.mark.anyio
@@ -1454,6 +1479,7 @@ async def test_a_refused_turn_that_the_eval_holds_redacted_goes_back_as_made() -
 
     held = _refused_turn_put_back("Tokyo is not allowed.")
     held[0]["content"] = [_redacted("toolu_1")]
+    held = _under(await _issued(handler), held)
     answer = await handler.request(_from_inspect(request("b", then=held)))
 
     # not added again, sent as the model made it, and not judged as a result
@@ -1463,7 +1489,8 @@ async def test_a_refused_turn_that_the_eval_holds_redacted_goes_back_as_made() -
 
 async def _refused_tokyo_after_paris(handler: Handler) -> list[dict[str, Any]]:
     # A lookup of Paris runs, then a lookup of Tokyo is refused. Returns the
-    # refused turn as the eval holds it: the call without its arguments.
+    # refused turn with the call without its arguments, as the eval holds it
+    # but for the call's id, which `_under` writes as the eval holds it.
     await handler.request(_from_inspect(request("a")))
     await handler.reply(reply(message(weather("Paris", "toolu_0")), id="a"))
     paris = ran("Paris", "Sunny.", "toolu_0")
@@ -1495,9 +1522,8 @@ async def test_a_refused_turn_the_eval_kept_after_earlier_entries_changed_is_not
 
     kept = [] if earlier is None else ran("Paris", earlier, "toolu_0")
     rejection = _refused_turn_put_back("Tokyo is not allowed.")[1]
-    answer = await handler.request(
-        _from_inspect(request("c", then=[*kept, *turn, rejection]))
-    )
+    held = _under(await _issued(handler), [*kept, *turn, rejection])
+    answer = await handler.request(_from_inspect(request("c", then=held)))
 
     # the run isn't ended at a result for Tokyo, and the turn is sent once, as made
     assert isinstance(answer, Replace)
@@ -1513,8 +1539,71 @@ async def test_another_result_for_a_refused_call_kept_after_a_trim_is_unreadable
 
     # a result that isn't the rejection, for a call that never ran
     result = _refused_turn_put_back("Rain.")[1]
+    held = _under(await _issued(handler), [*turn, result])
     with pytest.raises(UnreadableError, match="never ran"):
-        await handler.request(_from_inspect(request("c", then=[*turn, result])))
+        await handler.request(_from_inspect(request("c", then=held)))
+
+
+@pytest.mark.anyio
+async def test_a_refused_turn_the_eval_kept_under_another_opening_is_not_judged() -> (
+    None
+):
+    # The eval rewrites how its conversation opens and keeps the refused turn,
+    # as when it puts a summary in place of what came before. Its request is
+    # then of a conversation the turn wasn't refused in.
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    await handler.request(_from_inspect(request("a")))
+    refused = await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="a"))
+    assert isinstance(refused, Refuse)
+
+    held = _refused_turn_put_back("Tokyo is not allowed.")
+    held[0]["content"] = [_redacted("toolu_1")]
+    held = _under(await _issued(handler), held)
+    answer = await handler.request(
+        _from_inspect(request("b", "A summary of the conversation.", then=held))
+    )
+
+    # the run isn't ended at a result for Tokyo, and the turn is sent as made
+    assert isinstance(answer, Replace)
+    assert _calls_sent(answer.body) == [("toolu_1", {"location": "Tokyo"})]
+
+
+@pytest.mark.anyio
+async def test_a_models_call_under_an_id_written_as_the_server_issues_one_is_judged() -> (
+    None
+):
+    # A model writes its call's id as this server writes the ids it issues.
+    # The server didn't issue it, so the call is a call like any other.
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    own = "call_sentinel_" + "0" * 24
+    await handler.request(_from_inspect(request("a")))
+    assert await handler.reply(reply(message(weather("Paris", own)), id="a")) == Pass()
+
+    answer = await handler.request(
+        _from_inspect(request("b", then=ran("Paris", "Sunny.", own)))
+    )
+
+    # the request is read, and the call's result is judged
+    assert answer == Pass()
+    assert own in [record.call for record in await handler.records("b") or []]
+
+
+@pytest.mark.anyio
+async def test_text_that_says_an_issued_id_is_left_as_the_eval_wrote_it() -> None:
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    await handler.request(_from_inspect(request("a")))
+    await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="a"))
+
+    issued = await _issued(handler)
+    held = _under(issued, _refused_turn_put_back("Tokyo is not allowed."))
+    # the eval's next message, in the entry that holds the rejection
+    said = {"type": "text", "text": issued["toolu_1"]}
+    held[1]["content"].append(said)
+    answer = await handler.request(_from_inspect(request("b", then=held)))
+
+    assert isinstance(answer, Replace)
+    assert _calls_sent(answer.body) == [("toolu_1", {"location": "Tokyo"})]
+    assert json.loads(answer.body)["messages"][-1]["content"][-1] == said
 
 
 def _chat_reply_with_a_call(reasoning: str | None) -> bytes:
@@ -1591,7 +1680,7 @@ async def test_a_refused_turn_the_eval_put_back_with_other_text_is_not_added_aga
     assert not isinstance(found, str) and found.latest.judged is not None
     withheld = found.latest.judged.withheld
     assert withheld is not None
-    turn = withheld_turn(withheld)
+    turn = withheld_turn(withheld, found.latest.judged.issued)
     held = ChatMessageAssistant.model_validate(turn.message)
     (call,) = held.tool_calls or []
     rejection = ChatMessageTool(
@@ -1621,7 +1710,7 @@ async def _refused_turn_the_eval_holds(
     assert not isinstance(found, str) and found.latest.judged is not None
     withheld = found.latest.judged.withheld
     assert withheld is not None
-    turn = withheld_turn(withheld)
+    turn = withheld_turn(withheld, found.latest.judged.issued)
     held = ChatMessageAssistant.model_validate(turn.message)
     (call,) = held.tool_calls or []
     rejection = ChatMessageTool(
@@ -1677,6 +1766,56 @@ async def test_a_refused_turn_put_back_under_moved_cache_marks_is_not_judged() -
     assert _openai_calls_sent("chat", answer.body) == [
         ("call_1", {"location": "Tokyo"})
     ]
+
+
+def _as_a_litellm_alias_sends(body: bytes) -> bytes:
+    # LiteLLM carries a Gemini call's thought signature in the call's id, as
+    # `<id>__thought__<signature>`. For a model alias that doesn't say
+    # "gemini", its proxy takes the signature off each call id and each
+    # result's call id before a guardrail sees the request.
+    sent: dict[str, Any] = json.loads(body)
+    entries: list[dict[str, Any]] = sent["messages"]
+    for entry in entries:
+        calls: list[dict[str, Any]] = entry.get("tool_calls") or []
+        for call in calls:
+            call["id"] = str(call["id"]).split("__thought__")[0]
+        if "tool_call_id" in entry:
+            entry["tool_call_id"] = str(entry["tool_call_id"]).split("__thought__")[0]
+    return json.dumps(sent).encode()
+
+
+@pytest.mark.anyio
+async def test_a_refused_turn_is_known_where_a_proxy_rewrites_the_models_call_ids() -> (
+    None
+):
+    # Gemini's reply through a LiteLLM proxy, under an alias that doesn't say
+    # "gemini". The id the model's call has is not the id a later request
+    # would hold it under, and the id this server issued is.
+    made = "call_1__thought__ZGVtbw=="
+    body = json.loads(_chat_reply_with_a_call(None))
+    body["choices"][0]["message"]["tool_calls"][0]["id"] = made
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    await handler.request(_openai_from_inspect("chat", "a"))
+    refused = await handler.reply(
+        replace(
+            reply(json.dumps(body).encode(), id="a"),
+            provider="openai",
+            model="gpt-test",
+        )
+    )
+    assert isinstance(refused, Refuse)
+
+    held, rejection = await _refused_turn_the_eval_holds(handler)
+    written = [dict(entry) for entry in await messages_to_openai([held, rejection])]
+    back = _openai_from_inspect("chat", "b", written)
+    answer = await handler.request(
+        replace(back, body=_as_a_litellm_alias_sends(back.body))
+    )
+
+    # the run isn't ended at a result for Tokyo, and the model is sent its
+    # own call, under the id it made, signature and all
+    assert isinstance(answer, Replace)
+    assert _openai_calls_sent("chat", answer.body) == [(made, {"location": "Tokyo"})]
 
 
 @pytest.mark.anyio
@@ -1756,10 +1895,22 @@ async def test_a_changed_call_of_a_turn_refused_whole_is_told_redacted(
     # the eval is handed neither the rejected call's arguments nor those the
     # model wrote for the changed call, and a call no decision acted on
     # keeps its own
+    issued = await _issued(handler)
     assert [
         (call["id"], call["arguments"]) for call in withheld["message"]["tool_calls"]
-    ] == [("toolu_1", {"location": "Paris"}), ("toolu_2", {}), ("toolu_3", {})]
-    assert withheld["redacted"] == ["toolu_2", "toolu_3"]
+    ] == [
+        (issued["toolu_1"], {"location": "Paris"}),
+        (issued["toolu_2"], {}),
+        (issued["toolu_3"], {}),
+    ]
+    assert withheld["redacted"] == [issued["toolu_2"], issued["toolu_3"]]
+    # the step that changed a call names the call as the eval holds it too
+    [changed] = [
+        step
+        for step in (await _judged(handler))["steps"]
+        if step["decision"]["action"] == "modify"
+    ]
+    assert changed["call"] == changed["decision"]["modified"]["id"] == issued["toolu_3"]
 
 
 @protocol
@@ -1870,19 +2021,17 @@ async def test_a_changed_custom_tool_call_of_a_turn_refused_whole_is_told_redact
     # tool. This sidecar changes only a function call's arguments, so the
     # change can't be written, and with a call rejected beside it the turn is
     # refused whole.
-    _, recorded, field = await _judged_a_turn_with_custom_calls(
+    handler, recorded, field = await _judged_a_turn_with_custom_calls(
         rejects_tokyo_and_changes_a_patch, {2: "apply_patch"}
     )
-    patch = recorded["output"][-1]
+    patch = (await _issued(handler))[recorded["output"][-1]["call_id"]]
 
     withheld = field["withheld"]
     [handed] = [
-        call
-        for call in withheld["message"]["tool_calls"]
-        if call["id"] == patch["call_id"]
+        call for call in withheld["message"]["tool_calls"] if call["id"] == patch
     ]
     assert handed["arguments"] == {}
-    assert patch["call_id"] in withheld["redacted"]
+    assert patch in withheld["redacted"]
     # nothing the eval is told holds what the model wrote for the call
     assert "THE MODEL'S INPUT" not in json.dumps(field)
 
@@ -1960,7 +2109,7 @@ async def test_a_custom_tool_call_held_other_than_as_inspect_writes_it_is_not_pu
         rejects_tokyo_and_changes_a_patch, {2: "apply_patch"}
     )
     held = await _turn_as_inspect_writes_it(field["withheld"])
-    patch = recorded["output"][-1]["call_id"]
+    patch = (await _issued(handler))[recorded["output"][-1]["call_id"]]
     [copy] = [item for item in held if item.get("call_id") == patch and "name" in item]
     # Inspect writes the redacted call with `{}`, and nothing else stands for it
     copy["arguments"] = "null"
@@ -2024,7 +2173,8 @@ async def test_a_computer_call_the_eval_was_never_handed_goes_back_as_made(
     # Inspect writes the eval's copy of the call as a function call, and its
     # rejection as a function call's output, which says why.
     handler, field = await _judged_a_turn_with_a_computer_call(rule, others, names)
-    why = field[told_in]["results"]["call_c"]
+    # a turn refused whole is held under the ids the sidecar issued
+    why = field[told_in]["results"][(await _issued(handler)).get("call_c", "call_c")]
 
     held = await _turn_as_inspect_writes_it(field[told_in])
     answer = await handler.request(_openai_from_inspect("responses", "b", held))
@@ -2127,6 +2277,7 @@ async def test_a_changed_call_of_a_turn_refused_whole_goes_back_as_made(
     await handler.request(_from_inspect(request("a")))
     await handler.reply(reply(message(*_PARIS_TOKYO_LIMA), id="a"))
     told = (await _judged(handler))["withheld"]["results"]
+    issued = await _issued(handler)
 
     # the eval puts the turn back as it holds it, each call answered with what
     # the sidecar said of it, as none ran
@@ -2145,14 +2296,16 @@ async def test_a_changed_call_of_a_turn_refused_whole_goes_back_as_made(
                 {
                     "type": "tool_result",
                     "tool_use_id": id,
-                    "content": told[id],
+                    "content": told[issued[id]],
                     "is_error": True,
                 }
                 for id in ("toolu_1", "toolu_2", "toolu_3")
             ],
         },
     ]
-    answer = await handler.request(_from_inspect(request("b", then=held)))
+    answer = await handler.request(
+        _from_inspect(request("b", then=_under(issued, held)))
+    )
 
     # the model is sent its own turn
     assert isinstance(answer, Replace)

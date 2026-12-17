@@ -627,6 +627,18 @@ class Conversation:
     """For each model, by what a message says (`sent_keys`), the most copies of it that any one of the conversation's requests sent that model. What a question before a generate goes by, since `sent` holds what any model was sent. Like `sent`, it counts a request once it goes to the provider, not when it is judged: one a person approved counts when the eval's resend is passed on."""
 
 
+@dataclass(frozen=True)
+class Issued:
+    """A call of a turn an eval was refused, which the eval holds under an id the sidecar issued."""
+
+    conversation: str
+    """The conversation the model made the call in."""
+    id: str
+    """The model's own id for the call."""
+    written: Amendment
+    """The call and its rejection, as inspect_ai writes them in the format of the request the turn was refused in."""
+
+
 @dataclass
 class Run:
     """What the sidecar keeps for one run."""
@@ -676,6 +688,9 @@ class Run:
         default_factory=dict[tuple[str, str], tuple[Format, Amendment]]
     )
     """For a run an eval names, the model's own calls that a decision acted on, by the conversation each was made in and its call id, each in the format its request was written in. The eval holds each with its id and function only, and each later request has the model's own call put back."""
+
+    issued: dict[str, Issued] = field(default_factory=dict[str, Issued])
+    """For a run an eval names, the calls of the turns the eval was refused, by the id the sidecar issued for each. The eval holds each call under that id, and each later request that holds it has the model's own id put back."""
 
 
 @dataclass(frozen=True)

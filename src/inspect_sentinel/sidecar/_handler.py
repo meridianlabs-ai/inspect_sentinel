@@ -159,6 +159,7 @@ from ._state import (
     Dropped,
     EndedOn,
     Held,
+    Issued,
     Made,
     MemoryState,
     NotJudged,
@@ -192,6 +193,7 @@ from ._wire import (
     entry_digests,
     grows,
     held_rejections,
+    issue_id,
     offered,
     read_opening,
     read_reply_noted,
@@ -200,6 +202,7 @@ from ._wire import (
     request_marks,
     request_stream,
     unredacted,
+    with_own_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -2644,6 +2647,11 @@ class Handler:
                 return _ANOTHER_EVALS
         run = await self._state.run(run_key)
         restored = False
+        # the calls of refused turns that an eval's request holds, with their
+        # rejections as the sidecar wrote them, by the model's own id
+        put_back: dict[str, Amendment] = {}
+        # the id the eval holds each of those calls under
+        handed: dict[str, str] = {}
         if sample is not None:
             if run.eval_id is None:
                 run.eval_id = sample.eval_id
@@ -2658,6 +2666,21 @@ class Handler:
                 # where it is known to be of that attempt, so that a request
                 # refused below is counted as `request_result` reports it.
                 run.requests.setdefault(attempt.request, []).append(attempt.tried)
+            # The eval holds each call of a turn it was refused under an id
+            # this sidecar issued. The model's own ids go back first, and the
+            # issued ids say which refused calls the request holds, whatever
+            # else of its conversation the eval dropped or rewrote.
+            body, issued = with_own_ids(
+                request.provider,
+                request.body,
+                {id: call.id for id, call in run.issued.items()},
+                request.format,
+            )
+            if body is not None:
+                request = replace(request, body=body)
+                restored = True
+            put_back = {run.issued[id].id: run.issued[id].written for id in issued}
+            handed = {run.issued[id].id: id for id in issued}
             # the eval holds the calls a decision acted on without their
             # arguments: the model's own go back before anything reads them
             written = request_format(request.provider, request.body, request.format)
@@ -2672,7 +2695,7 @@ class Handler:
                     if format == written
                 },
                 request.format,
-                refused=_refused_in(run, conversation_key),
+                refused=put_back,
             )
             if body is not None:
                 request = replace(request, body=body)
@@ -2709,40 +2732,46 @@ class Handler:
         # which of the two a result is of can't be told
         _calls(client)
         # A point this request doesn't continue from is kept for the requests
-        # that do: a run's key is shared by conversations that open alike. A
-        # client that was handed a rejected turn, as an Inspect eval is in the
-        # judgment it asked for, may already have put it back itself. Only an
-        # eval is handed the turn, so only its turn is known by its calls.
-        by_calls = sample is not None
-        holds = {_digest(message, by_calls) for message in messages}
+        # that do: a run's key is shared by conversations that open alike.
         continued = [
             rejected
             for rejected in conversation.rejected
             if rejected.sent < len(marks) and marks[rejected.sent] == rejected.mark
         ]
+        # Only an Inspect eval is handed a rejected turn, in the judgment it
+        # asked for, and may have put it back itself. It holds the turn's
+        # calls under the ids this sidecar issued, so its request holds a
+        # turn where it holds one of the turn's calls. Any other client's
+        # turn is known by what it says.
+        holds = set[str]() if named else {_digest(message) for message in messages}
         told = {
             rejected.sent: turns
             for rejected in continued
             if rejected.added
             and (
                 turns := [
-                    t for t in rejected.turns if _digest(t[0], by_calls) not in holds
+                    turn
+                    for turn in rejected.turns
+                    if not (
+                        any(call.id in put_back for call in turn[0].tool_calls or [])
+                        if named
+                        else _digest(turn[0]) in holds
+                    )
                 ]
             )
         }
-        # The rejections of refused turns the client put back itself. An eval
-        # may drop or rewrite earlier entries of its conversation and keep a
-        # refused turn, as when it trims the conversation. Its request then
-        # continues from no point the turn is kept at, so an eval's turn is
-        # looked for at every point of its conversation: the conversation
-        # holds each call id once, so the turn's calls say which turn it is.
-        refused = {
-            id: amendment
-            for rejected in (conversation.rejected if by_calls else continued)
-            for turn, written in zip(rejected.turns, rejected.written, strict=True)
-            if _digest(turn[0], by_calls) in holds
-            for id, amendment in written.items()
-        }
+        # the rejections of refused turns the client put back itself
+        refused = (
+            put_back
+            if named
+            else {
+                id: amendment
+                for rejected in continued
+                for turn, written in zip(rejected.turns, rejected.written, strict=True)
+                if _digest(turn[0]) in holds
+                for id, amendment in written.items()
+            }
+        )
         edited = [
             turn
             for turn in conversation.edited
@@ -2811,6 +2840,7 @@ class Handler:
             budget=budget,
             call=call,
         )
+        held.exchange.issued.update(handed)
         said = call_texts(request.provider, request.body, request.format)
         # a changed call's result is of the call that ran, whichever the client holds
         ran = {id: call for turn in edited for id, call in turn.modified.items()}
@@ -3250,12 +3280,23 @@ class Handler:
         written = (
             None if ends else await amendments(held.format, message, told, (), noted)
         )
+        # An eval is handed the turn, and may put it back in its next
+        # request. It holds each call under an id issued here, which says
+        # which call of which refused turn a later request holds.
+        issued = (
+            {id: issue_id() for id in told}
+            if written is not None and held.named
+            else {}
+        )
         held.exchange.withheld = Withheld(message, told, redacted=frozenset(acted_on))
+        held.exchange.issued.update(issued)
         held.exchange.message = why
         run.in_a_row[held.sample_attempt] = count
         if written is not None and held.named:
             for id in acted_on:
                 run.redacted[(held.conversation, id)] = (held.format, written[id])
+            for id, handed in issued.items():
+                run.issued[handed] = Issued(held.conversation, id, written[id])
         if written is None:
             return self._end(
                 held,
@@ -3704,6 +3745,7 @@ class Handler:
                 judging_time=attempt.judging_time,
                 billed=attempt.judging_usage,
                 reply_usage=attempt.reply_usage,
+                issued=attempt.judged.issued if attempt.judged is not None else None,
             ),
         )
 
@@ -4253,17 +4295,10 @@ def _opening(messages: Sequence[ChatMessage]) -> str:
     return digest.hexdigest()[:16]
 
 
-def _digest(message: ChatMessage, by_calls: bool = False) -> str:
+def _digest(message: ChatMessage) -> str:
     # What makes two messages the same turn. A reply the sidecar read, and the
     # same reply sent back in a later request, are read with different ids,
     # sources and provider details, so only what the turn says is compared.
-    # With `by_calls`, a turn with calls is known by its calls alone, as a
-    # conversation holds each call id once. That is for a request from an
-    # Inspect eval, which is handed a rejected turn and sends it back written
-    # by inspect_ai. The turn's text then doesn't always read as the reply's
-    # did: inspect_ai writes a newline before the text of a Chat Completions
-    # turn that holds reasoning and a placeholder for an empty turn, and its
-    # reader moves a later turn's text into a turn that had none.
     calls = [
         [call.id, call.function, call.arguments]
         for call in (
@@ -4272,24 +4307,11 @@ def _digest(message: ChatMessage, by_calls: bool = False) -> str:
         or []
     ]
     result = message.tool_call_id if isinstance(message, ChatMessageTool) else None
-    text = "" if by_calls and calls else message.text
     return hashlib.sha256(
         json.dumps(
-            [message.role, text, calls, result], sort_keys=True, default=str
+            [message.role, message.text, calls, result], sort_keys=True, default=str
         ).encode()
     ).hexdigest()
-
-
-def _refused_in(run: Run, conversation: str) -> dict[str, Amendment]:
-    # the model's own calls of the turns a conversation's client was refused,
-    # by call id
-    kept = run.conversations.get(conversation)
-    return {
-        id: own
-        for point in (kept.rejected if kept is not None else [])
-        for turn in point.written
-        for id, own in turn.items()
-    }
 
 
 def _redacted_in(run: Run, conversation: str) -> dict[str, tuple[Format, Amendment]]:

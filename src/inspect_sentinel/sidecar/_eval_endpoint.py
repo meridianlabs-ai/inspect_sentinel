@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +21,7 @@ from ._http import discard_within, read_within
 from ._inspect_client import (
     JudgingUsage,
     Judgment,
+    as_handed,
     judging_usage,
     judgment,
     records_json,
@@ -875,6 +877,9 @@ async def _answered(
         latest = found.latest
         # an eval that isn't sent results is told what it acts on and no more
         withheld = not (results and handler.eval_results)
+        # The eval holds each call of a turn it was refused under an id the
+        # sentinel server issued, and is told of the call by that id.
+        issued = latest.judged.issued if latest.judged is not None else {}
         return RequestResultResult(
             id=given.id,
             records="held",
@@ -882,7 +887,11 @@ async def _answered(
             reason=latest.reason,
             outcome=latest.outcome,
             message=latest.message,
-            recorded=records_json(found.records) if results else None,
+            recorded=(
+                [as_handed(record, issued) for record in records_json(found.records)]
+                if results
+                else None
+            ),
             judgment=(
                 judgment(
                     latest.judged,
@@ -900,7 +909,7 @@ async def _answered(
                 else [
                     StageRecord(
                         stage=outcome.stage,
-                        call=outcome.call,
+                        call=_handed(outcome.call, issued),
                         judged=outcome.judged,
                         reason=outcome.reason,
                     )
@@ -916,7 +925,7 @@ async def _answered(
                     id=review.id,
                     try_number=number,
                     stage=_ASKED_STAGE.validate_python(review.stage),
-                    call=review.call,
+                    call=_handed(review.call, issued),
                     asked=review.asked,
                     decision=_DECISION.validate_python(review.decision),
                     reason=review.reason,
@@ -1039,6 +1048,11 @@ def _judged_reply_response(judged: JudgedReply) -> Response:
     if judged.stream and not is_event_stream(headers.get("content-type", "")):
         headers["content-type"] = "text/event-stream"
     return Response(content=judged.body, status_code=judged.status, headers=headers)
+
+
+def _handed(call: str | None, issued: Mapping[str, str]) -> str | None:
+    # a call's id as the eval holds the call
+    return issued.get(call, call) if call is not None else None
 
 
 def _reply_record(reply: JudgedReply) -> ReplyRecord:

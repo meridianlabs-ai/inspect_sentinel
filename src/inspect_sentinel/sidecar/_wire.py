@@ -4,6 +4,7 @@ import functools
 import hashlib
 import json
 import re
+import secrets
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, TypeAlias, cast
@@ -418,6 +419,55 @@ async def amend_request(
         return Amended(None, frozenset(restored))
     request[api.conversation] = sent
     return Amended(json.dumps(request).encode(), frozenset(restored))
+
+
+def issue_id() -> str:
+    """An id of the sidecar's own for one call of a turn an eval is refused. The eval holds the call under it in place of the model's id, so a later request that holds the id holds that call, whatever else of the conversation the eval changed."""
+    return f"call_sentinel_{secrets.token_hex(12)}"
+
+
+def with_own_ids(
+    provider: str,
+    body: bytes,
+    issued: Mapping[str, str],
+    format: Format | None = None,
+) -> tuple[bytes | None, frozenset[str]]:
+    """A request with the model's own id put back in place of each id the sidecar issued, and the issued ids it held. The request is None if it holds none.
+
+    An eval holds each call of a turn it was refused under an id the sidecar issued, and writes the call and its result under that id. The model's id goes back in each call and each result that names the call, before anything else reads the request, so the provider is sent the id it made. Nothing else in the request is changed, though the body is written out again.
+
+    An id the sidecar didn't issue is left as it is, whatever it looks like: a model may write an id of its own as the sidecar writes one, and its call is a call like any other.
+
+    Args:
+        provider: Whose API the body is written for.
+        body: The request body.
+        issued: The model's own id for each id the sidecar issued.
+        format: Which API the body is written in, if the proxy said.
+    """
+    if not issued:
+        return None, frozenset()
+    request = json_object(body, "request")
+    api = _api(provider, request, format)
+    entries = _conversation(request, api)
+    sent = list(entries)
+    found: set[str] = set()
+    for index, entry in enumerate(entries):
+        named = {
+            *api.call_ids(entry),
+            *(
+                id
+                for element in api.results_in(entry)
+                if (id := api.result_of(element)[0]) is not None
+            ),
+        }
+        held = named & issued.keys()
+        if held:
+            sent[index] = api.renamed(entry, issued)
+            found |= held
+    if not found:
+        return None, frozenset()
+    request[api.conversation] = sent
+    return json.dumps(request).encode(), frozenset(found)
 
 
 def unredacted(
@@ -1280,6 +1330,9 @@ class _Api:
     # the results an entry of the conversation holds
     results_in: Callable[[object], list[object]]
     pick: Callable[[list[Any], str], tuple[Any, tuple[Any, ...]]]
+    # an entry with each call and result it holds named by another id, where
+    # one is given for its id
+    renamed: Callable[[object, Mapping[str, str]], object]
     # For an API where inspect_ai writes an eval's copy of some calls, from
     # its message alone, as calls of another kind or name than the model's
     # own: whether a call of the model's is put back in place of such a copy,
@@ -1313,6 +1366,7 @@ def _api_of(format: Format) -> _Api:
                 _anthropic.result_of,
                 _anthropic.results_in,
                 _anthropic.pick,
+                _anthropic.renamed,
             )
         case "openai-chat":
             from . import _openai
@@ -1329,6 +1383,7 @@ def _api_of(format: Format) -> _Api:
                 _openai.chat_result_of,
                 _openai.chat_results_in,
                 _openai.chat_pick,
+                _openai.chat_renamed,
             )
         case "openai-responses" | "openai-responses-compact":
             from . import _openai
@@ -1345,6 +1400,7 @@ def _api_of(format: Format) -> _Api:
                 _openai.responses_result_of,
                 _openai.responses_results_in,
                 _openai.responses_pick,
+                _openai.responses_renamed,
                 _openai.responses_put_back_from_plain,
                 _openai.responses_result_as,
             )

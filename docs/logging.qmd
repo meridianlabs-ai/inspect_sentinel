@@ -182,7 +182,7 @@ Every entry except `start` is about a call, and also has these fields:
 | `proxy_call_id` | The proxy's own id for the call, where it sent one. |
 | `eval_id`, `task`, `sample_id`, `epoch`, `sample_uuid`, `attempt`, `attempt_number`, `request_id` | For an eval's call: the sample that the call's `x-inspect-context` identifies, and the call's `x-irid`. Absent for other calls. |
 | `try_id` | For an eval's call: the server's id for this try of the call. The server counts tries across all calls, so a call's later tries have larger ids, but they aren't a count of the call's own tries. The resends of a call paused for a person are the exception: they keep the `try_id` of the try that paused the call, and each one the server passes on to the provider has its own `exchange`. This differs from a `review` entry's `try_number`. |
-| `stage`, `step_id` | For every type except `end`: the step that the entry is about. `step_id` is the tool call's id at a tool stage. At a generate stage it is the call's `x-irid`, or the `exchange` id where there is none. |
+| `stage`, `step_id` | For every type except `end`: the step that the entry is about. `step_id` is the tool call's id at a tool stage, as the model made it (see `issued_call_ids` under [end](#end)). At a generate stage it is the call's `x-irid`, or the `exchange` id where there is none. |
 
 There are five entry types:
 
@@ -221,6 +221,8 @@ Under `fail_closed`, if the server can't write the `start` entry, the record log
 | `discarded` | A retry whose result the server doesn't report to the eval, such as a retry that joined a call paused for a person. | Usually none. `judging_usage`, and `judging_time` if a person was asked, are filled in only when the call it joined had already ended. |
 
 `judging_time` is how long the sentinel took, in seconds. `judging_usage` is what the provider billed for each judge model. Both are in the same form that a connected eval receives. `reply_usage` is what the provider billed for the call's final reply, in Inspect's `ModelUsage` format, or null if the server read no reply. The `end` entry of the retry in which the call paused for a person has `operation: true`.
+
+An eval's call can also have `issued_call_ids`. When every tool call in a model's turn is rejected and the sample goes on, the eval is not sent the turn's tool calls under the model's ids: the server issues an id of its own for each, such as `call_sentinel_0f3a9c1e5b7d2a4c6e8f0b1d`, and the eval's log names the tool call by that id. The record log's entries name the tool call by the model's id, in `step_id`. `issued_call_ids` maps each model's id to the id the server issued for it, so you can match the two logs. `read_record_log()` applies it, and names each such step by the issued id, as the eval's log does.
 
 If you add up the `end` entries, each judge call, and each second the sentinel took, is counted exactly once.
 
