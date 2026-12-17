@@ -56,7 +56,7 @@ from ._review import (
     Question,
     UnknownQuestionError,
 )
-from ._sign import MIN_TOKEN_LENGTH, answer_values
+from ._sign import MIN_TOKEN_LENGTH, answer_values, close_values
 from ._state import NotJudged, Outcome
 
 PATH = "/sentinel/v1"
@@ -346,7 +346,11 @@ class SampleResultParams(EvalCall):
     )
     close_attempt: str | None = Field(
         default=None,
-        description="The attempt the eval is scoring for the last time, as the `attempt` in its requests' `x-inspect-context`, sent once the attempt sends no more requests. If the answer is of that attempt, the sentinel server closes it: it refuses a request of the attempt that arrives later, as one a proxy held or a client's retry does, and counts none, and it stops whatever of the attempt waited for a person, as `end_sample` does. A later attempt at the sample begins open. The answer's `final` says whether anything of the attempt was still in progress.",
+        description="The attempt the eval is scoring for the last time, as the `attempt` in its requests' `x-inspect-context`, sent once the attempt sends no more requests. If the answer is of that attempt, the sentinel server closes it: it refuses a request of the attempt that arrives later, as one a proxy held or a client's retry does, and counts none, and it stops whatever of the attempt waited for a person, as `end_sample` does. A later attempt at the sample begins open. The answer's `final` says whether anything of the attempt was still in progress. Sent with a `close_mac`.",
+    )
+    close_mac: str | None = Field(
+        default=None,
+        description='With `close_attempt`, an HMAC-SHA256, in hex, made with the eval\'s token over `json.dumps([str(v) for v in ["sample_result", eval_id, timestamp, sample_uuid, close_attempt]], separators=(",", ":"))`, with the call\'s own `timestamp`. Unlike the call\'s `mac`, it covers the sample and the attempt, so a `mac` copied from a call that only reads a sample cannot close an attempt. A call with a `close_attempt` whose `close_mac` is missing or isn\'t made so is refused with `unauthorized`, and closes nothing.',
     )
 
 
@@ -959,6 +963,23 @@ async def _answered(
             ),
         )
     if isinstance(given, SampleResultParams):
+        if holds and given.close_attempt is not None:
+            closes = close_values(
+                given.eval_id, given.timestamp, given.sample_uuid, given.close_attempt
+            )
+            try:
+                # asked again, as the token may have expired since
+                holds = await handler.holds_eval(
+                    given.eval_id,
+                    method,
+                    given.timestamp,
+                    given.close_mac or "",
+                    closes,
+                )
+            except UnauthorizedError as ex:
+                raise UnauthorizedError(
+                    f"The call's close_mac doesn't prove the sample and the attempt it closes, so the attempt isn't closed: {ex}"
+                ) from None
         run = (
             await handler.sample_result(
                 given.sample_uuid, given.eval_id, given.close_attempt

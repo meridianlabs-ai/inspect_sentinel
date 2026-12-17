@@ -2603,8 +2603,21 @@
             }
           ],
           "default": null,
-          "description": "The attempt the eval is scoring for the last time, as the `attempt` in its requests' `x-inspect-context`, sent once the attempt sends no more requests. If the answer is of that attempt, the sentinel server closes it: it refuses a request of the attempt that arrives later, as one a proxy held or a client's retry does, and counts none, and it stops whatever of the attempt waited for a person, as `end_sample` does. A later attempt at the sample begins open. The answer's `final` says whether anything of the attempt was still in progress.",
+          "description": "The attempt the eval is scoring for the last time, as the `attempt` in its requests' `x-inspect-context`, sent once the attempt sends no more requests. If the answer is of that attempt, the sentinel server closes it: it refuses a request of the attempt that arrives later, as one a proxy held or a client's retry does, and counts none, and it stops whatever of the attempt waited for a person, as `end_sample` does. A later attempt at the sample begins open. The answer's `final` says whether anything of the attempt was still in progress. Sent with a `close_mac`.",
           "title": "Close Attempt"
+        },
+        "close_mac": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With `close_attempt`, an HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [\"sample_result\", eval_id, timestamp, sample_uuid, close_attempt]], separators=(\",\", \":\"))`, with the call's own `timestamp`. Unlike the call's `mac`, it covers the sample and the attempt, so a `mac` copied from a call that only reads a sample cannot close an attempt. A call with a `close_attempt` whose `close_mac` is missing or isn't made so is refused with `unauthorized`, and closes nothing.",
+          "title": "Close Mac"
         }
       },
       "required": [

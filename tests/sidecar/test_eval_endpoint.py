@@ -68,6 +68,7 @@ from tests.sidecar._traffic import (
     posts_to_classifier,
     reply,
     request,
+    signed,
     weather,
     weather_rule,
 )
@@ -1354,8 +1355,18 @@ async def test_a_sample_s_totals_count_each_step_once() -> None:
     }
 
 
+def _closes(eval: dict[str, Any], attempt: str) -> str:
+    # the `close_mac` of a `sample_result` that closes the attempt of sample_123
+    return signed(
+        TOKEN,
+        ["sample_result", eval["eval_id"], eval["timestamp"], "sample_123", attempt],
+    )
+
+
 async def _sample_result(handler: Handler, **params: Any) -> dict[str, Any]:
     eval = await _eval(handler, "sample_result")
+    if "close_attempt" in params:
+        params["close_mac"] = _closes(eval, params["close_attempt"])
     async with _client(handler) as client:
         answered = await _call(
             client, "sample_result", {"sample_uuid": "sample_123"} | params | eval
@@ -1452,6 +1463,81 @@ async def test_closing_an_attempt_leaves_any_other_open(
 
     assert taken == Pass()
     assert after["final"] is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "proof", ["none", "a call's own mac", "another attempt's", "another sample's"]
+)
+async def test_an_attempt_is_closed_only_by_a_call_that_proves_which_it_closes(
+    proof: str,
+) -> None:
+    # A call's `mac` covers none of its parameters, so one copied from a call
+    # that only reads the sample would otherwise close any attempt.
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    eval = await _eval(handler, "sample_result")
+    sent = {
+        "none": {},
+        "a call's own mac": {"close_mac": eval["mac"]},
+        "another attempt's": {"close_mac": _closes(eval, "attempt_2")},
+        "another sample's": {
+            "close_mac": signed(
+                TOKEN,
+                [
+                    "sample_result",
+                    "eval_789",
+                    eval["timestamp"],
+                    "sample_9",
+                    "attempt_1",
+                ],
+            )
+        },
+    }[proof]
+
+    async with _client(handler) as client:
+        answered = await _call(
+            client,
+            "sample_result",
+            {"sample_uuid": "sample_123", "close_attempt": "attempt_1"} | sent | eval,
+        )
+    taken = await handler.request(_asked("b", "irid-2"))
+
+    assert answered["error"]["code"] == UNAUTHORIZED
+    assert "close_mac" in answered["error"]["message"]
+    # the attempt is open, and a read needs no such proof
+    assert taken == Pass()
+    assert (await _sample_result(handler))["final"] is False
+
+
+@pytest.mark.anyio
+async def test_a_close_isnt_taken_once_the_evals_token_is_no_longer_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    eval = await _eval(handler, "sample_result")
+    # the token expires between the call's proof and the close's
+    kept = iter([True, False])
+
+    async def holds_eval(*_: Any) -> bool:
+        return next(kept)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(handler, "holds_eval", holds_eval)
+        async with _client(handler) as client:
+            answered = await _call(
+                client,
+                "sample_result",
+                {"sample_uuid": "sample_123", "close_attempt": "attempt_1"}
+                | {"close_mac": _closes(eval, "attempt_1")}
+                | eval,
+            )
+
+    assert answered["error"]["code"] == UNKNOWN_SAMPLE
+    assert await handler.request(_asked("b", "irid-2")) == Pass()
 
 
 @pytest.mark.anyio
