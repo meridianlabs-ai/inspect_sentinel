@@ -4597,6 +4597,42 @@ async def test_a_sample_ended_while_a_request_is_prepared_asks_no_channel(
 
 
 @pytest.mark.anyio
+async def test_a_try_refused_because_its_attempt_closed_has_one_end_in_the_record_log() -> (
+    None
+):
+    # Two tries of one request arrive together. The second waits on the state
+    # while it is prepared; meanwhile the first asks a person through the
+    # eval, and the eval closes the attempt. The second is then refused as a
+    # closed attempt's, while the first's call is still kept.
+    out = io.StringIO()
+    state = _PausingState("x2", pause_at=1)
+    handler = _at_requests(state=state, record_log=StdoutRecordLog(out))
+    answers: list[Answer] = []
+
+    async def second() -> None:
+        answers.append(await handler.request(_from_eval("x2")))
+
+    async with _serving(handler):
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as group:
+                group.start_soon(second)
+                await state.paused.wait()
+                assert await handler.request(_from_eval("x")) is PENDING
+                await handler.sample_result("sample_123", "eval_789", "attempt_1")
+                state.resume.set()
+
+    [answer] = answers
+    assert isinstance(answer, Refuse)
+    ends = [
+        e["state"]
+        for e in _logged(handler, out)
+        if e["type"] == "end" and e["exchange"] == "x2"
+    ]
+    # the one written as it was refused, as a request no eval names
+    assert ends == ["not_judged"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("judging_timeout", "sdk_headers"),
     [(0.5, {}), (None, {"x-stainless-timeout": "0.5"})],

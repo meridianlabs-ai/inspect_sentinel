@@ -1936,7 +1936,13 @@ class Handler:
             if operation is not None:
                 into.judging_time += judging.attempt.judging_time
         where = judging.attempt.where
-        if self._entries is not None and where is not None:
+        # A try refused as no eval's, or as a closed attempt's, has its end
+        # already: the one written as it was refused.
+        if (
+            self._entries is not None
+            and where is not None
+            and not judging.attempt.end_logged
+        ):
             # Nor in what the record log has the call come to: the try's one
             # end, after the steps it is known not to have judged. Its judge
             # models' usage, and for a call a person was asked about its time,
