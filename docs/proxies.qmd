@@ -286,12 +286,12 @@ Each record log entry about a call has two ids:
 
 #### LiteLLM
 
-Each call that the guardrail judges carries its `exchange` id in LiteLLM's logs, as `inspect_sentinel_id` in the call's `spend_logs_metadata`. A call that the guardrail refused on a route it judges has it too. Match an entry's `exchange` to `inspect_sentinel_id` in LiteLLM's spend-log rows, or in the payload that its logging callbacks receive.
+The guardrail writes each judged call's `exchange` id into the call's `spend_logs_metadata`, as `inspect_sentinel_id`, a call it refused included. To find a record log entry's call in LiteLLM's logs, look for its `exchange` as `inspect_sentinel_id` in LiteLLM's spend-log rows, or in the payload that its logging callbacks receive.
 
 Don't match on the entry's `proxy_call_id`, which is LiteLLM's call id. LiteLLM files a successful call's spend-log row under the provider's reply id instead.
 
 ::: {.callout-note appearance="simple"}
-A call has no `inspect_sentinel_id` and no record log entry when the guardrail refuses it for its call type, or when `pass_unjudged` lets it through. A call on a route that LiteLLM doesn't show the guardrail has no record log entry, but can carry an `inspect_sentinel_id` its caller set, which the guardrail can't remove; an id in LiteLLM's logs doesn't by itself show that the guardrail judged the call. A call refused on `/v1/messages` has no `inspect_sentinel_id` in its spend-log row. The id is still in the payload that LiteLLM's logging callbacks receive.
+LiteLLM doesn't always log the id: a refused call's spend-log row can lack it. A caller can also set `spend_logs_metadata` itself, and on some requests LiteLLM logs the caller's value. So an `inspect_sentinel_id` in LiteLLM's logs doesn't by itself show that the guardrail judged the call, and the record log is the account of what it judged. A call has no record log entry when the guardrail refuses it for its call type, when `pass_unjudged` lets it through, or when it is on a route that LiteLLM doesn't show the guardrail.
 :::
 
 #### Envoy
