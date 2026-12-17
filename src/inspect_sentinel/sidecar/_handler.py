@@ -159,6 +159,7 @@ from ._state import (
     Dropped,
     EndedOn,
     Held,
+    Issued,
     Made,
     MemoryState,
     NotJudged,
@@ -192,6 +193,7 @@ from ._wire import (
     entry_digests,
     grows,
     held_rejections,
+    issue_id,
     offered,
     read_opening,
     read_reply_noted,
@@ -200,6 +202,7 @@ from ._wire import (
     request_marks,
     request_stream,
     unredacted,
+    with_own_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -318,21 +321,41 @@ _ENDED = "This call was not run, because a sentinel stopped the agent."
 
 
 @dataclass(frozen=True)
+class Attempted:
+    """What one attempt at a request an eval names left for `request_result`."""
+
+    records: list[Record]
+    """What was recorded during the attempt, in order."""
+    reviews: list[tuple[int, Review]]
+    """The record of each question a sentinel asked a person during the attempt, in order. Each comes with the number of the try that asked it, counted from 1."""
+    issued: Mapping[str, str]
+    """The id the eval holds a call under, for each call of the attempt the sidecar issued an id for, by the model's own id. It names the attempt's own calls: another attempt's reply may have held another call under the same id."""
+
+
+@dataclass(frozen=True)
 class RequestResult:
     """What happened to a request an eval names."""
 
     latest: Attempt
     """The latest attempt at it."""
-    records: list[Record]
-    """What was recorded, every attempt's in order."""
-    reviews: list[tuple[int, Review]]
-    """The record of each question a sentinel asked a person, in order. Each comes with the number of the try that asked it, counted from 1."""
+    attempts: list[Attempted]
+    """What each attempt at it left, in order."""
     judging_usage: dict[ModelUsed, ModelUsage]
     """What the provider billed for each model the sentinel called while judging every attempt, in the order first billed."""
     stages: list[StageOutcome]
     """Each stage the request reached whose outcome is known, in order: the steps the sentinel judged, and those it didn't."""
     failure: Failure | None = None
     """The provider's latest failed exchange, for a model call a person was asked about that is waiting for a resend because of that failure."""
+
+    @property
+    def records(self) -> list[Record]:
+        """What was recorded, every attempt's in order."""
+        return [record for attempt in self.attempts for record in attempt.records]
+
+    @property
+    def reviews(self) -> list[tuple[int, Review]]:
+        """The record of each question a sentinel asked a person, in order. Each comes with the number of the try that asked it, counted from 1."""
+        return [review for attempt in self.attempts for review in attempt.reviews]
 
 
 @dataclass(frozen=True)
@@ -2147,31 +2170,40 @@ class Handler:
             # as a retry of the request may have begun another attempt
             with anyio.move_on_after(min(left, _RESULT_POLL)):
                 await latest.settled.wait()
-        records: list[Record] = []
+        each: list[Attempted] = []
         usage: dict[ModelUsed, ModelUsage] = {}
-        for attempt in attempts:
+        for number, attempt in enumerate(attempts, 1):
             kept = await self._state.records(attempt.exchange)
             if kept is None:
                 return "dropped"
-            records.extend(kept)
+            each.append(
+                Attempted(
+                    list(kept),
+                    [
+                        (attempt.review_tries.get(review.id, number), review)
+                        for review in attempt.reviews
+                    ],
+                    # as it stands now: a wait above may have issued more
+                    dict(attempt.issued),
+                )
+            )
             # every attempt's judging was billed, a retried one's too
             for used, billed in attempt.judging_usage.items():
                 add_usage(usage, used, billed)
-        reviews = [
-            (attempt.review_tries.get(review.id, number), review)
-            for number, attempt in enumerate(attempts, 1)
-            for review in attempt.reviews
-        ]
+        # each step under the id the eval holds its call by, as its attempt
+        # issued it
         stages = reached(
-            [attempt.tried for attempt in attempts], latest.tried, self._watched_stages
+            [attempt.tried for attempt in attempts],
+            latest.tried,
+            self._watched_stages,
+            [found.issued for found in each],
         )
         if operation is None:
-            return RequestResult(latest, records, reviews, usage, stages)
+            return RequestResult(latest, each, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
         return RequestResult(
             latest,
-            records,
-            reviews,
+            each,
             usage,
             stages,
             failure=operation.failure if failed else None,
@@ -2644,6 +2676,9 @@ class Handler:
                 return _ANOTHER_EVALS
         run = await self._state.run(run_key)
         restored = False
+        # the calls of refused turns that an eval's request holds, by the id
+        # the eval holds each under
+        put_back: dict[str, Issued] = {}
         if sample is not None:
             if run.eval_id is None:
                 run.eval_id = sample.eval_id
@@ -2658,21 +2693,48 @@ class Handler:
                 # where it is known to be of that attempt, so that a request
                 # refused below is counted as `request_result` reports it.
                 run.requests.setdefault(attempt.request, []).append(attempt.tried)
+            # The eval holds each call of a turn it was refused under an id
+            # this sidecar issued. The model's own ids go back first, and the
+            # issued ids say which refused calls the request holds, whatever
+            # else of its conversation the eval dropped or rewrote.
+            body, issued = with_own_ids(
+                request.provider,
+                request.body,
+                {id: call.id for id, call in run.issued.items()},
+                request.format,
+            )
+            if body is not None:
+                request = replace(request, body=body)
+                restored = True
+            put_back = {id: run.issued[id] for id in issued}
+            if attempt is not None:
+                # Kept with the attempt from here. So one that is refused
+                # below, or whose reply fails, still says which calls of its
+                # request the eval holds under an issued id.
+                attempt.issued.update({back.id: id for id, back in put_back.items()})
             # the eval holds the calls a decision acted on without their
             # arguments: the model's own go back before anything reads them
             written = request_format(request.provider, request.body, request.format)
+            redacted_here = _redacted_in(run, conversation_key)
+            # A call put back is the call its issued id names, of the
+            # conversation it was refused in, whatever call another
+            # conversation of the run holds under the model's id.
+            for back in put_back.values():
+                own = run.redacted.get((back.conversation, back.id))
+                if own is None:
+                    redacted_here.pop(back.id, None)
+                else:
+                    redacted_here[back.id] = own
             body = unredacted(
                 request.provider,
                 request.body,
                 {
                     id: call
-                    for id, (format, call) in _redacted_in(
-                        run, conversation_key
-                    ).items()
+                    for id, (format, call) in redacted_here.items()
                     if format == written
                 },
                 request.format,
-                refused=_refused_in(run, conversation_key),
+                refused={back.id: back.written for back in put_back.values()},
             )
             if body is not None:
                 request = replace(request, body=body)
@@ -2709,40 +2771,53 @@ class Handler:
         # which of the two a result is of can't be told
         _calls(client)
         # A point this request doesn't continue from is kept for the requests
-        # that do: a run's key is shared by conversations that open alike. A
-        # client that was handed a rejected turn, as an Inspect eval is in the
-        # judgment it asked for, may already have put it back itself. Only an
-        # eval is handed the turn, so only its turn is known by its calls.
-        by_calls = sample is not None
-        holds = {_digest(message, by_calls) for message in messages}
+        # that do: a run's key is shared by conversations that open alike.
         continued = [
             rejected
             for rejected in conversation.rejected
             if rejected.sent < len(marks) and marks[rejected.sent] == rejected.mark
         ]
+        # Only an Inspect eval is handed a rejected turn, in the judgment it
+        # asked for, and may have put it back itself. It holds the turn's
+        # calls under the ids this sidecar issued, so its request holds a
+        # turn where it holds one of the turn's calls. Any other client's
+        # turn is known by what it says.
+        holds = set[str]() if named else {_digest(message) for message in messages}
+        # the model's ids of the calls put back that were refused in this
+        # conversation
+        back_here = {
+            back.id
+            for back in put_back.values()
+            if back.conversation == conversation_key
+        }
         told = {
             rejected.sent: turns
             for rejected in continued
             if rejected.added
             and (
                 turns := [
-                    t for t in rejected.turns if _digest(t[0], by_calls) not in holds
+                    turn
+                    for turn in rejected.turns
+                    if not (
+                        any(call.id in back_here for call in turn[0].tool_calls or [])
+                        if named
+                        else _digest(turn[0]) in holds
+                    )
                 ]
             )
         }
-        # The rejections of refused turns the client put back itself. An eval
-        # may drop or rewrite earlier entries of its conversation and keep a
-        # refused turn, as when it trims the conversation. Its request then
-        # continues from no point the turn is kept at, so an eval's turn is
-        # looked for at every point of its conversation: the conversation
-        # holds each call id once, so the turn's calls say which turn it is.
-        refused = {
-            id: amendment
-            for rejected in (conversation.rejected if by_calls else continued)
-            for turn, written in zip(rejected.turns, rejected.written, strict=True)
-            if _digest(turn[0], by_calls) in holds
-            for id, amendment in written.items()
-        }
+        # the rejections of refused turns the client put back itself
+        refused = (
+            {back.id: back.written for back in put_back.values()}
+            if named
+            else {
+                id: amendment
+                for rejected in continued
+                for turn, written in zip(rejected.turns, rejected.written, strict=True)
+                if _digest(turn[0]) in holds
+                for id, amendment in written.items()
+            }
+        )
         edited = [
             turn
             for turn in conversation.edited
@@ -2752,7 +2827,9 @@ class Handler:
         # the turn was made, as when a client rewrote earlier entries of its
         # conversation, can't be matched with the edit: its results would be
         # judged as of a call that didn't run.
-        if _edit_lost(run, conversation, edited, client):
+        if _edit_lost(
+            run, conversation, edited, client, {back.id for back in put_back.values()}
+        ):
             raise UnreadableError(
                 "The request holds a call this sentinel server changed or took out, after earlier entries of its conversation changed, so which call ran can't be told."
             )
@@ -3250,12 +3327,24 @@ class Handler:
         written = (
             None if ends else await amendments(held.format, message, told, (), noted)
         )
+        # An eval is handed the turn, and may put it back in its next
+        # request. It holds each call under an id issued here, which says
+        # which call of which refused turn a later request holds.
+        issued = (
+            {id: issue_id() for id in told}
+            if written is not None and held.named
+            else {}
+        )
         held.exchange.withheld = Withheld(message, told, redacted=frozenset(acted_on))
+        if held.attempt is not None:
+            held.attempt.issued.update(issued)
         held.exchange.message = why
         run.in_a_row[held.sample_attempt] = count
         if written is not None and held.named:
             for id in acted_on:
                 run.redacted[(held.conversation, id)] = (held.format, written[id])
+            for id, handed in issued.items():
+                run.issued[handed] = Issued(held.conversation, id, written[id])
         if written is None:
             return self._end(
                 held,
@@ -3704,6 +3793,7 @@ class Handler:
                 judging_time=attempt.judging_time,
                 billed=attempt.judging_usage,
                 reply_usage=attempt.reply_usage,
+                issued=attempt.issued,
             ),
         )
 
@@ -4253,17 +4343,10 @@ def _opening(messages: Sequence[ChatMessage]) -> str:
     return digest.hexdigest()[:16]
 
 
-def _digest(message: ChatMessage, by_calls: bool = False) -> str:
+def _digest(message: ChatMessage) -> str:
     # What makes two messages the same turn. A reply the sidecar read, and the
     # same reply sent back in a later request, are read with different ids,
     # sources and provider details, so only what the turn says is compared.
-    # With `by_calls`, a turn with calls is known by its calls alone, as a
-    # conversation holds each call id once. That is for a request from an
-    # Inspect eval, which is handed a rejected turn and sends it back written
-    # by inspect_ai. The turn's text then doesn't always read as the reply's
-    # did: inspect_ai writes a newline before the text of a Chat Completions
-    # turn that holds reasoning and a placeholder for an empty turn, and its
-    # reader moves a later turn's text into a turn that had none.
     calls = [
         [call.id, call.function, call.arguments]
         for call in (
@@ -4272,24 +4355,11 @@ def _digest(message: ChatMessage, by_calls: bool = False) -> str:
         or []
     ]
     result = message.tool_call_id if isinstance(message, ChatMessageTool) else None
-    text = "" if by_calls and calls else message.text
     return hashlib.sha256(
         json.dumps(
-            [message.role, text, calls, result], sort_keys=True, default=str
+            [message.role, message.text, calls, result], sort_keys=True, default=str
         ).encode()
     ).hexdigest()
-
-
-def _refused_in(run: Run, conversation: str) -> dict[str, Amendment]:
-    # the model's own calls of the turns a conversation's client was refused,
-    # by call id
-    kept = run.conversations.get(conversation)
-    return {
-        id: own
-        for point in (kept.rejected if kept is not None else [])
-        for turn in point.written
-        for id, own in turn.items()
-    }
 
 
 def _redacted_in(run: Run, conversation: str) -> dict[str, tuple[Format, Amendment]]:
@@ -4321,14 +4391,21 @@ def _edit_lost(
     conversation: Conversation,
     edited: Sequence[Edited],
     messages: Sequence[ChatMessage],
+    put_back: Collection[str],
 ) -> bool:
-    # whether the messages hold a call id of an edited turn of the run that
-    # isn't among those the request continues from
-    ids = _calls(messages) | {
-        message.tool_call_id
-        for message in messages
-        if isinstance(message, ChatMessageTool) and message.tool_call_id is not None
-    }
+    # Whether the messages hold a call id of an edited turn of the run that
+    # isn't among those the request continues from. A call of `put_back` is
+    # one of a turn an eval was refused, which the eval held under the id the
+    # sidecar issued for it, so it is no call of an edited turn, whatever id
+    # the model gave it.
+    ids = (
+        _calls(messages)
+        | {
+            message.tool_call_id
+            for message in messages
+            if isinstance(message, ChatMessageTool) and message.tool_call_id is not None
+        }
+    ) - set(put_back)
     # A call the model made in this conversation is its own, whatever id a
     # turn edited in another conversation of the run holds: a subagent's
     # model may number its calls as the agent's does. A conversation that

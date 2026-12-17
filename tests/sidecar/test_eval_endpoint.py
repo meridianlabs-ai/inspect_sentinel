@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -662,7 +663,14 @@ async def test_a_request_whose_reply_was_judged_is_decided(
         outcome,
         message,
     )
-    assert [record["call"] for record in result["recorded"]] == ["toolu_1"]
+    # a call of a turn the eval is refused is named by the id the eval holds
+    # it under, which the sentinel server issued, and any other by the model's
+    held = (
+        result["judgment"]["withheld"]["message"]["tool_calls"][0]["id"]
+        if outcome == "reject"
+        else "toolu_1"
+    )
+    assert [record["call"] for record in result["recorded"]] == [held]
 
 
 @pytest.mark.anyio
@@ -826,6 +834,30 @@ async def test_a_retried_request_holds_every_attempts_records() -> None:
         "reject",
         "proceed",
     ]
+
+
+@pytest.mark.anyio
+async def test_each_attempts_records_name_a_call_as_that_attempt_handed_it() -> None:
+    handler = await holding(Handler(weather_rule("reject", "Tokyo"), reject_status=503))
+    await handler.request(_asked("x1"))
+    await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="x1"))
+    first = await _request_result(handler)
+    # the client retries the request under the same id, and the model's next
+    # turn is refused too
+    await handler.request(_asked("x2"))
+    await handler.reply(reply(message(weather("Tokyo", "toolu_2")), id="x2"))
+
+    result = await _request_result(handler)
+
+    # each attempt's turn was refused under ids of its own, and what each
+    # attempt recorded names its call by the id that attempt issued
+    earlier, later = (
+        answered["judgment"]["withheld"]["message"]["tool_calls"][0]["id"]
+        for answered in (first, result)
+    )
+    assert earlier.startswith("call_sentinel_") and later.startswith("call_sentinel_")
+    assert earlier != later
+    assert [record["call"] for record in result["recorded"]] == [earlier, later]
 
 
 @protocol
@@ -1781,16 +1813,15 @@ async def test_a_rejected_turn_is_given_back_by_request_result() -> None:
 
     withheld = result["judgment"]["withheld"]
     assert withheld["message"]["role"] == "assistant"
-    assert withheld["results"] == {"toolu_1": "Tokyo is not allowed."}
-    # the rejected call's arguments never reach the eval
+    # the rejected call's arguments never reach the eval, and the eval holds
+    # the call under an id the sentinel server issued, not the model's own
     (call,) = withheld["message"]["tool_calls"]
-    assert (call["id"], call["function"], call["arguments"]) == (
-        "toolu_1",
-        "get_weather",
-        {},
-    )
+    assert (call["function"], call["arguments"]) == ("get_weather", {})
+    assert re.fullmatch(r"call_sentinel_[0-9a-f]{24}", call["id"])
     assert "view" not in call
-    assert withheld["redacted"] == ["toolu_1"]
+    assert withheld["results"] == {call["id"]: "Tokyo is not allowed."}
+    assert withheld["redacted"] == [call["id"]]
+    assert [step["call"] for step in result["judgment"]["steps"]] == [call["id"]]
 
 
 @pytest.mark.anyio

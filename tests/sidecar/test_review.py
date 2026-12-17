@@ -1172,6 +1172,44 @@ async def test_an_accepted_answer_is_not_the_end_while_another_call_is_judged() 
 
 
 @pytest.mark.anyio
+async def test_a_turn_a_person_rejected_whole_names_each_question_s_call_as_the_eval_holds_it() -> (
+    None
+):
+    handler = _reviewed()
+    async with _serving(handler) as client:
+        first = await _paused_question(
+            handler, client, weather("Oslo"), weather("Bergen", "toolu_2")
+        )
+        await _answer(client, first["id"], "reject", "Not Oslo today.")
+
+        # The turn isn't refused yet, as its second call may still run, so
+        # no id is issued and the first question's call has the model's id.
+        result = await _result(client, until="awaiting_review")
+        assert [review["call"] for review in result["reviews"]] == [
+            "toolu_1",
+            "toolu_2",
+        ]
+        (second,) = await _list_pending(client)
+        await _answer(client, second["id"], "reject", "Not Bergen either.")
+        result = await _result(client, until="decided")
+
+    # The turn is refused whole, and the eval is handed each call under an id
+    # the sentinel server issued. Every question's record names its call by
+    # that id from here on, the first's too.
+    assert result["outcome"] == "reject"
+    held = [
+        call["id"] for call in result["judgment"]["withheld"]["message"]["tool_calls"]
+    ]
+    assert all(id.startswith("call_sentinel_") for id in held)
+    assert [review["call"] for review in result["reviews"]] == held
+    assert [
+        step["call"]
+        for step in result["judgment"]["steps"]
+        if step["stage"] == "tool_call"
+    ] == held
+
+
+@pytest.mark.anyio
 async def test_a_judged_reply_has_the_sentinels_edits_in_it() -> None:
     handler = _reviewed()
     async with _serving(handler) as client:

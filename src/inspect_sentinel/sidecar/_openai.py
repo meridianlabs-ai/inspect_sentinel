@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from inspect_ai.model import (
@@ -887,6 +887,25 @@ def chat_results_in(entry: object) -> list[object]:
     return [entry] if chat_result_of(entry)[0] is not None else []
 
 
+def chat_renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # the message with each of its calls, and the call a tool message is the
+    # result of, named by the id it is renamed to
+    if not isinstance(entry, dict):
+        return entry
+    message = dict(cast("dict[str, Any]", entry))
+    if chat_call_ids(message):
+        message["tool_calls"] = [
+            {**cast("dict[str, Any]", call), "id": ids[id]}
+            if (id := _id(call, "id")) is not None and id in ids
+            else call
+            for call in cast("list[object]", message["tool_calls"])
+        ]
+    result = chat_result_of(message)[0]
+    if result is not None and result in ids:
+        message["tool_call_id"] = ids[result]
+    return message
+
+
 def chat_pick(rendered: list[Any], id: str) -> tuple[Any, tuple[Any, ...]]:
     calls = cast("list[Any]", cast("dict[str, Any]", rendered[0])["tool_calls"])
     call = next(call for call in calls if _id(call, "id") == id)
@@ -951,6 +970,14 @@ def responses_result_of(element: object) -> tuple[str | None, object]:
 
 def responses_results_in(entry: object) -> list[object]:
     return [entry] if responses_result_of(entry)[0] is not None else []
+
+
+def responses_renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # a call's item, or its output's, naming the call by the id it is renamed to
+    id = _call_id(entry) or responses_result_of(entry)[0]
+    if id is None or id not in ids:
+        return entry
+    return {**cast("dict[str, Any]", entry), "call_id": ids[id]}
 
 
 def responses_put_back_from_plain(call: object) -> bool:

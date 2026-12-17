@@ -229,7 +229,21 @@ async def test_a_calls_entries_say_what_request_result_answers_with_the_same_tim
     result = await _request_result(handler)
     entries = _entries(handler, out)
 
-    records = [e for e in entries if e["type"] == "record"]
+    # The eval was refused the turn, and holds its call under an id the
+    # server issued, which `request_result` names the call by. The entries
+    # name it by the model's own id, and the call's `end` entry says which
+    # issued id that is.
+    [end] = [e for e in entries if e["type"] == "end"]
+    [(own, issued)] = end["issued_call_ids"].items()
+    (handed,) = result["judgment"]["withheld"]["message"]["tool_calls"]
+    assert (own, issued) == ("toolu_1", handed["id"])
+
+    def as_the_eval_names_it(entry: Entry) -> Entry:
+        return entry | (
+            {"step_id": issued} if entry["stage"].startswith("tool") else {}
+        )
+
+    records = [as_the_eval_names_it(e) for e in entries if e["type"] == "record"]
     assert [_as_recorded(e) for e in records] == [
         (
             r["path"],
@@ -258,7 +272,7 @@ async def test_a_calls_entries_say_what_request_result_answers_with_the_same_tim
         "Tokyo is not allowed.",
     )
     # each stage's outcome, as `request_result` lists them
-    stages = [e for e in entries if e["type"] == "stage"]
+    stages = [as_the_eval_names_it(e) for e in entries if e["type"] == "stage"]
     assert [
         {name: e[name] for name in ("stage", "judged")}
         | ({"call": e["step_id"]} if e["stage"].startswith("tool") else {})
@@ -292,6 +306,49 @@ async def test_a_calls_entries_say_what_request_result_answers_with_the_same_tim
     assert {e["step_id"] for e in entries if e.get("stage") == "model_output"} == {
         "irid-1"
     }
+
+
+@pytest.mark.anyio
+async def test_a_try_the_provider_failed_says_which_ids_the_eval_held_its_calls_under() -> (
+    None
+):
+    out = io.StringIO()
+    handler = await holding(_logged(weather_rule("reject", "Tokyo"), out=out))
+    await handler.request(_from_eval())
+    await handler.reply(reply(message(weather("Tokyo"))))
+    (handed,) = (await _request_result(handler))["judgment"]["withheld"]["message"][
+        "tool_calls"
+    ]
+
+    # the eval puts the refused turn back, under the id it holds the call by,
+    # and the provider fails the request
+    put_back = [
+        {"role": "assistant", "content": [weather("Tokyo", handed["id"])]},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": handed["id"],
+                    "content": "Tokyo is not allowed.",
+                    "is_error": True,
+                }
+            ],
+        },
+    ]
+    later = replace(request("y", then=put_back), headers=inspect_headers(irid="irid-2"))
+    await handler.request(later)
+    await handler.reply(reply(b'{"type":"error"}', id="y", status=529))
+
+    # the try was not judged, and its `end` entry still says which issued id
+    # the call it held has
+    (end,) = [
+        e
+        for e in _entries(handler, out)
+        if e["type"] == "end" and e["request_id"] == "irid-2"
+    ]
+    assert end["state"] == "not_judged"
+    assert end["issued_call_ids"] == {"toolu_1": handed["id"]}
 
 
 @pytest.mark.anyio
