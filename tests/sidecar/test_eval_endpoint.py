@@ -836,6 +836,30 @@ async def test_a_retried_request_holds_every_attempts_records() -> None:
     ]
 
 
+@pytest.mark.anyio
+async def test_each_attempts_records_name_a_call_as_that_attempt_handed_it() -> None:
+    handler = await holding(Handler(weather_rule("reject", "Tokyo"), reject_status=503))
+    await handler.request(_asked("x1"))
+    await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="x1"))
+    first = await _request_result(handler)
+    # the client retries the request under the same id, and the model's next
+    # turn is refused too
+    await handler.request(_asked("x2"))
+    await handler.reply(reply(message(weather("Tokyo", "toolu_2")), id="x2"))
+
+    result = await _request_result(handler)
+
+    # each attempt's turn was refused under ids of its own, and what each
+    # attempt recorded names its call by the id that attempt issued
+    earlier, later = (
+        answered["judgment"]["withheld"]["message"]["tool_calls"][0]["id"]
+        for answered in (first, result)
+    )
+    assert earlier.startswith("call_sentinel_") and later.startswith("call_sentinel_")
+    assert earlier != later
+    assert [record["call"] for record in result["recorded"]] == [earlier, later]
+
+
 @protocol
 def asks_models() -> Protocol:
     # rejects Tokyo, after asking its role's model and a model it names

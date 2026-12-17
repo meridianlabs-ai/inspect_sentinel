@@ -878,8 +878,9 @@ async def _answered(
         # an eval that isn't sent results is told what it acts on and no more
         withheld = not (results and handler.eval_results)
         # The eval holds each call of a turn it was refused under an id the
-        # sentinel server issued, and is told of the call by that id.
-        issued = latest.judged.issued if latest.judged is not None else {}
+        # sentinel server issued, and is told of the call by that id. Each
+        # attempt names its own calls: what one recorded or asked is told
+        # under the ids that attempt issued.
         return RequestResultResult(
             id=given.id,
             records="held",
@@ -888,7 +889,11 @@ async def _answered(
             outcome=latest.outcome,
             message=latest.message,
             recorded=(
-                [as_handed(record, issued) for record in records_json(found.records)]
+                [
+                    as_handed(record, attempt.issued)
+                    for attempt in found.attempts
+                    for record in records_json(attempt.records)
+                ]
                 if results
                 else None
             ),
@@ -897,6 +902,7 @@ async def _answered(
                     latest.judged,
                     latest.outcome,
                     trimmed=withheld,
+                    issued=latest.issued,
                 )
                 if latest.state == "decided"
                 and latest.judged is not None
@@ -909,7 +915,7 @@ async def _answered(
                 else [
                     StageRecord(
                         stage=outcome.stage,
-                        call=_handed(outcome.call, issued),
+                        call=outcome.call,
                         judged=outcome.judged,
                         reason=outcome.reason,
                     )
@@ -925,7 +931,7 @@ async def _answered(
                     id=review.id,
                     try_number=number,
                     stage=_ASKED_STAGE.validate_python(review.stage),
-                    call=_handed(review.call, issued),
+                    call=_handed(review.call, attempt.issued),
                     asked=review.asked,
                     decision=_DECISION.validate_python(review.decision),
                     reason=review.reason,
@@ -934,7 +940,8 @@ async def _answered(
                     cause=review.cause,
                     resolved=review.resolved,
                 )
-                for number, review in found.reviews
+                for attempt in found.attempts
+                for number, review in attempt.reviews
             ]
             or None,
             failure=(

@@ -135,8 +135,6 @@ class Exchange:
     """Whether the request or reply was refused unjudged because it is of an attempt at the sample that another replaced, or of another attempt with the same number: not a sentinel's decision, and nobody waits for it."""
     usage: ModelUsage | None = None
     """What the provider billed for the model's reply, for a client that is refused it."""
-    issued: dict[str, str] = field(default_factory=dict[str, str])
-    """The id an eval holds a call under, for each call the sidecar issued an id for, by the model's own id: the calls of a turn the eval is refused in this exchange, and the calls of refused turns its request held. An eval is told of each such call by the issued id."""
 
 
 class SentinelModel(BaseModel):
@@ -243,6 +241,7 @@ def judgment(
     outcome: Literal["proceed", "reject", "terminate"],
     *,
     trimmed: bool,
+    issued: Mapping[str, str] | None = None,
 ) -> Judgment:
     """What was decided during an exchange, for the eval.
 
@@ -250,11 +249,10 @@ def judgment(
         exchange: What was decided during the exchange.
         outcome: What the exchange came to.
         trimmed: Whether to keep only what Inspect acts on, leaving out explanations, references, metadata and records.
+        issued: The id the eval holds a call under, for each call of the exchange the sidecar issued an id for, by the model's own id. Such a call is named by that id in everything the eval is told of it, as the eval names the call.
     """
     withheld, proposed = exchange.withheld, exchange.proposed
-    # a call the eval holds under an id the sidecar issued is named by that
-    # id in everything the eval is told of it, as the eval names the call
-    issued = exchange.issued
+    issued = issued or {}
     steps: list[SentinelStep] = []
     for step in exchange.judged:
         decision = step.decision if step.decision is not None else Decision.proceed()
