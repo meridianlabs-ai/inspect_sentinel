@@ -1564,15 +1564,23 @@ def _note_in_spend_logs(data: dict[str, Any], id: str | None) -> None:
     # sidecar's record log can be matched to them. It goes where LiteLLM keeps
     # its notes on the caller, as `_body` finds them, beside whatever else the
     # caller put there, and in place of a value the caller set under its name.
-    # A call with no exchange has no id, and only the caller's value is taken
-    # out.
+    # A call with no exchange has no id, and the caller's value is taken out of
+    # both fields: on a pass-through route the body is the caller's, and
+    # LiteLLM logs the call with both fields merged.
+    if id is None:
+        for field in ("litellm_metadata", "metadata"):
+            notes = data.get(field)
+            if isinstance(notes, dict):
+                _set_spend_logs_id(cast("dict[str, Any]", notes), None)
+        return
     own = "litellm_metadata" if "litellm_metadata" in data else "metadata"
     notes = data.get(own)
     if not isinstance(notes, dict):
-        if id is None:
-            return
         notes = data[own] = {}
-    notes = cast("dict[str, Any]", notes)
+    _set_spend_logs_id(cast("dict[str, Any]", notes), id)
+
+
+def _set_spend_logs_id(notes: dict[str, Any], id: str | None) -> None:
     spend = notes.get("spend_logs_metadata")
     kept = dict(cast("dict[str, Any]", spend)) if isinstance(spend, dict) else {}
     if id is not None:

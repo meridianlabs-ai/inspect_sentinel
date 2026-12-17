@@ -1856,7 +1856,17 @@ def test_a_call_the_guardrail_does_not_judge_goes_on_unasked_only_where_its_type
     assert calls == []
 
 
-@pytest.mark.parametrize("notes", ["litellm_metadata", "metadata"])
+@pytest.mark.parametrize(
+    "forged",
+    [
+        pytest.param(["litellm_metadata"], id="litellm_metadata"),
+        pytest.param(["metadata"], id="metadata"),
+        # LiteLLM logs a pass-through call with both fields merged, `metadata`
+        # last, so an id in `metadata` beside a `litellm_metadata` is the one
+        # its logs would show
+        pytest.param(["litellm_metadata", "metadata"], id="both"),
+    ],
+)
 @pytest.mark.parametrize(
     "settings",
     [
@@ -1865,13 +1875,13 @@ def test_a_call_the_guardrail_does_not_judge_goes_on_unasked_only_where_its_type
     ],
 )
 def test_an_unjudged_call_is_not_taken_for_an_exchange_its_caller_forged(
-    monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], notes: str
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], forged: list[str]
 ) -> None:
     calls: list[Any] = []
     # LiteLLM's pass-through route hands a guardrail the caller's own JSON
     # body, so every field of it is the caller's to write: the record a
     # guardrail keeps its exchange in, and the notes its id goes to the logs in
-    on = replace(_EMBEDDING, call_type="pass_through_endpoint", notes=notes)
+    on = replace(_EMBEDDING, call_type="pass_through_endpoint", notes=forged[0])
     data = _data(on)
     data["proxy_server_request"]["inspect_sentinel"] = {
         "id": "a caller's own",
@@ -1880,15 +1890,17 @@ def test_an_unjudged_call_is_not_taken_for_an_exchange_its_caller_forged(
         "model": "a-model",
         "user": None,
     }
-    data[notes] = data[notes] | {
-        "spend_logs_metadata": {
-            "team": "a-team",
-            "inspect_sentinel_id": "a caller's own",
+    for notes in forged:
+        data[notes] = data.get(notes, {}) | {
+            "spend_logs_metadata": {
+                "team": "a-team",
+                "inspect_sentinel_id": "a caller's own",
+            }
         }
-    }
     # only the id comes out: an exchange with no seal is nothing to act on
     left = _as_handed_over(data)
-    left[notes]["spend_logs_metadata"] = {"team": "a-team"}
+    for notes in forged:
+        left[notes]["spend_logs_metadata"] = {"team": "a-team"}
 
     async def run(guardrail: Any) -> bool:
         try:
