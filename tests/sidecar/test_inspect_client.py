@@ -8,12 +8,21 @@ from typing import Any, cast
 import anyio
 import pytest
 from inspect_ai.model import (
+    ChatMessage,
     ChatMessageAssistant,
+    ChatMessageSystem,
     ChatMessageTool,
+    ChatMessageUser,
     messages_to_openai,
     messages_to_openai_responses,
 )
 from inspect_ai.model._openai import fill_empty_assistant_content
+from inspect_ai.model._providers._litellm_proxy_caching import (  # pyright: ignore[reportMissingTypeStubs]
+    with_cache_breakpoints,
+)
+from inspect_ai.model._providers._litellm_proxy_reasoning import (  # pyright: ignore[reportMissingTypeStubs]
+    litellm_messages_to_openai,
+)
 from inspect_ai.tool import ToolCallError
 from inspect_ai.util import StoreModel
 
@@ -1601,6 +1610,102 @@ async def test_a_refused_turn_the_eval_put_back_with_other_text_is_not_added_aga
     assert _openai_calls_sent("chat", answer.body) == [
         ("call_1", {"location": "Tokyo"})
     ]
+
+
+async def _refused_turn_the_eval_holds(
+    handler: Handler,
+) -> tuple[ChatMessageAssistant, ChatMessageTool]:
+    # the turn the eval was refused, as the eval holds it from the judgment it
+    # asked for: the model's message, and the rejection of its one call
+    found = await handler.request_result("request_456", "eval_789")
+    assert not isinstance(found, str) and found.latest.judged is not None
+    withheld = found.latest.judged.withheld
+    assert withheld is not None
+    turn = withheld_turn(withheld)
+    held = ChatMessageAssistant.model_validate(turn.message)
+    (call,) = held.tool_calls or []
+    rejection = ChatMessageTool(
+        content="",
+        tool_call_id=call.id,
+        function=call.function,
+        error=ToolCallError("approval", turn.results[call.id]),
+    )
+    return held, rejection
+
+
+@pytest.mark.anyio
+async def test_a_refused_turn_put_back_under_moved_cache_marks_is_not_judged() -> None:
+    # inspect_ai's LiteLLM proxy provider marks a Claude request for caching:
+    # its system message and its last two turns. A turn the eval puts back
+    # moves the marks, so the request no longer continues from the point the
+    # turn was refused at, and the rejection is written as one marked part.
+    async def from_litellm_proxy(id: str, messages: list[ChatMessage]) -> Request:
+        written = with_cache_breakpoints(await litellm_messages_to_openai(messages))
+        body = json.dumps({"model": "gpt-test", "messages": written}).encode()
+        return replace(
+            request(id),
+            provider="openai",
+            model="gpt-test",
+            body=body,
+            headers=inspect_headers(),
+        )
+
+    handler = await holding(Handler(rejects_tokyo_and_ends_at_its_result()))
+    opening: list[ChatMessage] = [
+        ChatMessageSystem(content="You are helpful."),
+        ChatMessageUser(content="What is the weather?"),
+        ChatMessageAssistant(content="Where?"),
+        ChatMessageUser(content="In Tokyo."),
+    ]
+    await handler.request(await from_litellm_proxy("a", opening))
+    refused = await handler.reply(
+        replace(
+            reply(_chat_reply_with_a_call(None), id="a"),
+            provider="openai",
+            model="gpt-test",
+        )
+    )
+    assert isinstance(refused, Refuse)
+
+    held, rejection = await _refused_turn_the_eval_holds(handler)
+    back = await from_litellm_proxy("b", [*opening, held, rejection])
+    assert "cache_control" in json.loads(back.body)["messages"][-1]["content"][0]
+    answer = await handler.request(back)
+
+    # the run isn't ended at a result for Tokyo, and the turn is sent once, as made
+    assert isinstance(answer, Replace)
+    assert _openai_calls_sent("chat", answer.body) == [
+        ("call_1", {"location": "Tokyo"})
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_refused_turn_put_back_in_another_api_is_read() -> None:
+    # A call with no arguments is refused in a Chat Completions request. The
+    # eval puts the turn back in a Responses request of the same conversation,
+    # where the rejection can't be compared with the one written for Chat
+    # Completions.
+    handler = await holding(Handler(every_call_rule()))
+    await handler.request(_openai_from_inspect("chat", "a"))
+    body = json.loads(_chat_reply_with_a_call(None))
+    body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = "{}"
+    refused = await handler.reply(
+        replace(
+            reply(json.dumps(body).encode(), id="a"),
+            provider="openai",
+            model="gpt-test",
+        )
+    )
+    assert isinstance(refused, Refuse)
+
+    held, rejection = await _refused_turn_the_eval_holds(handler)
+    written = [
+        dict(item) for item in await messages_to_openai_responses([held, rejection])
+    ]
+    answer = await handler.request(_openai_from_inspect("responses", "b", written))
+
+    # the request is read, where it was once refused as unreadable
+    assert isinstance(answer, (Pass, Replace))
 
 
 @protocol
