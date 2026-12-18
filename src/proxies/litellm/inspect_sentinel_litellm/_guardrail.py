@@ -506,6 +506,11 @@ class LiteLLMGuardrail(CustomGuardrail):
             # it writes one. LiteLLM's logs can still show a caller's value.
             _note_in_spend_logs(data, None)
             if call_type in self._pass_unjudged:
+                # marked let through, so the hook LiteLLM runs as it sends the
+                # call to a model knows it, whatever LiteLLM names it there
+                exchanges = _exchanges(data, make=True)
+                if exchanges is not None:
+                    exchanges.passed.append(self)
                 return data
             # LiteLLM would send the call to a provider with nothing judged.
             # Refused whatever `unreachable_fallback` says, since the sidecar
@@ -800,9 +805,9 @@ class LiteLLMGuardrail(CustomGuardrail):
             named = [named]
         if not isinstance(named, list):
             return sent
-        kind = str(getattr(call_type, "value", call_type))
-        if kind not in _APIS and kind in self._pass_unjudged:
-            # let through unjudged wherever the guardrail meets it
+        if not isinstance(sent.get("proxy_server_request"), dict):
+            # not a request to the proxy, such as LiteLLM's own health checks
+            # of a model, so not one a fallback reached
             return sent
         exchanges = _exchanges(sent)
         if exchanges is not None and any(

@@ -1866,6 +1866,16 @@ _EMBEDDING = _On(
 )
 
 
+def _without_exchanges(data: dict[str, Any]) -> dict[str, Any]:
+    """The request, but for what the guardrails keep in LiteLLM's record of it."""
+    record = {
+        name: value
+        for name, value in data["proxy_server_request"].items()
+        if name != "inspect_sentinel"
+    }
+    return data | {"proxy_server_request": record}
+
+
 @pytest.mark.parametrize(
     ("settings", "let_through"),
     [
@@ -1897,13 +1907,14 @@ def test_a_call_the_guardrail_does_not_judge_goes_on_unasked_only_where_its_type
         if let_through:
             sent, reply = _exchange(guardrail, _EMBEDDING, data, False)
             assert sent is data and reply is None
-            # nothing is noted in a request the sentinel was never shown
-            assert data == handed_over
+            # nothing is noted in a request the sentinel was never shown but
+            # that the guardrail let it through, which no request can write
+            assert _without_exchanges(data) == handed_over
             streamed = _exchange(guardrail, _EMBEDDING, data, True)
             assert [_written(chunk) for chunk in streamed[1]] == [
                 _written(chunk) for chunk in _chat_stream()
             ]
-            assert data == handed_over
+            assert _without_exchanges(data) == handed_over
         else:
             with pytest.raises(HTTPException) as refused:
                 _exchange(guardrail, _EMBEDDING, data, False)
@@ -5347,7 +5358,8 @@ def _stand_in_provider(
 
     A model `failing` names is answered with a 500, as many times as it says. Where any model may fail, each call is recorded in `asked` as `route:model`.
     """
-    failing = failing if failing is not None else {}
+    # a copy, so cases that share a parameter each start with its failures
+    failing = dict(failing) if failing is not None else {}
 
     def answering(name: str, whole: Callable[[], Any]) -> Any:
         async def answer(http: HttpRequest) -> HttpResponse:
@@ -5878,6 +5890,56 @@ def _shows_a_tool_call(text: str) -> bool:
     A streamed chat reply splits an argument such as a city across deltas, and a Responses stream repeats the request's tools, a tool's name among them, so neither the argument nor the name shows that a tool call got out.
     """
     return any(mark in text for mark in ('"arguments"', '"partial_json"', '"tool_use"'))
+
+
+# the name the proxy's hook is shown, and the one LiteLLM gives the call as it
+# sends it to a model
+@pytest.mark.parametrize(
+    ("shown", "sent"),
+    [("image_generation", "aimage_generation"), ("moderation", "amoderation")],
+)
+def test_a_call_let_through_unjudged_is_let_go_as_litellm_sends_it_to_a_model(
+    monkeypatch: pytest.MonkeyPatch, shown: str, sent: str
+) -> None:
+    guardrail = _make(
+        monkeypatch, "https://sentinel.example", default_on=False, pass_unjudged=[shown]
+    )
+    data: dict[str, Any] = {
+        "model": "a-model",
+        "guardrails": ["sentinel"],
+        "metadata": {},
+        "proxy_server_request": {"body": {"model": "a-model"}},
+    }
+
+    async def run() -> Any:
+        try:
+            await guardrail.async_pre_call_hook(_USER, None, data, shown)
+            return await guardrail.async_pre_call_deployment_hook(data, sent)
+        finally:
+            await guardrail.aclose()
+
+    assert asyncio.run(run()) is data
+
+
+def test_a_call_litellm_makes_for_itself_is_not_taken_for_a_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # LiteLLM's health checks call a model with its own settings, its
+    # guardrails among them, and no request to the proxy
+    guardrail = _make(monkeypatch, "https://sentinel.example", default_on=False)
+    kwargs: dict[str, Any] = {
+        "model": "a-model",
+        "guardrails": ["sentinel"],
+        "messages": [{"role": "user", "content": "ping"}],
+    }
+
+    async def run() -> Any:
+        try:
+            return await guardrail.async_pre_call_deployment_hook(kwargs, "acompletion")
+        finally:
+            await guardrail.aclose()
+
+    assert asyncio.run(run()) is kwargs
 
 
 # LiteLLM takes a model's guardrails as a list or as one name
