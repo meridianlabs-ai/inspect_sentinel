@@ -150,7 +150,7 @@ An eval also gets a judged reply this way. When a sentinel asks a person about a
 
 ## Where to switch it on
 
-Switch the guardrail on for the whole proxy (`default_on`), for a key or team, by the request, or on the model a request asks for. LiteLLM then shows the guardrail the request once, before it sends any attempt at a model, and the reply it sends the caller once, whichever model wrote it, through its retries and fallbacks. The sentinel server judges both as one exchange. A provider's error that ends the request is shown to the server as how the request ended.
+Switch the guardrail on for the whole proxy (`default_on`), for a key or team, by the request, or on the model a request asks for. On the image generation and moderation routes LiteLLM doesn't apply a model's guardrails before the proxy's hook, so there switch it on in one of the other ways; switched on only for the model, it refuses those calls. LiteLLM then shows the guardrail the request once, before it sends any attempt at a model, and the reply it sends the caller once, whichever model wrote it, through its retries and fallbacks. The sentinel server judges both as one exchange. A provider's error that ends the request is shown to the server as how the request ended.
 
 A guardrail switched on only for a model that a request reaches by a fallback is never shown the request, and LiteLLM may run none of its reply hooks. So the guardrail refuses that attempt, with an error that says how to switch it on, and the fallback model isn't called.
 

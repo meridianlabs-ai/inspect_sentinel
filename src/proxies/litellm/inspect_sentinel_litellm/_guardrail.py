@@ -805,9 +805,10 @@ class LiteLLMGuardrail(CustomGuardrail):
             named = [named]
         if not isinstance(named, list):
             return sent
-        if not isinstance(sent.get("proxy_server_request"), dict):
+        if "proxy_server_request" not in sent:
             # not a request to the proxy, such as LiteLLM's own health checks
-            # of a model, so not one a fallback reached
+            # of a model, so not one a fallback reached. A record of another
+            # kind, null among them, is no proof of that, and is refused below.
             return sent
         exchanges = _exchanges(sent)
         if exchanges is not None and any(

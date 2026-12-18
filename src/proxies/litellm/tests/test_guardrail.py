@@ -5942,6 +5942,30 @@ def test_a_call_litellm_makes_for_itself_is_not_taken_for_a_fallback(
     assert asyncio.run(run()) is kwargs
 
 
+def test_an_attempt_whose_record_of_the_request_is_null_is_not_taken_for_a_health_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a fallback model's settings are merged into the attempt after LiteLLM
+    # writes its record, so the record can be replaced, null among the values
+    guardrail = _make(monkeypatch, "https://sentinel.example", default_on=False)
+    kwargs: dict[str, Any] = {
+        "model": "a-model",
+        "guardrails": ["sentinel"],
+        "metadata": {},
+        "proxy_server_request": None,
+    }
+
+    async def run() -> Any:
+        try:
+            return await guardrail.async_pre_call_deployment_hook(kwargs, "acompletion")
+        finally:
+            await guardrail.aclose()
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(run())
+    assert refused.value.status_code == 400
+
+
 # LiteLLM takes a model's guardrails as a list or as one name
 @pytest.mark.parametrize(
     "named", [["sentinel"], "sentinel"], ids=["a list", "one name"]
