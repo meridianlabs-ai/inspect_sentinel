@@ -27,7 +27,7 @@ guardrails:
 | Setting | Meaning |
 | --- | --- |
 | `api_base` | the sentinel server's address. The sentinel server listens on port 8900 unless it is started with another |
-| `mode` | both `pre_call` and `post_call`. A sentinel judges the tool calls in a reply, so the guardrail has to be shown replies as well as requests |
+| `mode` | both `pre_call` and `post_call`, as a list. A sentinel judges the tool calls in a reply, so the guardrail has to be shown replies as well as requests. LiteLLM's mode by tag (`tags` and `default`) is refused, since which hooks run would then turn on each request's tags |
 | `default_on` | `true` for LiteLLM to show the guardrail every request it shows a guardrail, whether or not the request or its key names this one, as far as the rest of LiteLLM's configuration allows. Without it, LiteLLM shows the guardrail only a request or a key that names it |
 | `unreachable_fallback` | optional: `fail_closed` refuses a call when the sentinel server gives no usable answer, and `fail_open` lets it through. A replaced request that LiteLLM can't take counts as no usable answer, and with `fail_open` its reply goes on unjudged. `fail_closed` unless set |
 | `timeout` | optional: how many seconds the sentinel server may take to answer. For a streamed reply, it counts from when the sentinel server has the whole reply, so neither a slow provider nor a caller slow to read is held to it. No limit unless set, because a sentinel may ask a person |

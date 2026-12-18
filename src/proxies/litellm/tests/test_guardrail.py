@@ -2206,6 +2206,28 @@ def test_sidecar_that_takes_longer_than_the_time_set_gives_no_usable_answer(
         pytest.param({"unreachable_fallback": "maybe"}, "fail_closed", id="fallback"),
         pytest.param({"event_hook": "pre_call"}, "post_call", id="shown no replies"),
         pytest.param({"event_hook": ["post_call"]}, "pre_call", id="shown no requests"),
+        # LiteLLM's mode by tag, where which hooks run turns on a request's tags
+        pytest.param(
+            {
+                "event_hook": {
+                    "tags": {"eval": ["pre_call", "post_call"]},
+                    "default": ["pre_call", "post_call"],
+                }
+            },
+            "mode by tag",
+            id="a mode by tag",
+        ),
+        pytest.param({"api_base": 8900}, "api_base", id="an address that is not text"),
+        pytest.param(
+            {"unreachable_fallback": ["fail_open"]}, "fail_closed", id="a fallback list"
+        ),
+        pytest.param({"timeout": 0}, "timeout", id="no time at all"),
+        pytest.param({"timeout": "30"}, "timeout", id="a timeout that is text"),
+        pytest.param({"timeout": True}, "timeout", id="a timeout that is a bool"),
+        pytest.param({"max_reply_bytes": "32MiB"}, "max_reply_bytes", id="a size as text"),
+        pytest.param({"max_reply_bytes": 0}, "max_reply_bytes", id="no size at all"),
+        pytest.param({"max_reply_bytes": 1.5}, "max_reply_bytes", id="a part byte"),
+        pytest.param({"max_reply_bytes": True}, "max_reply_bytes", id="a size that is a bool"),
         pytest.param({"sentinel_headers": ["a b"]}, "'a b'", id="not a header name"),
         pytest.param(
             {"sentinel_headers": "x-irid, Authorization"},
@@ -2264,6 +2286,17 @@ def test_setting_that_makes_no_sense_stops_the_guardrail_being_made(
         pytest.param({"pass_unjudged": ["acompletion"]}, id="a judged call type"),
         pytest.param({"sentinel_headers": {"x-team": False}}, id="a mapping"),
         pytest.param({"sentinel_headers": ["authorization"]}, id="a credential"),
+        pytest.param({"max_reply_bytes": "32MiB"}, id="a size as text"),
+        # LiteLLM hands the guardrail its own object for a mode by tag
+        pytest.param(
+            {
+                "mode": {
+                    "tags": {"eval": ["pre_call", "post_call"]},
+                    "default": ["pre_call", "post_call"],
+                }
+            },
+            id="a mode by tag",
+        ),
     ],
 )
 def test_a_setting_that_makes_no_sense_stops_litellm_starting(

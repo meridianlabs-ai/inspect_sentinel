@@ -359,21 +359,36 @@ class LiteLLMGuardrail(CustomGuardrail):
         pass_unjudged: str | list[str] | tuple[str, ...] | None = None,
         **kwargs: Any,
     ) -> None:
-        if not api_base:
+        if not isinstance(api_base, str) or not api_base:
             raise SettingsError("api_base must say where the sentinel server listens.")
-        if unreachable_fallback not in ("fail_closed", "fail_open"):
+        if not isinstance(unreachable_fallback, str) or unreachable_fallback not in (
+            "fail_closed",
+            "fail_open",
+        ):
             raise SettingsError(
                 f"unreachable_fallback is 'fail_closed' or 'fail_open', not {unreachable_fallback!r}."
             )
+        if timeout is not None and not _positive(timeout, float):
+            raise SettingsError(
+                f"timeout is a number of seconds above 0, not {timeout!r}."
+            )
+        if not _positive(max_reply_bytes, int):
+            raise SettingsError(
+                f"max_reply_bytes is a whole number of bytes above 0, not {max_reply_bytes!r}."
+            )
         # a sentinel judges tool calls in a reply, so one that is shown only
-        # requests would look installed and decide nothing
+        # requests would look installed and decide nothing. A mode by tag is
+        # refused: which hooks run would then turn on each request's tags.
         mode = kwargs.get("event_hook")
-        modes = (
-            {mode} if isinstance(mode, str) else set(cast("Iterable[Any]", mode or ()))
-        )
-        if not {"pre_call", "post_call"} <= {
-            str(getattr(m, "value", m)) for m in modes
-        }:
+        if isinstance(mode, str):
+            modes: list[Any] = [mode]
+        elif isinstance(mode, (list, tuple)):
+            modes = list(cast("Iterable[Any]", mode))
+        else:
+            raise SettingsError(
+                "mode must be a list naming both pre_call and post_call, not a mode by tag."
+            )
+        if not {"pre_call", "post_call"} <= {str(getattr(m, "value", m)) for m in modes}:
             raise SettingsError("mode must list both pre_call and post_call.")
         self._base = api_base.rstrip("/")
         self._url = self._base + _PATH
@@ -1457,6 +1472,15 @@ class _Relay:
         self._unsent.clear()
         self._unsent_bytes = 0
         self._room.set()
+
+
+def _positive(value: object, kind: type) -> bool:
+    # a number LiteLLM's config gives as it is, `true` not among them
+    if isinstance(value, bool):
+        return False
+    if kind is int:
+        return isinstance(value, int) and value > 0
+    return isinstance(value, (int, float)) and value > 0 and value != float("inf")
 
 
 def _names(listed: object, key: str) -> list[str]:
