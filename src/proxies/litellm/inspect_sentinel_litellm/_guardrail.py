@@ -794,7 +794,11 @@ class LiteLLMGuardrail(CustomGuardrail):
         if not isinstance(kwargs, dict):
             return kwargs
         sent = cast("dict[str, Any]", kwargs)
-        if not isinstance(sent.get("guardrails"), list):
+        named: Any = sent.get("guardrails")
+        # LiteLLM takes a model's guardrails as a list or as one name
+        if isinstance(named, str):
+            named = [named]
+        if not isinstance(named, list):
             return sent
         kind = str(getattr(call_type, "value", call_type))
         if kind not in _APIS and kind in self._pass_unjudged:
@@ -806,9 +810,13 @@ class LiteLLMGuardrail(CustomGuardrail):
             for g in exchanges.passed
         ):
             return sent
+        # asked of a copy, so the attempt LiteLLM sends keeps its own spelling
+        asked: dict[str, Any] = (
+            sent if named is sent.get("guardrails") else {**sent, "guardrails": named}
+        )
         if (
             self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]
-                data=sent, event_type=GuardrailEventHooks.pre_call
+                data=asked, event_type=GuardrailEventHooks.pre_call
             )
             is not True
         ):
@@ -1713,7 +1721,8 @@ def _exchanges(data: dict[str, Any], *, make: bool = False) -> _Exchanges | None
     kept = record.get(_KEPT)
     if isinstance(kept, _Exchanges):
         return kept
-    if kept is not None or not make:
+    # a value of any other kind there, null among them, is none of ours
+    if _KEPT in record or not make:
         return None
     kept = record[_KEPT] = _Exchanges()
     return kept

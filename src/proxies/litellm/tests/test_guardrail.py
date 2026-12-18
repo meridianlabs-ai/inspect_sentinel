@@ -2009,6 +2009,7 @@ def test_an_unjudged_call_is_not_taken_for_an_exchange_its_caller_forged(
         ),
         pytest.param([{"id": "a caller's own"}], id="a list"),
         pytest.param("a caller's own", id="text"),
+        pytest.param(None, id="null"),
     ],
 )
 def test_a_hook_acts_only_on_exchanges_a_guardrail_in_litellm_opened(
@@ -5571,7 +5572,8 @@ def test_each_judged_route_through_litellm_asks_the_sentinel_and_keeps_a_refused
     assert len(asked) == 1
     assert [call["method"] for call in calls] == ["judge_request", "judge_reply"]
     assert "Not allowed." in answer.text
-    assert "Paris" not in answer.text and "not-a-real-compaction" not in answer.text
+    assert not _shows_a_tool_call(answer.text)
+    assert "not-a-real-compaction" not in answer.text
     if not streamed:
         assert answer.status_code == 403
 
@@ -5634,7 +5636,7 @@ def test_a_reply_goes_to_the_sentinel_that_was_asked_about_its_request_when_lite
     ]
     assert calls[1 - kept_by] == []
     assert "Not allowed." in answer.text
-    assert "Paris" not in answer.text
+    assert not _shows_a_tool_call(answer.text)
 
 
 def test_litellm_started_from_its_config_sends_every_call_of_a_name_to_its_first_entry(
@@ -5870,8 +5872,20 @@ def test_a_sentinel_switched_on_for_the_first_model_a_request_asks_for_judges_it
     assert calls[1]["params"]["id"] == calls[0]["params"]["id"]
 
 
+def _shows_a_tool_call(text: str) -> bool:
+    """Whether a reply, whole or streamed, carries a tool call's arguments.
+
+    A streamed chat reply splits an argument such as a city across deltas, and a Responses stream repeats the request's tools, a tool's name among them, so neither the argument nor the name shows that a tool call got out.
+    """
+    return any(mark in text for mark in ('"arguments"', '"partial_json"', '"tool_use"'))
+
+
+# LiteLLM takes a model's guardrails as a list or as one name
+@pytest.mark.parametrize(
+    "named", [["sentinel"], "sentinel"], ids=["a list", "one name"]
+)
 def test_a_sentinel_switched_on_only_for_a_fallback_model_refuses_the_call(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, named: object
 ) -> None:
     # LiteLLM shows the guardrail nothing of the request before it sends the
     # attempt at the fallback, and may run none of its reply hooks
@@ -5890,7 +5904,7 @@ def test_a_sentinel_switched_on_only_for_a_fallback_model_refuses_the_call(
                 {
                     "model_name": "b-model",
                     "model": "working",
-                    "guardrails": ["sentinel"],
+                    "guardrails": named,
                 },
             ],
             fallbacks=[{"a-model": ["b-model"]}],
@@ -5905,7 +5919,7 @@ def test_a_sentinel_switched_on_only_for_a_fallback_model_refuses_the_call(
     assert asked == ["openai-chat:broken"]
     assert calls == []
     assert answer.status_code >= 400
-    assert "Paris" not in answer.text
+    assert not _shows_a_tool_call(answer.text)
 
 
 def test_guardrails_of_one_name_that_differ_but_for_where_their_sidecars_are_are_warned_of(
