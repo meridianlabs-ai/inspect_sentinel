@@ -271,6 +271,9 @@ _GATEWAY_TOOLS = (
     "judged, so it is refused."
 )
 
+# the refusal of a call of a judged kind that LiteLLM kept no record of
+_NO_RECORD = "A request LiteLLM kept no record of can't be judged, so it is refused."
+
 
 def _gateway_runs(tools: object) -> bool:
     # whether LiteLLM's MCP gateway would take the request's MCP tools, by
@@ -414,7 +417,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         """Put a request to the sidecar. LiteLLM sends on `data`, which is changed in place when the sidecar replaces the request.
 
         Raises:
-            HTTPException: The request is refused, by the sidecar, because its call type is one the guardrail doesn't judge and `pass_unjudged` doesn't name, because it sets a field LiteLLM rewrites it from, such as `extra_body`, or because it has an MCP tool that LiteLLM's MCP gateway would run, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`. LiteLLM answers the caller with it in the error format of the route.
+            HTTPException: The request is refused, by the sidecar, because its call type is one the guardrail doesn't judge and `pass_unjudged` doesn't name, because LiteLLM kept no record of the request as the caller sent it, because it sets a field LiteLLM rewrites it from, such as `extra_body`, or because it has an MCP tool that LiteLLM's MCP gateway would run, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`. LiteLLM answers the caller with it in the error format of the route.
         """
         _withhold_inspect_headers(data)
         api = _APIS.get(call_type)
@@ -456,6 +459,15 @@ class LiteLLMGuardrail(CustomGuardrail):
             # so the sidecar could judge neither. Refused whatever
             # `unreachable_fallback` says.
             raise HTTPException(400, _GATEWAY_TOOLS)
+        kept: object = data.get("proxy_server_request")
+        if not isinstance(kept, dict) or not isinstance(
+            cast("dict[str, Any]", kept).get("body"), dict
+        ):
+            # The sidecar is shown the request as LiteLLM kept it from the
+            # caller. With no such record there is nothing to show it, so the
+            # call is refused whatever `unreachable_fallback` says, as LiteLLM
+            # would send it to a provider unjudged.
+            raise HTTPException(400, _NO_RECORD)
         try:
             record = _record(data)
             sent = _body(data, record)

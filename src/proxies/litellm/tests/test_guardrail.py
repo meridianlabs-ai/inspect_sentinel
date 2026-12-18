@@ -1050,6 +1050,43 @@ def test_a_request_with_an_mcp_tool_litellms_gateway_would_run_is_refused_unaske
     assert calls == []
 
 
+@pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(None, id="no record"),
+        pytest.param({"headers": {}}, id="no body"),
+    ],
+)
+@pytest.mark.parametrize("on", [_MESSAGES, _CHAT, _RESPONSES])
+def test_a_request_litellm_kept_no_record_of_is_refused_unasked(
+    monkeypatch: pytest.MonkeyPatch, on: _On, record: Any, fallback: str
+) -> None:
+    calls: list[Any] = []
+    data = _data(on)
+    # LiteLLM shows a guardrail some requests of a kind it judges, such as the
+    # turns of a Responses websocket on some releases, with no record of the
+    # request as the caller sent it, which is what the sidecar is shown
+    if record is None:
+        del data["proxy_server_request"]
+    else:
+        data["proxy_server_request"] = record
+
+    # refused, even where LiteLLM is set to let through what wasn't judged
+    with _serving(_scripted(calls)) as url:
+        with pytest.raises(HTTPException) as refused:
+            _exchange(
+                _make(monkeypatch, url, unreachable_fallback=fallback),
+                on,
+                data,
+                False,
+            )
+
+    assert refused.value.status_code == 400
+    assert "no record" in str(refused.value.detail)
+    assert calls == []
+
+
 def test_a_request_with_an_mcp_tool_the_provider_runs_is_asked_about(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
