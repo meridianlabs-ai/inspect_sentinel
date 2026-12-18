@@ -46,6 +46,7 @@ LOCKED_JOBS = {
 }
 BUILD_REQUIREMENTS = "scripts/build-dist/requirements.txt"
 SHARED_BUILD = SHARED_ACTIONS + ".github/workflows/build-python-dist.yml@"
+SHARED_RELEASE_PLEASE = SHARED_ACTIONS + ".github/workflows/release-please-python.yml@"
 PUBLISH_STEPS = ("actions/download-artifact@", "pypa/gh-action-pypi-publish@")
 DOWNLOAD_INPUTS = {
     "artifact-ids": "${{ needs.build.outputs.artifact-id }}",
@@ -328,9 +329,27 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
         needs = job.get("needs", [])
         assert "build" in ([needs] if isinstance(needs, str) else needs), where
         assert job["steps"][0].get("with") == DOWNLOAD_INPUTS, where
-    build = yaml.safe_load((WORKFLOWS / "publish.yaml").read_text())["jobs"]["build"]
+    build = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["build"]
     assert build["uses"].startswith(SHARED_BUILD), build["uses"]
     assert re.fullmatch(r"[0-9a-f]{40}", build["uses"].split("@")[1].split()[0])
+
+
+# Packages are built and published only in the run that created the release,
+# and only when the shared Release Please workflow reports a release it checked.
+# No workflow publishes on a release event, which starts for any release.
+def test_publish_runs_only_for_a_checked_release() -> None:
+    gate = "${{ needs.release-please.outputs.release_created }}"
+    for path in workflows():
+        config = yaml.safe_load(path.read_text())
+        # PyYAML reads the `on` key as True.
+        triggers = config.get(True, config.get("on"))
+        assert "release" not in (triggers or {}), path.name
+    jobs = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    assert jobs["release-please"]["uses"].startswith(SHARED_RELEASE_PLEASE)
+    for name in ("build", "publish", "docs", "announce"):
+        needs = jobs[name]["needs"]
+        assert "release-please" in ([needs] if isinstance(needs, str) else needs), name
+        assert jobs[name]["if"] == gate, name
 
 
 # pip installs skip uv.lock, so they may only add local packages without their
