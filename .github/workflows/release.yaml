@@ -29,8 +29,9 @@ jobs:
   # The build checks out this run's commit, but Release Please can release an
   # earlier merge than the one that started the run (a queued run on main).
   # Build only when the release tag is this run's commit, so the package and
-  # the docs are the tagged code. A rerun keeps the run's commit, so it fails
-  # here again: publish that release from its tag by hand.
+  # the docs are the tagged code. If the tag could not be read, rerun the
+  # failed jobs once the lookup works. If the commits differ, a rerun keeps the
+  # run's commit and fails again: recover that release from its tag by hand.
   release-commit:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created }}

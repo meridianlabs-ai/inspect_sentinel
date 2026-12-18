@@ -7,8 +7,10 @@
 # through the shared action. Testing against the newest releases happens in
 # meridianlabs-ai/canaries, outside this repository.
 
+import os
 import pathlib
 import re
+import subprocess
 import tomllib
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -372,6 +374,57 @@ def test_publish_runs_only_for_a_checked_release() -> None:
 def job_needs(job: dict[str, Any]) -> list[str]:
     needs = job.get("needs", [])
     return [needs] if isinstance(needs, str) else needs
+
+
+TAGGED = "b09f3276a3dbb7e1d2cc4700f56a512cb639a534"
+OTHER = "d3a46c6bbafb50f12cffc6fb6974f5f9b24f76e4"
+
+
+# The release-commit step, run as Actions runs it, with a stand-in for the gh
+# lookup of the tag's commit: only a successful lookup of the run's own commit
+# lets the build go ahead.
+@pytest.mark.parametrize(
+    "lookup_sha,lookup_exit,passes",
+    [
+        (TAGGED, 0, True),
+        (OTHER, 0, False),
+        (TAGGED, 1, False),
+    ],
+)
+def test_release_commit_step(
+    tmp_path: pathlib.Path, lookup_sha: str, lookup_exit: int, passes: bool
+) -> None:
+    job = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    script = job["release-commit"]["steps"][0]["run"]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        '#!/bin/sh\nprintf \'%s\\n\' "$*" > "$GH_ARGS"\n'
+        'printf \'%s\\n\' "$LOOKUP_SHA"\nexit "$LOOKUP_EXIT"\n'
+    )
+    gh.chmod(0o755)
+    args = tmp_path / "gh-args"
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GH_ARGS": str(args),
+        "LOOKUP_SHA": lookup_sha,
+        "LOOKUP_EXIT": str(lookup_exit),
+        "REPO": "owner/repo",
+        "TAG": "1.2.3",
+        "RUN_SHA": TAGGED,
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is passes, result.stdout
+    assert args.read_text().split()[:2] == [
+        "api",
+        "repos/owner/repo/commits/refs/tags/1.2.3",
+    ]
 
 
 # pip installs skip uv.lock, so they may only add local packages without their
