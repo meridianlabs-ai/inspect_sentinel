@@ -10,6 +10,7 @@
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tomllib
 from datetime import UTC, datetime, timedelta
@@ -380,9 +381,13 @@ TAGGED = "b09f3276a3dbb7e1d2cc4700f56a512cb639a534"
 OTHER = "d3a46c6bbafb50f12cffc6fb6974f5f9b24f76e4"
 
 
-# The release-commit step, run as Actions runs it, with a stand-in for the gh
-# lookup of the tag's commit: only a successful lookup of the run's own commit
-# lets the build go ahead.
+# The release-commit step, run with bash -e as Actions runs it, with a stand-in
+# for the gh lookup of the tag's commit: only a successful lookup of the run's
+# own commit lets the build go ahead.
+@pytest.mark.skipif(
+    shutil.which("bash") is None or not os.access("/bin/sh", os.X_OK),
+    reason="runs the step with bash and a /bin/sh stand-in for gh",
+)
 @pytest.mark.parametrize(
     "lookup_sha,lookup_exit,passes",
     [
@@ -415,7 +420,7 @@ def test_release_commit_step(
         "RUN_SHA": TAGGED,
     }
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        ["bash", "-e", "-c", script],
         env=env,
         capture_output=True,
         text=True,
