@@ -2224,10 +2224,14 @@ def test_sidecar_that_takes_longer_than_the_time_set_gives_no_usable_answer(
         pytest.param({"timeout": 0}, "timeout", id="no time at all"),
         pytest.param({"timeout": "30"}, "timeout", id="a timeout that is text"),
         pytest.param({"timeout": True}, "timeout", id="a timeout that is a bool"),
-        pytest.param({"max_reply_bytes": "32MiB"}, "max_reply_bytes", id="a size as text"),
+        pytest.param(
+            {"max_reply_bytes": "32MiB"}, "max_reply_bytes", id="a size as text"
+        ),
         pytest.param({"max_reply_bytes": 0}, "max_reply_bytes", id="no size at all"),
         pytest.param({"max_reply_bytes": 1.5}, "max_reply_bytes", id="a part byte"),
-        pytest.param({"max_reply_bytes": True}, "max_reply_bytes", id="a size that is a bool"),
+        pytest.param(
+            {"max_reply_bytes": True}, "max_reply_bytes", id="a size that is a bool"
+        ),
         pytest.param({"sentinel_headers": ["a b"]}, "'a b'", id="not a header name"),
         pytest.param(
             {"sentinel_headers": "x-irid, Authorization"},

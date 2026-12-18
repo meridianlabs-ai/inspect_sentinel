@@ -15,7 +15,7 @@ It is set in LiteLLM's config, beside `guardrail`, `mode` and `default_on`:
 
 With `default_on`, the guardrail runs on every request LiteLLM shows it, and no request, key or team opts out: it judges the kinds of call it judges, and refuses the rest, or passes those `pass_unjudged` names. Without `default_on`, which requests reach the class is LiteLLM's own choice: those of a request or key that names the guardrail.
 
-The guardrail makes its own id for each exchange on a route it judges, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. Before anything else, so that a request it refuses itself carries it too, it writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there. What LiteLLM then logs is LiteLLM's: its logging callbacks and spend logs can lack the id, as for some refused calls, or carry a value the caller set. A call it doesn't judge has no exchange and so no id, and the guardrail takes out a value the caller set where it writes one. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`, which a caller can also set. The sidecar's record log holds both. Its `id` helps find a call in LiteLLM's own logs where LiteLLM kept it, and is no proof there that the sentinel judged a call; `proxy_call_id` is not one to match on.
+The guardrail makes its own id for each exchange on a route it judges, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. Before anything else, so that a request it refuses itself carries it too, it writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there. What LiteLLM then logs is LiteLLM's: its logging callbacks and spend logs can lack the id, as for some refused calls, or carry a value the caller set. A call of a type it doesn't judge has no exchange and so no id, and the guardrail takes out a value the caller set where it writes one. A call of a type it judges has an id even when nothing judged it: one the guardrail refuses itself, such as for a missing record, and one let through under `fail_open` when the sidecar gave no usable answer. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`, which a caller can also set. The sidecar's record log holds both. Its `id` helps find a call in LiteLLM's own logs where LiteLLM kept it, and is no proof there that the sentinel judged a call; `proxy_call_id` is not one to match on.
 
 The guardrail also adds a route to LiteLLM's app, so that an Inspect eval reaches the sidecar's endpoint for evals at LiteLLM's own address. LiteLLM checks the caller's key, and the guardrail then passes everything under `/sentinel/` on to the sidecar. An eval also uses this route to fetch a reply that the sidecar held while a person decided: it sends the model call's request to `/sentinel/v1/judged-reply`, and the sidecar answers with the provider's reply and its headers. A streamed reply comes back as a stream.
 """
@@ -361,10 +361,8 @@ class LiteLLMGuardrail(CustomGuardrail):
     ) -> None:
         if not isinstance(api_base, str) or not api_base:
             raise SettingsError("api_base must say where the sentinel server listens.")
-        if not isinstance(unreachable_fallback, str) or unreachable_fallback not in (
-            "fail_closed",
-            "fail_open",
-        ):
+        # compared, not hashed, so a value of any kind is refused here
+        if unreachable_fallback not in ("fail_closed", "fail_open"):
             raise SettingsError(
                 f"unreachable_fallback is 'fail_closed' or 'fail_open', not {unreachable_fallback!r}."
             )
@@ -388,7 +386,9 @@ class LiteLLMGuardrail(CustomGuardrail):
             raise SettingsError(
                 "mode must be a list naming both pre_call and post_call, not a mode by tag."
             )
-        if not {"pre_call", "post_call"} <= {str(getattr(m, "value", m)) for m in modes}:
+        if not {"pre_call", "post_call"} <= {
+            str(getattr(m, "value", m)) for m in modes
+        }:
             raise SettingsError("mode must list both pre_call and post_call.")
         self._base = api_base.rstrip("/")
         self._url = self._base + _PATH
@@ -452,8 +452,9 @@ class LiteLLMGuardrail(CustomGuardrail):
         _withhold_inspect_headers(data)
         api = _APIS.get(call_type)
         if api is None:
-            # A call with no exchange has no id, so LiteLLM's logs carry none
-            # for it, whatever the request held where the id goes.
+            # A call of a type not judged has no exchange and so no id: the
+            # guardrail gives it none, and takes out one the caller set where
+            # it writes one. LiteLLM's logs can still show a caller's value.
             _note_in_spend_logs(data, None)
             if call_type in self._pass_unjudged:
                 return data
