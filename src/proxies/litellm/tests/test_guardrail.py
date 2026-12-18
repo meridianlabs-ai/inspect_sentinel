@@ -2242,8 +2242,46 @@ def test_sidecar_that_takes_longer_than_the_time_set_gives_no_usable_answer(
 def test_setting_that_makes_no_sense_stops_the_guardrail_being_made(
     monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], says: str
 ) -> None:
-    with pytest.raises(ValueError, match=says):
+    from inspect_sentinel_litellm import SettingsError
+
+    with pytest.raises(SettingsError, match=says):
         _make(monkeypatch, "http://sidecar", **settings)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"pass_unjudged": ["acompletion"]}, id="a judged call type"),
+        pytest.param({"sentinel_headers": {"x-team": False}}, id="a mapping"),
+        pytest.param({"sentinel_headers": ["authorization"]}, id="a credential"),
+    ],
+)
+def test_a_setting_that_makes_no_sense_stops_litellm_starting(
+    tmp_path: Path, settings: dict[str, Any]
+) -> None:
+    from inspect_sentinel_litellm import SettingsError
+    from litellm.proxy.guardrails.init_guardrails import (  # pyright: ignore[reportMissingTypeStubs]
+        init_guardrails_v2,  # pyright: ignore[reportUnknownVariableType]
+    )
+
+    # LiteLLM's loader logs a guardrail's `ValueError` or `TypeError` and
+    # starts without the guardrail, so the error must be one it lets through
+    with pytest.raises(SettingsError):
+        init_guardrails_v2(
+            all_guardrails=[
+                {
+                    "guardrail_name": "sentinel",
+                    "litellm_params": {
+                        "guardrail": "inspect_sentinel_litellm.LiteLLMGuardrail",
+                        "mode": ["pre_call", "post_call"],
+                        "default_on": True,
+                        "api_base": "https://sentinel.example:8900",
+                    }
+                    | settings,
+                }
+            ],
+            config_file_path=str(tmp_path / "config.yaml"),
+        )
 
 
 def test_a_sentinel_answers_litellm_that_nothing_opts_out_of_it(
@@ -2319,14 +2357,18 @@ def test_the_shown_headers_old_name_still_names_them_with_a_warning(
     assert [r for r in caplog.records if r.name == "inspect_sentinel_litellm"] == []
     assert old._shown_headers == new._shown_headers == ("x-hawk-*",)
     # an entry that makes no sense is refused under the name it was given by
-    with pytest.raises(ValueError, match="^sidecar_headers takes"):
+    from inspect_sentinel_litellm import SettingsError
+
+    with pytest.raises(SettingsError, match="^sidecar_headers takes"):
         _make(monkeypatch, "http://sidecar", sidecar_headers=["a b"])
 
 
 def test_the_shown_headers_given_by_both_names_stop_the_guardrail_being_made(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(ValueError, match="give only sentinel_headers"):
+    from inspect_sentinel_litellm import SettingsError
+
+    with pytest.raises(SettingsError, match="give only sentinel_headers"):
         _make(
             monkeypatch,
             "http://sidecar",

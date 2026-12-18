@@ -311,6 +311,13 @@ class SidecarError(Exception):
     """The sidecar could not be asked, or its answer could not be read or carried out."""
 
 
+class SettingsError(RuntimeError):
+    """A setting of the guardrail's makes no sense.
+
+    Not a `ValueError` or `TypeError`: LiteLLM's loader logs either of those from a guardrail and starts the proxy without the guardrail. It lets this one through, so LiteLLM doesn't start.
+    """
+
+
 class LiteLLMGuardrail(CustomGuardrail):
     """Puts each of LiteLLM's model requests and replies to a sentinel sidecar.
 
@@ -329,7 +336,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         **kwargs: LiteLLM's own settings for a guardrail, which it passes to every one.
 
     Raises:
-        ValueError: A setting makes no sense, which stops LiteLLM loading the guardrail.
+        SettingsError: A setting makes no sense, which stops LiteLLM starting.
     """
 
     def __init__(
@@ -345,9 +352,9 @@ class LiteLLMGuardrail(CustomGuardrail):
         **kwargs: Any,
     ) -> None:
         if not api_base:
-            raise ValueError("api_base must say where the sentinel server listens.")
+            raise SettingsError("api_base must say where the sentinel server listens.")
         if unreachable_fallback not in ("fail_closed", "fail_open"):
-            raise ValueError(
+            raise SettingsError(
                 f"unreachable_fallback is 'fail_closed' or 'fail_open', not {unreachable_fallback!r}."
             )
         # a sentinel judges tool calls in a reply, so one that is shown only
@@ -359,7 +366,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         if not {"pre_call", "post_call"} <= {
             str(getattr(m, "value", m)) for m in modes
         }:
-            raise ValueError("mode must list both pre_call and post_call.")
+            raise SettingsError("mode must list both pre_call and post_call.")
         self._base = api_base.rstrip("/")
         self._url = self._base + _PATH
         self._let_through = unreachable_fallback == "fail_open"
@@ -367,7 +374,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         key = "sentinel_headers"
         if sidecar_headers is not None:
             if sentinel_headers is not None:
-                raise ValueError(
+                raise SettingsError(
                     "sidecar_headers is the deprecated name of sentinel_headers: give only sentinel_headers."
                 )
             logger.warning(
@@ -381,7 +388,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         # way to stop it judging what it can
         judged = sorted(self._pass_unjudged & _APIS.keys())
         if judged:
-            raise ValueError(
+            raise SettingsError(
                 f"pass_unjudged may not list {judged[0]!r}, which is a call type the sentinel judges."
             )
         # what the guardrail seals a kept exchange with: made with it, and held
@@ -1446,7 +1453,7 @@ def _names(listed: object, key: str) -> list[str]:
         list(cast("Iterable[Any]", held)) if isinstance(held, (list, tuple)) else None
     )
     if names is None or not all(isinstance(name, str) for name in names):
-        raise ValueError(
+        raise SettingsError(
             f"{key} takes a list of names, or one comma-separated string, not {listed!r}."
         )
     return [name.strip() for name in names if name.strip()]
@@ -1459,7 +1466,7 @@ def _call_types(listed: object) -> frozenset[str]:
         # read, so that each type let through unjudged is one the operator
         # named.
         if not re.fullmatch(r"[a-z0-9_]+", name):
-            raise ValueError(
+            raise SettingsError(
                 f"pass_unjudged takes LiteLLM call types, such as 'aembedding', not {name!r}."
             )
     return names
@@ -1469,11 +1476,11 @@ def _listed(headers: object, key: str) -> tuple[str, ...]:
     patterns = tuple(name.lower() for name in _names(headers, key))
     for pattern in patterns:
         if not re.fullmatch(r"[a-z0-9_-]+\*?", pattern):
-            raise ValueError(
+            raise SettingsError(
                 f"{key} takes header names, or prefixes ending in '*', not {pattern!r}."
             )
         if any(_covers(pattern, name) for name in _CREDENTIALS):
-            raise ValueError(
+            raise SettingsError(
                 f"{key} may not list {pattern!r}, which would show the sentinel server a credential."
             )
     return patterns
