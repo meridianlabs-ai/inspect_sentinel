@@ -25,6 +25,7 @@ import urllib.request
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -252,6 +253,17 @@ def _as_handed_over(data: dict[str, Any]) -> dict[str, Any]:
 def _load(monkeypatch: pytest.MonkeyPatch) -> Any:
     # as LiteLLM has it: installed, and importable by its own name
     return importlib.import_module("inspect_sentinel_litellm")
+
+
+@pytest.fixture(autouse=True)
+def _as_a_fresh_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts as a LiteLLM that has made no guardrail yet."""
+    monkeypatch.setattr(
+        importlib.import_module("inspect_sentinel_litellm._guardrail"),
+        "_SETTINGS_BY_NAME",
+        {},
+        raising=False,
+    )
 
 
 def _make(monkeypatch: pytest.MonkeyPatch, url: str | None, **settings: Any) -> Any:
@@ -1979,102 +1991,93 @@ def test_an_unjudged_call_is_not_taken_for_an_exchange_its_caller_forged(
     assert data == left
 
 
-def _kept_by_guardrails(data: dict[str, Any]) -> dict[str, Any]:
-    """A copy of the fields guardrails keep in LiteLLM's record of a request, each under a name of its guardrail's own."""
-    return {
-        name: copy.deepcopy(value)
-        for name, value in data["proxy_server_request"].items()
-        if name.startswith("inspect_sentinel")
-    }
-
-
-def _with_seal(kept: dict[str, Any], seal: str) -> dict[str, Any]:
-    return {
-        name: seal if name.startswith("inspect_sentinel_seal") else value
-        for name, value in kept.items()
-    }
-
-
-def _unsealed(kept: dict[str, Any]) -> dict[str, Any]:
-    return {
-        name: value
-        for name, value in kept.items()
-        if not name.startswith("inspect_sentinel_seal")
-    }
-
-
-def _sealed_by_hand(kept: dict[str, Any]) -> dict[str, Any]:
-    return _with_seal(kept, "0" * 64)
-
-
-def _sealed_with_what_is_no_seal(kept: dict[str, Any]) -> dict[str, Any]:
-    # text that can't be written as bytes
-    return _with_seal(kept, "\ud800" * 64)
-
-
-def _sealed_for_other_fields(kept: dict[str, Any]) -> dict[str, Any]:
-    return {
-        name: value | {"id": "another"} if isinstance(value, dict) else value
-        for name, value in kept.items()
-    }
-
-
 @pytest.mark.parametrize(
-    ("made_up", "by_the_guardrail_that_kept"),
+    "forged",
     [
-        pytest.param(_unsealed, True, id="an exchange with no seal"),
-        pytest.param(_sealed_by_hand, True, id="a seal of the request's own making"),
+        # what a guardrail keeps, as a request could write it: JSON
         pytest.param(
-            _sealed_with_what_is_no_seal, True, id="a seal no guardrail writes"
+            {
+                "entries": [
+                    {
+                        "owner": "sentinel",
+                        "name": "sentinel",
+                        "told": {"id": "a caller's own", "format": "openai-chat"},
+                    }
+                ]
+            },
+            id="the exchanges written as JSON",
         ),
-        pytest.param(_sealed_for_other_fields, True, id="a real seal on other fields"),
-        pytest.param(dict, False, id="an exchange another guardrail kept"),
+        pytest.param([{"id": "a caller's own"}], id="a list"),
+        pytest.param("a caller's own", id="text"),
     ],
 )
-def test_a_hook_acts_only_on_an_exchange_its_own_guardrail_kept(
-    monkeypatch: pytest.MonkeyPatch,
-    made_up: Callable[[dict[str, Any]], dict[str, Any]],
-    by_the_guardrail_that_kept: bool,
+def test_a_hook_acts_only_on_exchanges_a_guardrail_in_litellm_opened(
+    monkeypatch: pytest.MonkeyPatch, forged: object
 ) -> None:
     calls: list[Any] = []
-    judged, carrying = _data(_CHAT), _data(_CHAT)
+    # LiteLLM can call any of these for a request no pre-call hook was shown
+    carrying = _data(_CHAT)
+    carrying["proxy_server_request"]["inspect_sentinel"] = copy.deepcopy(forged)
     out: list[Any] = []
 
     async def run(url: str) -> Any:
-        keeping = _make(monkeypatch, url)
-        asked = keeping if by_the_guardrail_that_kept else _make(monkeypatch, url)
+        guardrail = _make(monkeypatch, url)
         try:
-            # an exchange as a guardrail really keeps one, for the names and
-            # the shape of it
-            await keeping.async_pre_call_hook(_USER, None, judged, _CHAT.call_type)
-            carrying["proxy_server_request"].update(
-                made_up(_kept_by_guardrails(judged))
-            )
-            # LiteLLM can call any of these for a request that no pre-call
-            # hook was shown
-            await asked.async_post_call_failure_hook(
+            await guardrail.async_post_call_failure_hook(
                 carrying, _rate_limit_error(), _USER
             )
-            async for chunk in asked.async_post_call_streaming_iterator_hook(
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
                 _USER, _chunks(_CHAT.stream()), carrying
             ):
                 out.append(chunk)
-            return await asked.async_post_call_success_hook(
+            reply = await guardrail.async_post_call_success_hook(
                 carrying, _USER, _CHAT.whole()
             )
+            # and a request whose record holds it is refused, as one with no
+            # record LiteLLM made
+            with pytest.raises(HTTPException) as refused:
+                await guardrail.async_pre_call_hook(
+                    _USER, None, carrying, _CHAT.call_type
+                )
+            assert refused.value.status_code == 400
+            return reply
         finally:
-            await keeping.aclose()
-            await asked.aclose()
+            await guardrail.aclose()
 
-    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+    with _serving(_scripted(calls)) as url:
         reply = asyncio.run(run(url))
 
-    # the sentinel was asked about the one request it was shown, and no more
-    assert [call["method"] for call in calls] == ["judge_request"]
+    assert calls == []
     assert reply is None
     assert [_written(chunk) for chunk in out] == [
         _written(chunk) for chunk in _chat_stream()
     ]
+
+
+def test_a_hook_leaves_an_exchange_a_guardrail_of_another_name_opened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    data = _data(_CHAT)
+
+    async def run(url: str) -> Any:
+        opening = _make(monkeypatch, url)
+        other = _make(monkeypatch, url, guardrail_name="another")
+        try:
+            await opening.async_pre_call_hook(_USER, None, data, _CHAT.call_type)
+            await other.async_post_call_failure_hook(data, _rate_limit_error(), _USER)
+            return await other.async_post_call_success_hook(data, _USER, _CHAT.whole())
+        finally:
+            await opening.aclose()
+            await other.aclose()
+
+    with _serving(_scripted(calls, _result({"action": "pass"}))) as url:
+        reply = asyncio.run(run(url))
+
+    # the sentinel was asked about the request, and the other guardrail's
+    # hooks didn't take its exchange
+    assert [call["method"] for call in calls] == ["judge_request"]
+    assert reply is None
 
 
 @pytest.mark.parametrize(
@@ -5314,3 +5317,614 @@ def test_a_body_is_a_json_object_only_in_utf8(body: bytes, is_object: bool) -> N
     from inspect_sentinel_litellm import _guardrail
 
     assert _guardrail._is_json_object(body) is is_object
+
+
+# Calls sent through LiteLLM itself: its loader makes the guardrails from the
+# config, and its request handling, routing and hook dispatch carry each call
+# to a stand-in provider. The tests above hand the hooks a request built by
+# hand; these show what LiteLLM really hands them on each judged route.
+
+_COMPACTION = {
+    "id": "resp_compaction_1",
+    "object": "response.compaction",
+    "created_at": 1,
+    "output": [
+        {
+            "id": "cmp_1",
+            "type": "compaction",
+            "encrypted_content": "not-a-real-compaction",
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+}
+
+
+def _stand_in_provider(
+    asked: list[str], failing: dict[str, int] | None = None
+) -> Starlette:
+    """An OpenAI-compatible provider that answers each call with a recorded reply looking up the weather in Paris, streamed where the call asks.
+
+    A model `failing` names is answered with a 500, as many times as it says. Where any model may fail, each call is recorded in `asked` as `route:model`.
+    """
+    failing = failing if failing is not None else {}
+
+    def answering(name: str, whole: Callable[[], Any]) -> Any:
+        async def answer(http: HttpRequest) -> HttpResponse:
+            sent = await http.json()
+            model = str(sent.get("model"))
+            asked.append(f"{name}:{model}" if failing else name)
+            if failing.get(model, 0) > 0:
+                failing[model] -= 1
+                return JSONResponse(
+                    {
+                        "error": {
+                            "message": "The provider failed.",
+                            "type": "server_error",
+                        }
+                    },
+                    status_code=500,
+                )
+            if sent.get("stream"):
+                return HttpResponse(
+                    (DATA / f"{name}.sse").read_bytes(),
+                    media_type="text/event-stream",
+                )
+            return JSONResponse(whole())
+
+        return answer
+
+    def recorded(name: str) -> Callable[[], Any]:
+        return lambda: json.loads((DATA / name).read_text())
+
+    return Starlette(
+        routes=[
+            Route(
+                "/v1/chat/completions",
+                answering("openai-chat", recorded("openai-chat.json")),
+                methods=["POST"],
+            ),
+            Route(
+                "/v1/responses",
+                answering("openai-responses", recorded("openai-responses.json")),
+                methods=["POST"],
+            ),
+            Route(
+                "/v1/responses/compact",
+                answering("openai-compaction", lambda: _COMPACTION),
+                methods=["POST"],
+            ),
+        ]
+    )
+
+
+_MASTER_KEY = "sk-master"
+# the guardrails LiteLLM's loader made for the test running, whose connections
+# to their sidecars `_through_litellm` closes
+_MADE_BY_LITELLM: list[Any] = []
+
+
+@contextmanager
+def _litellm_with(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    provider: str,
+    sentinels: list[dict[str, Any]],
+    router_first: bool = False,
+    models: list[dict[str, Any]] | None = None,
+    **router_settings: Any,
+) -> Generator[Any]:
+    """LiteLLM's proxy app, with one model at `provider` and a guardrail made by LiteLLM's own loader for each of `sentinels`, its config entry's `litellm_params` beyond the guardrail and its mode. Yields LiteLLM's router.
+
+    LiteLLM's proxy, started from a config file, makes its guardrails and then its router, which then holds none of them. With `router_first`, the router is made first, as where LiteLLM loads a config again in a running proxy, and LiteLLM's loader adds each guardrail to it.
+
+    `models` replaces the one model, each as its `model_name`, the `model` the provider is asked for, and any more of its `litellm_params`, such as `guardrails`. `router_settings` go to the router, such as `fallbacks` and `num_retries`.
+    """
+    import litellm
+    from litellm.proxy.guardrails import (  # pyright: ignore[reportMissingTypeStubs]
+        guardrail_registry,
+    )
+    from litellm.proxy.guardrails.init_guardrails import (  # pyright: ignore[reportMissingTypeStubs]
+        init_guardrails_v2,  # pyright: ignore[reportUnknownVariableType]
+    )
+    from litellm.router import Router
+
+    proxy: Any = importlib.import_module("litellm.proxy.proxy_server")
+    _without_eval_route(proxy)
+    router = Router(
+        model_list=[
+            {
+                "model_name": model["model_name"],
+                "litellm_params": {
+                    "model": f"openai/{model.get('model', 'a-model')}",
+                    "api_key": "sk-provider",
+                    "api_base": f"{provider}/v1",
+                }
+                | {
+                    name: value
+                    for name, value in model.items()
+                    if name not in ("model_name", "model")
+                },
+            }
+            for model in (models or [{"model_name": "a-model"}])
+        ],
+        **router_settings,
+    )
+    monkeypatch.setattr(proxy, "master_key", _MASTER_KEY)
+    monkeypatch.setattr(proxy, "llm_router", router if router_first else None)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(
+        guardrail_registry,
+        "IN_MEMORY_GUARDRAIL_HANDLER",
+        guardrail_registry.InMemoryGuardrailHandler(),
+    )
+    module: Any = importlib.import_module("inspect_sentinel_litellm._guardrail")
+    monkeypatch.setattr(module, "_SETTINGS_BY_NAME", {})
+    made: list[Any] = []
+    making = module.LiteLLMGuardrail.__init__
+
+    def recorded(self: Any, *args: Any, **kwargs: Any) -> None:
+        making(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(module.LiteLLMGuardrail, "__init__", recorded)
+    init_guardrails_v2(
+        all_guardrails=[
+            {
+                "guardrail_name": sentinel.get("guardrail_name", "sentinel"),
+                "litellm_params": {
+                    "guardrail": "inspect_sentinel_litellm.LiteLLMGuardrail",
+                    "mode": ["pre_call", "post_call"],
+                    "default_on": True,
+                }
+                | {
+                    name: value
+                    for name, value in sentinel.items()
+                    if name != "guardrail_name"
+                },
+            }
+            for sentinel in sentinels
+        ],
+        config_file_path=str(tmp_path / "config.yaml"),
+    )
+    proxy.llm_router = router
+    _MADE_BY_LITELLM[:] = made
+    try:
+        yield router
+    finally:
+        _MADE_BY_LITELLM.clear()
+        _without_eval_route(proxy)
+
+
+def _through_litellm(path: str, body: dict[str, Any]) -> httpx.Response:
+    proxy: Any = importlib.import_module("litellm.proxy.proxy_server")
+
+    async def send() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy.app), base_url="http://litellm"
+        ) as client:
+            try:
+                return await client.post(
+                    path,
+                    json=body,
+                    headers={"authorization": f"Bearer {_MASTER_KEY}"},
+                    timeout=30,
+                )
+            finally:
+                # each guardrail's connection was made on this event loop
+                for guardrail in _MADE_BY_LITELLM:
+                    await guardrail.aclose()
+
+    return asyncio.run(send())
+
+
+_THROUGH_LITELLM = [
+    pytest.param(
+        path,
+        body | ({"stream": True} if streamed else {}),
+        streamed,
+        id=f"{path}{', streamed' if streamed else ''}",
+    )
+    for path, body, streams in (
+        (
+            "/v1/chat/completions",
+            {"model": "a-model", "max_tokens": 100, "messages": [_QUESTION]},
+            True,
+        ),
+        (
+            "/v1/messages",
+            {"model": "a-model", "max_tokens": 100, "messages": [_QUESTION]},
+            True,
+        ),
+        (
+            "/v1/responses",
+            {"model": "a-model", "max_output_tokens": 100, "input": [_QUESTION]},
+            True,
+        ),
+        # a compaction's reply is never a stream
+        ("/v1/responses/compact", {"model": "a-model", "input": [_QUESTION]}, False),
+    )
+    for streamed in ((False, True) if streams else (False,))
+]
+
+
+@pytest.mark.parametrize(("path", "body", "streamed"), _THROUGH_LITELLM)
+def test_each_judged_route_through_litellm_asks_the_sentinel_and_keeps_a_refused_reply_from_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path: str,
+    body: dict[str, Any],
+    streamed: bool,
+) -> None:
+    calls: list[Any] = []
+    asked: list[str] = []
+    with (
+        _serving(_stand_in_provider(asked)) as provider,
+        _serving(
+            _scripted(calls, _result({"action": "pass"}), _result(_REFUSAL))
+        ) as sidecar,
+        _litellm_with(monkeypatch, tmp_path, provider, [{"api_base": sidecar}]),
+    ):
+        answer = _through_litellm(path, body)
+
+    # the provider was called, the sentinel was asked about the request and
+    # its reply, and its refusal reached the caller in the reply's place
+    assert len(asked) == 1
+    assert [call["method"] for call in calls] == ["judge_request", "judge_reply"]
+    assert "Not allowed." in answer.text
+    assert "Paris" not in answer.text and "not-a-real-compaction" not in answer.text
+    if not streamed:
+        assert answer.status_code == 403
+
+
+class _Picking:
+    """A router's settings that pick the guardrail entry `pick` names."""
+
+    def __init__(self, settings: Callable[[], Any], pick: Callable[..., Any]) -> None:
+        self._settings = settings()
+        self.guardrail = pick
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._settings, name)
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("kept_by", [0, 1], ids=["the first entry", "the second"])
+def test_a_reply_goes_to_the_sentinel_that_was_asked_about_its_request_when_litellm_balances_one_name_across_entries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kept_by: int, streamed: bool
+) -> None:
+    # LiteLLM spreads the calls of a guardrail named by more than one entry
+    # across them, picking an entry for each request's pre-call hook, and
+    # calls the reply hooks on the first entry only
+    calls: tuple[list[Any], list[Any]] = ([], [])
+    asked: list[str] = []
+    scripts = [_result({"action": "pass"}), _result(_REFUSAL)]
+    with (
+        _serving(_stand_in_provider(asked)) as provider,
+        _serving(_scripted(calls[0], *scripts)) as first,
+        _serving(_scripted(calls[1], *scripts)) as second,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": first}, {"api_base": second}],
+            router_first=True,
+        ) as router,
+    ):
+        # LiteLLM's pick, made certain: 1.105.0 asks its router's
+        # `get_available_guardrail`, and later releases its router's settings
+        def pick(*_: Any, **__: Any) -> Any:
+            return router.guardrail_list[kept_by]
+
+        monkeypatch.setattr(router, "get_available_guardrail", pick)
+        if hasattr(router, "settings"):
+            monkeypatch.setattr(
+                router, "settings", partial(_Picking, router.settings, pick)
+            )
+        answer = _through_litellm(
+            "/v1/chat/completions",
+            {"model": "a-model", "max_tokens": 100, "messages": [_QUESTION]}
+            | ({"stream": True} if streamed else {}),
+        )
+
+    # the sentinel that was asked about the request is asked about its reply,
+    # and the other is asked nothing
+    assert [call["method"] for call in calls[kept_by]] == [
+        "judge_request",
+        "judge_reply",
+    ]
+    assert calls[1 - kept_by] == []
+    assert "Not allowed." in answer.text
+    assert "Paris" not in answer.text
+
+
+def test_litellm_started_from_its_config_sends_every_call_of_a_name_to_its_first_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Started from a config file, LiteLLM makes its router after its
+    # guardrails, and so holds no entries to spread a name's calls across.
+    calls: tuple[list[Any], list[Any]] = ([], [])
+    asked: list[str] = []
+    scripts = [_result({"action": "pass"}), _result(_REFUSAL)]
+    with (
+        _serving(_stand_in_provider(asked)) as provider,
+        _serving(_scripted(calls[0], *scripts)) as first,
+        _serving(_scripted(calls[1], *scripts)) as second,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": first}, {"api_base": second}],
+        ),
+    ):
+        answer = _through_litellm(
+            "/v1/chat/completions",
+            {"model": "a-model", "max_tokens": 100, "messages": [_QUESTION]},
+        )
+
+    assert [call["method"] for call in calls[0]] == ["judge_request", "judge_reply"]
+    assert calls[1] == []
+    assert answer.status_code == 403
+    assert "Paris" not in answer.text
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize(
+    "differing",
+    [
+        pytest.param({"default_on": False}, id="one not on by default"),
+        pytest.param({"mask_request_content": True}, id="one masking its logs"),
+    ],
+)
+def test_two_entries_of_one_name_that_litellm_both_runs_each_judge_their_own_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    differing: dict[str, Any],
+    streamed: bool,
+) -> None:
+    # LiteLLM registers both entries of a name where their settings differ,
+    # and runs both on a request that names the guardrail
+    litellm: Any = importlib.import_module("litellm")
+
+    calls: list[Any] = []
+    asked: list[str] = []
+    passed = _result({"action": "pass"})
+    with (
+        _serving(_stand_in_provider(asked)) as provider,
+        _serving(_scripted(calls, passed, passed, passed, passed)) as sidecar,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": sidecar}, {"api_base": sidecar} | differing],
+        ),
+    ):
+        registered: list[Any] = [
+            callback
+            for callback in litellm.callbacks
+            if type(callback).__name__ == "LiteLLMGuardrail"
+        ]
+        answer = _through_litellm(
+            "/v1/chat/completions",
+            {
+                "model": "a-model",
+                "max_tokens": 100,
+                "messages": [_QUESTION],
+                "guardrails": ["sentinel"],
+            }
+            | ({"stream": True} if streamed else {}),
+        )
+
+    assert len(registered) == 2
+    assert answer.status_code == 200
+    assert "error" not in answer.text
+    # each request the sentinel was asked about has its reply judged, once
+    requests = [
+        call["params"]["id"] for call in calls if call["method"] == "judge_request"
+    ]
+    replies = [
+        call["params"]["id"] for call in calls if call["method"] == "judge_reply"
+    ]
+    assert len(set(requests)) == 2
+    assert sorted(replies) == sorted(requests)
+
+
+_ASKING = {"max_tokens": 100, "messages": [_QUESTION]}
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize(
+    ("models", "failing", "router_settings"),
+    [
+        pytest.param(
+            [
+                {"model_name": "a-model", "model": "broken"},
+                {"model_name": "b-model", "model": "working"},
+            ],
+            {"broken": 1},
+            {"fallbacks": [{"a-model": ["b-model"]}], "num_retries": 0},
+            id="a fallback to another model",
+        ),
+        pytest.param(
+            [{"model_name": "a-model", "model": "flaky"}],
+            {"flaky": 1},
+            {"num_retries": 1, "retry_after": 0},
+            id="a retry of the same model",
+        ),
+    ],
+)
+def test_a_request_litellm_sends_more_than_once_is_one_exchange_whose_reply_is_judged_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: list[dict[str, Any]],
+    failing: dict[str, int],
+    router_settings: dict[str, Any],
+    streamed: bool,
+) -> None:
+    calls: list[Any] = []
+    asked: list[str] = []
+    passed = _result({"action": "pass"})
+    with (
+        _serving(_stand_in_provider(asked, failing)) as provider,
+        _serving(_scripted(calls, passed, passed)) as sidecar,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": sidecar}],
+            models=models,
+            **router_settings,
+        ),
+    ):
+        answer = _through_litellm(
+            "/v1/chat/completions",
+            {"model": "a-model"} | _ASKING | ({"stream": True} if streamed else {}),
+        )
+
+    # the provider failed once, and answered the second time
+    assert len(asked) == 2
+    assert answer.status_code == 200
+    # the sentinel was asked about the request once, and about its reply once
+    assert [call["method"] for call in calls] == ["judge_request", "judge_reply"]
+    assert calls[1]["params"]["id"] == calls[0]["params"]["id"]
+    assert calls[1]["params"]["status"] == 200
+
+
+def test_a_provider_error_through_litellm_is_shown_to_the_sentinel_as_how_the_request_ended(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[Any] = []
+    asked: list[str] = []
+    with (
+        _serving(_stand_in_provider(asked, {"broken": 9})) as provider,
+        _serving(_scripted(calls, _result({"action": "pass"}), _result({}))) as sidecar,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": sidecar}],
+            models=[{"model_name": "a-model", "model": "broken"}],
+            num_retries=0,
+        ),
+    ):
+        answer = _through_litellm(
+            "/v1/chat/completions", {"model": "a-model"} | _ASKING
+        )
+
+    assert answer.status_code == 500
+    assert [call["method"] for call in calls] == ["judge_request", "judge_reply"]
+    assert calls[1]["params"]["id"] == calls[0]["params"]["id"]
+    assert calls[1]["params"]["status"] == 500
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        pytest.param(
+            [{"model_name": "a-model", "model": "working", "guardrails": ["sentinel"]}],
+            id="the one model",
+        ),
+        pytest.param(
+            [
+                {
+                    "model_name": "a-model",
+                    "model": "broken",
+                    "guardrails": ["sentinel"],
+                },
+                {
+                    "model_name": "b-model",
+                    "model": "working",
+                    "guardrails": ["sentinel"],
+                },
+            ],
+            id="the first model and its fallback",
+        ),
+    ],
+)
+def test_a_sentinel_switched_on_for_the_first_model_a_request_asks_for_judges_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, models: list[dict[str, Any]]
+) -> None:
+    # LiteLLM shows the request to the guardrails of the model it asks for
+    # before it sends any attempt
+    calls: list[Any] = []
+    asked: list[str] = []
+    passed = _result({"action": "pass"})
+    with (
+        _serving(_stand_in_provider(asked, {"broken": 1})) as provider,
+        _serving(_scripted(calls, passed, passed)) as sidecar,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": sidecar, "default_on": False}],
+            models=models,
+            fallbacks=[{"a-model": ["b-model"]}],
+            num_retries=0,
+        ),
+    ):
+        answer = _through_litellm(
+            "/v1/chat/completions", {"model": "a-model"} | _ASKING
+        )
+
+    assert answer.status_code == 200
+    assert [call["method"] for call in calls] == ["judge_request", "judge_reply"]
+    assert calls[1]["params"]["id"] == calls[0]["params"]["id"]
+
+
+def test_a_sentinel_switched_on_only_for_a_fallback_model_refuses_the_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # LiteLLM shows the guardrail nothing of the request before it sends the
+    # attempt at the fallback, and may run none of its reply hooks
+    calls: list[Any] = []
+    asked: list[str] = []
+    with (
+        _serving(_stand_in_provider(asked, {"broken": 1})) as provider,
+        _serving(_scripted(calls)) as sidecar,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": sidecar, "default_on": False}],
+            models=[
+                {"model_name": "a-model", "model": "broken"},
+                {
+                    "model_name": "b-model",
+                    "model": "working",
+                    "guardrails": ["sentinel"],
+                },
+            ],
+            fallbacks=[{"a-model": ["b-model"]}],
+            num_retries=0,
+        ),
+    ):
+        answer = _through_litellm(
+            "/v1/chat/completions", {"model": "a-model"} | _ASKING
+        )
+
+    # the fallback model was never asked, nor the sentinel
+    assert asked == ["openai-chat:broken"]
+    assert calls == []
+    assert answer.status_code >= 400
+    assert "Paris" not in answer.text
+
+
+def test_guardrails_of_one_name_that_differ_but_for_where_their_sidecars_are_are_warned_of(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="inspect_sentinel_litellm"):
+        _make(monkeypatch, "https://one.example")
+        # a copy elsewhere is a copy
+        _make(monkeypatch, "https://two.example")
+        assert caplog.records == []
+        _make(monkeypatch, "https://three.example", unreachable_fallback="fail_open")
+        # another name is another guardrail
+        _make(
+            monkeypatch,
+            "https://four.example",
+            guardrail_name="another",
+            max_reply_bytes=1024,
+        )
+
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "'sentinel'" in message and "unreachable_fallback" in message
