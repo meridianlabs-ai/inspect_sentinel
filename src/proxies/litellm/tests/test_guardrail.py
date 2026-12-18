@@ -1056,6 +1056,13 @@ def test_a_request_with_an_mcp_tool_litellms_gateway_would_run_is_refused_unaske
     [
         pytest.param(None, id="no record"),
         pytest.param({"headers": {}}, id="no body"),
+        # a call that didn't come through LiteLLM's handling of requests, whose
+        # fields are all the caller's, a record among them: one naming no
+        # field, so that the sidecar would be shown nothing
+        pytest.param(
+            {"url": "http://litellm/", "method": "POST", "headers": {}, "body": {}},
+            id="a record the caller wrote",
+        ),
     ],
 )
 @pytest.mark.parametrize("on", [_MESSAGES, _CHAT, _RESPONSES])
@@ -1071,6 +1078,9 @@ def test_a_request_litellm_kept_no_record_of_is_refused_unasked(
         del data["proxy_server_request"]
     else:
         data["proxy_server_request"] = record
+    if "body" in (record or {}):
+        # nothing LiteLLM's handling of requests made, only what JSON can hold
+        data["litellm_logging_obj"] = {"a": "caller's own"}
 
     # refused, even where LiteLLM is set to let through what wasn't judged
     with _serving(_scripted(calls)) as url:

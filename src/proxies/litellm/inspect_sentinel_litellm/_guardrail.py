@@ -272,7 +272,15 @@ _GATEWAY_TOOLS = (
 )
 
 # the refusal of a call of a judged kind that LiteLLM kept no record of
-_NO_RECORD = "A request LiteLLM kept no record of can't be judged, so it is refused."
+_NO_RECORD = (
+    "A request with no record of it kept by LiteLLM's own handling of requests "
+    "can't be judged, so it is refused."
+)
+
+
+def _json(value: object) -> bool:
+    # what a request's own fields can hold, since a request is JSON
+    return value is None or isinstance(value, (dict, list, str, int, float, bool))
 
 
 def _gateway_runs(tools: object) -> bool:
@@ -467,13 +475,23 @@ class LiteLLMGuardrail(CustomGuardrail):
             # `unreachable_fallback` says.
             raise HTTPException(400, _GATEWAY_TOOLS)
         kept: object = data.get("proxy_server_request")
-        if not isinstance(kept, dict) or not isinstance(
-            cast("dict[str, Any]", kept).get("body"), dict
+        if (
+            not isinstance(kept, dict)
+            or not isinstance(cast("dict[str, Any]", kept).get("body"), dict)
+            or _json(data.get("litellm_logging_obj"))
         ):
             # The sidecar is shown the request as LiteLLM kept it from the
-            # caller. With no such record there is nothing to show it, so the
-            # call is refused whatever `unreachable_fallback` says, as LiteLLM
-            # would send it to a provider unjudged.
+            # caller, and only the fields that record names. With no such
+            # record there is nothing to show it. A record is LiteLLM's only
+            # where LiteLLM's own handling of requests made it, in place of
+            # any the caller sent; that handling also gives the request its
+            # logging object, which no request can carry, being JSON. Some
+            # calls LiteLLM shows a guardrail come another way, such as the
+            # turns of a Responses websocket on some releases, whose fields
+            # are the caller's, a record among them. Either way the call is
+            # refused whatever `unreachable_fallback` says, as LiteLLM would
+            # send it to a provider unjudged, or judged on what the caller
+            # chose to show.
             raise HTTPException(400, _NO_RECORD)
         try:
             record = _record(data)
