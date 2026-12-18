@@ -5998,7 +5998,8 @@ def test_a_sentinel_switched_on_only_for_the_model_of_a_moderation_call_refuses_
     assert asked == []
     assert calls == []
     assert answer.status_code == 400
-    assert "moderation" in answer.text and "default_on" in answer.text
+    # the call type LiteLLM gives the call as it sends it, not the route list
+    assert "`amoderation`" in answer.text and "default_on" in answer.text
     assert "fallback" in answer.text
 
 
