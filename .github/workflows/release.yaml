@@ -8,22 +8,69 @@ on:
 jobs:
   # Reports release_created and tag_name only for a release it created from a
   # merged release PR that the Release Please App opened, after checking it.
-  # The jobs below publish only from those outputs, in this same run. It also
-  # posts the "awaiting approval" ping, which deep-links to this run, whose
-  # publish job pauses on the pypi environment.
+  # The jobs below publish only from those outputs, in this same run. The
+  # approval ping is a job of its own below, so a failed Slack post cannot
+  # fail this job and skip the publish.
   release-please:
     permissions:
       contents: write
       pull-requests: write
     uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@e7aaa5e159df5bc5a4841c9bbe976e448068d8d1 # main
     with:
-      approvers: "jjallaire dragonstyle epatey"
+      approval-ping: false
     # Only the secrets the reusable workflow uses, not `secrets: inherit`, so
     # the other repository and organization secrets stay out of it.
+    # SLACK_APPROVALS_WEBHOOK_URL is left out: the workflow uses it only when
+    # approval-ping is true.
     secrets:
       RELEASE_PLEASE_APP_ID: ${{ secrets.RELEASE_PLEASE_APP_ID }}
       RELEASE_PLEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-      SLACK_APPROVALS_WEBHOOK_URL: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
+
+  # The build checks out this run's commit, but Release Please can release an
+  # earlier merge than the one that started the run (a queued run on main).
+  # Build only when the release tag is this run's commit, so the package and
+  # the docs are the tagged code. A rerun keeps the run's commit, so it fails
+  # here again: publish that release from its tag by hand.
+  release-commit:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check that the release tag is this run's commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          if ! tagged="$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha)"; then
+            echo "::error::could not read the commit of release tag $TAG"
+            exit 1
+          fi
+          if [ "$tagged" != "$RUN_SHA" ]; then
+            echo "::error::release $TAG tags $tagged, not this run's commit $RUN_SHA; nothing is built or published"
+            exit 1
+          fi
+
+  # Post the "awaiting approval" Slack ping in this same run, so it deep-links
+  # to the run whose publish job is paused on the pypi environment. Nothing
+  # needs this job, so a failed post does not hold up the publish.
+  notify-approval:
+    needs: [release-please, release-commit]
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: meridianlabs-ai/actions/slack-approval-ping@ecd0304614b6f53087c247973a9f76422163b78c # main
+        with:
+          webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
+          approvers: "jjallaire dragonstyle epatey"
+          message: ":rocket: *${{ github.repository }}* ${{ needs.release-please.outputs.tag_name }} — PyPI publish is *awaiting approval*."
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   # The build runs in the shared workflow, in a job with no publishing credential.
   # It needs the release-please tag, or hatch-vcs builds a dev version. It uses
@@ -33,7 +80,7 @@ jobs:
   #     --python-platform x86_64-unknown-linux-gnu --exclude-newer "7 days" \
   #     --only-binary :all: --upgrade requirements.in -o requirements.txt
   build:
-    needs: release-please
+    needs: [release-please, release-commit]
     if: ${{ needs.release-please.outputs.release_created }}
     permissions:
       contents: read

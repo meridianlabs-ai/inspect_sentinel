@@ -346,10 +346,32 @@ def test_publish_runs_only_for_a_checked_release() -> None:
         assert "release" not in (triggers or {}), path.name
     jobs = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
     assert jobs["release-please"]["uses"].startswith(SHARED_RELEASE_PLEASE)
-    for name in ("build", "publish", "docs", "announce"):
-        needs = jobs[name]["needs"]
-        assert "release-please" in ([needs] if isinstance(needs, str) else needs), name
+    gated = (
+        "release-commit",
+        "notify-approval",
+        "build",
+        "publish",
+        "docs",
+        "announce",
+    )
+    for name in gated:
+        assert "release-please" in job_needs(jobs[name]), name
         assert jobs[name]["if"] == gate, name
+    # The build checks out the run's commit, so it waits for the check that the
+    # release tag is that commit.
+    assert "release-commit" in job_needs(jobs["build"])
+    check = jobs["release-commit"]["steps"][0]["env"]
+    assert check["TAG"] == "${{ needs.release-please.outputs.tag_name }}"
+    assert check["RUN_SHA"] == "${{ github.sha }}"
+    # The approval ping is a job of its own that nothing waits on, so a failed
+    # Slack post cannot skip the publish.
+    assert jobs["release-please"]["with"]["approval-ping"] is False
+    assert [n for n, job in jobs.items() if "notify-approval" in job_needs(job)] == []
+
+
+def job_needs(job: dict[str, Any]) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else needs
 
 
 # pip installs skip uv.lock, so they may only add local packages without their
