@@ -5689,7 +5689,7 @@ def test_litellm_started_from_its_config_sends_every_call_of_a_name_to_its_first
         pytest.param({"mask_request_content": True}, id="one masking its logs"),
     ],
 )
-def test_two_entries_of_one_name_that_litellm_both_runs_each_judge_their_own_exchange(
+def test_two_entries_of_one_name_that_litellm_both_runs_judge_a_request_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     differing: dict[str, Any],
@@ -5731,15 +5731,15 @@ def test_two_entries_of_one_name_that_litellm_both_runs_each_judge_their_own_exc
     assert len(registered) == 2
     assert answer.status_code == 200
     assert "error" not in answer.text
-    # each request the sentinel was asked about has its reply judged, once
+    # one exchange for the name, whose reply is judged once
     requests = [
         call["params"]["id"] for call in calls if call["method"] == "judge_request"
     ]
     replies = [
         call["params"]["id"] for call in calls if call["method"] == "judge_reply"
     ]
-    assert len(set(requests)) == 2
-    assert sorted(replies) == sorted(requests)
+    assert len(requests) == 1
+    assert replies == requests
 
 
 _ASKING = {"max_tokens": 100, "messages": [_QUESTION]}
@@ -5964,6 +5964,42 @@ def test_an_attempt_whose_record_of_the_request_is_null_is_not_taken_for_a_healt
     with pytest.raises(HTTPException) as refused:
         asyncio.run(run())
     assert refused.value.status_code == 400
+
+
+def test_a_sentinel_switched_on_only_for_the_model_of_a_moderation_call_refuses_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # On some routes LiteLLM applies a model's guardrails only as it sends the
+    # call to the model, with no fallback, so the guardrail is never shown
+    # the request. The refusal names the call and what to switch on instead.
+    calls: list[Any] = []
+    asked: list[str] = []
+    with (
+        _serving(_stand_in_provider(asked)) as provider,
+        _serving(_scripted(calls)) as sidecar,
+        _litellm_with(
+            monkeypatch,
+            tmp_path,
+            provider,
+            [{"api_base": sidecar, "default_on": False}],
+            models=[
+                {
+                    "model_name": "a-model",
+                    "model": "working",
+                    "guardrails": ["sentinel"],
+                }
+            ],
+        ),
+    ):
+        answer = _through_litellm(
+            "/v1/moderations", {"model": "a-model", "input": "hi"}
+        )
+
+    assert asked == []
+    assert calls == []
+    assert answer.status_code == 400
+    assert "moderation" in answer.text and "default_on" in answer.text
+    assert "fallback" in answer.text
 
 
 # LiteLLM takes a model's guardrails as a list or as one name

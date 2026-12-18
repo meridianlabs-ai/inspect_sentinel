@@ -15,7 +15,7 @@ It is set in LiteLLM's config, beside `guardrail`, `mode` and `default_on`:
 
 With `default_on`, the guardrail runs on every request LiteLLM shows it, and no request, key or team opts out: it judges the kinds of call it judges, and refuses the rest, or passes those `pass_unjudged` names. Without `default_on`, which requests reach the class is LiteLLM's own choice: those of a request or key that names the guardrail.
 
-LiteLLM shows the guardrail a request once, before it sends any attempt at a model, and the reply it sends the caller once, whichever model wrote it, so retries and fallbacks are one exchange. A guardrail switched on only for a model that a request reaches by a fallback is never shown the request, so it refuses that attempt. Entries that share a `guardrail_name` are copies of one guardrail to LiteLLM, which may run a request's hooks on different copies; each reply goes to the copy that judged its request. A copy that differs from the first in anything but `api_base` is warned of.
+LiteLLM shows the guardrail a request once, before it sends any attempt at a model, and the reply it sends the caller once, whichever model wrote it, so retries and fallbacks are one exchange. A guardrail switched on only for a model that a request reaches by a fallback is never shown the request, so it refuses that attempt. Entries that share a `guardrail_name` are copies of one guardrail to LiteLLM, which may run a request's hooks on different copies, or on every copy; a request is one exchange per name, judged by the first copy to see it, and each reply goes to the copy that judged its request. A copy that differs from the first in anything but `api_base` is warned of.
 
 The guardrail makes its own id for each exchange on a route it judges, since a caller can set LiteLLM's call id, and sends it to the sidecar as `id`. Before anything else, so that a request it refuses itself carries it too, it writes the id into LiteLLM's `spend_logs_metadata`, under `inspect_sentinel_id`, in place of any value the caller set there. What LiteLLM then logs is LiteLLM's: its logging callbacks and spend logs can lack the id, as for some refused calls, or carry a value the caller set. A call of a type it doesn't judge has no exchange and so no id, and the guardrail takes out a value the caller set where it writes one. A call of a type it judges has an id even when nothing judged it: one the guardrail refuses itself, such as for a missing record, and one let through under `fail_open` when the sidecar gave no usable answer. It also sends the sidecar LiteLLM's call id, as `proxy_call_id`, which a caller can also set. The sidecar's record log holds both. Its `id` helps find a call in LiteLLM's own logs where LiteLLM kept it, and is no proof there that the sentinel judged a call; `proxy_call_id` is not one to match on.
 
@@ -263,14 +263,22 @@ _NO_RECORD = (
     "can't be judged, so it is refused."
 )
 
+
 # the refusal of an attempt at a model that LiteLLM shows the guardrail only
 # as it sends the attempt, as on a fallback
-_ONLY_ON_A_FALLBACK = (
-    "The sentinel was switched on only for a model this request reached by a "
-    "fallback, so it never saw the request and the call is refused. Switch the "
-    "sentinel on for the whole proxy (`default_on`), for the key or team, or "
-    "for the first model the request asks for."
-)
+def _not_shown(kind: str) -> str:
+    # LiteLLM applies a guardrail switched on only for a model as it sends an
+    # attempt to that model, without showing it the request first: so on a
+    # fallback, and on some routes for every call. The refusal can't tell
+    # which, so it says what works for both.
+    return (
+        f"The sentinel is switched on for the model this `{kind}` call was sent "
+        "to, but it was never shown the request, so the call is refused. LiteLLM "
+        "applies a guardrail switched on only for a model as it sends the call to "
+        "that model, as on a fallback and on the image generation, moderation, "
+        "speech and rerank routes. Switch the sentinel on for the whole proxy "
+        "(`default_on`), for the key or team, or by the request."
+    )
 
 
 def _json(value: object) -> bool:
@@ -499,6 +507,15 @@ class LiteLLMGuardrail(CustomGuardrail):
             HTTPException: The request is refused, by the sidecar, because its call type is one the guardrail doesn't judge and `pass_unjudged` doesn't name, because LiteLLM kept no record of the request as the caller sent it, because it sets a field LiteLLM rewrites it from, such as `extra_body`, or because it has an MCP tool that LiteLLM's MCP gateway would run, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`. LiteLLM answers the caller with it in the error format of the route.
         """
         _withhold_inspect_headers(data)
+        kept_already = _exchanges(data)
+        if kept_already is not None and any(
+            g is self or (self._name is not None and g._name == self._name)
+            for g in kept_already.passed
+        ):
+            # A guardrail of this name already let the request through. Some
+            # LiteLLM releases run every entry of one `guardrail_name`, others
+            # one of them; either way the request is one exchange per name.
+            return data
         api = _APIS.get(call_type)
         if api is None:
             # A call of a type not judged has no exchange and so no id: the
@@ -791,10 +808,10 @@ class LiteLLMGuardrail(CustomGuardrail):
     async def async_pre_call_deployment_hook(self, kwargs: Any, call_type: Any) -> Any:
         """Refuse an attempt at a model that LiteLLM shows the guardrail only as it sends the attempt.
 
-        LiteLLM runs this as it sends each attempt at a request to a model, its retries and fallbacks among them. A guardrail switched on for the request, proxy-wide, by the request, key or team, or on the first model asked for, was shown the request before any attempt, and lets the attempt go. One switched on only for a model that a fallback reaches was never shown the request, and its reply hooks may never run, so the attempt is refused with an error that says how to switch the guardrail on.
+        LiteLLM runs this as it sends each attempt at a request to a model, its retries and fallbacks among them. A guardrail switched on for the request, proxy-wide, by the request, key or team, or on the first model asked for, was shown the request before any attempt, and lets the attempt go. One switched on only for a model that LiteLLM applies only here, on a fallback, or for every call on the image generation, moderation, speech and rerank routes, was never shown the request, and its reply hooks may never run, so the attempt is refused with an error that names the call type and says how to switch the guardrail on.
 
         Raises:
-            HTTPException: The guardrail was switched on only for this model, and the request reached it by a fallback.
+            HTTPException: The guardrail was switched on only for this model, and was never shown the request.
         """
         if not isinstance(kwargs, dict):
             return kwargs
@@ -827,7 +844,9 @@ class LiteLLMGuardrail(CustomGuardrail):
             is not True
         ):
             return sent
-        raise HTTPException(400, _ONLY_ON_A_FALLBACK)
+        raise HTTPException(
+            400, _not_shown(str(getattr(call_type, "value", call_type)))
+        )
 
     async def async_post_call_success_deployment_hook(
         self, request_data: Any, response: Any, call_type: Any
@@ -1737,7 +1756,8 @@ def _exchanges(data: dict[str, Any], *, make: bool = False) -> _Exchanges | None
 def _warn_of_differing_copies(name: str, settings: dict[str, Any]) -> None:
     # LiteLLM treats guardrails of one name as copies of one, which may differ
     # only in where their sidecars are, and may run a request's pre-call hook
-    # on one and its reply hooks on another. Each still runs as it is set.
+    # on one and its reply hooks on another, or run every copy. Each still runs
+    # as it is set.
     first = _SETTINGS_BY_NAME.setdefault(name, settings)
     if first is settings:
         return
@@ -1748,7 +1768,7 @@ def _warn_of_differing_copies(name: str, settings: dict[str, Any]) -> None:
     )
     if differ:
         logger.warning(
-            "Guardrails named %r differ in %s. LiteLLM treats guardrails of one name as copies of one and may run a request's hooks on either, so copies should differ only in api_base. Each runs as it is set.",
+            "Guardrails named %r differ in %s. LiteLLM treats guardrails of one name as copies of one and may run a request's hooks on any of them, so copies should differ only in api_base. Each runs as it is set.",
             name,
             ", ".join(differ),
         )
