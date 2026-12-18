@@ -111,14 +111,16 @@ jobs:
 
   # The LiteLLM guardrail is a package of its own, which runs in LiteLLM's
   # process and never beside this one, so it is tested and checked in an
-  # environment of its own with the LiteLLM version it is tested with. Raising
-  # that version takes a review by hand: see `LITELLM` in the Makefile.
+  # environment of its own with the LiteLLM versions it is tested with: the
+  # lowest it supports, and a newer one, so that a change in LiteLLM shows on
+  # a pull request. Raising either takes a review by hand: see `LITELLM` in the
+  # Makefile.
   litellm-guardrail:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.14"]
-        litellm-version: ["1.105.0"]
+        litellm-version: ["1.105.0", "1.114.1"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
