@@ -2544,7 +2544,7 @@
             }
           ],
           "default": null,
-          "description": "Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `completed`: the eval ended the sample, after it finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended, by a sentinel's `terminate` or after three rejected turns in a row. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
+          "description": "Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `completed`: the eval ended the sample, or closed the attempt as it scored it for the last time, after it finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended, by a sentinel's `terminate` or after three rejected turns in a row. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
           "title": "Cause"
         },
         "resolved": {
@@ -2592,6 +2592,32 @@
           "description": "The sample's uuid, as `x-inspect-context` gives it: one sample in one epoch, the same across the sample's retries.",
           "title": "Sample Uuid",
           "type": "string"
+        },
+        "close_attempt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The attempt the eval is scoring for the last time, as the `attempt` in its requests' `x-inspect-context`, sent once the attempt sends no more requests. If the answer is of that attempt, the sentinel server closes it: it refuses a request of the attempt that arrives later, as one a proxy held or a client's retry does, and counts none, and it stops whatever of the attempt waited for a person, as `end_sample` does. A later attempt at the sample begins open. The answer's `final` says whether anything of the attempt was still in progress. Sent with a `close_mac`.",
+          "title": "Close Attempt"
+        },
+        "close_mac": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With `close_attempt`, an HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [\"sample_result\", eval_id, timestamp, sample_uuid, close_attempt]], separators=(\",\", \":\"))`, with the call's own `timestamp`. Unlike the call's `mac`, it covers the sample and the attempt, so a `mac` copied from a call that only reads a sample cannot close an attempt. A call with a `close_attempt` whose `close_mac` is missing or isn't made so is refused with `unauthorized`, and closes nothing.",
+          "title": "Close Mac"
         }
       },
       "required": [
@@ -2673,6 +2699,12 @@
           ],
           "default": null,
           "description": "The questions the sentinel asked a person over the sample's latest attempt, by how each ended."
+        },
+        "final": {
+          "default": false,
+          "description": "Whether the outcome, the store and the counts are the attempt's last. True once the eval closed the attempt (`close_attempt`) and nothing of it is still in progress, so no later answer about the attempt differs. False for an attempt that isn't closed, and for a closed one with a request the sentinel server still judges or whose reply it still awaits: a later call may then answer with other counts. A sentinel server from before `close_attempt` ignores it and sends no `final`.",
+          "title": "Final",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2844,7 +2876,7 @@
             }
           ],
           "default": null,
-          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, `completed` or `terminated`. `completed`: the eval ended the sample before the step was judged, after the sample finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended before the step was judged, by a sentinel's `terminate` or after three rejected turns in a row. The step that ended the sample was judged, and has no `reason`. Left out for a step that was judged.",
+          "description": "Why the step wasn't judged: one of the reasons of `not_judged`, `completed` or `terminated`. `completed`: the eval ended the sample, or closed the attempt as it scored it for the last time, before the step was judged, after the sample finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended before the step was judged, by a sentinel's `terminate` or after three rejected turns in a row. The step that ended the sample was judged, and has no `reason`. Left out for a step that was judged.",
           "title": "Reason"
         }
       },

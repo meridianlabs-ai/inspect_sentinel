@@ -112,6 +112,9 @@ class Standing:
     failed: str | None = None
     """Why the attempt's last exchange with its provider failed, while no reply has been awaited since. A reply that failed is why its stage wasn't judged, whatever closes the attempt afterwards."""
 
+    ended: bool = False
+    """Whether the attempt is decided or not judged, so that it reaches no further step."""
+
 
 @dataclass
 class Tried:
@@ -346,6 +349,7 @@ class Attempt:
         standing.unjudged = (
             (standing.failed or unjudged) if unjudged is not None else None
         )
+        standing.ended = self.state in ("decided", "not_judged")
 
     def _unjudged(self) -> str | None:
         if self.state == "not_judged":
@@ -681,6 +685,12 @@ class Run:
 
     closed: bool = False
     """Whether the eval ended the sample, once it was scored. No later attempt starts the run again."""
+
+    attempt_closed: bool = False
+    """For a run an eval names, whether the eval closed the attempt as it scored it for the last time: no later request of the attempt is taken or counted. A later attempt at the sample begins open."""
+
+    final_tries: dict[str, Tried] | None = None
+    """For a closed attempt, once nothing of it was still in progress: the try each of its requests is reported by, which its totals stay counted from. None until then."""
 
     conversations: dict[str, Conversation] = field(
         default_factory=dict[str, Conversation]

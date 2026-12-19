@@ -314,6 +314,11 @@ _ANOTHER_EVALS = Refuse(
     f"The request's {INSPECT_CONTEXT} header names a sample of another eval. The request was not judged.",
 )
 
+_ATTEMPT_CLOSED = Refuse(
+    400,
+    "The eval has scored this attempt at the sample for the last time. The request was not judged.",
+)
+
 # what inspect_ai tells the model of a rejected call that has no message
 _REJECTED = "Tool call not approved."
 _NOT_RUN = "This call was not run, because another call in the same turn was rejected."
@@ -584,6 +589,8 @@ class SampleResult:
     """What the sentinel did over the latest attempt at the sample."""
     attempt: str
     """The attempt at the sample that the outcome, the store and the totals are of: the latest the sidecar took a request of, or refused one of as busy, as `x-inspect-context` names it."""
+    final: bool = False
+    """Whether the store and the totals are the attempt's last: the eval closed the attempt, and nothing of it is still in progress."""
 
 
 class ModifyError(Exception):
@@ -957,6 +964,13 @@ class Handler:
                 # eval names
                 self._close_unnamed(where, tried, unjudged="unregistered")
                 return Refuse(400, refused)
+            if await self._attempt_closed(signed.sample):
+                # Refused before its body is read, a place is taken for it, or
+                # anything is kept under its id: `request_result` goes on
+                # reporting the tries that came before the close, and the
+                # record log has it as a request no eval names.
+                self._close_unnamed(where, tried, unjudged="completed")
+                return _ATTEMPT_CLOSED
             operation = self._operations.get((signed.sample.eval_id, signed.request_id))
             if operation is not None:
                 # This is a try of a model call a person was asked about. The sidecar
@@ -1064,10 +1078,11 @@ class Handler:
                 # its closing left it.
                 await self._state.release(request.id)
                 return _stopped_answer(attempt)
-            if answer is _ANOTHER_EVALS:
-                # as when the check above refuses it: nothing of the request
-                # is kept, so `request_result` reads it as unknown, and the
-                # record log has it as a request no eval names
+            if answer is _ANOTHER_EVALS or answer is _ATTEMPT_CLOSED:
+                # As when the check above refuses it: nothing of the request
+                # is kept, so `request_result` reads it as unknown, or goes on
+                # reporting the tries before it, and the record log has it as
+                # a request no eval names.
                 await self._state.forget_attempt(
                     signed.request_id, signed.sample.eval_id, attempt
                 )
@@ -1076,7 +1091,9 @@ class Handler:
                 self._close_unnamed(
                     Where(request.id, request.proxy_call_id),
                     Tried(),
-                    unjudged="unregistered",
+                    unjudged=(
+                        "unregistered" if answer is _ANOTHER_EVALS else "completed"
+                    ),
                 )
             elif not isinstance(answer, Refuse):
                 operation = self._operation_of(attempt)
@@ -1512,6 +1529,7 @@ class Handler:
         if (
             self._begin_sample_attempt(run, sample) is None
             and run.attempt == sample.attempt
+            and not run.attempt_closed
         ):
             run.requests.setdefault(attempt.request, []).append(attempt.tried)
 
@@ -1941,7 +1959,13 @@ class Handler:
             if operation is not None:
                 into.judging_time += judging.attempt.judging_time
         where = judging.attempt.where
-        if self._entries is not None and where is not None:
+        # A try refused as no eval's, or as a closed attempt's, has its end
+        # already: the one written as it was refused.
+        if (
+            self._entries is not None
+            and where is not None
+            and not judging.attempt.end_logged
+        ):
             # Nor in what the record log has the call come to: the try's one
             # end, after the steps it is known not to have judged. Its judge
             # models' usage, and for a call a person was asked about its time,
@@ -2265,13 +2289,16 @@ class Handler:
         return reply
 
     async def sample_result(
-        self, sample_uuid: str, eval_id: str
+        self, sample_uuid: str, eval_id: str, close_attempt: str | None = None
     ) -> SampleResult | None:
         """What an eval's sample came to, and the sentinel's store, for the eval to copy into the sample's store before scoring. The handler keeps one run for each sample in each epoch, and its store and end are those of the sample's latest attempt.
+
+        With `close_attempt`, the eval is scoring that attempt for the last time, and the attempt is closed if it is the one the run is at. A request of a closed attempt that arrives later, as one a proxy held or a client's retry does, is refused and isn't counted, and whatever of the attempt waited for a person is stopped, as when the sample ends. A later attempt at the sample begins open.
 
         Args:
             sample_uuid: The sample's uuid, as the eval names it.
             eval_id: The eval asking. A sample of another eval reads as unknown.
+            close_attempt: The attempt to close, as its requests name it, or None to close none.
 
         Returns:
             The sample's outcome and store, or None if nothing is kept for it, or it isn't the eval's.
@@ -2284,7 +2311,9 @@ class Handler:
         if kept is None or kept.eval_id != eval_id or kept.closed:
             return None
         await self._state.existing_run(key)
-        calls: list[Call] = []
+        if close_attempt == kept.attempt and not kept.attempt_closed:
+            self._close_attempt(kept, eval_id, sample_uuid)
+        calls: dict[str, Call] = {}
         for request, tries in kept.requests.items():
             # in the order the attempts began, as `request_result` has them
             counted = sorted(
@@ -2293,23 +2322,71 @@ class Handler:
             )
             if not counted:
                 continue
-            # the attempt `request_result` reports for the request
-            operation = self._operations.get((eval_id, request))
-            reported = operation.attempt.tried if operation is not None else None
-            calls.append(
-                Call(
-                    counted,
-                    reported
-                    if reported is not None
-                    and any(tried is reported for tried in counted)
-                    else counted[-1],
-                )
+            # The attempt `request_result` reports for the request, or the one
+            # it reported when the totals became final: the handler forgets
+            # which try of a paused call it was, once the call has expired.
+            reported = (kept.final_tries or {}).get(request)
+            if reported is None:
+                operation = self._operations.get((eval_id, request))
+                reported = operation.attempt.tried if operation is not None else None
+            calls[request] = Call(
+                counted,
+                reported
+                if reported is not None and any(tried is reported for tried in counted)
+                else counted[-1],
             )
+        if (
+            kept.attempt_closed
+            and kept.final_tries is None
+            # Nothing of the attempt is left that could change its store or
+            # its totals: each request it counts has ended, and no judging of
+            # it still runs, which could yet end the attempt or forget a try.
+            and all(
+                tried.standing.ended for call in calls.values() for tried in call.tries
+            )
+            and not any(
+                _same_attempt(judging.sample, eval_id, sample_uuid, kept.attempt)
+                for judging in self._judgings_in_progress
+            )
+        ):
+            # kept from here, so that no later answer about the attempt differs
+            kept.final_tries = {
+                request: call.reported for request, call in calls.items()
+            }
         return SampleResult(
-            "terminate" if kept.refusal is not None else "proceed",
+            "terminate" if kept.refusal not in (None, SAMPLE_ENDED) else "proceed",
             dict(kept.store.items()),
-            sample_totals(calls, self._watched_stages),
+            sample_totals(list(calls.values()), self._watched_stages),
             kept.attempt,
+            final=kept.final_tries is not None,
+        )
+
+    async def _attempt_closed(self, sample: InspectSample) -> bool:
+        # Whether the eval closed the attempt a request names, having read its
+        # totals for the last time. The run is read without being renewed: a
+        # refusal keeps nothing alive.
+        run = await self._state.peek_run(_run_key(True, sample.sample_uuid))
+        return (
+            run is not None
+            and run.eval_id == sample.eval_id
+            and not run.closed
+            and run.attempt_closed
+            and run.attempt == sample.attempt
+        )
+
+    def _close_attempt(self, run: Run, eval_id: str, sample_uuid: str) -> None:
+        # The eval scores the attempt for the last time. It is refused from
+        # here as a sample the eval ended is, until a later attempt begins.
+        by_sentinel = run.refusal is not None
+        run.attempt_closed = True
+        if run.refusal is None:
+            run.refusal = SAMPLE_ENDED
+        # Only this attempt's: a later attempt's first request may already be
+        # on its way to beginning it, where this close was slow to arrive.
+        closed = run.attempt
+        self._stop(
+            "terminated" if by_sentinel else "completed",
+            lambda sample, _: _same_attempt(sample, eval_id, sample_uuid, closed),
         )
 
     async def end_sample(
@@ -2688,6 +2765,10 @@ class Handler:
             clash = self._begin_sample_attempt(run, sample)
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)
+            if run.attempt_closed and sample_attempt == run.attempt:
+                # closed since the request arrived, and refused as one that
+                # arrives later is (`_attempt_closed`)
+                return _ATTEMPT_CLOSED
             if attempt is not None and sample_attempt == run.attempt:
                 # Counted in the totals of its sample's attempt from here,
                 # where it is known to be of that attempt, so that a request
@@ -4009,7 +4090,7 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
                 "replaced_attempt"
                 if held.sample_attempt != run.attempt
                 else "completed"
-                if run.closed
+                if run.closed or run.refusal is SAMPLE_ENDED
                 else "terminated"
             )
         if attempt.stop_cause is not None:
@@ -4258,6 +4339,16 @@ def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:
     )
 
 
+def _same_attempt(
+    sample: InspectSample, eval_id: str, sample_uuid: str, attempt: str
+) -> bool:
+    return (sample.eval_id, sample.sample_uuid, sample.attempt) == (
+        eval_id,
+        sample_uuid,
+        attempt,
+    )
+
+
 def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
     # A later attempt at the sample starts the run afresh: its model never saw
     # the last attempt's turns, and in Inspect's own process its sample store
@@ -4272,6 +4363,8 @@ def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
         run.store = Store()
         run.requests = {}
         run.refusal = None
+        run.attempt_closed = False
+        run.final_tries = None
     elif sample.attempt_number == run.attempt_number and sample.attempt != run.attempt:
         return Refuse(
             400,
