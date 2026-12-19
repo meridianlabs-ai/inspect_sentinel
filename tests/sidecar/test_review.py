@@ -3637,6 +3637,28 @@ async def test_a_run_a_sentinel_ends_closes_its_other_calls() -> None:
 
 
 @pytest.mark.anyio
+async def test_closing_an_attempt_a_sentinel_ended_keeps_its_end() -> None:
+    # Inspect closes the attempt at its final scoring, whoever ended it
+    handler = Handler(sequential([ends_at_bergen(), human(stages=["tool_call"])]))
+    async with _serving(handler) as client:
+        await _paused_question(handler, client)
+        assert isinstance(await handler.request(_from_eval("z", "irid-9")), Pass)
+        await handler.reply(reply(message(weather("Bergen", "toolu_9")), id="z"))
+
+        closed = await _sample_result(client, "attempt_1")
+        # final once the judgings the sentinel's end stopped have unwound
+        while not closed["final"]:
+            await anyio.sleep(0.01)
+            closed = await _sample_result(client)
+        result = await _result(client)
+
+    assert closed["outcome"] == "terminate"
+    assert closed["human_reviews"]["cancelled"] == {"terminated": 1}
+    (review,) = result["reviews"]
+    assert review["cause"] == "terminated"
+
+
+@pytest.mark.anyio
 async def test_a_sample_ended_before_its_first_question_is_never_asked_it() -> None:
     reached, go = anyio.Event(), anyio.Event()
     handler = Handler(

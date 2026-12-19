@@ -1541,6 +1541,43 @@ async def test_an_attempt_closed_with_a_request_at_its_provider_isnt_final_yet()
 
 
 @pytest.mark.anyio
+async def test_a_reply_judged_as_the_eval_closes_an_attempt_a_sentinel_ended_is_terminated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A sentinel ends the sample at one call while another is at its
+    # provider. The other's reply is still being read as the eval closes the
+    # attempt, so the close is what stops its judging. The step wasn't
+    # judged because the sentinel ended the sample, not because of the close.
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule("terminate", "Tokyo")])
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.request(_asked("b", "irid-2"))
+    await handler.reply(reply(_message("Tokyo"), id="a"))
+    entered, resume = anyio.Event(), anyio.Event()
+    read_reply_noted = _handler.read_reply_noted
+
+    async def delayed_reply(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await resume.wait()
+        return await read_reply_noted(*args, **kwargs)
+
+    monkeypatch.setattr(_handler, "read_reply_noted", delayed_reply)
+    async with anyio.create_task_group() as group:
+        group.start_soon(handler.reply, reply(_message("Oslo"), id="b"))
+        await entered.wait()
+        await _sample_result(handler, close_attempt="attempt_1")
+        resume.set()
+
+    stages = (await _request_result(handler, "irid-2"))["stages"]
+    assert stages[-1] == {
+        "stage": "model_output",
+        "judged": False,
+        "reason": "terminated",
+    }
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("closes", "then"),
     [
