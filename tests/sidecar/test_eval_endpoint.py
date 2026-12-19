@@ -1,3 +1,4 @@
+import io
 import json
 import re
 import time
@@ -10,6 +11,7 @@ import anyio
 import httpx
 import jsonschema
 import pytest
+from inspect_ai.model import ChatMessage
 from inspect_ai.util import StoreModel
 from starlette.applications import Starlette
 
@@ -20,6 +22,7 @@ from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import AfterGenerate, BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol, ProtocolGroup
 from inspect_sentinel.sidecar import (
+    Answer,
     Handler,
     Pass,
     Refuse,
@@ -48,6 +51,7 @@ from inspect_sentinel.sidecar._json_rpc import (
     UNKNOWN_SAMPLE,
     UNKNOWN_TASK,
 )
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._registration import (
     FileTask,
     RegisteredTask,
@@ -58,6 +62,7 @@ from inspect_sentinel.sidecar._registration import (
 )
 from inspect_sentinel.sidecar._serve import apps
 from inspect_sentinel.sidecar._state import MemoryState, Run
+from inspect_sentinel.sidecar._wire import Format
 from tests._http import Server
 from tests.sidecar._traffic import (
     TOKEN,
@@ -1427,7 +1432,10 @@ async def test_a_closed_attempt_takes_no_later_request_and_its_counts_are_final(
 ) -> None:
     # A request can reach the sidecar after its eval scored the attempt: one
     # a proxy held while its client gave up, or an SDK's retry on its way.
-    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    out = io.StringIO()
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule()], record_log=StdoutRecordLog(out))
+    )
     await handler.request(_asked("a", "irid-1"))
     await handler.reply(reply(_message("Oslo"), id="a"))
     judged = await _request_result(handler, "irid-1")
@@ -1438,6 +1446,8 @@ async def test_a_closed_attempt_takes_no_later_request_and_its_counts_are_final(
         arrives if body is None else replace(arrives, body=body)
     )
     after = await _sample_result(handler)
+    assert handler.close_record_log(5)
+    logged = [json.loads(line) for line in out.getvalue().splitlines()]
 
     assert closed["final"] is True
     # the eval closed it, and no sentinel ended it
@@ -1448,6 +1458,63 @@ async def test_a_closed_attempt_takes_no_later_request_and_its_counts_are_final(
     # nothing of the late request is kept: its id reads as it did before it
     assert (await _request_result(handler, late[1]))["records"] == reported
     assert await _request_result(handler, "irid-1") == judged
+    # its one end, as a request no eval names
+    assert [
+        (entry["state"], entry["reason"])
+        for entry in logged
+        if entry["type"] == "end" and entry["exchange"] == late[0]
+    ] == [("not_judged", "completed")]
+
+
+@pytest.mark.anyio
+async def test_an_attempt_closed_while_a_request_of_it_is_judged_isnt_final_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The request arrived before the close, and is still being judged. It
+    # isn't counted yet, and it holds the one call the sidecar judges at once.
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule()], max_agent_calls=1)
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    entered, resume = anyio.Event(), anyio.Event()
+    read_opening = _handler.read_opening
+
+    async def delayed_opening(
+        provider: str, body: bytes, format: Format | None = None
+    ) -> list[ChatMessage]:
+        entered.set()
+        await resume.wait()
+        return await read_opening(provider, body, format)
+
+    monkeypatch.setattr(_handler, "read_opening", delayed_opening)
+    answers: list[Answer] = []
+
+    async def judged() -> None:
+        answers.append(await handler.request(_asked("b", "irid-2")))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(judged)
+        await entered.wait()
+        closed = await _sample_result(handler, close_attempt="attempt_1")
+        # refused as the closed attempt's, and not kept as busy
+        late = await handler.request(_asked("c", "irid-3"))
+        resume.set()
+        assert closed["final"] is False
+        assert isinstance(late, Refuse) and late.status == 400
+    after = await _sample_result(handler)
+
+    [taken] = answers
+    assert isinstance(taken, Refuse) and taken.status == 400
+    assert after["final"] is True
+    # the first request's steps alone, as when the attempt closed
+    assert after["steps"] == {
+        "model_input": {"total": 1, "judged": 1, "unjudged": {}},
+        "model_output": {"total": 1, "judged": 1, "unjudged": {}},
+        "tool_call": {"total": 1, "judged": 1, "unjudged": {}},
+    }
+    assert (await _request_result(handler, "irid-2"))["records"] == "unknown"
+    assert (await _request_result(handler, "irid-3"))["records"] == "unknown"
 
 
 @pytest.mark.anyio
