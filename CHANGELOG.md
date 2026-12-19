@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.5.1](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.5.0...0.5.1) (2026-12-19)
+
+
+### Security
+
+* **litellm:** require LiteLLM 1.105.0 or later ([#383](https://github.com/meridianlabs-ai/inspect_sentinel/issues/383)) ([4de0e7d](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4de0e7deb040b3e1be04a982e7ee02c16e8829ce))
+* **sidecar:** refuse a reply in another mode than its request asked for ([#374](https://github.com/meridianlabs-ai/inspect_sentinel/issues/374)) ([066ca89](https://github.com/meridianlabs-ai/inspect_sentinel/commit/066ca8935ea7e70fae4b7b724ca13103465cb96d))
+
+
+### Features
+
+* say "sample" or "session", not "run", in the record log, the eval endpoint and the docs ([#376](https://github.com/meridianlabs-ai/inspect_sentinel/issues/376)) ([b6d086c](https://github.com/meridianlabs-ai/inspect_sentinel/commit/b6d086c4c24bef87a615bb8db37f9065394c64a9))
+* **sidecar:** an eval can close an attempt, so a late request can't change counts it logged as complete ([#386](https://github.com/meridianlabs-ai/inspect_sentinel/issues/386)) ([9c6f25d](https://github.com/meridianlabs-ai/inspect_sentinel/commit/9c6f25db9a405480a2b9a90bdb4936091189e9fd))
+* the record log writes times as ISO 8601 in UTC ([#375](https://github.com/meridianlabs-ai/inspect_sentinel/issues/375)) ([05601aa](https://github.com/meridianlabs-ai/inspect_sentinel/commit/05601aa07e0f5cdb0f0dafe6b812dc75cff6407a))
+
+
+### Bug Fixes
+
+* **litellm:** refuse calls the LiteLLM guardrail doesn't judge ([#401](https://github.com/meridianlabs-ai/inspect_sentinel/issues/401)) ([e14c8ef](https://github.com/meridianlabs-ai/inspect_sentinel/commit/e14c8ef72673a67e52c90e3b50de6595402da5c8))
+* **sidecar:** changing or rejecting a tool call works for models on OpenAI-compatible providers ([#384](https://github.com/meridianlabs-ai/inspect_sentinel/issues/384)) ([f705908](https://github.com/meridianlabs-ai/inspect_sentinel/commit/f70590842d2cefed3d877805a2b7c5836e90b62e))
+* **sidecar:** recognise a rejected turn an eval sends back, by an id the server issues ([#400](https://github.com/meridianlabs-ai/inspect_sentinel/issues/400)) ([ea13bd9](https://github.com/meridianlabs-ai/inspect_sentinel/commit/ea13bd950cd7211f5901984925af0dba34c2d8fd))
+
 ## [0.5.0](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.1...0.5.0) (2026-12-15)
 
 
