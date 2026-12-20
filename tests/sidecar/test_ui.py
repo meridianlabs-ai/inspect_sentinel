@@ -418,6 +418,7 @@ async def test_a_failure_carries_the_headers_too(tmp_path: Path) -> None:
     assert answered.headers["x-content-type-options"] == "nosniff"
     assert answered.headers["referrer-policy"] == "no-referrer"
     assert answered.headers["x-frame-options"] == "DENY"
+    assert answered.headers["cross-origin-resource-policy"] == "same-origin"
     assert answered.headers["content-security-policy"] == "frame-ancestors 'none'"
 
 
