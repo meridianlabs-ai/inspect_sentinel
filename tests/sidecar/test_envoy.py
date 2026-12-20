@@ -26,10 +26,11 @@ from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, read_reply
+from inspect_sentinel.sidecar import Handler, _ui, read_reply
 from inspect_sentinel.sidecar._handler import RequestResult
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import KEEPALIVE
+from inspect_sentinel.sidecar._ui_auth import LOGIN_PATH, UI_TOKEN_VARIABLE
 from inspect_sentinel.sidecar.envoy import envoy_yaml
 from tests.sidecar._envoy import IMAGE, Scripted, Stack, docker_missing, envoy_stack
 from tests.sidecar._traffic import (
@@ -75,10 +76,23 @@ def _city(location: object) -> str:
     return str(location).split(",")[0]
 
 
+_UI_TOKEN = "a-long-enough-token-for-the-health-ui"
+
+
 @pytest.fixture(scope="module")
-def stack() -> Iterator[Stack]:
-    with envoy_stack() as started:
-        yield started
+def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+    # the sidecar is served as `--ui-port` has it, with a token and a built UI
+    dist = tmp_path_factory.mktemp("ui") / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!DOCTYPE html><title>Sentinel UI</title>\n")
+    (dist / "content-security-policy.json").write_text(
+        json.dumps({"version": 1, "directives": {"default-src": ["'self'"]}})
+    )
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(_ui, "DIST", dist)
+        patched.setenv(UI_TOKEN_VARIABLE, _UI_TOKEN)
+        with envoy_stack(ui=True) as started:
+            yield started
 
 
 _APIS = ("anthropic", "chat", "responses")
@@ -756,6 +770,34 @@ def test_endpoint_for_evals_is_reached_through_envoy(stack: Stack) -> None:
     answered = httpx.get(f"{stack.url}/sentinel/info")
 
     assert answered.status_code == 200
+    assert stack.provider.received == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/login",
+        "/api/status",
+        "/sentinel/",
+        "/sentinel/health",
+        "/sentinel/login",
+        "/sentinel/api/status",
+    ],
+)
+def test_the_health_ui_cannot_be_had_through_envoy(stack: Stack, path: str) -> None:
+    stack.use(Handler(weather_rule()))
+    assert stack.ui_url is not None
+    signed_in = {"authorization": f"Bearer {_UI_TOKEN}"}
+    # the UI is served, on its own port, which Envoy has no route to
+    assert httpx.get(f"{stack.ui_url}{LOGIN_PATH}").status_code == 200
+    assert httpx.get(f"{stack.ui_url}/api/status", headers=signed_in).is_success
+
+    answered = httpx.get(f"{stack.url}{path}", headers=signed_in)
+
+    assert answered.status_code == 404
+    # every answer of the UI's carries its policy, which this one does not
+    assert "content-security-policy" not in answered.headers
     assert stack.provider.received == []
 
 
