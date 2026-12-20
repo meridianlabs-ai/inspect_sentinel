@@ -16,7 +16,7 @@ from inspect_sentinel.sidecar.certs import CA_FILE, ENVOY_CERT, ENVOY_KEY
 from inspect_sentinel.sidecar.certs._certs import envoy_certs_command
 from inspect_sentinel.sidecar.envoy import envoy_yaml
 from inspect_sentinel.sidecar.envoy._cli import envoy_config_command
-from tests.sidecar._cli import exit_status
+from tests.sidecar._cli import exit_status, serve_options
 
 
 @pytest.mark.parametrize(
@@ -338,3 +338,19 @@ def test_a_command_whose_own_module_is_missing_is_a_fault() -> None:
     assert failed.returncode == 1
     assert "ModuleNotFoundError" in failed.stderr
     assert "pip install" not in failed.stderr
+
+
+def test_ui_port_is_read_from_the_command_line_and_the_file(tmp_path: Path) -> None:
+    config = tmp_path / "sentinel.yaml"
+    config.write_text("sentinel:\n  name: weather_rule\nserver:\n  ui_port: 8911\n")
+
+    assert (
+        serve_options("--sentinel", "weather_rule", "--ui-port", "8910")["ui_port"]
+        == 8910
+    )
+    assert serve_options("--sentinel", str(config))["ui_port"] == 8911
+    # the command line wins over the file
+    assert (
+        serve_options("--sentinel", str(config), "--ui-port", "8912")["ui_port"] == 8912
+    )
+    assert serve_options("--sentinel", "weather_rule")["ui_port"] is None

@@ -11,9 +11,16 @@ import pytest
 from starlette.applications import Starlette
 from starlette.types import Message
 
-from inspect_sentinel.sidecar import Handler
+from inspect_sentinel.sidecar import Handler, _ui
+from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
+from inspect_sentinel.sidecar._serve import apps
 from inspect_sentinel.sidecar._ui import built_app, ui_app
-from inspect_sentinel.sidecar._ui_auth import COOKIE, LOGIN_PATH, session_value
+from inspect_sentinel.sidecar._ui_auth import (
+    COOKIE,
+    LOGIN_PATH,
+    UI_TOKEN_VARIABLE,
+    session_value,
+)
 from inspect_sentinel.sidecar._ui_models import UiStatus
 from tests.sidecar._traffic import weather_rule
 
@@ -603,3 +610,117 @@ def test_an_empty_token_is_refused(tmp_path: Path) -> None:
             secure=False,
             dist=_dist(tmp_path),
         )
+
+
+@pytest.fixture
+def served_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # a built UI, and both tokens a sidecar with the UI and the evals' ports needs
+    dist = _dist(tmp_path)
+    monkeypatch.setattr(_ui, "DIST", dist)
+    monkeypatch.setenv(UI_TOKEN_VARIABLE, TOKEN)
+    monkeypatch.setenv(TOKEN_VARIABLE, "s3cret")
+    return dist
+
+
+@pytest.mark.anyio
+async def test_without_ui_port_no_listener_serves_the_ui(served_ui: Path) -> None:
+    handler = Handler(weather_rule())
+    listeners = [
+        *apps(handler),
+        *apps(handler, eval_port=8901, health_port=8902),
+    ]
+
+    for listener in listeners:
+        async with _client(listener.app) as client:
+            for path in ["/", "/api/status"]:
+                assert (await client.get(path)).status_code in (404, 405)
+
+
+@pytest.mark.anyio
+async def test_the_ui_is_served_only_on_its_port(served_ui: Path) -> None:
+    listeners = apps(
+        Handler(weather_rule()),
+        port=8900,
+        eval_port=8901,
+        health_port=8902,
+        ui_port=8910,
+    )
+
+    assert [listener.port for listener in listeners] == [8900, 8901, 8902, 8910]
+    for listener in listeners:
+        async with _client(listener.app) as client:
+            if listener.port == 8910:
+                assert (await client.get(LOGIN_PATH)).status_code == 200
+                continue
+            for path in ["/", LOGIN_PATH, "/api/status"]:
+                assert (await client.get(path)).status_code in (404, 405), (
+                    listener.port,
+                    path,
+                )
+
+
+@pytest.mark.parametrize("token", [None, ""])
+def test_ui_port_without_a_token_is_refused(
+    token: str | None, served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if token is None:
+        monkeypatch.delenv(UI_TOKEN_VARIABLE)
+    else:
+        monkeypatch.setenv(UI_TOKEN_VARIABLE, token)
+
+    with pytest.raises(ValueError, match=UI_TOKEN_VARIABLE):
+        apps(Handler(weather_rule()), ui_port=8910)
+
+
+@pytest.mark.parametrize(
+    ("other", "option"),
+    [
+        ("port", "--port"),
+        ("eval_port", "--eval-port"),
+        ("health_port", "--health-port"),
+    ],
+)
+def test_ui_port_equal_to_another_port_is_refused(
+    other: str, option: str, served_ui: Path
+) -> None:
+    ports = {"port": 8900, "eval_port": 8901, "health_port": 8902}
+    ports[other] = 8910
+
+    with pytest.raises(ValueError, match=f"--ui-port and {option} are both 8910"):
+        apps(
+            Handler(weather_rule()),
+            port=ports["port"],
+            eval_port=ports["eval_port"],
+            health_port=ports["health_port"],
+            ui_port=8910,
+        )
+
+
+def test_a_clash_is_reported_before_a_missing_token(
+    served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(UI_TOKEN_VARIABLE)
+
+    with pytest.raises(ValueError, match="--ui-port and --port"):
+        apps(Handler(weather_rule()), port=8910, ui_port=8910)
+
+
+def test_ui_port_with_no_built_app_is_refused(
+    tmp_path: Path, served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(_ui, "DIST", empty)
+
+    with pytest.raises(ValueError, match="no built UI"):
+        apps(Handler(weather_rule()), ui_port=8910)
+
+
+def test_the_ui_listener_takes_tls_and_asks_for_no_client_certificate(
+    served_ui: Path,
+) -> None:
+    (listener,) = apps(Handler(weather_rule()), ui_port=8910)[-1:]
+
+    assert listener.port == 8910
+    assert listener.tls is True
+    assert listener.client_certificate is False
