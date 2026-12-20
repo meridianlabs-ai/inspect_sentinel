@@ -6,7 +6,7 @@ This packet covers the UI only. It lists the data each page shows, but it does n
 
 ## What this is
 
-A read-only web UI served by the sentinel server (the sidecar) that lets an operator see what the server is doing and how it is configured. It is reached through the model proxy, under the `/sentinel/` prefix the proxy already forwards to the server. The working route is `/sentinel/health`; the final name is an open question below.
+A read-only web UI served by the sentinel server (the sidecar) that lets an operator see what the server is doing and how it is configured. It is served on a port of its own, `--ui-port`, which no proxy forwards, and asks for a token. An agent can reach whatever the model proxy forwards, so the UI is never served under `/sentinel/` ([health-ui-plan.md](health-ui-plan.md), "Decided").
 
 The UI takes no actions. Nothing on these two pages changes the server.
 
@@ -382,14 +382,14 @@ The in-flight counts, the `max_agent_calls` limit, the settings' values, the sen
 
 ## Open questions
 
-1. **Route.** `/sentinel/health` or `/sentinel/admin`. `GET /health` is already the plain-text health check on every port, so the UI's route must not collide with it.
+1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
 2. **Tabs in the first build.** The header design shows six tabs but only two pages are in this packet. Either show only Overview and Configuration until the rest are built, or show all six with the unbuilt ones disabled. Showing only two is the cleaner first build.
 3. **Refresh interval.** The reference reads "Updated 2s ago". The interval should be chosen with the cost of producing the data in mind.
 4. **Bucket size per window.** One minute for 15m and 1h is drawn. 6h and 24h need a coarser bucket so the chart stays readable, and the y-axis label ("/ min") has to follow.
 5. **`busy` as an error.** It is counted as an error because it is the server refusing work. It is also a capacity signal, and could be left out.
 6. **Notice dismissal.** Whether a dismissed notice stays hidden for the browser session, for a fixed time, or until the notice's text changes.
-7. **Authentication.** The health check needs no credentials. This UI shows configuration, including file paths and the command line, and should not be reachable by everything that can reach the model proxy. How access is controlled is not designed.
-8. **Where the code lives.** A new app in ts-mono alongside `apps/inspect` and `apps/scout`, or a package in this repository that depends on ts-mono's packages.
+7. **Authentication.** Settled 2026-12-20: a port of its own that no proxy forwards, and a token ([health-ui-plan.md](health-ui-plan.md)). An agent must never see the UI.
+8. **Where the code lives.** Settled 2026-12-20: a new app in ts-mono, `apps/sentinel` ([health-ui-plan.md](health-ui-plan.md)).
 
 ## Acceptance
 
