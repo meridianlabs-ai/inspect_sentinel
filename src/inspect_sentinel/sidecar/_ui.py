@@ -197,7 +197,7 @@ def ui_app(
     handler: Handler,
     *,
     token: str | None,
-    listen: str,
+    listen: Callable[[], str],
     started: datetime,
     secure: bool,
     notice: Callable[[], str | None] | None = None,
@@ -213,7 +213,7 @@ def ui_app(
             *sign_in,
             *api_routes(
                 lambda: read_status(
-                    handler, started=started, listen=listen, notice=notice
+                    handler, started=started, listen=listen(), notice=notice
                 )
             ),
             Mount("/", app=files),

@@ -796,6 +796,7 @@ def apps(
     max_body_bytes: int = MAX_BODY_BYTES,
     eval_results: bool = True,
     tls: ServerTls | None = None,
+    bound_port: Callable[[], int | None] | None = None,
 ) -> list[Listener]:
     """The apps to serve, each on its port: the endpoints for proxies and for evals together, or each on a port of its own, and the health port and the health UI's if they have one.
 
@@ -810,6 +811,7 @@ def apps(
         max_body_bytes: The largest request or reply the proxy may hand over.
         eval_results: Whether an eval is sent explanations, metadata and records.
         tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
+        bound_port: The port the endpoint for proxies is bound to, or None until it is, which the health UI shows in place of `port`: with port 0 the system chooses it. None for `port` itself.
 
     Raises:
         ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, has an empty `ui_host`, listens beyond loopback with no token set for it, has a token that is too short, or has no built app.
@@ -826,6 +828,7 @@ def apps(
         {"--port": port, "--eval-port": eval_port, "--health-port": health_port},
         host=host,
         port=port,
+        bound_port=bound_port,
         ui_host=ui_host,
         secure=tls is not None,
         notice=notice,
@@ -889,6 +892,7 @@ def _ui_listener(
     *,
     host: str,
     port: int,
+    bound_port: Callable[[], int | None] | None,
     ui_host: str,
     secure: bool,
     notice: Callable[[], str | None] | None,
@@ -917,13 +921,20 @@ def _ui_listener(
         raise ValueError(
             f"The health UI's token in {UI_TOKEN_VARIABLE} must be at least {MIN_TOKEN_LENGTH} characters."
         )
+
+    def listen() -> str:
+        # the address proxies call, which the operator points them at: with
+        # port 0 the system chose the port, known once the endpoint is bound
+        bound = bound_port() if bound_port is not None else None
+        at = bound if bound is not None else port
+        return f"[{host}]:{at}" if ":" in host else f"{host}:{at}"
+
     return [
         Listener(
             ui_app(
                 handler,
                 token=token,
-                # the address proxies call, which the operator points them at
-                listen=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
+                listen=listen,
                 started=datetime.now(timezone.utc),
                 secure=secure,
                 notice=notice,
@@ -987,21 +998,19 @@ def serve(
         tls = read_tls(tls_cert, tls_key, tls_client_ca, tls_post_quantum)
         if ui_port is not None and ui_port != 0 and ui_port == envoy_port:
             raise ValueError(f"--ui-port and --envoy-port are both {ui_port}.")
-        servers = [
-            uvicorn.Server(_config(listener, host, tls, log_config))
-            for listener in apps(
-                handler,
-                port=port,
-                eval_port=eval_port,
-                health_port=health_port,
-                ui_port=ui_port,
-                host=host,
-                ui_host=ui_host,
-                max_body_bytes=max_body_bytes,
-                eval_results=eval_results,
-                tls=tls,
-            )
-        ]
+        servers = _servers(
+            handler,
+            host,
+            tls,
+            log_config,
+            port=port,
+            eval_port=eval_port,
+            health_port=health_port,
+            ui_port=ui_port,
+            ui_host=ui_host,
+            max_body_bytes=max_body_bytes,
+            eval_results=eval_results,
+        )
         shim = _envoy_shim(
             handler,
             tls,
@@ -1069,6 +1078,50 @@ class _Unavailable(io.TextIOBase):
     # standard output that wasn't open when the sidecar started
     def write(self, s: str) -> int:
         raise OSError("Standard output wasn't open when the sentinel server started.")
+
+
+def _servers(
+    handler: Handler,
+    host: str,
+    tls: ServerTls | None,
+    log_config: dict[str, Any],
+    *,
+    port: int,
+    eval_port: int | None = None,
+    health_port: int | None = None,
+    ui_port: int | None = None,
+    ui_host: str = "127.0.0.1",
+    max_body_bytes: int = MAX_BODY_BYTES,
+    eval_results: bool = True,
+) -> list[uvicorn.Server]:
+    servers: list[uvicorn.Server] = []
+
+    def bound_port() -> int | None:
+        # the first server is the endpoint for proxies; it has sockets once it
+        # has started, and none again once it has stopped
+        for bound in servers[0].servers if servers and servers[0].started else []:
+            for listening in bound.sockets:
+                found: int = listening.getsockname()[1]
+                return found
+        return None
+
+    servers.extend(
+        uvicorn.Server(_config(listener, host, tls, log_config))
+        for listener in apps(
+            handler,
+            port=port,
+            eval_port=eval_port,
+            health_port=health_port,
+            ui_port=ui_port,
+            host=host,
+            ui_host=ui_host,
+            max_body_bytes=max_body_bytes,
+            eval_results=eval_results,
+            tls=tls,
+            bound_port=bound_port,
+        )
+    )
+    return servers
 
 
 def _config(

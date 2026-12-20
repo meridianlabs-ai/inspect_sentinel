@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,10 +13,11 @@ import pytest
 import uvicorn
 from starlette.applications import Starlette
 from starlette.types import Message
+from uvicorn.config import LOGGING_CONFIG
 
 from inspect_sentinel.sidecar import Handler, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
-from inspect_sentinel.sidecar._serve import apps
+from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
 from inspect_sentinel.sidecar._ui import built_app, ui_app
 from inspect_sentinel.sidecar._ui_auth import (
     COOKIE,
@@ -69,7 +72,7 @@ def _app(
     return ui_app(
         Handler(weather_rule()),
         token=token,
-        listen="127.0.0.1:8901",
+        listen=lambda: "127.0.0.1:8901",
         started=STARTED,
         secure=False,
         notice=notice,
@@ -860,7 +863,7 @@ def test_an_empty_token_is_refused(tmp_path: Path) -> None:
         ui_app(
             Handler(weather_rule()),
             token="",
-            listen="127.0.0.1:8901",
+            listen=lambda: "127.0.0.1:8901",
             started=STARTED,
             secure=False,
             dist=_dist(tmp_path),
@@ -940,6 +943,33 @@ async def test_the_ui_shows_the_address_proxies_call(
         status = await client.get("/api/status", headers=SIGNED_IN)
 
     assert status.json()["listen"] == listen
+
+
+def test_the_ui_shows_the_port_the_system_chose_for_proxies(served_ui: Path) -> None:
+    # real servers, as `serve()` builds them: with port 0 the port is known
+    # only once the endpoint for proxies is bound
+    handler = Handler(weather_rule())
+    servers = _servers(handler, "127.0.0.1", None, LOGGING_CONFIG, port=0, ui_port=0)
+    thread = threading.Thread(
+        target=anyio.run, args=(_serve_all, servers, None, handler), daemon=True
+    )
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not all(server.started for server in servers):
+            assert time.monotonic() < deadline, "the sidecar didn't start"
+            time.sleep(0.01)
+        proxy, ui = (
+            server.servers[0].sockets[0].getsockname()[1] for server in servers
+        )
+        status = httpx.get(f"http://127.0.0.1:{ui}/api/status", headers=SIGNED_IN)
+    finally:
+        for server in servers:
+            server.should_exit = True
+        thread.join(30)
+
+    assert proxy != 0
+    assert status.json()["listen"] == f"127.0.0.1:{proxy}"
 
 
 _LOOPBACK = ["127.0.0.1", "127.0.0.2", "::1", "localhost"]
