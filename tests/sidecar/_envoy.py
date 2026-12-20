@@ -19,7 +19,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 
 import httpx
 import uvicorn
@@ -309,7 +309,8 @@ def envoy_stack(
     stop: asyncio.Event | None = None
     provider = _Provider()
     switched = Switched()
-    judged: Handler = switched  # type: ignore[assignment] # judges as a Handler does
+    # judges as a Handler does
+    judged = cast("Handler", switched)
     ports: dict[str, int] = {}
     failed: list[BaseException] = []
 
@@ -359,7 +360,8 @@ def envoy_stack(
                 host="0.0.0.0",
                 max_body_bytes=max_body_bytes,
             )
-            sidecar_app, ui_app = listeners[0].app, listeners[1].app
+            # the UI's listener is the last, and the proxies' the first
+            sidecar_app, ui_app = listeners[0].app, listeners[-1].app
             ui_server = uvicorn.Server(
                 uvicorn.Config(ui_app, host="0.0.0.0", port=0, log_level="warning")
             )
@@ -373,38 +375,41 @@ def envoy_stack(
                 await ui_serving
 
             stop_ui = stop_ui_server
-        config = uvicorn.Config(
-            sidecar_app,
-            host="0.0.0.0",
-            port=0,
-            log_level="warning",
-            ssl_certfile=served.cert if served else None,
-            ssl_keyfile=served.key if served else None,
-            ssl_cert_reqs=ssl.CERT_REQUIRED
-            if served and served.client_ca_certs is not None
-            else ssl.CERT_NONE,
-            ssl_ciphers=None,
-        )
-        if served is not None:
-            # as the sidecar holds its context to `post_quantum`
-            config.load()
-            assert config.ssl is not None
-            if served.client_ca_certs is not None:
-                config.ssl.load_verify_locations(
-                    cadata=served.client_ca_certs.decode("ascii")
-                )
-            served.restrict(config.ssl)
-        sidecar = uvicorn.Server(config)
-        serving = asyncio.ensure_future(sidecar.serve())
-        while not sidecar.started:
-            await asyncio.sleep(0.01)
-        ports["sidecar"] = sidecar.servers[0].sockets[0].getsockname()[1]
-        ready.set()
-        await stop.wait()
-        sidecar.should_exit = True
-        await serving
-        if stop_ui is not None:
-            await stop_ui()
+        try:
+            config = uvicorn.Config(
+                sidecar_app,
+                host="0.0.0.0",
+                port=0,
+                log_level="warning",
+                ssl_certfile=served.cert if served else None,
+                ssl_keyfile=served.key if served else None,
+                ssl_cert_reqs=ssl.CERT_REQUIRED
+                if served and served.client_ca_certs is not None
+                else ssl.CERT_NONE,
+                ssl_ciphers=None,
+            )
+            if served is not None:
+                # as the sidecar holds its context to `post_quantum`
+                config.load()
+                assert config.ssl is not None
+                if served.client_ca_certs is not None:
+                    config.ssl.load_verify_locations(
+                        cadata=served.client_ca_certs.decode("ascii")
+                    )
+                served.restrict(config.ssl)
+            sidecar = uvicorn.Server(config)
+            serving = asyncio.ensure_future(sidecar.serve())
+            while not sidecar.started:
+                await asyncio.sleep(0.01)
+            ports["sidecar"] = sidecar.servers[0].sockets[0].getsockname()[1]
+            ready.set()
+            await stop.wait()
+            sidecar.should_exit = True
+            await serving
+        finally:
+            # the UI's server stops too if the sidecar's failed to start
+            if stop_ui is not None:
+                await stop_ui()
         await stop_shim()
         provider_server.close()
 

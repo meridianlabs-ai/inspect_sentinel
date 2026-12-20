@@ -86,7 +86,7 @@ PRs prepared by AI coding agents must disclose agent involvement in the descript
   guarded upstream)
 ```
 
-### Submodule pointer
+## Submodule pointer
 
 Never change the ts-mono submodule gitlink (`src/inspect_sentinel/_view/ts-mono`) unless the task is about the health UI's frontend. After any merge or rebase, if `git status` shows the submodule modified, check `git diff HEAD -- src/inspect_sentinel/_view/ts-mono` to tell two look-alike states apart:
 

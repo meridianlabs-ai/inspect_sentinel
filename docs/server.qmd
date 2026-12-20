@@ -288,7 +288,7 @@ ok
 
 ## The Health UI {#health-ui}
 
-The server can show its status in a web browser: whether it is serving, the machine it runs on, and the address that proxies call (`--host` and `--port`), which is where you point your proxies. The page asks again every 5 seconds. If the server stops answering, the page keeps the last status it received and says that the server could not be reached.
+The server can show its status in a web browser: whether it is serving, the machine it runs on, and the address and port the server listens on for proxies (`--host` and `--port`). The page asks again every 5 seconds. If the server stops answering, the page keeps the last status it received and says that the server could not be reached.
 
 The UI is off unless you start the server with `--ui-port`. It is served on that port and no other: not on `--port`, `--eval-port` or `--health-port`. That port is kept apart so that no proxy forwards it. The configuration that the Envoy helper writes has no route to it, so an agent that can reach the model proxy can't reach the UI.
 
