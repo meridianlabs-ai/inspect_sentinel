@@ -812,7 +812,7 @@ def apps(
         tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
 
     Raises:
-        ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, listens beyond loopback with no token set for it, has a token that is too short, or has no built app.
+        ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, has an empty `ui_host`, listens beyond loopback with no token set for it, has a token that is too short, or has no built app.
     """
     notice = tls.notice if tls is not None else None
     proxy = proxy_app(handler, max_body_bytes=max_body_bytes, health_notice=notice)
@@ -902,6 +902,10 @@ def _ui_listener(
         # port 0 is the system's choice of a free port, so no two clash
         if other == ui_port and ui_port != 0:
             raise ValueError(f"--ui-port and {option} are both {ui_port}.")
+    if not ui_host:
+        raise ValueError(
+            "--ui-host is empty: give the address the health UI listens on."
+        )
     # an empty token is no token: on loopback no one signs in, and beyond it
     # one must
     token = os.environ.get(UI_TOKEN_VARIABLE) or None
@@ -973,7 +977,7 @@ def serve(
         record_log: Where the record log is written, or None for none.
 
     Raises:
-        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; the health UI has a port that another has (the Envoy shim's included), listens beyond loopback with no token set for it, has a token that is too short, or has no built app; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
+        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; the health UI has a port that another has (the Envoy shim's included), has an empty `ui_host`, listens beyond loopback with no token set for it, has a token that is too short, or has no built app; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
     """
     _quiet_health_checks()
     log_config = _logging_on_stderr() if record_log == "stdout" else LOGGING_CONFIG

@@ -40,6 +40,8 @@ _HEADERS = {
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
     "x-frame-options": "DENY",
+    # no other site is handed an answer, even one it can't read
+    "cross-origin-resource-policy": "same-origin",
 }
 _CSP = "content-security-policy"
 _API_FOLDER = API_PREFIX.strip("/")

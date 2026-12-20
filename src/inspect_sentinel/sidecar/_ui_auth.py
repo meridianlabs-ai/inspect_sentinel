@@ -38,9 +38,12 @@ _PAGE = """<!DOCTYPE html>
 
 def is_loopback(host: str) -> bool:
     # `localhost`, or an address on this machine's loopback: not a name that
-    # only ends in `localhost`, nor `localhost.`, which DNS may answer for
+    # only ends in `localhost`, nor `localhost.`, which DNS may answer for,
+    # nor an address with a zone id, which may be any text
     if host.lower() == "localhost":
         return True
+    if "%" in host:
+        return False
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:

@@ -667,6 +667,9 @@ _PATHS = [
         [b"127.0.0.2"],
         [b"[::1]:8910"],
         [b"[::1]"],
+        # an empty port is allowed in a Host
+        [b"localhost:"],
+        [b"[::1]:"],
     ],
 )
 async def test_with_no_token_a_request_to_loopback_is_served(
@@ -698,6 +701,8 @@ async def test_with_no_token_a_request_to_loopback_is_served(
         [b"localhost:port"],
         [b"127.0.0.1:8910:1"],
         [b"[::1]x"],
+        [b"[::1%evil.com]:80"],
+        [b"[::1%lo]"],
         [b"localhost", b"example.com"],
         [b"localhost", b"localhost"],
     ],
@@ -736,6 +741,36 @@ async def test_with_a_token_any_host_is_served(app: Starlette) -> None:
     # the session is what guards it
     assert not_signed == 303
     assert headers["location"] == LOGIN_PATH
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("token", "path", "hosts", "headers", "status"),
+    [
+        (None, "/assets/app-abc123.js", [b"localhost"], None, 200),
+        (None, "/api/status", [b"localhost"], None, 200),
+        (None, "/", [b"example.com"], None, 403),
+        (TOKEN, "/api/status", [b"sidecar"], None, 401),
+        (TOKEN, "/api/status", [b"sidecar"], SIGNED_IN, 200),
+        (TOKEN, "/", [b"sidecar"], SIGNED_IN, 200),
+    ],
+)
+async def test_no_answer_is_handed_to_another_site(
+    tmp_path: Path,
+    token: str | None,
+    path: str,
+    hosts: list[bytes],
+    headers: dict[str, str] | None,
+    status: int,
+) -> None:
+    app = _app(_dist(tmp_path), token=token)
+
+    answered, answer_headers, _ = await _raw(
+        app, path.encode(), hosts=hosts, headers=headers
+    )
+
+    assert answered == status
+    assert answer_headers["cross-origin-resource-policy"] == "same-origin"
 
 
 def test_a_dist_that_was_never_fetched_is_refused(tmp_path: Path) -> None:
@@ -964,6 +999,19 @@ async def test_ui_port_beyond_loopback_with_a_token_needs_a_sign_in(
     assert ui.host == ui_host
     assert refused.status_code == 401
     assert signed.status_code == 200
+
+
+@pytest.mark.parametrize("token", [None, TOKEN], ids=["no-token", "token"])
+def test_an_empty_ui_host_is_refused(
+    token: str | None, served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_token(token, monkeypatch)
+
+    with pytest.raises(ValueError) as refused:
+        apps(Handler(weather_rule()), ui_port=8910, ui_host="")
+    assert str(refused.value) == (
+        "--ui-host is empty: give the address the health UI listens on."
+    )
 
 
 @pytest.mark.parametrize("ui_host", ["127.0.0.1", "0.0.0.0"])

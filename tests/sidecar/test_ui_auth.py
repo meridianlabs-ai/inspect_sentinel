@@ -204,6 +204,9 @@ async def test_the_sign_in_page_has_no_script_and_no_inline_style() -> None:
         ("[::1]", False),
         ("127.1", False),
         ("", False),
+        # a zone id is any text, so none is taken
+        ("::1%lo", False),
+        ("::1%evil.com", False),
     ],
 )
 def test_is_loopback(host: str, expected: bool) -> None:
