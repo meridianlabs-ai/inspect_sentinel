@@ -68,6 +68,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          # the built health UI (src/inspect_sentinel/_view/dist) is in Git LFS
+          lfs: true
       - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
@@ -182,6 +184,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # the built health UI (src/inspect_sentinel/_view/dist) is in Git LFS
+          lfs: true
       # The build toolchain that publish.yaml uses, pinned with hashes. To
       # update the file, see publish.yaml. No Actions cache, so that the
       # locked install below, which uses the same setup, matches.
@@ -220,6 +224,27 @@ jobs:
         # checkout root.
         run: |
           .venv/bin/python -I -c "import inspect_sentinel, inspect_scout; print('Package imported successfully')"
+      # The wheel must hold the built health UI, not the LFS pointers a
+      # checkout without LFS leaves, and none of the frontend's source.
+      - name: Verify the wheel holds the built health UI
+        env:
+          WHEEL: ${{ steps.build.outputs.wheel }}
+        run: |
+          .venv/bin/python -I -c '
+          import sys, zipfile
+          index = "inspect_sentinel/_view/dist/index.html"
+          with zipfile.ZipFile(sys.argv[1]) as wheel:
+              names = wheel.namelist()
+              if index not in names:
+                  sys.exit(f"::error::{index} is not in the wheel")
+              first = wheel.read(index).split(b"\n", 1)[0].strip()
+          if first.lower() != b"<!doctype html>":
+              sys.exit(f"::error::{index} is not the built app (first line {first[:80]!r}); is Git LFS checked out?")
+          source = [name for name in names if "ts-mono" in name]
+          if source:
+              sys.exit(f"::error::the wheel holds ts-mono: {source[:5]}")
+          print("The wheel holds the built health UI")
+          ' "$WHEEL"
       # LiteLLM pinned, as in the litellm-guardrail job: the wheel alone would
       # take the newest release.
       - name: Install the LiteLLM guardrail
@@ -240,3 +265,102 @@ jobs:
       - name: Minimize uv cache
         if: ${{ !cancelled() }}
         run: uv cache prune --ci
+
+  # The submodule must point at a commit on ts-mono's main, so that the
+  # frontend a release ships is one ts-mono reviewed and merged.
+  submodule-on-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify submodule commit is on ts-mono main
+        run: |
+          SUBMODULE_SHA=$(git ls-tree HEAD src/inspect_sentinel/_view/ts-mono | awk '{print $3}')
+          echo "Submodule points to: $SUBMODULE_SHA"
+
+          git fetch https://github.com/meridianlabs-ai/ts-mono.git main
+          MAIN_SHA=$(git rev-parse FETCH_HEAD)
+          echo "ts-mono main is at: $MAIN_SHA"
+
+          if git merge-base --is-ancestor "$SUBMODULE_SHA" "$MAIN_SHA"; then
+            echo "✓ Submodule commit is on ts-mono main"
+          else
+            echo "✗ Submodule commit $SUBMODULE_SHA is not on ts-mono main."
+            echo "  Merge the ts-mono pull request first, then point the submodule at"
+            echo "  the merged commit (CONTRIBUTING.md, \"The health UI's frontend\")."
+            exit 1
+          fi
+
+  # The health UI's frontend, built from the submodule: it must pass ts-mono's
+  # checks, its types must match openapi.json, and the build must match the
+  # checked-in dist. The build copies into src/inspect_sentinel/_view/dist
+  # because it finds ts-mono mounted at src/inspect_sentinel/_view/ts-mono.
+  ui-dist-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+          # the built health UI (src/inspect_sentinel/_view/dist) is in Git LFS
+          lfs: true
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: src/inspect_sentinel/_view/ts-mono/package.json
+
+      - name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/inspect_sentinel/_view/ts-mono/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: pnpm install --frozen-lockfile
+
+      # Lint, typecheck and format. The build below is plain `vite build` and
+      # does not typecheck.
+      - name: Check
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: pnpm check
+
+      # openapi.json itself is checked against the Python models by
+      # tests/sidecar/test_ui_models.py.
+      - name: Check generated types are in sync with openapi.json
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: |
+          pnpm --filter sentinel types:generate
+          if ! git diff --exit-code -- apps/sentinel/src/types/generated.ts
+          then
+            echo "❌ generated.ts is out of sync with the committed openapi.json."
+            echo "In the submodule, regenerate it and land it in ts-mono first:"
+            echo "  cd src/inspect_sentinel/_view/ts-mono"
+            echo "  pnpm --filter sentinel types:generate"
+            exit 1
+          fi
+
+      - name: Build
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: pnpm turbo run build --filter=sentinel
+
+      # --intent-to-add so that a file the build adds shows in the diff too.
+      - name: Check dist is up-to-date
+        run: |
+          git add --intent-to-add src/inspect_sentinel/_view/dist
+          if ! git diff --exit-code src/inspect_sentinel/_view/dist
+          then
+            echo "❌ dist/ is out of sync with the frontend source!"
+            echo ""
+            echo "The build output has changed. Run:"
+            echo "  cd src/inspect_sentinel/_view/ts-mono"
+            echo "  pnpm turbo run build --filter=sentinel"
+            echo ""
+            echo "Then commit the updated dist/ directory."
+            exit 1
+          fi
