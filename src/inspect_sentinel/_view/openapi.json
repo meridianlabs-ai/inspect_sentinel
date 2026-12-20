@@ -119,6 +119,10 @@
             ],
             "title": "Value"
           },
+          "unlimited": {
+            "title": "Unlimited",
+            "type": "boolean"
+          },
           "source": {
             "anyOf": [
               {
@@ -160,13 +164,19 @@
               }
             ],
             "title": "Default"
+          },
+          "default_unlimited": {
+            "title": "Default Unlimited",
+            "type": "boolean"
           }
         },
         "required": [
           "key",
           "value",
+          "unlimited",
           "source",
-          "default"
+          "default",
+          "default_unlimited"
         ],
         "title": "UiSetting",
         "type": "object"

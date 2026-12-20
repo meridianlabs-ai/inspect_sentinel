@@ -253,7 +253,7 @@ The grouping is the design's own; the documentation lists options in one flat ta
 **Details**
 
 - Columns keep the same widths in every group, so values line up down the whole card.
-- The Files group shows resolved absolute paths.
+- The Files group shows absolute paths, as configured: a link, such as a mounted secret's, is shown as itself and not as the file it points to.
 - The `tasks` row shows a count ("4 tasks") after the path. It links to the Tasks tab once that exists.
 - The `tls.cert` row shows the expiry date after the path, in amber when it is within 30 days.
 - Long values wrap inside the Value column; they do not widen the table.
@@ -295,22 +295,24 @@ The Settings card reads `GET /api/configuration`. Like `/api/status`, it is serv
 
 - `groups`: the groups in order, each with a `name` and its `settings` in order, as in the Groups table above. `host` and `port` are two settings; the app may draw them as one row.
 - `tasks_loaded`: how many tasks were registered beforehand, from the tasks folder. Null when there is no tasks folder and none were given.
-- `certificate_expires`: when the certificate served on the server's ports, or one in its chain, expires. Null without TLS.
+- `certificate_expires`: when the certificate served on the server's ports, or one in its chain, expires. Null without TLS. A CA in `tls.client_ca` that expires sooner doesn't change it; the health check's notice warns of that one.
 
 The two facts sit on the answer, not on a row, because each belongs to one setting and a field on every row would be null everywhere else. The app puts the count after the `tasks` row and the expiry after the `tls.cert` row.
 
 Each setting has:
 
 - `key`: its name in the `server` stanza, such as `judging_timeout` or `tls.cert`. `sentinel` and `tasks` are the configuration file's own keys.
-- `value`: the value in force, as a JSON scalar, a list of strings, or null when it is unset. A timeout with no limit is null too, as the record log writes it. A file is its absolute path. `sentinel` is the configuration file's path, or the registered name it was given as.
+- `value`: the value in force, as a JSON scalar, a list of strings, or null. A number is of the same type as its default, so `task_expiry` is `2592000.0` in both. A file is its absolute path as configured: made absolute against the directory the server finds it from, and normalized, but not resolved through links, so a Kubernetes secret mounted at `/etc/tls/tls.crt` shows as that and not as its `..data` target. `sentinel` is the configuration file's path, or the registered name it was given as. `port` and `ui_port` are as configured, so `0` where the system chooses; the port actually bound is on the status route.
+- `unlimited`: true when the value in force is no limit, which `value` gives as null: a time of `inf`, a `review_timeout` that isn't set, or a `keepalive` of `0`, which sends none. So null with `unlimited` false is unset, and null with `unlimited` true is "no limit".
 - `source`: `file`, `command line`, `default`, or null when it isn't known.
 - `default`: the built-in default, or null.
+- `default_unlimited`: true when the default is itself no limit, as `review_timeout`'s is. False where the default isn't known.
 
 A setting given under a deprecated name (`release`, `run_header`, `run_expiry`, `eval_results`, `tasks_folder`) is shown under its current name only, with the source of the name it was given under. `model_roles`, `generate_config` and `endpoints` are not settings rows; they belong to the right column.
 
 **Where the source comes from.** Click records, for each option, where its value came from. The configuration file's `server` stanza is click's default map, so a value from the stanza is `file`, one typed on the command line is `command line`, and one left alone is `default`. No option of `sentinel serve` reads an environment variable, so there is no fourth source. `sentinel serve` takes this record, with each option's default, before it builds anything, and hands it down to the UI in one small object.
 
-**Started from Python.** A server started by calling `serve()` or `apps()` has no command line. The route still answers, with the values the server and its handler run with, and with `source` and `default` null. `sentinel` is null there, since there is no configuration file, and `envoy.port`, `envoy.headers` and `record_log` are null when only `apps()` was called, since `serve()` is what knows them.
+**Started from Python.** A server started by calling `serve()` or `apps()` has no command line. The route still answers, with the values the server and its handler run with, and with `source` and `default` null. `sentinel` is null there, since there is no configuration file, and `envoy.port` and `envoy.headers` are null when only `apps()` was called, since `serve()` is what knows them. `record_log` comes from the handler, which is what writes it, in every start path: `stdout`, or another destination by its class's name.
 
 **Never sent.** Only paths, never what a file holds. No token: neither `INSPECT_SENTINEL_UI_TOKEN` nor the evals' token is a setting. No environment variable's value, and no endpoint's header values: endpoints are not in this answer at all.
 
@@ -388,7 +390,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 ### Configuration
 
 - Every server setting with its value, its source (file, command line or default) and its default.
-- The resolved paths of the configuration file, the tasks folder and the TLS files, the number of tasks loaded, and the certificate's expiry.
+- The absolute paths, as configured, of the configuration file, the tasks folder and the TLS files, the number of tasks loaded, and the certificate's expiry.
 - Process facts: start time, host, versions, record log id, command line.
 - The sentinel's configuration tree, as the record log's `start` entry records it.
 - Model roles and the shared generate settings.

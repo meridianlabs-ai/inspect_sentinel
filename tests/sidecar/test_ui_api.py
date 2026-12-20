@@ -34,9 +34,21 @@ CONFIGURATION = UiConfiguration(
             name="Judging",
             settings=[
                 UiSetting(
-                    key="judging_timeout", value=30.0, source="file", default=600.0
+                    key="judging_timeout",
+                    value=30.0,
+                    unlimited=False,
+                    source="file",
+                    default=600.0,
+                    default_unlimited=False,
                 ),
-                UiSetting(key="review_timeout", value=None, source=None, default=None),
+                UiSetting(
+                    key="review_timeout",
+                    value=None,
+                    unlimited=True,
+                    source=None,
+                    default=None,
+                    default_unlimited=False,
+                ),
             ],
         ),
         UiSettingGroup(
@@ -45,8 +57,10 @@ CONFIGURATION = UiConfiguration(
                 UiSetting(
                     key="envoy.headers",
                     value=["x-team"],
+                    unlimited=False,
                     source="command line",
                     default=[],
+                    default_unlimited=False,
                 )
             ],
         ),

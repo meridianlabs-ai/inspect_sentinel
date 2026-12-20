@@ -1030,7 +1030,6 @@ def serve(
             "envoy.port": envoy_port,
             "envoy.headers": list(envoy_header),
             "tls.post_quantum": tls_post_quantum,
-            "record_log": record_log,
         }
         servers = _servers(
             handler,

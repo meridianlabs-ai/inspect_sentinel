@@ -1,3 +1,4 @@
+import io
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,9 @@ from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, _serve, _ui
+from inspect_sentinel.sidecar import Handler, SidecarHost, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._serve import (
     EnvoySettings,
     ServerSettings,
@@ -24,7 +26,7 @@ from inspect_sentinel.sidecar._serve import (
 )
 from inspect_sentinel.sidecar._ui_auth import UI_TOKEN_VARIABLE
 from inspect_sentinel.sidecar._ui_settings import SETTING_GROUPS, SETTING_OPTIONS
-from inspect_sentinel.sidecar.certs import SIDECAR_CERT, SIDECAR_KEY
+from inspect_sentinel.sidecar.certs import CA_FILE, SIDECAR_CERT, SIDECAR_KEY
 from inspect_sentinel.sidecar.certs._certs import envoy_certs_command
 from tests.sidecar._cli import exit_status
 from tests.sidecar._traffic import weather_rule
@@ -137,8 +139,7 @@ _SOURCES: list[tuple[str, Any, str, Any]] = [
     ("ui_port", 8910, "command line", None),
     ("max_agent_calls", 60, "default", 60),
     ("stream_release", "whole", "default", "whole"),
-    ("sample_expiry", 86400, "default", 86400),
-    ("review_timeout", None, "default", None),
+    ("sample_expiry", 86400.0, "default", 86400.0),
     ("tasks", None, "default", None),
     ("tls.post_quantum", "preferred", "default", "preferred"),
 ]
@@ -163,11 +164,84 @@ def test_each_setting_says_where_its_value_came_from(
     assert rows[key] == {
         "key": key,
         "value": value,
+        "unlimited": False,
         "source": source,
         "default": default,
+        "default_unlimited": False,
     }
-    assert rows["sentinel"]["value"] == str(config.resolve())
+    assert rows["sentinel"]["value"] == str(config)
     assert rows["sentinel"]["source"] == "command line"
+
+
+@pytest.mark.parametrize("key", ["task_expiry", "sample_expiry", "judging_timeout"])
+def test_a_value_and_its_default_are_numbers_of_one_type(
+    key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = _command(monkeypatch, "--sentinel", "lets_settings_through")[key]
+
+    assert row["value"] == row["default"]
+    assert type(row["value"]) is float
+    assert type(row["default"]) is float
+
+
+# each setting that is a time, given as no limit and as a limit;
+# `review_timeout` takes no `inf`, and has no limit when it isn't given
+_DURATIONS = [
+    "judging_timeout",
+    "keepalive",
+    "task_expiry",
+    "sample_expiry",
+    "timestamp_window",
+]
+
+
+@pytest.mark.parametrize("key", _DURATIONS)
+@pytest.mark.parametrize(
+    ("given", "value", "unlimited"),
+    [("inf", None, True), ("45", 45.0, False)],
+    ids=["no limit", "a limit"],
+)
+def test_a_time_with_no_limit_says_so(
+    key: str,
+    given: str,
+    value: float | None,
+    unlimited: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    option = "--" + key.replace("_", "-")
+
+    rows = _command(monkeypatch, "--sentinel", "lets_settings_through", option, given)
+
+    assert (rows[key]["value"], rows[key]["unlimited"]) == (value, unlimited)
+    assert rows[key]["source"] == "command line"
+
+
+@pytest.mark.parametrize(
+    ("given", "key", "value", "unlimited", "default", "default_unlimited"),
+    [
+        # a question waits for its answer for any time unless told otherwise
+        ([], "review_timeout", None, True, None, True),
+        (["--review-timeout", "45"], "review_timeout", 45.0, False, None, True),
+        # 0 sends no keepalive: a held stream may be quiet for any time
+        (["--keepalive", "0"], "keepalive", None, True, 15.0, False),
+        # unset, which is no limit only where the setting says so
+        ([], "agent_session_header", None, False, None, False),
+    ],
+    ids=["review_timeout", "review_timeout 45", "keepalive 0", "unset"],
+)
+def test_a_setting_whose_none_is_no_limit_says_so(
+    given: list[str],
+    key: str,
+    value: Any,
+    unlimited: bool,
+    default: Any,
+    default_unlimited: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _command(monkeypatch, "--sentinel", "lets_settings_through", *given)[key]
+
+    assert (row["value"], row["unlimited"]) == (value, unlimited)
+    assert (row["default"], row["default_unlimited"]) == (default, default_unlimited)
 
 
 @pytest.mark.parametrize(
@@ -229,6 +303,7 @@ def test_files_are_shown_as_absolute_paths_with_the_tasks_and_the_certificates_e
         "  - task: philadelphia\n    samples: [{sample_id: 1, sample_input: Hi.}]\n"
         "  - task: tokyo\n    samples: [{sample_id: 1, sample_input: Hi.}]\n"
     )
+    tmp_path = tmp_path.resolve()
     monkeypatch.chdir(tmp_path)
 
     answered = _served(
@@ -255,11 +330,9 @@ def test_files_are_shown_as_absolute_paths_with_the_tasks_and_the_certificates_e
     ]
     # a registered name is no file
     assert rows["sentinel"]["value"] == "lets_settings_through"
-    assert rows["tasks"]["value"] == str(tasks.resolve())
-    assert rows["tls.cert"]["value"] == str(
-        (tmp_path / "certs" / SIDECAR_CERT).resolve()
-    )
-    assert rows["tls.key"]["value"] == str((tmp_path / "certs" / SIDECAR_KEY).resolve())
+    assert rows["tasks"]["value"] == str(tasks)
+    assert rows["tls.cert"]["value"] == str(tmp_path / "certs" / SIDECAR_CERT)
+    assert rows["tls.key"]["value"] == str(tmp_path / "certs" / SIDECAR_KEY)
     assert rows["tls.client_ca"]["value"] is None
     assert answered["tasks_loaded"] == 2
     served = x509.load_pem_x509_certificate(
@@ -270,35 +343,48 @@ def test_files_are_shown_as_absolute_paths_with_the_tasks_and_the_certificates_e
     )
 
 
+@pytest.mark.parametrize("record_log", [True, False], ids=["record log", "none"])
 def test_started_from_python_values_are_shown_without_source_or_default(
-    monkeypatch: pytest.MonkeyPatch,
+    record_log: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    handler = Handler(weather_rule(), judging_timeout=None, reject_status=503)
+    def handler() -> Handler:
+        return Handler(
+            weather_rule(),
+            judging_timeout=None,
+            reject_status=503,
+            record_log=StdoutRecordLog(io.StringIO()) if record_log else None,
+            record_log_fallback="fail_closed",
+        )
 
     from_apps = _get(
-        apps(handler, port=8900, eval_port=8901, ui_port=8910)[-1].app
+        apps(handler(), port=8900, eval_port=8901, ui_port=8910)[-1].app
     ).json()
+    # `serve` is told nothing of the record log: the handler is what writes it
     from_serve = _served(
         monkeypatch,
-        lambda: serve(
-            handler,
-            port=8900,
-            ui_port=8910,
-            envoy_header=["x-team"],
-            record_log="stdout",
-        ),
+        lambda: serve(handler(), port=8900, ui_port=8910, envoy_header=["x-team"]),
     ).json()
 
     for answered in (from_apps, from_serve):
         rows = _rows(answered)
         assert all(
-            row["source"] is None and row["default"] is None for row in rows.values()
+            row["source"] is None
+            and row["default"] is None
+            and not row["default_unlimited"]
+            for row in rows.values()
         )
-        # no limit, as the record log writes it
-        assert rows["judging_timeout"]["value"] is None
+        assert (
+            rows["judging_timeout"]["value"],
+            rows["judging_timeout"]["unlimited"],
+        ) == (
+            None,
+            True,
+        )
         assert rows["reject_status"]["value"] == 503
         assert rows["port"]["value"] == 8900
         assert rows["sentinel"]["value"] is None
+        assert rows["record_log"]["value"] == ("stdout" if record_log else None)
+        assert rows["record_log_fallback"]["value"] == "fail_closed"
         assert (answered["tasks_loaded"], answered["certificate_expires"]) == (
             None,
             None,
@@ -306,15 +392,111 @@ def test_started_from_python_values_are_shown_without_source_or_default(
     assert _rows(from_apps)["eval_port"]["value"] == 8901
     # only `serve` knows these
     assert _rows(from_apps)["envoy.headers"]["value"] is None
-    assert _rows(from_apps)["record_log"]["value"] is None
     assert _rows(from_serve)["envoy.headers"]["value"] == ["x-team"]
-    assert _rows(from_serve)["record_log"]["value"] == "stdout"
+
+
+def test_the_handlers_settings_are_a_copy() -> None:
+    handler = Handler(weather_rule(), host=SidecarHost({"monitor": "mockllm/model"}))
+
+    handler.settings["tasks"].append("another")
+    handler.settings["model_roles"]["grader"] = "mockllm/model"
+
+    assert handler.settings["tasks"] == []
+    assert handler.settings["model_roles"] == {"monitor": "mockllm/model"}
+
+
+def _certificates(folder: Path, days: int | None = None) -> Path:
+    given = [str(folder), *(["--days", str(days)] if days is not None else [])]
+    assert exit_status(envoy_certs_command, given) == 0
+    return folder
+
+
+def _expiry(file: Path) -> str:
+    read = x509.load_pem_x509_certificate(file.read_bytes())
+    return read.not_valid_after_utc.isoformat().replace("+00:00", "Z")
+
+
+def test_the_expiry_is_the_served_certificates_not_a_client_cas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _certificates(tmp_path / "served")
+    # a CA for client certificates that expires first
+    clients = _certificates(tmp_path / "clients", days=2)
+
+    answered = _served(
+        monkeypatch,
+        lambda: serve_command.main(
+            [
+                *("--sentinel", "lets_settings_through"),
+                *("--tls-cert", str(served / SIDECAR_CERT)),
+                *("--tls-key", str(served / SIDECAR_KEY)),
+                *("--tls-client-ca", str(clients / CA_FILE)),
+                *("--ui-port", "8910"),
+            ],
+            standalone_mode=False,
+        ),
+    ).json()
+
+    assert _expiry(clients / CA_FILE) < _expiry(served / SIDECAR_CERT)
+    assert answered["certificate_expires"] == _expiry(served / SIDECAR_CERT)
+
+
+def test_files_the_stanza_names_are_found_beside_it_and_shown_as_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # as the server finds them: beside the file, wherever it is started
+    base = tmp_path.resolve() / "configuration"
+    certs = _certificates(base / "certs" / "..data")
+    # as Kubernetes mounts a secret: each file a link into `..data`
+    (base / "certs" / "tls.crt").symlink_to(Path("..data") / SIDECAR_CERT)
+    (base / "certs" / "tls.key").symlink_to(Path("..data") / SIDECAR_KEY)
+    (base / "tasks").mkdir()
+    config = base / "sentinel.yaml"
+    config.write_text(
+        "sentinel:\n  name: lets_settings_through\n"
+        "server:\n"
+        "  ui_port: 8910\n"
+        "  tls:\n"
+        "    cert: certs/tls.crt\n"
+        "    key: certs/./tls.key\n"
+        "tasks: tasks\n"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    answered = _served(
+        monkeypatch,
+        lambda: serve_command.main(["--sentinel", str(config)], standalone_mode=False),
+    ).json()
+
+    assert [group["name"] for group in answered["groups"]] == [
+        "Files",
+        "Network",
+        "Judging",
+        "Evals and tasks",
+        "Samples and sessions",
+        "Record log",
+    ]
+    rows = _rows(answered)
+    assert (rows["tasks"]["value"], rows["tasks"]["source"]) == (
+        str(base / "tasks"),
+        "file",
+    )
+    assert (rows["tls.cert"]["value"], rows["tls.cert"]["source"]) == (
+        str(base / "certs" / "tls.crt"),
+        "file",
+    )
+    assert rows["tls.key"]["value"] == str(base / "certs" / "tls.key")
+    assert answered["tasks_loaded"] == 0
+    assert answered["certificate_expires"] == _expiry(certs / SIDECAR_CERT)
 
 
 def test_no_token_file_content_or_secret_is_ever_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CLASSIFIER_KEY", ENDPOINT_KEY)
+    certs = _certificates(tmp_path / "certs")
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     (tasks / "weather.yaml").write_text(
@@ -325,11 +507,22 @@ def test_no_token_file_content_or_secret_is_ever_sent(
     config.write_text(
         "sentinel:\n  name: lets_settings_through\n"
         "server:\n"
+        "  model_roles:\n"
+        "    monitor:\n"
+        "      model: mockllm/model\n"
+        "      config:\n"
+        "        extra_headers: {x-role: role-config-marker}\n"
+        "  generate_config:\n"
+        "    extra_headers: {x-every: generate-config-marker}\n"
         "  endpoints:\n"
         "    classifier:\n"
-        "      url: https://classifier.internal/v1/score\n"
+        "      url: https://endpoint-host-marker.internal/v1/score?query=endpoint-query-marker\n"
         "      headers:\n"
         '        authorization: "Bearer ${CLASSIFIER_KEY}"\n'
+        "        x-literal: literal-header-marker\n"
+        "  tls:\n"
+        f"    cert: {certs / SIDECAR_CERT}\n"
+        f"    key: {certs / SIDECAR_KEY}\n"
         "tasks: tasks\n"
     )
 
@@ -345,12 +538,25 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         ),
     ).text
 
-    assert answered
+    assert str(certs / SIDECAR_KEY) in answered
+    pem = [
+        line
+        for file in (SIDECAR_CERT, SIDECAR_KEY)
+        for line in (certs / file).read_text().splitlines()
+        if not line.startswith("-----")
+    ]
     for secret in (
         TOKEN,
         EVAL_TOKEN,
         ENDPOINT_KEY,
+        "literal-header-marker",
+        "endpoint-host-marker",
+        "endpoint-query-marker",
+        "role-config-marker",
+        "generate-config-marker",
+        "mockllm",
         "a-task-in-a-file",
         "lets_settings_through",
+        *pem,
     ):
         assert secret not in answered

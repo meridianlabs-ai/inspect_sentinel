@@ -1,4 +1,5 @@
 import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -99,7 +100,12 @@ _HANDLER = (
     "task_expiry",
     "max_task_registrations",
     "sample_expiry",
+    "record_log",
 )
+
+# settings whose None is no limit: no expiry for a question, and no
+# keepalive, so a held stream may be quiet for any time
+_NONE_IS_NO_LIMIT = frozenset({"review_timeout", "keepalive"})
 
 # what an option's default stands for, where the option itself has none or
 # None, so that the command can tell a value given from none
@@ -155,13 +161,18 @@ def command_line_settings(ctx: click.Context, sentinel: str) -> StartedWith:
         # no option reads the environment or prompts, so no other source is
         # named; one that did would be shown as unknown
         sources[key] = _SOURCES.get(given) if given is not None else None
-        defaults[key] = (
-            _DEFAULTS[key] if key in _DEFAULTS else options[names[0]].default
-        )
-    path = Path(sentinel)
+        option = options[names[0]]
+        default = _DEFAULTS[key] if key in _DEFAULTS else option.default
+        if default is not None and not option.multiple:
+            # as the option's own values are, so that 60 is 60.0 where they are
+            default = option.type(default, option, ctx)
+        defaults[key] = default
     return StartedWith(
         values={
-            "sentinel": str(path.resolve()) if path.is_file() else sentinel,
+            # as it was given, made absolute, not resolved through a link
+            "sentinel": os.path.abspath(sentinel)
+            if Path(sentinel).is_file()
+            else sentinel,
             "tasks": ctx.params["tasks_folder"],
         },
         sources=sources,
@@ -191,7 +202,6 @@ def read_settings(
         "tasks": None,
         "envoy.port": None,
         "envoy.headers": None,
-        "record_log": None,
         "tls.cert": tls.cert if tls is not None else None,
         "tls.key": tls.key if tls is not None else None,
         "tls.client_ca": tls.client_ca if tls is not None else None,
@@ -202,19 +212,13 @@ def read_settings(
     }
     for key in _FILES:
         if values[key] is not None:
-            values[key] = str(Path(values[key]).resolve())
+            # as configured, made absolute: a link, such as a mounted
+            # secret's, is shown as itself rather than what it points to
+            values[key] = os.path.abspath(values[key])
     groups = [
         UiSettingGroup(
             name=name,
-            settings=[
-                UiSetting(
-                    key=key,
-                    value=_shown(values[key]),
-                    source=given.sources.get(key),
-                    default=_shown(given.defaults.get(key)),
-                )
-                for key in keys
-            ],
+            settings=[_setting(key, values[key], given) for key in keys],
         )
         for name, keys in SETTING_GROUPS
     ]
@@ -224,6 +228,30 @@ def read_settings(
         tasks_loaded=len(tasks) if values["tasks"] is not None or tasks else None,
         certificate_expires=tls.cert_expires if tls is not None else None,
     )
+
+
+def _setting(key: str, value: Any, given: StartedWith) -> UiSetting:
+    default = given.defaults.get(key)
+    if (
+        isinstance(default, float)
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+    ):
+        value = float(value)
+    return UiSetting(
+        key=key,
+        value=_shown(value),
+        unlimited=_unlimited(key, value),
+        source=given.sources.get(key),
+        default=_shown(default),
+        default_unlimited=key in given.defaults and _unlimited(key, default),
+    )
+
+
+def _unlimited(key: str, value: Any) -> bool:
+    if isinstance(value, float) and math.isinf(value):
+        return True
+    return value is None and key in _NONE_IS_NO_LIMIT
 
 
 def _shown(value: Any) -> SettingValue:

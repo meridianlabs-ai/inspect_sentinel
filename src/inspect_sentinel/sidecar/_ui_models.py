@@ -38,13 +38,19 @@ class UiSetting(BaseModel):
     """Its name in the configuration file's `server` stanza, such as `judging_timeout` or `tls.cert`; `sentinel` and `tasks` are the file's own keys."""
 
     value: SettingValue
-    """The value in force, or None where it is unset."""
+    """The value in force, or None where it is unset or has no limit."""
+
+    unlimited: bool
+    """Whether the value in force is no limit, such as a timeout of `inf`, which `value` gives as None."""
 
     source: SettingSource | None
     """Where the value came from, or None where that isn't known, as for a server started from Python."""
 
     default: SettingValue
-    """The option's own default, or None where it has none or it isn't known."""
+    """The option's own default, or None where it has none, has no limit, or isn't known."""
+
+    default_unlimited: bool
+    """Whether the default is no limit, as `review_timeout`'s is, which `default` gives as None. False where the default isn't known."""
 
 
 class UiSettingGroup(BaseModel):
