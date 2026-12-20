@@ -86,6 +86,15 @@ PRs prepared by AI coding agents must disclose agent involvement in the descript
   guarded upstream)
 ```
 
+### Submodule pointer
+
+Never change the ts-mono submodule gitlink (`src/inspect_sentinel/_view/ts-mono`) unless the task is about the health UI's frontend. After any merge or rebase, if `git status` shows the submodule modified, check `git diff HEAD -- src/inspect_sentinel/_view/ts-mono` to tell two look-alike states apart:
+
+- **No gitlink change** (the diff is empty; only the local submodule worktree is stale): run `git submodule update`.
+- **Gitlink changed** (the recorded pointer was bumped incidentally): reset it and commit: `git checkout origin/main -- src/inspect_sentinel/_view/ts-mono`. `git submodule update` will NOT fix this—it syncs the working tree to the already-recorded pointer, not the reverse. Never `git add` the submodule path in this state—that stages the wrong pointer.
+
+When a change legitimately requires a coordinated ts-mono update (e.g. regenerated types), follow "The health UI's frontend" in [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Design
 
 `design/` holds the design documents this package implements. Start with `design/sentinel-overview.md`; `design/sentinel.md` is the full design and `design/sentinel-reference.md` its reference form. Read the relevant section before adding or changing public API, and when an implementation decision departs from the design, update the design document in the same change.
