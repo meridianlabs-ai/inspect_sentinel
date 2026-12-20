@@ -671,6 +671,16 @@ async def test_the_ui_is_served_only_on_its_port(
                 )
 
 
+@pytest.mark.anyio
+async def test_the_ui_shows_the_address_proxies_call(served_ui: Path) -> None:
+    ui = apps(Handler(weather_rule()), port=8900, ui_port=8910, host="127.0.0.1")[-1]
+
+    async with _client(ui.app) as client:
+        status = await client.get("/api/status", headers=SIGNED_IN)
+
+    assert status.json()["listen"] == "127.0.0.1:8900"
+
+
 @pytest.mark.parametrize("token", [None, ""])
 def test_ui_port_without_a_token_is_refused(
     token: str | None, served_ui: Path, monkeypatch: pytest.MonkeyPatch

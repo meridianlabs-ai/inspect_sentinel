@@ -811,6 +811,7 @@ def apps(
         ui_port,
         {"--port": port, "--eval-port": eval_port, "--health-port": health_port},
         host=host,
+        port=port,
         secure=tls is not None,
         notice=notice,
         out_of_service=out_of_service,
@@ -872,6 +873,7 @@ def _ui_listener(
     others: Mapping[str, int | None],
     *,
     host: str,
+    port: int,
     secure: bool,
     notice: Callable[[], str | None] | None,
     out_of_service: Callable[[], bool],
@@ -894,7 +896,8 @@ def _ui_listener(
             ui_app(
                 handler,
                 token=token,
-                listen=f"{host}:{ui_port}",
+                # the address proxies call, which the operator points them at
+                listen=f"{host}:{port}",
                 started=datetime.now(timezone.utc),
                 secure=secure,
                 notice=notice,
