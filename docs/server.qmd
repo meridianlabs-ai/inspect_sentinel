@@ -305,12 +305,19 @@ By default the UI listens only on the server's own machine (`127.0.0.1`), and yo
 python -m inspect_sentinel.sidecar --sentinel sentinel.yaml --ui-port 8910
 ```
 
-Then open `http://127.0.0.1:8910/`. This is safe because the agent being monitored never talks to the server's machine directly. It talks only to the model proxy, and the proxy never forwards to the UI's port. That safety depends on two things you control:
+Then open `http://127.0.0.1:8910/`.
 
--   **Don't give the UI's port a route in the proxy** (see the warning above).
--   **Don't open the UI to other machines without a token.** The server refuses to start if `--ui-host` is anything but the machine itself and no token is set.
+Without a token, anything that can make a request from the server's own machine can read the UI. That is meant for a setup where the agent being monitored is somewhere else and talks only to the model proxy. It is safe only if all of these hold:
 
-Without a token, the UI answers only requests addressed to `localhost` or `127.0.0.1` (or another loopback address, such as `[::1]`). An SSH tunnel or `kubectl port-forward` still works, because you open the page as `http://127.0.0.1:8910/` on your end. A request addressed to any other host name gets a 403 answer, `This address is not served.` This stops a web page in your browser from reaching the UI through a host name that points at your machine.
+-   **The proxy has no route to the UI's port** (see the warning above).
+-   **The proxy can't be made to call an address the agent chooses**, for example through an upstream URL that the client supplies. Such a proxy could be pointed at `http://127.0.0.1:8910/`.
+-   **The agent doesn't run on the server's machine or share its network.** A sandbox on the same machine, a container on the host network, or another container in the same Kubernetes pod can all reach `127.0.0.1`.
+-   **Nothing on the machine forwards outside traffic to the UI's port.** A reverse proxy on the same machine that forwards to `127.0.0.1:8910` publishes the UI, and if it rewrites the host name, the address check below doesn't stop it.
+-   **You trust the other users of the machine**, who can all open the UI.
+
+If you can't be sure of all of these, set a token. The server itself refuses to start if `--ui-host` is anything but the machine itself and no token is set.
+
+Without a token, the UI answers only requests addressed to `localhost` or `127.0.0.1` (or another loopback address, such as `[::1]`). An SSH tunnel or `kubectl port-forward` still works, because you open the page as `http://127.0.0.1:8910/` on your end. A request addressed to any other host name gets a 403 answer, `This address is not served.` This stops a web page in your browser from reaching the UI through a host name that points at your machine. `/health` is the exception: it answers whatever the address, as it does on every port.
 
 To turn sign-in on, set a token of at least 16 characters in the environment variable `INSPECT_SENTINEL_UI_TOKEN`. An empty value counts as no token. The server won't read the token from the configuration file, though `ui_port` and `ui_host` can go in its `server` stanza like any other option. Make a long random token:
 
@@ -354,6 +361,7 @@ A mistake in setting up the UI stops the server as it starts. The last line of t
 | Message | What to do |
 |----------------------------------|-------------------------------------|
 | `--ui-port and --port are both 8910.` (or `--eval-port`, `--health-port` or `--envoy-port`) | Give the UI a port of its own. |
+| `--ui-host is empty: give the address the health UI listens on.` | Leave `--ui-host` out for `127.0.0.1`, or give an address. |
 | `The health UI listens beyond this machine (--ui-host 0.0.0.0), and needs a token in INSPECT_SENTINEL_UI_TOKEN.` | Set the variable to a token of at least 16 characters, as in [Signing In](#health-ui-sign-in), or leave `--ui-host` at `127.0.0.1`. |
 | `The health UI's token in INSPECT_SENTINEL_UI_TOKEN must be at least 16 characters.` | Make a longer token, as in [Signing In](#health-ui-sign-in). |
 | `… has no built UI: there is no index.html in it.` or `… is a Git LFS pointer` | The server was installed from a checkout of the repository without its built UI. Install [Git LFS](https://git-lfs.com/), then run `git lfs install` and `git lfs pull` in the checkout. A package installed with `pip` includes the built UI. |
