@@ -8,10 +8,11 @@ from urllib.parse import unquote
 import anyio
 import httpx
 import pytest
+import uvicorn
 from starlette.applications import Starlette
 from starlette.types import Message
 
-from inspect_sentinel.sidecar import Handler, _ui
+from inspect_sentinel.sidecar import Handler, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._serve import apps
 from inspect_sentinel.sidecar._ui import built_app, ui_app
@@ -736,6 +737,64 @@ def test_ui_port_with_no_built_app_is_refused(
 
     with pytest.raises(ValueError, match="no built UI"):
         apps(Handler(weather_rule()), ui_port=8910)
+
+
+def _hosts(monkeypatch: pytest.MonkeyPatch, **options: Any) -> dict[int, str]:
+    # the address each listener `serve` would start is bound to, by its port
+    started: list[uvicorn.Server] = []
+
+    async def serve_all(servers: list[uvicorn.Server], *_: Any) -> None:
+        started.extend(servers)
+
+    monkeypatch.setattr(_serve, "_serve_all", serve_all)
+    _serve.serve(
+        Handler(weather_rule()),
+        port=8900,
+        eval_port=8901,
+        health_port=8902,
+        ui_port=8910,
+        **options,
+    )
+    return {server.config.port: server.config.host for server in started}
+
+
+@pytest.mark.parametrize(
+    ("options", "ui_host"),
+    [
+        ({"host": "0.0.0.0"}, "127.0.0.1"),
+        ({"host": "0.0.0.0", "ui_host": "10.0.0.5"}, "10.0.0.5"),
+        ({"host": "127.0.0.1", "ui_host": "0.0.0.0"}, "0.0.0.0"),
+    ],
+    ids=["loopback-by-default", "ui-host", "ui-host-wider"],
+)
+def test_the_ui_listens_on_its_own_host(
+    options: dict[str, str],
+    ui_host: str,
+    served_ui: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hosts = _hosts(monkeypatch, **options)
+
+    host = options["host"]
+    assert hosts == {8900: host, 8901: host, 8902: host, 8910: ui_host}
+
+
+@pytest.mark.anyio
+async def test_the_ui_shows_the_proxies_address_not_its_own(
+    served_ui: Path,
+) -> None:
+    ui = apps(
+        Handler(weather_rule()),
+        port=8900,
+        ui_port=8910,
+        host="0.0.0.0",
+        ui_host="127.0.0.1",
+    )[-1]
+
+    async with _client(ui.app) as client:
+        status = await client.get("/api/status", headers=SIGNED_IN)
+
+    assert status.json()["listen"] == "0.0.0.0:8900"
 
 
 def test_port_zero_for_the_ui_and_another_is_not_a_clash(served_ui: Path) -> None:

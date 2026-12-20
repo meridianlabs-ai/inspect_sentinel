@@ -340,17 +340,25 @@ def test_a_command_whose_own_module_is_missing_is_a_fault() -> None:
     assert "pip install" not in failed.stderr
 
 
-def test_ui_port_is_read_from_the_command_line_and_the_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("option", "key", "values", "default"),
+    [
+        ("--ui-port", "ui_port", (8910, 8911, 8912), None),
+        ("--ui-host", "ui_host", ("10.0.0.1", "10.0.0.2", "10.0.0.3"), "127.0.0.1"),
+    ],
+)
+def test_ui_options_are_read_from_the_command_line_and_the_file(
+    option: str, key: str, values: tuple[Any, Any, Any], default: Any, tmp_path: Path
+) -> None:
+    given, in_file, over_file = values
     config = tmp_path / "sentinel.yaml"
-    config.write_text("sentinel:\n  name: weather_rule\nserver:\n  ui_port: 8911\n")
+    config.write_text(f"sentinel:\n  name: weather_rule\nserver:\n  {key}: {in_file}\n")
 
-    assert (
-        serve_options("--sentinel", "weather_rule", "--ui-port", "8910")["ui_port"]
-        == 8910
-    )
-    assert serve_options("--sentinel", str(config))["ui_port"] == 8911
+    assert serve_options("--sentinel", "weather_rule", option, str(given))[key] == given
+    assert serve_options("--sentinel", str(config))[key] == in_file
     # the command line wins over the file
     assert (
-        serve_options("--sentinel", str(config), "--ui-port", "8912")["ui_port"] == 8912
+        serve_options("--sentinel", str(config), option, str(over_file))[key]
+        == over_file
     )
-    assert serve_options("--sentinel", "weather_rule")["ui_port"] is None
+    assert serve_options("--sentinel", "weather_rule")[key] == default

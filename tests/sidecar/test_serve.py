@@ -204,6 +204,7 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
     (["--eval-port", "9001"], "eval_port", 9001),
     (["--health-port", "9002"], "health_port", 9002),
     (["--ui-port", "9004"], "ui_port", 9004),
+    (["--ui-host", "0.0.0.0"], "ui_host", "0.0.0.0"),
     (["--envoy-port", "9003"], "envoy_port", 9003),
     (
         ["--envoy-header", "x-team", "--envoy-header", "x-project"],

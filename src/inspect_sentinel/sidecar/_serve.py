@@ -143,6 +143,11 @@ _ENDPOINTS = "inspect_sentinel.endpoints"
     help=f"Serve the health UI on a port of its own, with a token from {UI_TOKEN_VARIABLE}.",
 )
 @click.option(
+    "--ui-host",
+    default="127.0.0.1",
+    help="The address the health UI listens on.",
+)
+@click.option(
     "--envoy-port",
     type=int,
     default=None,
@@ -299,6 +304,7 @@ def serve_command(
     eval_port: int | None,
     health_port: int | None,
     ui_port: int | None,
+    ui_host: str,
     envoy_port: int | None,
     envoy_header: tuple[str, ...],
     tls_cert: str | None,
@@ -408,6 +414,7 @@ def serve_command(
         eval_port=eval_port,
         health_port=health_port,
         ui_port=ui_port,
+        ui_host=ui_host,
         envoy_port=envoy_port,
         envoy_header=envoy_header,
         tls_cert=tls_cert,
@@ -478,6 +485,7 @@ class ServerSettings(BaseModel):
     eval_port: int | None = None
     health_port: int | None = None
     ui_port: int | None = None
+    ui_host: str | None = None
     envoy: EnvoySettings | None = None
     tls: TlsSettings | None = None
     reject_status: int | None = None
@@ -765,6 +773,9 @@ class Listener:
     app: Starlette
     port: int
 
+    host: str | None = None
+    """The address it listens on, or None for the sidecar's own: the health UI has one of its own."""
+
     tls: bool = True
     """Whether it is served over TLS, when the sidecar has a certificate. The health port is plain whatever the others are."""
 
@@ -780,6 +791,7 @@ def apps(
     health_port: int | None = None,
     ui_port: int | None = None,
     host: str = "127.0.0.1",
+    ui_host: str = "127.0.0.1",
     max_body_bytes: int = MAX_BODY_BYTES,
     eval_results: bool = True,
     tls: ServerTls | None = None,
@@ -793,6 +805,7 @@ def apps(
         health_port: A port of its own for health checks as well, or None.
         ui_port: A port of its own for the health UI and its API, or None for no UI. Nothing else serves them.
         host: The address the sidecar listens on, which the health UI shows.
+        ui_host: The address the health UI listens on, whatever `host` is.
         max_body_bytes: The largest request or reply the proxy may hand over.
         eval_results: Whether an eval is sent explanations, metadata and records.
         tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
@@ -812,6 +825,7 @@ def apps(
         {"--port": port, "--eval-port": eval_port, "--health-port": health_port},
         host=host,
         port=port,
+        ui_host=ui_host,
         secure=tls is not None,
         notice=notice,
         out_of_service=out_of_service,
@@ -874,6 +888,7 @@ def _ui_listener(
     *,
     host: str,
     port: int,
+    ui_host: str,
     secure: bool,
     notice: Callable[[], str | None] | None,
     out_of_service: Callable[[], bool],
@@ -906,6 +921,7 @@ def _ui_listener(
                 dist=_ui.DIST,
             ),
             ui_port,
+            host=ui_host,
         )
     ]
 
@@ -918,6 +934,7 @@ def serve(
     eval_port: int | None = None,
     health_port: int | None = None,
     ui_port: int | None = None,
+    ui_host: str = "127.0.0.1",
     envoy_port: int | None = None,
     envoy_header: Sequence[str] = (),
     tls_cert: str | None = None,
@@ -937,6 +954,7 @@ def serve(
         eval_port: A port of its own for the endpoint for evals, or None for `port`.
         health_port: A port of its own for health checks as well, or None.
         ui_port: A port of its own for the health UI and its API, or None for no UI. Nothing else serves them.
+        ui_host: The address the health UI listens on, whatever `host` is.
         envoy_port: The port the Envoy shim is served on, or None for no shim.
         envoy_header: The request headers the Envoy shim shows the sentinel, besides Inspect's own.
         tls_cert: The certificate to serve TLS with, or None for plain HTTP.
@@ -967,6 +985,7 @@ def serve(
                 health_port=health_port,
                 ui_port=ui_port,
                 host=host,
+                ui_host=ui_host,
                 max_body_bytes=max_body_bytes,
                 eval_results=eval_results,
                 tls=tls,
@@ -1047,6 +1066,7 @@ def _config(
     tls: ServerTls | None,
     log_config: dict[str, Any],
 ) -> uvicorn.Config:
+    host = listener.host if listener.host is not None else host
     if tls is None or not listener.tls:
         return uvicorn.Config(
             listener.app, host=host, port=listener.port, log_config=log_config

@@ -290,7 +290,7 @@ def envoy_stack(
         shim: Whether to start the shim, or put in its place a listener that closes each connection Envoy makes.
         tls: A folder `python -m inspect_sentinel.sidecar.certs` made, with `host.docker.internal` and `127.0.0.1` among the sidecar's names, to put mutual TLS between Envoy and the sidecar, and on Envoy's listener, which takes the sidecar's certificate and requires Envoy's of a client.
         post_quantum: Whether the sidecar and Envoy, under `tls`, prefer or require key exchange with a post-quantum component. `required` needs Python 3.15.
-        ui: Whether the sidecar serves the health UI, as `--ui-port` has it: its apps are then those `sentinel serve` makes, the UI's on a port of its own, which Envoy is not told of. The caller sets the UI's token and built app, as `sentinel serve` reads them. Not with `tls`.
+        ui: Whether the sidecar serves the health UI, as `--ui-port` and `--ui-host 0.0.0.0` have it: its apps are then those `sentinel serve` makes, the UI's on a port of its own, which Envoy is not told of. The caller sets the UI's token and built app, as `sentinel serve` reads them. Not with `tls`.
     """
     assert not (ui and tls is not None), "the stack serves the health UI without TLS"
 
@@ -351,19 +351,27 @@ def envoy_stack(
         )
         stop_ui: Callable[[], Awaitable[None]] | None = None
         if ui:
-            # as `sentinel serve --host 0.0.0.0 --ui-port`, so that the UI
-            # listens where the container could reach it, had Envoy a route
+            # as `sentinel serve --host 0.0.0.0 --ui-host 0.0.0.0 --ui-port`,
+            # so that the UI listens where the container could reach it, had
+            # Envoy a route
             listeners = apps(
                 judged,
                 port=0,
                 ui_port=0,
                 host="0.0.0.0",
+                ui_host="0.0.0.0",
                 max_body_bytes=max_body_bytes,
             )
             # the UI's listener is the last, and the proxies' the first
-            sidecar_app, ui_app = listeners[0].app, listeners[-1].app
+            sidecar_app, ui_listener = listeners[0].app, listeners[-1]
+            assert ui_listener.host is not None
             ui_server = uvicorn.Server(
-                uvicorn.Config(ui_app, host="0.0.0.0", port=0, log_level="warning")
+                uvicorn.Config(
+                    ui_listener.app,
+                    host=ui_listener.host,
+                    port=0,
+                    log_level="warning",
+                )
             )
             ui_serving = asyncio.ensure_future(ui_server.serve())
             while not ui_server.started:
