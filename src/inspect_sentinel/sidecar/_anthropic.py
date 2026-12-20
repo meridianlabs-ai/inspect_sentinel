@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from inspect_ai.model import (
@@ -302,6 +302,25 @@ def results_in(entry: object) -> list[object]:
         for block in cast("list[object]", content)
         if result_of(block)[0] is not None
     ]
+
+
+def renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # the entry with each call's block, and each result's, naming its call by
+    # the id it is renamed to
+    if not isinstance(entry, dict):
+        return entry
+    message = cast("dict[str, Any]", entry)
+    content: object = message.get("content")
+    if not isinstance(content, list):
+        return message
+    blocks: list[object] = []
+    for block in cast("list[object]", content):
+        named = "id" if _tool_use(block) is not None else "tool_use_id"
+        id = _tool_use(block) or result_of(block)[0]
+        if id is not None and id in ids:
+            block = {**cast("dict[str, Any]", block), named: ids[id]}
+        blocks.append(block)
+    return {**message, "content": blocks}
 
 
 def pick(rendered: list[Any], id: str) -> tuple[Any, tuple[Any, ...]]:

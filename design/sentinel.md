@@ -380,7 +380,7 @@ class Context:
 
     # -- effects
     host: Host
-    """Inference and asking a person today; outbound JSON (`fetch`) and keyed storage are planned.
+    """Inference, asking a person and outbound JSON (`fetch`) today; keyed storage is planned.
 
     The portable route out of a monitor. Defined in `sentinel-deployment.md`;
     in-process these are ordinary implementations, in a proxy they cross the

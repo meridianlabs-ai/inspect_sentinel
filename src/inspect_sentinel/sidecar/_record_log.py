@@ -531,7 +531,7 @@ _TOLD_WAITING = 100
 
 def _where(where: Where) -> dict[str, Any]:
     named: dict[str, Any] = {
-        "run": where.run,
+        "sample_key": where.run,
         "conversation": where.conversation,
         "exchange": where.exchange,
     }
@@ -717,6 +717,7 @@ def end_fields(
     judging_time: float | None = None,
     billed: Mapping[ModelUsed, ModelUsage] | None = None,
     reply_usage: ModelUsage | None = None,
+    issued: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """How a call ended, or, for an eval's call, one try of it: the last entry about it.
 
@@ -728,6 +729,7 @@ def end_fields(
         judging_time: How long the sentinel took to judge the call, in seconds, as `request_result` gives it. For a discarded try, as `billed` is.
         billed: What the provider billed for each model the sentinel called while it judged the call, written as `request_result`'s `judging_usage`. For a discarded try, what no other try's end holds, as where the call it joined had already ended, written without `reply_usage`; None where another's does.
         reply_usage: What the provider billed for the reply the call ended at, where the sidecar read one.
+        issued: For a call whose turn an eval was refused: the id the sidecar issued for each tool call of the turn, by the model's own id.
     """
     fields: dict[str, Any] = {"state": state}
     if outcome is not None:
@@ -749,6 +751,8 @@ def end_fields(
             if reply_usage is not None
             else None
         )
+    if issued:
+        fields["issued_call_ids"] = dict(issued)
     return fields
 
 

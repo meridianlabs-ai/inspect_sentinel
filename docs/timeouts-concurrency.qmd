@@ -125,15 +125,15 @@ Each server is a single Python process that runs on one CPU core, so its through
 
 **`adaptive_connections`.** Set it to at least `--max-agent-calls` times the number of monitors that call the same judge model at once, and raise it whenever you raise `--max-agent-calls`. Inspect works out the provider's real rate limit from its 429s, so this setting is just the maximum number of connections that Inspect will try. Use `max_connections` instead only for a benchmark you want to repeat.
 
-**Memory.** The server keeps a run's state until the eval ends the sample, or until `--sample-expiry` has passed since the run's last request. An agent outside an eval never ends its run, so the server keeps its state for the whole expiry period. If the server runs short of memory, give it more or shorten `--sample-expiry`.
+**Memory.** The server keeps a sample's or session's state until the eval ends the sample, or until `--sample-expiry` has passed since its last request. An agent outside an eval never ends its session, so the server keeps its state for the whole expiry period. If the server runs short of memory, give it more or shorten `--sample-expiry`.
 
 ::: {.callout-note appearance="simple"}
-`--sample-expiry` also has two other effects. The server can't judge a reply once its request's state has expired, so set the expiry longer than a provider may take to answer one call. And if a terminated agent pauses for longer than the expiry, its next request starts a new run, with its monitors' state reset.
+`--sample-expiry` also has two other effects. The server can't judge a reply once its request's state has expired, so set the expiry longer than a provider may take to answer one call. And if a terminated agent pauses for longer than the expiry, its next request starts a new session, with its monitors' state reset.
 :::
 
 ## Limits {#limits}
 
 -   The server doesn't limit how long a provider may take. A client that sends no timeout can wait forever, just as it could without a sentinel server.
 -   `--max-agent-calls` applies to the whole server, not to each eval, so one busy eval can use most of it.
--   The server keeps judging a call after its client has disconnected, until a clock runs out, so that a decision to end the run still takes effect. You still pay for those judge model calls.
+-   The server keeps judging a call after its client has disconnected, until a clock runs out, so that a decision to end the sample or session still takes effect. You still pay for those judge model calls.
 -   A server keeps its state in its own memory, so one proxy can't spread its calls over several servers.

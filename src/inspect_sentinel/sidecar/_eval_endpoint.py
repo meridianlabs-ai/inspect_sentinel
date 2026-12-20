@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +21,7 @@ from ._http import discard_within, read_within
 from ._inspect_client import (
     JudgingUsage,
     Judgment,
+    as_handed,
     judging_usage,
     judgment,
     records_json,
@@ -56,7 +58,7 @@ from ._review import (
     Question,
     UnknownQuestionError,
 )
-from ._sign import MIN_TOKEN_LENGTH, answer_values
+from ._sign import MIN_TOKEN_LENGTH, answer_values, close_values
 from ._state import NotJudged, Outcome
 
 PATH = "/sentinel/v1"
@@ -208,15 +210,15 @@ class ReviewRecord(BaseModel):
     cause: (
         Literal[
             "replaced_attempt",
-            "sample_ended",
-            "run_ended",
+            "completed",
+            "terminated",
             "cancelled",
             "stopped",
         ]
         | None
     ) = Field(
         default=None,
-        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `sample_ended`: the eval ended the sample. `run_ended`: a sentinel ended the sample at another request. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
+        description="Why the sentinel server cancelled the wait. `replaced_attempt`: a later attempt at the sample began. `completed`: the eval ended the sample, or closed the attempt as it scored it for the last time, after it finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended, by a sentinel's `terminate` or after three rejected turns in a row. `cancelled`: the eval cancelled the request with `cancel_paused_request`. `stopped`: anything else, such as the sentinel server shutting down. Present only when `resolution` is `cancelled`.",
     )
     resolved: float | None = Field(
         default=None, description="When the wait ended, in seconds since the epoch."
@@ -263,7 +265,7 @@ class StageRecord(BaseModel):
     judged: bool = Field(description="Whether the sentinel judged the step.")
     reason: str | None = Field(
         default=None,
-        description="Why the step wasn't judged: one of the reasons of `not_judged`, or `sample_ended` or `run_ended` where the eval or a sentinel ended its sample before it was judged. Left out for a step that was judged.",
+        description="Why the step wasn't judged: one of the reasons of `not_judged`, `completed` or `terminated`. `completed`: the eval ended the sample, or closed the attempt as it scored it for the last time, before the step was judged, after the sample finished, failed or reached a limit. A sample the eval cancels isn't ended at the sentinel server. `terminated`: the sample had been ended before the step was judged, by a sentinel's `terminate` or after three rejected turns in a row. The step that ended the sample was judged, and has no `reason`. Left out for a step that was judged.",
     )
 
 
@@ -344,6 +346,14 @@ class SampleResultParams(EvalCall):
     sample_uuid: str = Field(
         description="The sample's uuid, as `x-inspect-context` gives it: one sample in one epoch, the same across the sample's retries."
     )
+    close_attempt: str | None = Field(
+        default=None,
+        description="The attempt the eval is scoring for the last time, as the `attempt` in its requests' `x-inspect-context`, sent once the attempt sends no more requests. If the answer is of that attempt, the sentinel server closes it: it refuses a request of the attempt that arrives later, as one a proxy held or a client's retry does, and counts none, and it stops whatever of the attempt waited for a person, as `end_sample` does. A later attempt at the sample begins open. The answer's `final` says whether anything of the attempt was still in progress. Sent with a `close_mac`.",
+    )
+    close_mac: str | None = Field(
+        default=None,
+        description='With `close_attempt`, an HMAC-SHA256, in hex, made with the eval\'s token over `json.dumps([str(v) for v in ["sample_result", eval_id, timestamp, sample_uuid, close_attempt]], separators=(",", ":"))`, with the call\'s own `timestamp`. Unlike the call\'s `mac`, it covers the sample and the attempt, so a `mac` copied from a call that only reads a sample cannot close an attempt. A call with a `close_attempt` whose `close_mac` is missing or isn\'t made so is refused with `unauthorized`, and closes nothing.',
+    )
 
 
 class StepCountsRecord(BaseModel):
@@ -393,6 +403,10 @@ class SampleResultResult(BaseModel):
     human_reviews: HumanReviewCountsRecord | None = Field(
         default=None,
         description="The questions the sentinel asked a person over the sample's latest attempt, by how each ended.",
+    )
+    final: bool = Field(
+        default=False,
+        description="Whether the outcome, the store and the counts are the attempt's last. True once the eval closed the attempt (`close_attempt`) and nothing of it is still in progress, so no later answer about the attempt differs. False for an attempt that isn't closed, and for a closed one with a request the sentinel server still judges or whose reply it still awaits: a later call may then answer with other counts. A sentinel server from before `close_attempt` ignores it and sends no `final`.",
     )
 
 
@@ -875,6 +889,10 @@ async def _answered(
         latest = found.latest
         # an eval that isn't sent results is told what it acts on and no more
         withheld = not (results and handler.eval_results)
+        # The eval holds each call of a turn it was refused under an id the
+        # sentinel server issued, and is told of the call by that id. Each
+        # attempt names its own calls: what one recorded or asked is told
+        # under the ids that attempt issued.
         return RequestResultResult(
             id=given.id,
             records="held",
@@ -882,12 +900,21 @@ async def _answered(
             reason=latest.reason,
             outcome=latest.outcome,
             message=latest.message,
-            recorded=records_json(found.records) if results else None,
+            recorded=(
+                [
+                    as_handed(record, attempt.issued)
+                    for attempt in found.attempts
+                    for record in records_json(attempt.records)
+                ]
+                if results
+                else None
+            ),
             judgment=(
                 judgment(
                     latest.judged,
                     latest.outcome,
                     trimmed=withheld,
+                    issued=latest.issued,
                 )
                 if latest.state == "decided"
                 and latest.judged is not None
@@ -916,7 +943,7 @@ async def _answered(
                     id=review.id,
                     try_number=number,
                     stage=_ASKED_STAGE.validate_python(review.stage),
-                    call=review.call,
+                    call=_handed(review.call, attempt.issued),
                     asked=review.asked,
                     decision=_DECISION.validate_python(review.decision),
                     reason=review.reason,
@@ -925,7 +952,8 @@ async def _answered(
                     cause=review.cause,
                     resolved=review.resolved,
                 )
-                for number, review in found.reviews
+                for attempt in found.attempts
+                for number, review in attempt.reviews
             ]
             or None,
             failure=(
@@ -951,8 +979,27 @@ async def _answered(
             ),
         )
     if isinstance(given, SampleResultParams):
+        if holds and given.close_attempt is not None:
+            closes = close_values(
+                given.eval_id, given.timestamp, given.sample_uuid, given.close_attempt
+            )
+            try:
+                # asked again, as the token may have expired since
+                holds = await handler.holds_eval(
+                    given.eval_id,
+                    method,
+                    given.timestamp,
+                    given.close_mac or "",
+                    closes,
+                )
+            except UnauthorizedError as ex:
+                raise UnauthorizedError(
+                    f"The call's close_mac doesn't prove the sample and the attempt it closes, so the attempt isn't closed: {ex}"
+                ) from None
         run = (
-            await handler.sample_result(given.sample_uuid, given.eval_id)
+            await handler.sample_result(
+                given.sample_uuid, given.eval_id, given.close_attempt
+            )
             if holds
             else None
         )
@@ -980,6 +1027,7 @@ async def _answered(
                 timed_out=totals.human_reviews.timed_out,
                 cancelled=totals.human_reviews.cancelled,
             ),
+            final=run.final,
         )
     if isinstance(given, EndSampleParams):
         return EndSampleResult(
@@ -1039,6 +1087,11 @@ def _judged_reply_response(judged: JudgedReply) -> Response:
     if judged.stream and not is_event_stream(headers.get("content-type", "")):
         headers["content-type"] = "text/event-stream"
     return Response(content=judged.body, status_code=judged.status, headers=headers)
+
+
+def _handed(call: str | None, issued: Mapping[str, str]) -> str | None:
+    # a call's id as the eval holds the call
+    return issued.get(call, call) if call is not None else None
 
 
 def _reply_record(reply: JudgedReply) -> ReplyRecord:

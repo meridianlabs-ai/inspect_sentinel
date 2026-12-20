@@ -69,6 +69,7 @@ from inspect_sentinel.sidecar._json_rpc import (
     UNKNOWN_QUESTION,
     UNLOGGED,
 )
+from inspect_sentinel.sidecar._load import TRIES_SHARING_A_PLACE
 from inspect_sentinel.sidecar._proxy_endpoint import PATH as PROXY_PATH
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
 from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
@@ -594,12 +595,12 @@ async def test_a_question_abandoned_while_its_entry_waits_is_closed_in_the_log()
     ] == [
         ("review", None),
         ("review", "cancelled"),
-        ("stage", "sample_ended"),
+        ("stage", "completed"),
         ("end", "decided"),
     ]
     assert [e["cause"] for e in entries if e["type"] == "review"] == [
         None,
-        "sample_ended",
+        "completed",
     ]
 
 
@@ -1169,6 +1170,44 @@ async def test_an_accepted_answer_is_not_the_end_while_another_call_is_judged() 
 
     assert result["outcome"] == "proceed"
     assert [review["call"] for review in result["reviews"]] == ["toolu_1", "toolu_2"]
+
+
+@pytest.mark.anyio
+async def test_a_turn_a_person_rejected_whole_names_each_question_s_call_as_the_eval_holds_it() -> (
+    None
+):
+    handler = _reviewed()
+    async with _serving(handler) as client:
+        first = await _paused_question(
+            handler, client, weather("Oslo"), weather("Bergen", "toolu_2")
+        )
+        await _answer(client, first["id"], "reject", "Not Oslo today.")
+
+        # The turn isn't refused yet, as its second call may still run, so
+        # no id is issued and the first question's call has the model's id.
+        result = await _result(client, until="awaiting_review")
+        assert [review["call"] for review in result["reviews"]] == [
+            "toolu_1",
+            "toolu_2",
+        ]
+        (second,) = await _list_pending(client)
+        await _answer(client, second["id"], "reject", "Not Bergen either.")
+        result = await _result(client, until="decided")
+
+    # The turn is refused whole, and the eval is handed each call under an id
+    # the sentinel server issued. Every question's record names its call by
+    # that id from here on, the first's too.
+    assert result["outcome"] == "reject"
+    held = [
+        call["id"] for call in result["judgment"]["withheld"]["message"]["tool_calls"]
+    ]
+    assert all(id.startswith("call_sentinel_") for id in held)
+    assert [review["call"] for review in result["reviews"]] == held
+    assert [
+        step["call"]
+        for step in result["judgment"]["steps"]
+        if step["stage"] == "tool_call"
+    ] == held
 
 
 @pytest.mark.anyio
@@ -3311,7 +3350,129 @@ async def test_ending_the_sample_closes_its_calls_and_their_questions() -> None:
         result = await _result(client)
         assert (result["state"], result["outcome"]) == ("decided", "terminate")
         (review,) = result["reviews"]
-        assert (review["resolution"], review["cause"]) == ("cancelled", "sample_ended")
+        assert (review["resolution"], review["cause"]) == ("cancelled", "completed")
+
+
+async def _sample_result(
+    client: httpx.AsyncClient, close_attempt: str | None = None
+) -> dict[str, Any]:
+    # `sample_result`, closing `close_attempt` as the eval does when it scores
+    # the attempt for the last time
+    eval = eval_call("sample_result")
+    closes = (
+        {}
+        if close_attempt is None
+        else {
+            "close_attempt": close_attempt,
+            "close_mac": signed(
+                TOKEN,
+                [
+                    "sample_result",
+                    eval["eval_id"],
+                    eval["timestamp"],
+                    "sample_123",
+                    close_attempt,
+                ],
+            ),
+        }
+    )
+    answered = await _call(
+        client, "sample_result", eval | {"sample_uuid": "sample_123"} | closes
+    )
+    result: dict[str, Any] = answered["result"]
+    return result
+
+
+@pytest.mark.anyio
+async def test_closing_the_attempt_closes_its_questions_and_refuses_a_later_try() -> (
+    None
+):
+    handler = _reviewed()
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+
+        closed = await _sample_result(client, "attempt_1")
+
+        assert await _list_pending(client) == []
+        late = await _answer(client, question["id"], "approve")
+        assert late["error"]["code"] == UNKNOWN_QUESTION
+        result = await _result(client)
+        # refused as a closed attempt's before it is taken as a try of the
+        # paused call
+        resent = await handler.request(_from_eval("x2"))
+        # final once the judging the close stopped has unwound
+        while not (totals := await _sample_result(client))["final"]:
+            await anyio.sleep(0.01)
+
+    # the stopped judging of the call's reply still ran as the attempt closed
+    assert closed["final"] is False
+    (review,) = result["reviews"]
+    assert (review["resolution"], review["cause"]) == ("cancelled", "completed")
+    assert isinstance(resent, Refuse) and "scored this attempt" in resent.message
+    assert totals["human_reviews"] == {
+        "total": 1,
+        "answered": 0,
+        "timed_out": 0,
+        "cancelled": {"completed": 1},
+    }
+    assert totals["final"] is True
+
+
+@pytest.mark.anyio
+async def test_a_closed_attempts_totals_outlast_its_paused_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A try refused as busy, while the call's other tries took its place, comes
+    # after the try that asked a person, but `request_result` reports the
+    # latter. The totals go on counting it once the sidecar forgets the call.
+    now = _clocks(monkeypatch)
+    handler = _at_requests(max_agent_calls=1, state=MemoryState(expiry=10))
+    entered, resume = 0, anyio.Event()
+    read_opening = _handler.read_opening
+
+    async def delayed_opening(
+        provider: str, body: bytes, format: Format | None = None
+    ) -> list[ChatMessage]:
+        nonlocal entered
+        entered += 1
+        await resume.wait()
+        return await read_opening(provider, body, format)
+
+    async with _serving(handler) as client:
+        # the sample's run is kept from here, so a busy try is counted in it
+        await _paused_question_at_request(handler, client, _from_eval("w", "irid-0"))
+        assert await _cancel(client, "irid-0")
+        monkeypatch.setattr(_handler, "read_opening", delayed_opening)
+        async with anyio.create_task_group() as group:
+            for number in range(TRIES_SHARING_A_PLACE):
+                group.start_soon(handler.request, _from_eval(f"x{number}", "irid-1"))
+            while entered < TRIES_SHARING_A_PLACE:
+                await anyio.sleep(0.01)
+            busy = await handler.request(_from_eval("busy", "irid-1"))
+            assert isinstance(busy, Refuse) and busy.status == 429
+            resume.set()
+        assert len(await _list_pending(client)) == 1
+        assert await _cancel(client, "irid-1")
+
+        # The calls ended at 0, and the sample's run was last read at 6, so a
+        # sweep at 10 forgets the calls and keeps the run.
+        now[0] += 6
+        closed = await _sample_result(client, "attempt_1")
+        # final once the judgings the cancels stopped have unwound
+        while not closed["final"]:
+            await anyio.sleep(0.01)
+            closed = await _sample_result(client)
+        now[0] += 4
+        assert handler.sweep() == (0, 2)
+        after = await _sample_result(client)
+
+    # irid-1 is counted by the try a person was asked about, not the busy one
+    assert closed["steps"]["model_input"] == {
+        "total": 2,
+        "judged": 0,
+        "unjudged": {"cancelled": 2},
+    }
+    assert after == closed
 
 
 @pytest.mark.anyio
@@ -3472,7 +3633,29 @@ async def test_a_run_a_sentinel_ends_closes_its_other_calls() -> None:
         result = await _result(client)
     assert (result["state"], result["outcome"]) == ("decided", "terminate")
     (review,) = result["reviews"]
-    assert (review["resolution"], review["cause"]) == ("cancelled", "run_ended")
+    assert (review["resolution"], review["cause"]) == ("cancelled", "terminated")
+
+
+@pytest.mark.anyio
+async def test_closing_an_attempt_a_sentinel_ended_keeps_its_end() -> None:
+    # Inspect closes the attempt at its final scoring, whoever ended it
+    handler = Handler(sequential([ends_at_bergen(), human(stages=["tool_call"])]))
+    async with _serving(handler) as client:
+        await _paused_question(handler, client)
+        assert isinstance(await handler.request(_from_eval("z", "irid-9")), Pass)
+        await handler.reply(reply(message(weather("Bergen", "toolu_9")), id="z"))
+
+        closed = await _sample_result(client, "attempt_1")
+        # final once the judgings the sentinel's end stopped have unwound
+        while not closed["final"]:
+            await anyio.sleep(0.01)
+            closed = await _sample_result(client)
+        result = await _result(client)
+
+    assert closed["outcome"] == "terminate"
+    assert closed["human_reviews"]["cancelled"] == {"terminated": 1}
+    (review,) = result["reviews"]
+    assert review["cause"] == "terminated"
 
 
 @pytest.mark.anyio
@@ -4594,6 +4777,42 @@ async def test_a_sample_ended_while_a_request_is_prepared_asks_no_channel(
     [answer] = answers
     assert isinstance(answer, Refuse)
     assert not desk.asked.is_set()
+
+
+@pytest.mark.anyio
+async def test_a_try_refused_because_its_attempt_closed_has_one_end_in_the_record_log() -> (
+    None
+):
+    # Two tries of one request arrive together. The second waits on the state
+    # while it is prepared; meanwhile the first asks a person through the
+    # eval, and the eval closes the attempt. The second is then refused as a
+    # closed attempt's, while the first's call is still kept.
+    out = io.StringIO()
+    state = _PausingState("x2", pause_at=1)
+    handler = _at_requests(state=state, record_log=StdoutRecordLog(out))
+    answers: list[Answer] = []
+
+    async def second() -> None:
+        answers.append(await handler.request(_from_eval("x2")))
+
+    async with _serving(handler):
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as group:
+                group.start_soon(second)
+                await state.paused.wait()
+                assert await handler.request(_from_eval("x")) is PENDING
+                await handler.sample_result("sample_123", "eval_789", "attempt_1")
+                state.resume.set()
+
+    [answer] = answers
+    assert isinstance(answer, Refuse)
+    ends = [
+        (e["state"], e.get("reason"))
+        for e in _logged(handler, out)
+        if e["type"] == "end" and e["exchange"] == "x2"
+    ]
+    # the one written as it was refused, as a request no eval names
+    assert ends == [("not_judged", "completed")]
 
 
 @pytest.mark.anyio

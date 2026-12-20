@@ -5,6 +5,7 @@ The sidecar is `inspect_sentinel`'s own handler and its endpoint for evals, behi
 
 import importlib
 import json
+import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -338,12 +339,20 @@ def _steps(frames: Frames) -> list[Row]:
     return rows(sentinel_steps(*frames))
 
 
+_ISSUED = re.compile(r"call_sentinel_[0-9a-f]{24}")
+"""An id a sidecar issues for a call of a turn it refuses its eval."""
+
+
 def _seen(steps: list[Row]) -> list[tuple[Any, ...]]:
-    # what each step came to, apart from where and when
+    # What each step came to, apart from where and when. The call of the turn
+    # a sidecar refused is named by the id the sidecar issued for it, which
+    # differs from run to run, so it is named by the model's own here.
     return [
         (
             s["stage"],
-            s["step_id"] if s["stage"].startswith("tool") else "generate",
+            _ISSUED.sub("call_tokyo", s["step_id"])
+            if s["stage"].startswith("tool")
+            else "generate",
             s["action"],
             s["judged"],
             s["coverage"],

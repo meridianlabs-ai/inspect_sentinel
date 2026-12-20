@@ -153,11 +153,13 @@ from ._sign import TIMESTAMP_WINDOW, call_values, request_values, unproven
 from ._state import (
     MADE_KEPT,
     REPLY_STAGES,
+    SAMPLE_ENDED,
     Attempt,
     Conversation,
     Dropped,
     EndedOn,
     Held,
+    Issued,
     Made,
     MemoryState,
     NotJudged,
@@ -191,6 +193,7 @@ from ._wire import (
     entry_digests,
     grows,
     held_rejections,
+    issue_id,
     offered,
     read_opening,
     read_reply_noted,
@@ -199,6 +202,7 @@ from ._wire import (
     request_marks,
     request_stream,
     unredacted,
+    with_own_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -310,10 +314,27 @@ _ANOTHER_EVALS = Refuse(
     f"The request's {INSPECT_CONTEXT} header names a sample of another eval. The request was not judged.",
 )
 
+_ATTEMPT_CLOSED = Refuse(
+    400,
+    "The eval has scored this attempt at the sample for the last time. The request was not judged.",
+)
+
 # what inspect_ai tells the model of a rejected call that has no message
 _REJECTED = "Tool call not approved."
 _NOT_RUN = "This call was not run, because another call in the same turn was rejected."
 _ENDED = "This call was not run, because a sentinel stopped the agent."
+
+
+@dataclass(frozen=True)
+class Attempted:
+    """What one attempt at a request an eval names left for `request_result`."""
+
+    records: list[Record]
+    """What was recorded during the attempt, in order."""
+    reviews: list[tuple[int, Review]]
+    """The record of each question a sentinel asked a person during the attempt, in order. Each comes with the number of the try that asked it, counted from 1."""
+    issued: Mapping[str, str]
+    """The id the eval holds a call under, for each call of the attempt the sidecar issued an id for, by the model's own id. It names the attempt's own calls: another attempt's reply may have held another call under the same id."""
 
 
 @dataclass(frozen=True)
@@ -322,16 +343,24 @@ class RequestResult:
 
     latest: Attempt
     """The latest attempt at it."""
-    records: list[Record]
-    """What was recorded, every attempt's in order."""
-    reviews: list[tuple[int, Review]]
-    """The record of each question a sentinel asked a person, in order. Each comes with the number of the try that asked it, counted from 1."""
+    attempts: list[Attempted]
+    """What each attempt at it left, in order."""
     judging_usage: dict[ModelUsed, ModelUsage]
     """What the provider billed for each model the sentinel called while judging every attempt, in the order first billed."""
     stages: list[StageOutcome]
     """Each stage the request reached whose outcome is known, in order: the steps the sentinel judged, and those it didn't."""
     failure: Failure | None = None
     """The provider's latest failed exchange, for a model call a person was asked about that is waiting for a resend because of that failure."""
+
+    @property
+    def records(self) -> list[Record]:
+        """What was recorded, every attempt's in order."""
+        return [record for attempt in self.attempts for record in attempt.records]
+
+    @property
+    def reviews(self) -> list[tuple[int, Review]]:
+        """The record of each question a sentinel asked a person, in order. Each comes with the number of the try that asked it, counted from 1."""
+        return [review for attempt in self.attempts for review in attempt.reviews]
 
 
 @dataclass(frozen=True)
@@ -560,6 +589,8 @@ class SampleResult:
     """What the sentinel did over the latest attempt at the sample."""
     attempt: str
     """The attempt at the sample that the outcome, the store and the totals are of: the latest the sidecar took a request of, or refused one of as busy, as `x-inspect-context` names it."""
+    final: bool = False
+    """Whether the store and the totals are the attempt's last: the eval closed the attempt, and nothing of it is still in progress."""
 
 
 class ModifyError(Exception):
@@ -933,6 +964,13 @@ class Handler:
                 # eval names
                 self._close_unnamed(where, tried, unjudged="unregistered")
                 return Refuse(400, refused)
+            if await self._attempt_closed(signed.sample):
+                # Refused before its body is read, a place is taken for it, or
+                # anything is kept under its id: `request_result` goes on
+                # reporting the tries that came before the close, and the
+                # record log has it as a request no eval names.
+                self._close_unnamed(where, tried, unjudged="completed")
+                return _ATTEMPT_CLOSED
             operation = self._operations.get((signed.sample.eval_id, signed.request_id))
             if operation is not None:
                 # This is a try of a model call a person was asked about. The sidecar
@@ -1026,7 +1064,7 @@ class Handler:
                     # otherwise a request no eval names is refused only when
                     # its run ended
                     self._close_unnamed(
-                        where, tried, outcome="terminate", unjudged="run_ended"
+                        where, tried, outcome="terminate", unjudged="terminated"
                     )
                 else:
                     tried.standing.request_passed = True
@@ -1040,10 +1078,11 @@ class Handler:
                 # its closing left it.
                 await self._state.release(request.id)
                 return _stopped_answer(attempt)
-            if answer is _ANOTHER_EVALS:
-                # as when the check above refuses it: nothing of the request
-                # is kept, so `request_result` reads it as unknown, and the
-                # record log has it as a request no eval names
+            if answer is _ANOTHER_EVALS or answer is _ATTEMPT_CLOSED:
+                # As when the check above refuses it: nothing of the request
+                # is kept, so `request_result` reads it as unknown, or goes on
+                # reporting the tries before it, and the record log has it as
+                # a request no eval names.
                 await self._state.forget_attempt(
                     signed.request_id, signed.sample.eval_id, attempt
                 )
@@ -1052,7 +1091,9 @@ class Handler:
                 self._close_unnamed(
                     Where(request.id, request.proxy_call_id),
                     Tried(),
-                    unjudged="unregistered",
+                    unjudged=(
+                        "unregistered" if answer is _ANOTHER_EVALS else "completed"
+                    ),
                 )
             elif not isinstance(answer, Refuse):
                 operation = self._operation_of(attempt)
@@ -1088,7 +1129,7 @@ class Handler:
                 raise
             if not ended:
                 self._close_unnamed(
-                    where, tried, outcome="terminate", unjudged="run_ended"
+                    where, tried, outcome="terminate", unjudged="terminated"
                 )
             return answer
         return await self._exchange(
@@ -1214,7 +1255,7 @@ class Handler:
                         tried,
                         reply=read,
                         outcome="terminate",
-                        unjudged="run_ended",
+                        unjudged="terminated",
                     )
                 else:
                     self._close_unnamed(where, tried, reply=read, outcome="reject")
@@ -1266,7 +1307,7 @@ class Handler:
                     tried,
                     reply=read,
                     outcome="terminate",
-                    unjudged="run_ended",
+                    unjudged="terminated",
                 )
             return answer
         return await self._exchange(
@@ -1488,6 +1529,7 @@ class Handler:
         if (
             self._begin_sample_attempt(run, sample) is None
             and run.attempt == sample.attempt
+            and not run.attempt_closed
         ):
             run.requests.setdefault(attempt.request, []).append(attempt.tried)
 
@@ -1917,7 +1959,13 @@ class Handler:
             if operation is not None:
                 into.judging_time += judging.attempt.judging_time
         where = judging.attempt.where
-        if self._entries is not None and where is not None:
+        # A try refused as no eval's, or as a closed attempt's, has its end
+        # already: the one written as it was refused.
+        if (
+            self._entries is not None
+            and where is not None
+            and not judging.attempt.end_logged
+        ):
             # Nor in what the record log has the call come to: the try's one
             # end, after the steps it is known not to have judged. Its judge
             # models' usage, and for a call a person was asked about its time,
@@ -2146,31 +2194,40 @@ class Handler:
             # as a retry of the request may have begun another attempt
             with anyio.move_on_after(min(left, _RESULT_POLL)):
                 await latest.settled.wait()
-        records: list[Record] = []
+        each: list[Attempted] = []
         usage: dict[ModelUsed, ModelUsage] = {}
-        for attempt in attempts:
+        for number, attempt in enumerate(attempts, 1):
             kept = await self._state.records(attempt.exchange)
             if kept is None:
                 return "dropped"
-            records.extend(kept)
+            each.append(
+                Attempted(
+                    list(kept),
+                    [
+                        (attempt.review_tries.get(review.id, number), review)
+                        for review in attempt.reviews
+                    ],
+                    # as it stands now: a wait above may have issued more
+                    dict(attempt.issued),
+                )
+            )
             # every attempt's judging was billed, a retried one's too
             for used, billed in attempt.judging_usage.items():
                 add_usage(usage, used, billed)
-        reviews = [
-            (attempt.review_tries.get(review.id, number), review)
-            for number, attempt in enumerate(attempts, 1)
-            for review in attempt.reviews
-        ]
+        # each step under the id the eval holds its call by, as its attempt
+        # issued it
         stages = reached(
-            [attempt.tried for attempt in attempts], latest.tried, self._watched_stages
+            [attempt.tried for attempt in attempts],
+            latest.tried,
+            self._watched_stages,
+            [found.issued for found in each],
         )
         if operation is None:
-            return RequestResult(latest, records, reviews, usage, stages)
+            return RequestResult(latest, each, usage, stages)
         failed = latest.state == "awaiting_resend" and latest.reason is not None
         return RequestResult(
             latest,
-            records,
-            reviews,
+            each,
             usage,
             stages,
             failure=operation.failure if failed else None,
@@ -2232,13 +2289,16 @@ class Handler:
         return reply
 
     async def sample_result(
-        self, sample_uuid: str, eval_id: str
+        self, sample_uuid: str, eval_id: str, close_attempt: str | None = None
     ) -> SampleResult | None:
         """What an eval's sample came to, and the sentinel's store, for the eval to copy into the sample's store before scoring. The handler keeps one run for each sample in each epoch, and its store and end are those of the sample's latest attempt.
+
+        With `close_attempt`, the eval is scoring that attempt for the last time, and the attempt is closed if it is the one the run is at. A request of a closed attempt that arrives later, as one a proxy held or a client's retry does, is refused and isn't counted, and whatever of the attempt waited for a person is stopped, as when the sample ends. A later attempt at the sample begins open.
 
         Args:
             sample_uuid: The sample's uuid, as the eval names it.
             eval_id: The eval asking. A sample of another eval reads as unknown.
+            close_attempt: The attempt to close, as its requests name it, or None to close none.
 
         Returns:
             The sample's outcome and store, or None if nothing is kept for it, or it isn't the eval's.
@@ -2251,7 +2311,9 @@ class Handler:
         if kept is None or kept.eval_id != eval_id or kept.closed:
             return None
         await self._state.existing_run(key)
-        calls: list[Call] = []
+        if close_attempt == kept.attempt and not kept.attempt_closed:
+            self._close_attempt(kept, eval_id, sample_uuid)
+        calls: dict[str, Call] = {}
         for request, tries in kept.requests.items():
             # in the order the attempts began, as `request_result` has them
             counted = sorted(
@@ -2260,23 +2322,71 @@ class Handler:
             )
             if not counted:
                 continue
-            # the attempt `request_result` reports for the request
-            operation = self._operations.get((eval_id, request))
-            reported = operation.attempt.tried if operation is not None else None
-            calls.append(
-                Call(
-                    counted,
-                    reported
-                    if reported is not None
-                    and any(tried is reported for tried in counted)
-                    else counted[-1],
-                )
+            # The attempt `request_result` reports for the request, or the one
+            # it reported when the totals became final: the handler forgets
+            # which try of a paused call it was, once the call has expired.
+            reported = (kept.final_tries or {}).get(request)
+            if reported is None:
+                operation = self._operations.get((eval_id, request))
+                reported = operation.attempt.tried if operation is not None else None
+            calls[request] = Call(
+                counted,
+                reported
+                if reported is not None and any(tried is reported for tried in counted)
+                else counted[-1],
             )
+        if (
+            kept.attempt_closed
+            and kept.final_tries is None
+            # Nothing of the attempt is left that could change its store or
+            # its totals: each request it counts has ended, and no judging of
+            # it still runs, which could yet end the attempt or forget a try.
+            and all(
+                tried.standing.ended for call in calls.values() for tried in call.tries
+            )
+            and not any(
+                _same_attempt(judging.sample, eval_id, sample_uuid, kept.attempt)
+                for judging in self._judgings_in_progress
+            )
+        ):
+            # kept from here, so that no later answer about the attempt differs
+            kept.final_tries = {
+                request: call.reported for request, call in calls.items()
+            }
         return SampleResult(
-            "terminate" if kept.refusal is not None else "proceed",
+            "terminate" if kept.refusal not in (None, SAMPLE_ENDED) else "proceed",
             dict(kept.store.items()),
-            sample_totals(calls, self._watched_stages),
+            sample_totals(list(calls.values()), self._watched_stages),
             kept.attempt,
+            final=kept.final_tries is not None,
+        )
+
+    async def _attempt_closed(self, sample: InspectSample) -> bool:
+        # Whether the eval closed the attempt a request names, having read its
+        # totals for the last time. The run is read without being renewed: a
+        # refusal keeps nothing alive.
+        run = await self._state.peek_run(_run_key(True, sample.sample_uuid))
+        return (
+            run is not None
+            and run.eval_id == sample.eval_id
+            and not run.closed
+            and run.attempt_closed
+            and run.attempt == sample.attempt
+        )
+
+    def _close_attempt(self, run: Run, eval_id: str, sample_uuid: str) -> None:
+        # The eval scores the attempt for the last time. It is refused from
+        # here as a sample the eval ended is, until a later attempt begins.
+        by_sentinel = run.refusal is not None
+        run.attempt_closed = True
+        if run.refusal is None:
+            run.refusal = SAMPLE_ENDED
+        # Only this attempt's: a later attempt's first request may already be
+        # on its way to beginning it, where this close was slow to arrive.
+        closed = run.attempt
+        self._stop(
+            "terminated" if by_sentinel else "completed",
+            lambda sample, _: _same_attempt(sample, eval_id, sample_uuid, closed),
         )
 
     async def end_sample(
@@ -2305,10 +2415,14 @@ class Handler:
                 # late is refused, and not taken for a run in progress.
                 ended = await self._state.end_unseen_run(run_key, eval_id)
         if ended:
+            # A sample a sentinel had ended stays ended by the sentinel, for the calls
+            # still to be told.
+            kept = await self._state.peek_run(run_key)
+            by_sentinel = kept is not None and kept.refusal not in (None, SAMPLE_ENDED)
             # No one is left to answer the sample's questions, or to resend an answer to
             # one.
             self._stop(
-                "sample_ended",
+                "terminated" if by_sentinel else "completed",
                 lambda sample, _: (
                     (sample.eval_id, sample.sample_uuid) == (eval_id, sample_uuid)
                 ),
@@ -2639,6 +2753,9 @@ class Handler:
                 return _ANOTHER_EVALS
         run = await self._state.run(run_key)
         restored = False
+        # the calls of refused turns that an eval's request holds, by the id
+        # the eval holds each under
+        put_back: dict[str, Issued] = {}
         if sample is not None:
             if run.eval_id is None:
                 run.eval_id = sample.eval_id
@@ -2648,26 +2765,57 @@ class Handler:
             clash = self._begin_sample_attempt(run, sample)
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)
+            if run.attempt_closed and sample_attempt == run.attempt:
+                # closed since the request arrived, and refused as one that
+                # arrives later is (`_attempt_closed`)
+                return _ATTEMPT_CLOSED
             if attempt is not None and sample_attempt == run.attempt:
                 # Counted in the totals of its sample's attempt from here,
                 # where it is known to be of that attempt, so that a request
                 # refused below is counted as `request_result` reports it.
                 run.requests.setdefault(attempt.request, []).append(attempt.tried)
+            # The eval holds each call of a turn it was refused under an id
+            # this sidecar issued. The model's own ids go back first, and the
+            # issued ids say which refused calls the request holds, whatever
+            # else of its conversation the eval dropped or rewrote.
+            body, issued = with_own_ids(
+                request.provider,
+                request.body,
+                {id: call.id for id, call in run.issued.items()},
+                request.format,
+            )
+            if body is not None:
+                request = replace(request, body=body)
+                restored = True
+            put_back = {id: run.issued[id] for id in issued}
+            if attempt is not None:
+                # Kept with the attempt from here. So one that is refused
+                # below, or whose reply fails, still says which calls of its
+                # request the eval holds under an issued id.
+                attempt.issued.update({back.id: id for id, back in put_back.items()})
             # the eval holds the calls a decision acted on without their
             # arguments: the model's own go back before anything reads them
             written = request_format(request.provider, request.body, request.format)
+            redacted_here = _redacted_in(run, conversation_key)
+            # A call put back is the call its issued id names, of the
+            # conversation it was refused in, whatever call another
+            # conversation of the run holds under the model's id.
+            for back in put_back.values():
+                own = run.redacted.get((back.conversation, back.id))
+                if own is None:
+                    redacted_here.pop(back.id, None)
+                else:
+                    redacted_here[back.id] = own
             body = unredacted(
                 request.provider,
                 request.body,
                 {
                     id: call
-                    for id, (format, call) in _redacted_in(
-                        run, conversation_key
-                    ).items()
+                    for id, (format, call) in redacted_here.items()
                     if format == written
                 },
                 request.format,
-                refused=_refused_in(run, conversation_key),
+                refused={back.id: back.written for back in put_back.values()},
             )
             if body is not None:
                 request = replace(request, body=body)
@@ -2676,6 +2824,7 @@ class Handler:
         refusal = _ended(run, marks, sample_attempt, request)
         if refusal is not None:
             # the run has ended, and the sentinel is not asked again
+            _note_sample_ended(attempt, refusal)
             return self._judged(refusal, proxy, Exchange(), attempt)
         if stream is None:
             # which mode the client reads its reply in can't be told, so the
@@ -2703,29 +2852,53 @@ class Handler:
         # which of the two a result is of can't be told
         _calls(client)
         # A point this request doesn't continue from is kept for the requests
-        # that do: a run's key is shared by conversations that open alike. A
-        # client that was handed a rejected turn, as an Inspect eval is in the
-        # judgment it asked for, may already have put it back itself.
-        holds = {_digest(message) for message in messages}
+        # that do: a run's key is shared by conversations that open alike.
         continued = [
             rejected
             for rejected in conversation.rejected
             if rejected.sent < len(marks) and marks[rejected.sent] == rejected.mark
         ]
+        # Only an Inspect eval is handed a rejected turn, in the judgment it
+        # asked for, and may have put it back itself. It holds the turn's
+        # calls under the ids this sidecar issued, so its request holds a
+        # turn where it holds one of the turn's calls. Any other client's
+        # turn is known by what it says.
+        holds = set[str]() if named else {_digest(message) for message in messages}
+        # the model's ids of the calls put back that were refused in this
+        # conversation
+        back_here = {
+            back.id
+            for back in put_back.values()
+            if back.conversation == conversation_key
+        }
         told = {
             rejected.sent: turns
             for rejected in continued
             if rejected.added
-            and (turns := [t for t in rejected.turns if _digest(t[0]) not in holds])
+            and (
+                turns := [
+                    turn
+                    for turn in rejected.turns
+                    if not (
+                        any(call.id in back_here for call in turn[0].tool_calls or [])
+                        if named
+                        else _digest(turn[0]) in holds
+                    )
+                ]
+            )
         }
         # the rejections of refused turns the client put back itself
-        refused = {
-            id: amendment
-            for rejected in continued
-            for turn, written in zip(rejected.turns, rejected.written, strict=True)
-            if _digest(turn[0]) in holds
-            for id, amendment in written.items()
-        }
+        refused = (
+            {back.id: back.written for back in put_back.values()}
+            if named
+            else {
+                id: amendment
+                for rejected in continued
+                for turn, written in zip(rejected.turns, rejected.written, strict=True)
+                if _digest(turn[0]) in holds
+                for id, amendment in written.items()
+            }
+        )
         edited = [
             turn
             for turn in conversation.edited
@@ -2735,7 +2908,9 @@ class Handler:
         # the turn was made, as when a client rewrote earlier entries of its
         # conversation, can't be matched with the edit: its results would be
         # judged as of a call that didn't run.
-        if _edit_lost(run, conversation, edited, client):
+        if _edit_lost(
+            run, conversation, edited, client, {back.id for back in put_back.values()}
+        ):
             raise UnreadableError(
                 "The request holds a call this sentinel server changed or took out, after earlier entries of its conversation changed, so which call ran can't be told."
             )
@@ -3002,8 +3177,9 @@ class Handler:
             held.attempt.reply_usage = output.usage
         refusal = _ended(run, held.marks, held.sample_attempt, held.request)
         if refusal is not None:
-            # a sentinel ended the run while the model was answering, or a
-            # later attempt replaced this one
+            # the run ended while the model was answering, or a later attempt
+            # replaced this one
+            _note_sample_ended(held.attempt, refusal)
             held.exchange.ended = True
             held.exchange.replaced = refusal is _REPLACED
             return refusal
@@ -3232,12 +3408,24 @@ class Handler:
         written = (
             None if ends else await amendments(held.format, message, told, (), noted)
         )
+        # An eval is handed the turn, and may put it back in its next
+        # request. It holds each call under an id issued here, which says
+        # which call of which refused turn a later request holds.
+        issued = (
+            {id: issue_id() for id in told}
+            if written is not None and held.named
+            else {}
+        )
         held.exchange.withheld = Withheld(message, told, redacted=frozenset(acted_on))
+        if held.attempt is not None:
+            held.attempt.issued.update(issued)
         held.exchange.message = why
         run.in_a_row[held.sample_attempt] = count
         if written is not None and held.named:
             for id in acted_on:
                 run.redacted[(held.conversation, id)] = (held.format, written[id])
+            for id, handed in issued.items():
+                run.issued[handed] = Issued(held.conversation, id, written[id])
         if written is None:
             return self._end(
                 held,
@@ -3686,6 +3874,7 @@ class Handler:
                 judging_time=attempt.judging_time,
                 billed=attempt.judging_usage,
                 reply_usage=attempt.reply_usage,
+                issued=attempt.issued,
             ),
         )
 
@@ -3764,6 +3953,7 @@ class Handler:
         if refusal is not None:
             held.exchange.ended = True
             held.exchange.replaced = refusal is _REPLACED
+            _note_sample_ended(held.attempt, refusal)
         return refusal
 
     def _end(self, held: Held, run: Run, where: str) -> Refuse:
@@ -3782,7 +3972,7 @@ class Handler:
             ended = held.proxy.inspect
             if ended is not None:
                 self._stop(
-                    "run_ended",
+                    "terminated",
                     lambda other, attempt: (
                         attempt is not held.attempt
                         and (other.eval_id, other.sample_uuid)
@@ -3899,9 +4089,9 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
             attempt.stop_cause = (
                 "replaced_attempt"
                 if held.sample_attempt != run.attempt
-                else "sample_ended"
-                if run.closed
-                else "run_ended"
+                else "completed"
+                if run.closed or run.refusal is SAMPLE_ENDED
+                else "terminated"
             )
         if attempt.stop_cause is not None:
             judging.scope.cancel()
@@ -3936,11 +4126,16 @@ def _cause_of_end() -> Cause:
     judging = _JUDGING.get()
     if judging is not None:
         stopped = judging.attempt.stop_cause
-        if stopped in ("replaced_attempt", "sample_ended", "run_ended", "cancelled"):
+        if stopped in (
+            "replaced_attempt",
+            "completed",
+            "terminated",
+            "cancelled",
+        ):
             return stopped
     in_run = _RUN_JUDGING.get()
     if in_run is not None and in_run.refusal is not None:
-        return "run_ended"
+        return "terminated"
     return "stopped"
 
 
@@ -3963,6 +4158,14 @@ def _run_over(held: Held, run: Run) -> bool:
     return run.refusal is not None or (
         held.named and held.sample_attempt != run.attempt
     )
+
+
+def _note_sample_ended(attempt: Attempt | None, refusal: Refuse) -> None:
+    # An exchange refused because the eval had ended its sample says so, where
+    # nothing stopped its attempt before: otherwise a terminated attempt reads
+    # as ended by a sentinel.
+    if attempt is not None and refusal is SAMPLE_ENDED and attempt.stop_cause is None:
+        attempt.stop_cause = "completed"
 
 
 def _stopped_answer(attempt: Attempt) -> Refuse:
@@ -4136,6 +4339,16 @@ def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:
     )
 
 
+def _same_attempt(
+    sample: InspectSample, eval_id: str, sample_uuid: str, attempt: str
+) -> bool:
+    return (sample.eval_id, sample.sample_uuid, sample.attempt) == (
+        eval_id,
+        sample_uuid,
+        attempt,
+    )
+
+
 def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
     # A later attempt at the sample starts the run afresh: its model never saw
     # the last attempt's turns, and in Inspect's own process its sample store
@@ -4150,6 +4363,8 @@ def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
         run.store = Store()
         run.requests = {}
         run.refusal = None
+        run.attempt_closed = False
+        run.final_tries = None
     elif sample.attempt_number == run.attempt_number and sample.attempt != run.attempt:
         return Refuse(
             400,
@@ -4240,18 +4455,6 @@ def _digest(message: ChatMessage) -> str:
     ).hexdigest()
 
 
-def _refused_in(run: Run, conversation: str) -> dict[str, Amendment]:
-    # the model's own calls of the turns a conversation's client was refused,
-    # by call id
-    kept = run.conversations.get(conversation)
-    return {
-        id: own
-        for point in (kept.rejected if kept is not None else [])
-        for turn in point.written
-        for id, own in turn.items()
-    }
-
-
 def _redacted_in(run: Run, conversation: str) -> dict[str, tuple[Format, Amendment]]:
     # The model's own calls that the eval's copy of a conversation holds
     # without their arguments, by call id. A call is known by its id within
@@ -4281,14 +4484,21 @@ def _edit_lost(
     conversation: Conversation,
     edited: Sequence[Edited],
     messages: Sequence[ChatMessage],
+    put_back: Collection[str],
 ) -> bool:
-    # whether the messages hold a call id of an edited turn of the run that
-    # isn't among those the request continues from
-    ids = _calls(messages) | {
-        message.tool_call_id
-        for message in messages
-        if isinstance(message, ChatMessageTool) and message.tool_call_id is not None
-    }
+    # Whether the messages hold a call id of an edited turn of the run that
+    # isn't among those the request continues from. A call of `put_back` is
+    # one of a turn an eval was refused, which the eval held under the id the
+    # sidecar issued for it, so it is no call of an edited turn, whatever id
+    # the model gave it.
+    ids = (
+        _calls(messages)
+        | {
+            message.tool_call_id
+            for message in messages
+            if isinstance(message, ChatMessageTool) and message.tool_call_id is not None
+        }
+    ) - set(put_back)
     # A call the model made in this conversation is its own, whatever id a
     # turn edited in another conversation of the run holds: a subagent's
     # model may number its calls as the agent's does. A conversation that

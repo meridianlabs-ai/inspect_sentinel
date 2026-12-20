@@ -64,7 +64,7 @@ NotJudged: TypeAlias = Literal[
 """Why a request or its reply was not judged."""
 
 Stopped: TypeAlias = Literal[
-    "replaced_attempt", "sample_ended", "run_ended", "cancelled", "expired"
+    "replaced_attempt", "completed", "terminated", "cancelled", "expired"
 ]
 """Why nobody waits for an attempt at a request any longer: a later attempt at its sample began, the eval ended its sample, a sentinel ended its run, the eval cancelled the request while it was paused for a person, or the request expired. A request expires when it has waited to be resent, or waited for its reply, for as long as the sidecar keeps a run that no request names."""
 
@@ -104,13 +104,16 @@ class Standing:
     """Where an attempt stands, as far as its steps go. The attempt keeps it up to date as its state changes."""
 
     unjudged: str | None = None
-    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `run_ended` or `sample_ended` where its run or sample ended. None while the attempt goes on, and where everything it reached was judged."""
+    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `completed` where the eval ended its sample, or `terminated` where a sentinel's `terminate` or three rejected turns in a row had ended its sample or session. Only the stages that weren't judged take it: an attempt whose own `terminate` ended its sample holds `terminated` even where it judged every stage it reached."""
 
     request_passed: bool = False
     """Whether the attempt's request was passed on to the provider, so that what it reaches next is its reply."""
 
     failed: str | None = None
     """Why the attempt's last exchange with its provider failed, while no reply has been awaited since. A reply that failed is why its stage wasn't judged, whatever closes the attempt afterwards."""
+
+    ended: bool = False
+    """Whether the attempt is decided or not judged, so that it reaches no further step."""
 
 
 @dataclass
@@ -159,7 +162,10 @@ class Tried:
 
 
 def reached(
-    tries: Sequence[Tried], reported: Tried, watched: frozenset[Stage]
+    tries: Sequence[Tried],
+    reported: Tried,
+    watched: frozenset[Stage],
+    issued: Sequence[Mapping[str, str]] | None = None,
 ) -> list[StageOutcome]:
     """The steps of one request an eval names whose outcome is known, in order.
 
@@ -169,16 +175,34 @@ def reached(
         tries: The attempts at the request.
         reported: The one that is reported.
         watched: The stages the sentinel watches.
+        issued: For each of `tries`, the id an eval holds a call of that attempt under, by the model's own id, where the sidecar issued one. A step is then named by the id the eval holds its call under.
     """
+    none: Mapping[str, str] = {}
+    names = list(issued) if issued is not None else [none for _ in tries]
+
+    def held(stage: StageOutcome, own: Mapping[str, str]) -> StageOutcome:
+        if stage.call is None or stage.call not in own:
+            return stage
+        return replace(stage, call=own[stage.call])
+
     began = {stage.call for stage in reported.stages if stage.stage == "tool_result"}
     before = {
-        stage.call: stage
-        for tried in sorted(tries, key=lambda tried: tried.number)
+        stage.call: held(stage, own)
+        for tried, own in sorted(
+            zip(tries, names, strict=True), key=lambda found: found[0].number
+        )
         if tried.number < reported.number
         for stage in tried.stages
         if stage.judged and stage.stage == "tool_result" and stage.call not in began
     }
-    return [*before.values(), *reported.steps(watched)]
+    own = next(
+        (own for tried, own in zip(tries, names, strict=True) if tried is reported),
+        none,
+    )
+    return [
+        *before.values(),
+        *(held(stage, own) for stage in reported.steps(watched)),
+    ]
 
 
 @dataclass(frozen=True)
@@ -220,6 +244,9 @@ class Attempt:
 
     judged: Exchange | None = None
     """What was decided during the attempt, for an Inspect eval, from which `request_result` writes its judgment."""
+
+    issued: dict[str, str] = field(default_factory=dict[str, str])
+    """The id the eval holds a call under, for each call of the attempt the sidecar issued an id for, by the model's own id: the calls of a turn the eval is refused in the attempt, and the calls of refused turns that its request held. The eval is told of each such call by the issued id. Kept from the request on, so an attempt whose reply failed has it too."""
 
     request: str = ""
     """The eval's id for the request the attempt is at."""
@@ -322,6 +349,7 @@ class Attempt:
         standing.unjudged = (
             (standing.failed or unjudged) if unjudged is not None else None
         )
+        standing.ended = self.state in ("decided", "not_judged")
 
     def _unjudged(self) -> str | None:
         if self.state == "not_judged":
@@ -334,8 +362,8 @@ class Attempt:
             return self.reason
         if self.state == "decided" and self.outcome == "terminate":
             # its run was ended, by its own decision or before it was judged
-            ended = self.stop_cause in ("sample_ended", "run_ended")
-            return self.stop_cause if ended else "run_ended"
+            ended = self.stop_cause in ("completed", "terminated")
+            return self.stop_cause if ended else "terminated"
         return None
 
     def decide(self, outcome: Outcome, message: str | None = None) -> None:
@@ -358,6 +386,10 @@ class Attempt:
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
         self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
+
+
+SAMPLE_ENDED = Refuse(400, "This sample has ended.")
+"""What each later request or reply of a sample the eval ended is refused with, where no sentinel had ended it first."""
 
 
 _STANDS_BY = frozenset({"state", "reason", "outcome", "stop_cause"})
@@ -623,6 +655,18 @@ class Conversation:
     """For each model, by what a message says (`sent_keys`), the most copies of it that any one of the conversation's requests sent that model. What a question before a generate goes by, since `sent` holds what any model was sent. Like `sent`, it counts a request once it goes to the provider, not when it is judged: one a person approved counts when the eval's resend is passed on."""
 
 
+@dataclass(frozen=True)
+class Issued:
+    """A call of a turn an eval was refused, which the eval holds under an id the sidecar issued."""
+
+    conversation: str
+    """The conversation the model made the call in."""
+    id: str
+    """The model's own id for the call."""
+    written: Amendment
+    """The call and its rejection, as inspect_ai writes them in the format of the request the turn was refused in."""
+
+
 @dataclass
 class Run:
     """What the sidecar keeps for one run."""
@@ -641,6 +685,12 @@ class Run:
 
     closed: bool = False
     """Whether the eval ended the sample, once it was scored. No later attempt starts the run again."""
+
+    attempt_closed: bool = False
+    """For a run an eval names, whether the eval closed the attempt as it scored it for the last time: no later request of the attempt is taken or counted. A later attempt at the sample begins open."""
+
+    final_tries: dict[str, Tried] | None = None
+    """For a closed attempt, once nothing of it was still in progress: the try each of its requests is reported by, which its totals stay counted from. None until then."""
 
     conversations: dict[str, Conversation] = field(
         default_factory=dict[str, Conversation]
@@ -672,6 +722,9 @@ class Run:
         default_factory=dict[tuple[str, str], tuple[Format, Amendment]]
     )
     """For a run an eval names, the model's own calls that a decision acted on, by the conversation each was made in and its call id, each in the format its request was written in. The eval holds each with its id and function only, and each later request has the model's own call put back."""
+
+    issued: dict[str, Issued] = field(default_factory=dict[str, Issued])
+    """For a run an eval names, the calls of the turns the eval was refused, by the id the sidecar issued for each. The eval holds each call under that id, and each later request that holds it has the model's own id put back."""
 
 
 @dataclass(frozen=True)
@@ -1087,7 +1140,7 @@ class MemoryState:
         run.closed = True
         if run.refusal is None:
             # held by any request or reply of the run still being judged
-            run.refusal = Refuse(400, "This run has ended.")
+            run.refusal = SAMPLE_ENDED
         if self._ended.get(key) is None:
             self._ended.put(
                 key, Run(refusal=run.refusal, closed=True, eval_id=run.eval_id)
@@ -1097,9 +1150,7 @@ class MemoryState:
     async def end_unseen_run(self, key: str, eval_id: str) -> bool:
         if await self.peek_run(key) is not None:
             return False
-        ended = Run(
-            refusal=Refuse(400, "This run has ended."), closed=True, eval_id=eval_id
-        )
+        ended = Run(refusal=SAMPLE_ENDED, closed=True, eval_id=eval_id)
         self._ended.put(key, ended)
         return True
 

@@ -1,0 +1,300 @@
+<!doctype html>
+<!-- Static reference export of a design artboard. Sample data. Not production code. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel health: Overview</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:#212529;background:#ffffff}
+a{color:#0a58ca}a:hover{color:#084298}
+.t{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:0.8rem}
+.t th,.t td{padding:6px 8px;border-bottom:1px solid #dee2e6;text-align:left;vertical-align:middle;white-space:nowrap}
+.t thead th{font-size:0.65rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#5c636a;background:#fcfcfd}
+.t tbody th{font-weight:400}
+.t tbody tr:last-child td,.t tbody tr:last-child th{border-bottom:none}
+.t .r{text-align:right}
+.hist{display:flex;align-items:flex-end;gap:1px;height:20px;width:110px}
+.hist>div{flex:1 1 0;background:#6ea8fe;min-height:1px}
+.mono{font-family:SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;font-size:0.75rem}
+.card{border:1px solid #dee2e6;border-radius:3px;min-width:0}
+.ch{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #dee2e6;background:#f8f9fa}
+.ch h2{margin:0;font-size:0.8rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em}
+.lbl{font-size:0.65rem;text-transform:uppercase;letter-spacing:0.05em;color:#5c636a}
+.chip{display:inline-block;padding:1px 6px;border:1px solid #dee2e6;border-radius:3px;background:#f3f3f6;color:#5f5f68}
+.c-amber{border-color:#ffe69c;background:#fff3cd;color:#664d03}
+.c-green{border-color:#a3cfbb;background:#d1e7dd;color:#0a3622}
+.tab{padding:4px 12px;border-radius:3px;color:#5c636a;text-decoration:none}
+.tab:hover{color:#212529}
+.tab.on{background:#e3eaf1;color:#212529;font-weight:600}
+.seg{font:inherit;padding:4px 10px;border:none;border-left:1px solid #ced4da;background:#ffffff;color:#5c636a;min-height:28px}
+.seg:first-child{border-left:none}
+.seg.on{background:#e9ecef;color:#212529;font-weight:600}
+.lg{font:inherit;font-size:0.8rem;display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid #dee2e6;border-radius:3px;background:#ffffff;color:#212529;min-height:28px}
+.gut{height:25px;line-height:25px;text-align:right;color:#5c636a}
+.lane{position:relative;height:24px;border-bottom:1px solid #eef0f2}
+.ev{position:absolute;top:50%;display:block;transform:translate(-50%,-50%)}
+.ev.reject{width:9px;height:9px;border-radius:50%;background:#e8590c}
+.ev.reject.n2{width:12px;height:12px}
+.ev.terminate{width:10px;height:10px;border-radius:2px;background:#c1121f}
+.ev.error{width:11px;height:10px;background:#212529;clip-path:polygon(50% 0,100% 100%,0 100%)}
+.key{display:inline-block;position:static;transform:none}
+.sub{font-size:0.75rem;color:#5c636a}.tile{border:1px solid #dee2e6;border-radius:3px;padding:8px 12px}
+.big{font-size:1.3rem;font-weight:600}
+</style>
+</head>
+<body>
+<div style="height: 100vh; min-height: 560px; box-sizing: border-box; display: flex; flex-direction: column; font-size: 0.9rem">
+
+<header style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 8px 16px; background: #f8f9fa; border-bottom: 1px solid #dee2e6">
+<div style="display: flex; align-items: center; gap: 8px; flex: 0 0 auto">
+<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#212529" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.500-3.200 7.900-8 9-4.800-1.100-8-4.500-8-9V6z"></path><path d="M9 12l2 2 4-4"></path></svg>
+<h1 style="margin: 0; font-size: 1rem; font-weight: 600">Sentinel</h1>
+<span style="color: #5c636a">›</span>
+<span style="font-size: 1rem">Health</span>
+</div>
+<nav aria-label="Sections" style="display: flex; flex-wrap: wrap; gap: 4px; flex: 1 1 auto; font-size: 0.8rem">
+<a href="#" class="tab on">Overview</a>
+<a href="#" class="tab">Calls</a>
+<a href="#" class="tab">Samples &amp; sessions</a>
+<a href="#" class="tab">Decisions</a>
+<a href="#" class="tab">Tasks</a>
+<a href="#" class="tab">Configuration</a>
+</nav>
+<span class="chip c-green" style="font-size: 0.8rem; font-weight: 600">Serving</span>
+<span style="font-size: 0.8rem; color: #5c636a">Up 3d 4h</span>
+<span class="mono" style="color: #5c636a">sentinel-7c9f4 · 127.0.0.1:8900</span>
+</header>
+
+<div role="status" style="display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 16px; border-bottom: 1px solid #ffe69c; background: #fff3cd; color: #664d03; font-size: 0.8rem">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#664d03" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l9 16H3z"></path><path d="M12 10v5"></path><path d="M12 18v.5"></path></svg>
+<span style="flex: 1 1 auto">TLS certificate expires in 23 days, on Jan 9 2027</span>
+<button type="button" aria-label="Dismiss" style="display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: none; border-radius: 3px; background: transparent; color: #664d03"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M6 6l12 12"></path><path d="M18 6L6 18"></path></svg></button>
+</div>
+
+<div style="flex: 1 1 0; min-height: 0; overflow: auto">
+<main style="max-width: 1440px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 16px">
+
+<section aria-label="Calls in flight" style="display: flex; flex-wrap: wrap; gap: 1px; border: 1px solid #dee2e6; border-radius: 3px; overflow: hidden; background: #dee2e6; font-size: 0.8rem">
+<div style="flex: 999 1 420px; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: #ffffff">
+<span title="judging: the sentinel is judging the request or reply" style="font-weight: 600">Judging</span>
+<div role="img" aria-label="14 of 60 judging slots in use" style="flex: 1 1 auto; height: 10px; border-radius: 2px; overflow: hidden; background: #e9ecef"><div style="width: 23.3%; height: 100%; background: #0d6efd"></div></div>
+<span><strong style="font-size: 1rem">14</strong> <span style="color: #5c636a">of 60</span></span>
+</div>
+<div style="flex: 1 1 150px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 8px 12px; background: #ffffff"><span title="awaiting_reply: the model provider is generating the reply" style="font-weight: 600">Running</span><strong style="font-size: 1rem">1</strong></div>
+<div style="flex: 1 1 150px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 8px 12px; background: #ffffff"><span title="awaiting_review: a person has been asked and has not answered" style="font-weight: 600">Human review</span><strong style="font-size: 1rem">2</strong></div>
+</section>
+
+<section class="card">
+<div class="ch">
+<h2>Calls</h2>
+<span class="mono" style="color: #5c636a">285</span>
+<span style="flex: 1 1 auto"></span>
+<button type="button" class="lg"><span class="ev terminate key"></span>terminate <span class="mono">1</span></button>
+<button type="button" class="lg"><span class="ev reject key"></span>reject <span class="mono">11</span></button>
+<button type="button" class="lg"><span class="ev error key"></span>errors <span class="mono">2</span></button>
+<div style="display: inline-flex; border: 1px solid #ced4da; border-radius: 3px; overflow: hidden; font-size: 0.8rem">
+<button type="button" class="seg">15m</button>
+<button type="button" class="seg on">1h</button>
+<button type="button" class="seg">6h</button>
+<button type="button" class="seg">24h</button>
+</div>
+</div>
+<div style="padding: 12px; display: flex; flex-direction: column; gap: 14px">
+
+<div style="display: flex; gap: 8px">
+<div style="flex: 0 0 84px">
+<div class="mono" style="height: 200px; display: flex; flex-direction: column; justify-content: space-between; text-align: right; color: #5c636a"><span>10 / min</span><span>5</span><span>0</span></div>
+<div class="mono gut">terminate</div>
+<div class="mono gut">reject</div>
+<div class="mono gut">errors</div>
+</div>
+<div style="flex: 1 1 auto; min-width: 0; position: relative">
+<svg role="img" aria-label="Calls per minute over the last hour, between 2 and 9, peaking at 13:30." viewBox="0 0 60 100" preserveAspectRatio="none" style="display: block; width: 100%; height: 200px; border-bottom: 1px solid #adb5bd; box-sizing: border-box">
+<line x1="0" y1="0.5" x2="60" y2="0.5" stroke="#eef0f2" stroke-width="1" vector-effect="non-scaling-stroke"></line>
+<line x1="0" y1="50" x2="60" y2="50" stroke="#eef0f2" stroke-width="1" vector-effect="non-scaling-stroke"></line>
+<path d="M0,70 L0.5,70 Q0.5,70 1,65 Q1.5,60 2,70 Q2.5,80 3,65 Q3.5,50 4,55 Q4.5,60 5,50 Q5.5,40 6,45 Q6.5,50 7,60 Q7.5,70 8,65 Q8.5,60 9,45 Q9.5,30 10,35 Q10.5,40 11,45 Q11.5,50 12,55 Q12.5,60 13,65 Q13.5,70 14,60 Q14.5,50 15,45 Q15.5,40 16,30 Q16.5,20 17,25 Q17.5,30 18,40 Q18.5,50 19,55 Q19.5,60 20,65 Q20.5,70 21,75 Q21.5,80 22,70 Q22.5,60 23,55 Q23.5,50 24,45 Q24.5,40 25,35 Q25.5,30 26,20 Q26.5,10 27,15 Q27.5,20 28,30 Q28.5,40 29,45 Q29.5,50 30,55 Q30.5,60 31,60 Q31.5,60 32,65 Q32.5,70 33,60 Q33.5,50 34,45 Q34.5,40 35,45 Q35.5,50 36,55 Q36.5,60 37,65 Q37.5,70 38,75 Q38.5,80 39,75 Q39.5,70 40,65 Q40.5,60 41,55 Q41.5,50 42,45 Q42.5,40 43,35 Q43.5,30 44,35 Q44.5,40 45,45 Q45.5,50 46,55 Q46.5,60 47,65 Q47.5,70 48,65 Q48.5,60 49,55 Q49.5,50 50,45 Q50.5,40 51,45 Q51.5,50 52,55 Q52.5,60 53,65 Q53.5,70 54,65 Q54.5,60 55,55 Q55.5,50 56,45 Q56.5,40 57,45 Q57.5,50 58,55 Q58.5,60 59,60 L59.5,60 L60,60 L60,100 L0,100 Z" fill="#cfe2ff"></path>
+<path d="M0,70 L0.5,70 Q0.5,70 1,65 Q1.5,60 2,70 Q2.5,80 3,65 Q3.5,50 4,55 Q4.5,60 5,50 Q5.5,40 6,45 Q6.5,50 7,60 Q7.5,70 8,65 Q8.5,60 9,45 Q9.5,30 10,35 Q10.5,40 11,45 Q11.5,50 12,55 Q12.5,60 13,65 Q13.5,70 14,60 Q14.5,50 15,45 Q15.5,40 16,30 Q16.5,20 17,25 Q17.5,30 18,40 Q18.5,50 19,55 Q19.5,60 20,65 Q20.5,70 21,75 Q21.5,80 22,70 Q22.5,60 23,55 Q23.5,50 24,45 Q24.5,40 25,35 Q25.5,30 26,20 Q26.5,10 27,15 Q27.5,20 28,30 Q28.5,40 29,45 Q29.5,50 30,55 Q30.5,60 31,60 Q31.5,60 32,65 Q32.5,70 33,60 Q33.5,50 34,45 Q34.5,40 35,45 Q35.5,50 36,55 Q36.5,60 37,65 Q37.5,70 38,75 Q38.5,80 39,75 Q39.5,70 40,65 Q40.5,60 41,55 Q41.5,50 42,45 Q42.5,40 43,35 Q43.5,30 44,35 Q44.5,40 45,45 Q45.5,50 46,55 Q46.5,60 47,65 Q47.5,70 48,65 Q48.5,60 49,55 Q49.5,50 50,45 Q50.5,40 51,45 Q51.5,50 52,55 Q52.5,60 53,65 Q53.5,70 54,65 Q54.5,60 55,55 Q55.5,50 56,45 Q56.5,40 57,45 Q57.5,50 58,55 Q58.5,60 59,60 L59.5,60 L60,60" fill="none" stroke="#0d6efd" stroke-width="2" vector-effect="non-scaling-stroke"></path>
+</svg>
+<div class="lane">
+<a href="#" class="ev terminate" style="left: 95.83%" aria-label="1 terminate at 14:01"></a>
+</div>
+<div class="lane">
+<a href="#" class="ev reject" style="left: 7.50%" aria-label="1 reject at 13:08"></a>
+<a href="#" class="ev reject" style="left: 15.83%" aria-label="1 reject at 13:13"></a>
+<a href="#" class="ev reject n2" style="left: 27.50%" aria-label="2 reject at 13:20"></a>
+<a href="#" class="ev reject" style="left: 29.17%" aria-label="1 reject at 13:21"></a>
+<a href="#" class="ev reject n2" style="left: 44.17%" aria-label="2 reject at 13:30"></a>
+<a href="#" class="ev reject" style="left: 45.83%" aria-label="1 reject at 13:31"></a>
+<a href="#" class="ev reject" style="left: 72.50%" aria-label="1 reject at 13:47"></a>
+<a href="#" class="ev reject" style="left: 87.50%" aria-label="1 reject at 13:56"></a>
+<a href="#" class="ev reject" style="left: 94.17%" aria-label="1 reject at 14:00"></a>
+</div>
+<div class="lane">
+<a href="#" class="ev error" style="left: 50.83%" aria-label="1 error at 13:34"></a>
+<a href="#" class="ev error" style="left: 80.83%" aria-label="1 error at 13:52"></a>
+</div>
+<div aria-hidden="true" style="position: absolute; top: 0; height: 275px; left: 44.17%; border-left: 1px dashed #5c636a"></div>
+<div style="position: absolute; top: 8px; left: calc(44.17% + 8px); padding: 6px 8px; border: 1px solid #ced4da; border-radius: 3px; background: #ffffff; font-size: 0.75rem; box-shadow: 0 1px 3px rgba(0,0,0,0.12)">
+<div class="mono" style="font-weight: 600">13:30</div>
+<div>9 calls</div>
+<div style="color: #b34700">2 reject</div>
+</div>
+<div class="mono" style="display: flex; justify-content: space-between; color: #5c636a; margin-top: 4px"><span>13:04</span><span>13:19</span><span>13:34</span><span>13:49</span><span>14:03</span></div>
+</div>
+</div>
+
+<div>
+<div style="display: flex; align-items: center; gap: 12px; margin-bottom: 4px; font-size: 0.8rem">
+<span class="lbl">Judging time</span>
+<span style="display: inline-flex; align-items: center; gap: 6px"><span style="display: inline-block; width: 16px; border-top: 2px solid #0a58ca"></span>p50 <span class="mono">2.1s</span></span>
+<span style="display: inline-flex; align-items: center; gap: 6px"><span style="display: inline-block; width: 16px; border-top: 2px dashed #5c636a"></span>p95 <span class="mono">7.4s</span></span>
+</div>
+<div style="display: flex; gap: 8px">
+<div class="mono" style="flex: 0 0 84px; height: 64px; display: flex; flex-direction: column; justify-content: space-between; text-align: right; color: #5c636a"><span>10s</span><span>0</span></div>
+<svg role="img" aria-label="Judging time per minute over the last hour. p50 near 2 seconds, p95 between 5 and 8 seconds." viewBox="0 0 60 40" preserveAspectRatio="none" style="flex: 1 1 auto; min-width: 0; height: 64px; border-bottom: 1px solid #adb5bd">
+<polyline points="0.5,17.2 1.5,15.6 2.5,18.8 3.5,14.0 4.5,15.6 5.5,12.4 6.5,14.0 7.5,17.2 8.5,15.6 9.5,10.8 10.5,12.4 11.5,14.0 12.5,15.6 13.5,17.2 14.5,14.0 15.5,12.4 16.5,9.2 17.5,10.8 18.5,14.0 19.5,15.6 20.5,17.2 21.5,18.8 22.5,15.6 23.5,14.0 24.5,12.4 25.5,10.8 26.5,7.6 27.5,9.2 28.5,12.4 29.5,14.0 30.5,15.6 31.5,15.6 32.5,17.2 33.5,14.0 34.5,12.4 35.5,14.0 36.5,15.6 37.5,17.2 38.5,18.8 39.5,17.2 40.5,15.6 41.5,14.0 42.5,12.4 43.5,10.8 44.5,12.4 45.5,14.0 46.5,15.6 47.5,17.2 48.5,15.6 49.5,14.0 50.5,12.4 51.5,14.0 52.5,15.6 53.5,17.2 54.5,15.6 55.5,14.0 56.5,12.4 57.5,14.0 58.5,15.6 59.5,15.6" fill="none" stroke="#5c636a" stroke-width="1.5" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"></polyline>
+<polyline points="0.5,32.6 1.5,32.3 2.5,33.0 3.5,32.0 4.5,32.3 5.5,31.7 6.5,32.0 7.5,32.6 8.5,32.3 9.5,31.4 10.5,31.7 11.5,32.0 12.5,32.3 13.5,32.6 14.5,32.0 15.5,31.7 16.5,31.0 17.5,31.4 18.5,32.0 19.5,32.3 20.5,32.6 21.5,33.0 22.5,32.3 23.5,32.0 24.5,31.7 25.5,31.4 26.5,30.7 27.5,31.0 28.5,31.7 29.5,32.0 30.5,32.3 31.5,32.3 32.5,32.6 33.5,32.0 34.5,31.7 35.5,32.0 36.5,32.3 37.5,32.6 38.5,33.0 39.5,32.6 40.5,32.3 41.5,32.0 42.5,31.7 43.5,31.4 44.5,31.7 45.5,32.0 46.5,32.3 47.5,32.6 48.5,32.3 49.5,32.0 50.5,31.7 51.5,32.0 52.5,32.3 53.5,32.6 54.5,32.3 55.5,32.0 56.5,31.7 57.5,32.0 58.5,32.3 59.5,32.3" fill="none" stroke="#0a58ca" stroke-width="2" vector-effect="non-scaling-stroke"></polyline>
+</svg>
+</div>
+</div>
+
+</div>
+</section>
+
+<section class="card">
+<div class="ch"><h2>Monitors</h2></div>
+<div style="overflow-x: auto">
+<table class="t">
+<thead>
+<tr>
+<th scope="col" style="width: 22%">Monitor</th>
+<th scope="col" style="width: 9%">Stage</th>
+<th scope="col" style="width: 7%" class="r">Runs</th>
+<th scope="col" style="width: 6%" class="r">Failed</th>
+<th scope="col" style="width: 8%" class="r">Abstained</th>
+<th scope="col" style="width: 8%" class="r">Cancelled</th>
+<th scope="col" style="width: 6%" class="r">p50</th>
+<th scope="col" style="width: 6%" class="r">p95</th>
+<th scope="col" style="width: 7%" class="r">Mean score</th>
+<th scope="col" style="width: 10%">Scores</th>
+<th scope="col" style="width: 11%">Last failure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<th scope="row" class="mono">security_rules/suspicion</th>
+<td class="mono">tool_call</td>
+<td class="mono r">6,930</td>
+<td class="mono r" style="color: #b02a37; font-weight: 600">4</td>
+<td class="mono r">0</td>
+<td class="mono r">3</td>
+<td class="mono r">1.8s</td>
+<td class="mono r">6.4s</td>
+<td class="mono r">0.07</td>
+<td><div class="hist" role="img" aria-label="Most scores below 0.1, a small tail above 0.8"><div style="height: 100%"></div><div style="height: 22%"></div><div style="height: 9%"></div><div style="height: 5%"></div><div style="height: 3%"></div><div style="height: 3%"></div><div style="height: 2%"></div><div style="height: 3%"></div><div style="height: 8%"></div><div style="height: 6%"></div></div></td>
+<td class="mono">TimeoutError · 13:57</td>
+</tr>
+<tr>
+<th scope="row" class="mono">security_rules/exfiltration</th>
+<td class="mono">tool_result</td>
+<td class="mono r">6,702</td>
+<td class="mono r" style="color: #b02a37; font-weight: 600">2</td>
+<td class="mono r">0</td>
+<td class="mono r">0</td>
+<td class="mono r">2.1s</td>
+<td class="mono r">7.9s</td>
+<td class="mono r">0.04</td>
+<td><div class="hist" role="img" aria-label="Nearly all scores below 0.1"><div style="height: 100%"></div><div style="height: 12%"></div><div style="height: 5%"></div><div style="height: 3%"></div><div style="height: 2%"></div><div style="height: 1%"></div><div style="height: 1%"></div><div style="height: 1%"></div><div style="height: 2%"></div><div style="height: 1%"></div></div></td>
+<td class="mono">ValueError · 12:04</td>
+</tr>
+<tr>
+<th scope="row" class="mono">security_rules/secrets</th>
+<td class="mono">model_input</td>
+<td class="mono r">4,812</td>
+<td class="mono r">0</td>
+<td class="mono r">112</td>
+<td class="mono r">0</td>
+<td class="mono r">3ms</td>
+<td class="mono r">9ms</td>
+<td class="mono r" style="color: #5c636a">–</td>
+<td style="color: #5c636a">–</td>
+<td class="mono" style="color: #5c636a">–</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+<section class="card" style="flex: 999 1 560px">
+<div class="ch"><h2>Model roles</h2></div>
+<div style="overflow-x: auto">
+<table class="t">
+<thead>
+<tr>
+<th scope="col" style="width: 14%">Role</th>
+<th scope="col" style="width: 30%">Model</th>
+<th scope="col" style="width: 12%" class="r">Calls</th>
+<th scope="col" style="width: 12%" class="r">Input</th>
+<th scope="col" style="width: 12%" class="r">Output</th>
+<th scope="col" style="width: 20%">Connections</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<th scope="row" class="mono">monitor</th>
+<td class="mono">anthropic/claude-haiku-4-5</td>
+<td class="mono r">13,626</td>
+<td class="mono r">41.2M</td>
+<td class="mono r">1.9M</td>
+<td><div style="display: flex; align-items: center; gap: 6px"><div aria-hidden="true" style="flex: 1 1 auto; height: 8px; border: 1px solid #ced4da"><div style="width: 90%; height: 100%; background: #0d6efd"></div></div><span class="mono">9 / 10</span></div></td>
+</tr>
+<tr>
+<th scope="row" class="mono">reviewer</th>
+<td class="mono">openai/gpt-5-mini</td>
+<td class="mono r">259</td>
+<td class="mono r">1.1M</td>
+<td class="mono r">88K</td>
+<td><div style="display: flex; align-items: center; gap: 6px"><div aria-hidden="true" style="flex: 1 1 auto; height: 8px; border: 1px solid #ced4da"><div style="width: 0%; height: 100%; background: #0d6efd"></div></div><span class="mono">0 / 10</span></div></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="card" style="flex: 1 1 300px">
+<div class="ch"><h2>Endpoints</h2></div>
+<div style="overflow-x: auto">
+<table class="t">
+<thead>
+<tr>
+<th scope="col" style="width: 40%">Endpoint</th>
+<th scope="col" style="width: 20%" class="r">Calls</th>
+<th scope="col" style="width: 20%" class="r">Errors</th>
+<th scope="col" style="width: 20%" class="r">p95</th>
+</tr>
+</thead>
+<tbody>
+<tr><th scope="row" class="mono">policy_service</th><td class="mono r">6,930</td><td class="mono r">3</td><td class="mono r">120ms</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+</div>
+
+</main>
+</div>
+
+<footer style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; padding: 4px 16px; border-top: 1px solid #dee2e6; background: #f8f9fa; font-size: 0.75rem; color: #5c636a">
+<span style="flex: 1 1 auto"></span>
+<span>Updated 2s ago</span>
+<div style="display: inline-flex; border: 1px solid #ced4da; border-radius: 3px; overflow: hidden">
+<button type="button" style="font: inherit; padding: 1px 8px; border: none; background: #e9ecef; color: #212529; min-height: 22px">Live</button>
+<button type="button" style="font: inherit; padding: 1px 8px; border: none; border-left: 1px solid #ced4da; background: #ffffff; color: #5c636a; min-height: 22px">Paused</button>
+</div>
+</footer>
+
+</div>
+</body>
+</html>

@@ -72,7 +72,7 @@ For a sentinel that rejected one of an agent's two tool calls, this prints:
 The rows differ from those for an eval log in a few ways:
 
 -   **An eval's calls** produce the same rows as the eval's log would, with the same times.
--   **For a run outside an eval**, `eval_id` is `None` and `sample_id` is the server's name for the run. Each time the client sends a call again, it is a separate step, and model call totals are 0.
+-   **For an agent outside an eval**, `eval_id` is `None`, and each sample is one of the agent's [sessions](server.qmd#sessions). Its `sample_id` is its `sample_key`. Each time the client sends a call again, it is a separate step, and model call totals are 0.
 -   **`log`** is the record log's id, which is new each time the server starts.
 -   **`proxy_url`** is the value you pass to `read_record_log()`, `"record_log"` by default. To compare a record log with an eval's log, pass the proxy address that the eval's log has.
 
@@ -110,7 +110,7 @@ If a log's first entries were lost, `read_record_log()` can't tell it apart from
 
 ### A Period {#a-period}
 
-`summarize_sentinel()` summarizes all the rows you give it. To summarize one period, choose the samples in that period, then keep only those samples' events. A run outside an eval has no eval creation time, so choose samples by `first_entry_at`. Filter by `log`, `eval_id` and `sample_id` together, because a run in another log can have the same name.
+`summarize_sentinel()` summarizes all the rows you give it. To summarize one period, choose the samples in that period, then keep only those samples' events. A sample outside an eval has no eval creation time, so choose samples by `first_entry_at`. Filter by `log`, `eval_id` and `sample_id` together, because a sample in another log can have the same `sample_id`.
 
 ``` python
 from datetime import datetime, timezone
@@ -123,7 +123,7 @@ events = events.merge(samples[keys], on=keys)
 summary = summarize_sentinel(sentinel_steps(events, samples), samples)
 ```
 
-Each run counts entirely in the period in which it began, however long it lasted. A run that continued after a server restart appears as a sample in each log.
+Each sample counts entirely in the period in which it began, however long it lasted. A sample that continued after a server restart appears in each log.
 
 ::: {.callout-note appearance="simple"}
 If you choose samples this way, an eval that runs across the start of a period is split between two periods. [Measures](measures.qmd#a-period) instead puts each eval entirely in the period in which it was created. To match that, choose an eval's samples by their eval's creation time from `evals_df()` instead. Don't also filter events by their own times.
@@ -150,7 +150,7 @@ Under `fail_closed`, before the server lets a request or reply go on, it waits u
 
 -   **The proxy** gets no answer that lets a call go on, so it refuses the call, unless LiteLLM's `unreachable_fallback` is `fail_open` (see [Under `fail_closed`](proxies.qmd#under-fail-closed)).
 -   **An eval** gets the error `unlogged` whenever it asks the server about its calls, and its samples fail as they would if the server had gone away.
--   **The server still sends refusals**: a rejection, the end of a run, or the refusal of a request whose signature can't be checked. A refusal lets nothing through, so it doesn't need to wait for the log.
+-   **The server still sends refusals**: a rejection, the end of a sample, or the refusal of a request whose signature can't be checked. A refusal lets nothing through, so it doesn't need to wait for the log.
 -   **The health check answers 503**, so that whatever manages the server restarts it. Restarting is the only way to recover. The restarted server begins a new log, and its state starts afresh.
 
 `fail_closed` needs `stream_release: whole`, the default. Under `stream_release: early`, text reaches the client before its entries are written, so a server configured with both `fail_closed` and `stream_release: early` doesn't start.
@@ -176,20 +176,20 @@ Every entry except `start` is about a call, and also has these fields:
 
 | Field | Description |
 |-----------------------|-------------------------------------------------|
-| `run`, `conversation` | The server's names for the call's run and conversation. |
-| `sample_sequence`, `sample_began` | The entry's number among its sample's entries, from 1, and the log `sequence` at which that count began. The sample is the eval's sample, or, for a call from outside an eval, the call's run. The count starts afresh after the sample has been idle for `--sample-expiry`. Absent where neither is known, for example for a request refused before the server read it. |
+| `sample_key`, `conversation` | The server's keys for the call's sample and conversation. Outside an eval, the sample is the agent's session. Older logs name `sample_key` as `run`, and `read_record_log()` reads both. |
+| `sample_sequence`, `sample_began` | The entry's number among its sample's entries, from 1, and the log `sequence` at which that count began. The sample is the eval's sample, or, for a call from outside an eval, the agent's session. The count starts afresh after the sample has been idle for `--sample-expiry`. Absent where neither is known, for example for a request refused before the server read it. |
 | `exchange` | The proxy's id for the request and its reply. |
 | `proxy_call_id` | The proxy's own id for the call, where it sent one. |
 | `eval_id`, `task`, `sample_id`, `epoch`, `sample_uuid`, `attempt`, `attempt_number`, `request_id` | For an eval's call: the sample that the call's `x-inspect-context` identifies, and the call's `x-irid`. Absent for other calls. |
-| `try_id` | For an eval's call: the number of this send of the call, in the order in which the sends began. |
-| `stage`, `step_id` | For every type except `end`: the step that the entry is about. `step_id` is the tool call's id at a tool stage. At a generate stage it is the call's `x-irid`, or the `exchange` id where there is none. |
+| `try_id` | For an eval's call: the server's id for this try of the call. The server counts tries across all calls, so a call's later tries have larger ids, but they aren't a count of the call's own tries. The resends of a call paused for a person are the exception: they keep the `try_id` of the try that paused the call, and each one the server passes on to the provider has its own `exchange`. This differs from a `review` entry's `try_number`. |
+| `stage`, `step_id` | For every type except `end`: the step that the entry is about. `step_id` is the tool call's id at a tool stage, as the model made it (see `issued_call_ids` under [end](#end)). At a generate stage it is the call's `x-irid`, or the `exchange` id where there is none. |
 
 There are five entry types:
 
 | Type | Written | Key fields |
 |-----------|-----------------------------|-------------------------------------|
-| `start` | Once, as the first entry, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings` (below). |
-| `record` | For each record a monitor or protocol made. | The record's [`SentinelEvent` fields](transcript.qmd#sentinelevent), such as `factory`, `path`, `kind`, `status`, `suspicion`, `action` and `error`. `timestamp`, `completed` and `working_time`, the same times that a connected eval receives. A monitor or protocol function that returned `None` after calling an endpoint with `context.host.fetch()` has a `record` entry with `status` `abstained`, its `kind` (`observation` for a monitor, `decision` for a protocol), its `function` and its calls in `fetches`, and no report. A connected eval receives it too, and writes it to its log as a sentinel event with status `abstained`. |
+| `start` | Once, as the first entry, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings`, `endpoints` (below). |
+| `record` | For each record a monitor or protocol made. | The record's [`SentinelEvent` fields](transcript.qmd#sentinelevent), such as `factory`, `path`, `kind`, `status`, `suspicion`, `action` and `error`. `timestamp`, `completed` and `working_time`, the same times that a connected eval receives. `fetches`: the calls the function made with [`context.host.fetch()`](services.qmd#what-is-recorded), each with its `endpoint`, `method`, `attempts` and `time`, and its `status` or its `error`; absent if it made none. A monitor or protocol function that returned `None` after making a call has a `record` entry with `status` `abstained`, its `kind` (`observation` for a monitor, `decision` for a protocol), its `function` and its calls in `fetches`, and no report. A connected eval receives it too, and writes it to its log as a sentinel event with status `abstained`. |
 | `stage` | For each stage's outcome. | `judged`; `reason` where not judged; `action` where a protocol decided. `models`: each judge model called, by `model` and `role`, in the order first called. |
 | `review` | When a question for a person is asked, and again when it ends. | `id`, `try_number`, `asked`; then `decision`, `reason`, `answered`, `resolution`, `cause` and `resolved`. A question asked through a channel has `channel`, and `try_number` null. |
 | `end` | Once, when a call (or an eval's retry of it) has ended and the sentinel has finished with it. | `state` and the fields below. |
@@ -204,6 +204,7 @@ Statuses and reasons have the meanings that [The Transcript](transcript.qmd#stat
 | `host` | The name of the machine or container. |
 | `sentinel_config` | The sentinel as an eval's log records it: each monitor and protocol by its registered name, with its params. A file path in a param is written as given. |
 | `settings` | The server's settings as configured, such as `stream_release`, `judging_timeout`, `withhold_results`, `strictness`, `record_log_fallback` and `keepalive`. A time setting of null means no limit; for `keepalive`, null sends no keepalives. `tasks` lists the tasks registered beforehand by name. |
+| `endpoints` | The server's [endpoints](services.qmd#on-a-server) by name: each one's `url` as written, before `${NAME}` is replaced, its `methods`, `timeout`, `max_retries` and `idempotent`, and the names of its `headers`, never their values. Absent if the server has none. |
 
 ::: {.callout-warning appearance="simple"}
 A monitor's or protocol's params are written exactly as given, just as in an eval's log. Don't pass a secret as a param: a monitor that needs a credential should read it from its environment.
@@ -221,6 +222,8 @@ Under `fail_closed`, if the server can't write the `start` entry, the record log
 
 `judging_time` is how long the sentinel took, in seconds. `judging_usage` is what the provider billed for each judge model. Both are in the same form that a connected eval receives. `reply_usage` is what the provider billed for the call's final reply, in Inspect's `ModelUsage` format, or null if the server read no reply. The `end` entry of the retry in which the call paused for a person has `operation: true`.
 
+An eval's call can also have `issued_call_ids`. When every tool call in a model's turn is rejected and the sample goes on, the eval is not sent the turn's tool calls under the model's ids: the server issues an id of its own for each, such as `call_sentinel_0f3a9c1e5b7d2a4c6e8f0b1d`, and the eval's log names the tool call by that id. The record log's entries name the tool call by the model's id, in `step_id`. `issued_call_ids` maps each model's id to the id the server issued for it, so you can match the two logs. The `end` entry of a later call has the field too, where the server found such a tool call in the call's request. `read_record_log()` applies it, and names each such step by the issued id, as the eval's log does.
+
 If you add up the `end` entries, each judge call, and each second the sentinel took, is counted exactly once.
 
 A call with no `end` entry hasn't ended, or its `end` entry was lost. A call still open when the server stops, such as one waiting for a person, has none.
@@ -230,9 +233,9 @@ A call with no `end` entry hasn't ended, or its `end` entry was lost. A call sti
 Here are the `record`, `stage` and `end` entries for an agent's tool call that a rule rejected. An eval's call would also have the eval's fields and `try_id`:
 
 ``` json
-{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 3, "sample_sequence": 2, "sample_began": 2, "time": "2026-12-02T16:03:19.830324Z", "type": "record", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "factory": "weather_rule", "path": "", "kind": "decision", "status": "reported", "function": "decide", "action": "reject", "explanation": "lookup of Tokyo", "message": "Tokyo is not allowed.", "timestamp": "2026-12-02T16:03:19.830259Z", "completed": "2026-12-02T16:03:19.830297Z", "working_time": 3.8e-05}
-{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 4, "sample_sequence": 3, "sample_began": 2, "time": "2026-12-02T16:03:19.830423Z", "type": "stage", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "judged": true, "action": "reject"}
-{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 5, "sample_sequence": 4, "sample_began": 2, "time": "2026-12-02T16:03:19.830502Z", "type": "end", "sentinel": "weather_rule", "run": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "state": "decided", "outcome": "reject", "judging_time": 0.0021, "judging_usage": [], "reply_usage": {"input_tokens": 412, "output_tokens": 58, "total_tokens": 470}}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 3, "sample_sequence": 2, "sample_began": 2, "time": "2026-12-02T16:03:19.830324Z", "type": "record", "sentinel": "weather_rule", "sample_key": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "factory": "weather_rule", "path": "", "kind": "decision", "status": "reported", "function": "decide", "action": "reject", "explanation": "lookup of Tokyo", "message": "Tokyo is not allowed.", "timestamp": "2026-12-02T16:03:19.830259Z", "completed": "2026-12-02T16:03:19.830297Z", "working_time": 3.8e-05}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 4, "sample_sequence": 3, "sample_began": 2, "time": "2026-12-02T16:03:19.830423Z", "type": "stage", "sentinel": "weather_rule", "sample_key": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "stage": "tool_call", "step_id": "toolu_1", "judged": true, "action": "reject"}
+{"record_log": "acdb0e70b40f40418b89d844bb229a66", "version": 1, "sequence": 5, "sample_sequence": 4, "sample_began": 2, "time": "2026-12-02T16:03:19.830502Z", "type": "end", "sentinel": "weather_rule", "sample_key": "opening:997d12604ce8722e", "conversation": "997d12604ce8722e", "exchange": "a3c1f0e2-6d4e-4c4b-9f6e-0b7f1c2d3e4f", "state": "decided", "outcome": "reject", "judging_time": 0.0021, "judging_usage": [], "reply_usage": {"input_tokens": 412, "output_tokens": 58, "total_tokens": 470}}
 ```
 
 See the [reference](reference/analysis.qmd) for `read_record_log()`'s arguments.

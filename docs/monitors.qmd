@@ -1,6 +1,6 @@
 ---
 title: "Monitors"
-llms-description: "How to write a monitor with @monitor: the factory and its name/version/portable options, Observation (score, flag, dimensions, explanation, references), abstaining, Context and context.eval, running monitors under threshold() or observe_only(), MonitorGroup, failures, testing with mockllm, and the portability check."
+llms-description: "How to write a monitor with @monitor: the factory and its name/version/portable options, Observation (score, flag, dimensions, explanation, references), abstaining, Context and context.eval, running monitors under threshold() or observe_only(), MonitorGroup, failures, testing with mockllm, and the portability check. Calling an HTTP service from a monitor is on the Calling Services page."
 ---
 
 ## Overview
@@ -126,7 +126,7 @@ The explanation is recorded in the log and never shown to the agent (see [Rules]
 
 ## Abstaining
 
-A monitor abstains by returning `None`. The protocol running the monitor receives no observation from it, and nothing is recorded for that step, unless the monitor called an endpoint with `context.host.fetch()` before it returned. A sentinel server then writes a record with status `abstained` to its [record log](logging.qmd), holding the monitor's calls and no observation, and a replay returns the calls in `ReplayReport.fetches`. An eval writes a sentinel event with status `abstained` to its log, for a monitor it runs itself and for one a sentinel server runs, from the Inspect version that adds `fetch()`.
+A monitor abstains by returning `None`. The protocol running the monitor receives no observation from it, and nothing is recorded for that step, unless the monitor called an endpoint with `context.host.fetch()` before it returned. The monitor then has a record with status `abstained`, which holds its calls and no observation: a sentinel event in an eval's log, and a `record` entry in a sentinel server's [record log](logging.qmd). See [Calling Services](services.qmd#what-is-recorded).
 
 A monitor should abstain when the step is something it doesn't score, such as a tool it doesn't know or a step field that is `None`. Return `Observation.score(0.0)` when the monitor looked at the step and found nothing suspicious.
 
@@ -310,14 +310,14 @@ To test a monitor against real agent runs, replay it on existing logs. See [Repl
 
 ## Portability
 
-Monitors are portable by default. A portable monitor reaches the outside world only through `context`: it calls models through `context.host`, asks a person with `context.host.ask_human()`, and keeps state with `context.store_as()`. It receives its configuration through factory parameters.
+Monitors are portable by default. A portable monitor reaches the outside world only through `context`: it calls models through `context.host`, calls HTTP services with [`context.host.fetch()`](services.qmd), asks a person with `context.host.ask_human()`, and keeps state with `context.store_as()`. It receives its configuration through factory parameters.
 
 When you call the factory, `@monitor` checks the monitor's code and raises `PortabilityError` if it refers to any of these:
 
 - Most of inspect_ai, such as `get_model()`, `sandbox()` or `store()`. Message, model output, config, tool and content types, such as `ChatMessage` and `ToolCall`, are allowed.
 - Environment variables, such as `os.environ` or `os.getenv()`.
 - Processes and threads, such as `subprocess` or `threading.Thread`.
-- Direct networking, such as `socket`, `urllib.request`, `httpx` or `requests`.
+- Direct networking, such as `socket`, `urllib.request`, `httpx` or `requests`. To call an HTTP service, use [`context.host.fetch()`](services.qmd).
 - Packages with compiled code, such as `numpy`.
 
 File access, the rest of the standard library, and pure-Python packages are allowed. The check reads the factory's body and the functions defined in it, not helper functions defined elsewhere.

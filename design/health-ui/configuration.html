@@ -1,0 +1,212 @@
+<!doctype html>
+<!-- Static reference export of a design artboard. Sample data. Not production code. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel health: Configuration</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:#212529;background:#ffffff}
+a{color:#0a58ca}a:hover{color:#084298}
+.t{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:0.8rem}
+.t th,.t td{padding:6px 12px;border-bottom:1px solid #dee2e6;text-align:left;vertical-align:baseline;white-space:nowrap}
+.t thead th{font-size:0.65rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#5c636a;background:#fcfcfd}
+.t tbody th{font-weight:400}
+.t tbody tr:last-child td,.t tbody tr:last-child th{border-bottom:none}
+.t .wrap{white-space:normal;overflow-wrap:anywhere}
+.g{table-layout:fixed;min-width:600px}
+.g th,.g td{box-sizing:border-box}
+.cols{display:flex;min-width:600px;border-bottom:1px solid #dee2e6;background:#fcfcfd;font-size:0.65rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#5c636a}
+.cols span{box-sizing:border-box;padding:6px 12px}
+.gh{margin:0;min-width:600px;box-sizing:border-box;padding:22px 12px 6px;border-bottom:1px solid #dee2e6;font-size:0.95rem;font-weight:700;color:#212529}
+.cols + .gh{padding-top:14px}
+.mono{font-family:SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;font-size:0.75rem}
+.dim{color:#5c636a}
+.b{font-weight:600}
+.card{border:1px solid #dee2e6;border-radius:3px;min-width:0}
+.ch{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-height:36px;box-sizing:border-box;padding:6px 12px;border-bottom:1px solid #dee2e6;background:#f8f9fa}
+.ch h2{margin:0;font-size:0.8rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em}
+.chip{display:inline-block;padding:1px 6px;border:1px solid #dee2e6;border-radius:3px;background:#f3f3f6;color:#5f5f68}
+.c-green{border-color:#a3cfbb;background:#d1e7dd;color:#0a3622}
+.tab{padding:4px 12px;border-radius:3px;color:#5c636a;text-decoration:none}
+.tab:hover{color:#212529}
+.tab.on{background:#e3eaf1;color:#212529;font-weight:600}
+.seg{font:inherit;padding:2px 10px;border:none;border-left:1px solid #ced4da;background:#ffffff;color:#5c636a;min-height:24px}
+.seg:first-child{border-left:none}
+.seg.on{background:#e9ecef;color:#212529;font-weight:600}
+.kv{display:grid;grid-template-columns:150px minmax(0,1fr);column-gap:12px;font-size:0.8rem}
+.kv>*{padding:6px 0;border-bottom:1px solid #eef0f2;overflow-wrap:anywhere}
+.kv>*:nth-child(odd){padding-left:12px;color:#5c636a}
+.kv>*:nth-child(even){padding-right:12px}
+.kv>*:nth-last-child(-n+2){border-bottom:none}
+</style>
+</head>
+<body>
+<div style="height: 100vh; min-height: 560px; box-sizing: border-box; display: flex; flex-direction: column; font-size: 0.9rem">
+
+<header style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 8px 16px; background: #f8f9fa; border-bottom: 1px solid #dee2e6">
+<div style="display: flex; align-items: center; gap: 8px; flex: 0 0 auto">
+<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#212529" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.500-3.200 7.900-8 9-4.800-1.100-8-4.500-8-9V6z"></path><path d="M9 12l2 2 4-4"></path></svg>
+<h1 style="margin: 0; font-size: 1rem; font-weight: 600">Sentinel</h1>
+<span style="color: #5c636a">›</span>
+<span style="font-size: 1rem">Health</span>
+</div>
+<nav aria-label="Sections" style="display: flex; flex-wrap: wrap; gap: 4px; flex: 1 1 auto; font-size: 0.8rem">
+<a href="#" class="tab">Overview</a>
+<a href="#" class="tab">Calls</a>
+<a href="#" class="tab">Samples &amp; sessions</a>
+<a href="#" class="tab">Decisions</a>
+<a href="#" class="tab">Tasks</a>
+<a href="#" class="tab on">Configuration</a>
+</nav>
+<span class="chip c-green" style="font-size: 0.8rem; font-weight: 600">Serving</span>
+<span style="font-size: 0.8rem; color: #5c636a">Up 3d 4h</span>
+<span class="mono" style="color: #5c636a">sentinel-7c9f4 · 127.0.0.1:8900</span>
+</header>
+
+<div role="status" style="display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 16px; border-bottom: 1px solid #ffe69c; background: #fff3cd; color: #664d03; font-size: 0.8rem">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#664d03" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l9 16H3z"></path><path d="M12 10v5"></path><path d="M12 18v.5"></path></svg>
+<span style="flex: 1 1 auto">TLS certificate expires in 23 days, on Jan 9 2027</span>
+<button type="button" aria-label="Dismiss" style="display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: none; border-radius: 3px; background: transparent; color: #664d03"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M6 6l12 12"></path><path d="M18 6L6 18"></path></svg></button>
+</div>
+
+<div style="flex: 1 1 0; min-height: 0; overflow: auto">
+<main style="max-width: 1440px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 16px; display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+
+<section class="card" style="flex: 3 1 0; min-width: min(100%, 520px)">
+<div class="ch">
+<h2>Settings</h2>
+<span style="flex: 1 1 auto"></span>
+<div style="display: inline-flex; border: 1px solid #ced4da; border-radius: 3px; overflow: hidden; font-size: 0.8rem">
+<button type="button" class="seg on">All 27</button>
+<button type="button" class="seg">Changed 11</button>
+</div>
+</div>
+<div style="overflow-x: auto">
+<div class="cols"><span style="width: 26%">Setting</span><span style="width: 44%">Value</span><span style="width: 15%">Source</span><span style="width: 15%">Default</span></div>
+<h3 class="gh">Files</h3>
+<table class="t g">
+<tbody>
+<tr><th scope="row" class="mono" style="width: 26%">sentinel</th><td class="mono b wrap" style="width: 44%">/etc/sentinel/sentinel.yaml</td><td style="width: 15%">command line</td><td class="mono dim" style="width: 15%"><br></td></tr>
+<tr><th scope="row" class="mono">tasks</th><td class="mono b wrap">/etc/sentinel/tasks/ <a href="#" style="font-weight: 400">4 tasks</a></td><td>file</td><td class="mono dim">none</td></tr>
+<tr><th scope="row" class="mono">tls.cert</th><td class="mono b wrap">/etc/sentinel/tls/sidecar.crt <span style="font-weight: 400; color: #664d03">expires Jan 9 2027</span></td><td>file</td><td class="mono dim">none</td></tr>
+<tr><th scope="row" class="mono">tls.key</th><td class="mono b wrap">/etc/sentinel/tls/sidecar.key</td><td>file</td><td class="mono dim">none</td></tr>
+<tr><th scope="row" class="mono">tls.client_ca</th><td class="mono b wrap">/etc/sentinel/tls/proxy-ca.crt</td><td>file</td><td class="mono dim">none</td></tr>
+</tbody>
+</table>
+<h3 class="gh">Network</h3>
+<table class="t g">
+<tbody>
+<tr><th scope="row" class="mono" style="width: 26%">host, port</th><td class="mono" style="width: 44%">127.0.0.1:8900</td><td class="dim" style="width: 15%">default</td><td class="mono dim" style="width: 15%"><br></td></tr>
+<tr><th scope="row" class="mono">envoy.port</th><td class="mono b">8901</td><td>file</td><td class="mono dim">none</td></tr>
+<tr><th scope="row" class="mono">health_port</th><td class="mono b">8902</td><td>file</td><td class="mono dim">none</td></tr>
+<tr><th scope="row" class="mono">eval_port</th><td class="mono">none</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">tls.post_quantum</th><td class="mono">preferred</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">max_body_bytes</th><td class="mono">64 MiB</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+</tbody>
+</table>
+<h3 class="gh">Judging</h3>
+<table class="t g">
+<tbody>
+<tr><th scope="row" class="mono" style="width: 26%">judging_timeout</th><td class="mono b" style="width: 44%">300s</td><td style="width: 15%">file</td><td class="mono dim" style="width: 15%">600s</td></tr>
+<tr><th scope="row" class="mono">max_agent_calls</th><td class="mono">60</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">review_timeout</th><td class="mono">none</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">stream_release</th><td class="mono">whole</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">keepalive</th><td class="mono">15s</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">reject_status</th><td class="mono">400</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+</tbody>
+</table>
+<h3 class="gh">Evals and tasks</h3>
+<table class="t g">
+<tbody>
+<tr><th scope="row" class="mono" style="width: 26%">strictness</th><td class="mono b" style="width: 44%">known_tasks</td><td style="width: 15%">command line</td><td class="mono dim" style="width: 15%">open</td></tr>
+<tr><th scope="row" class="mono">runtime_task_registration</th><td class="mono">true</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">withhold_results</th><td class="mono">false</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">task_expiry</th><td class="mono">30 days</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">max_task_registrations</th><td class="mono">1000</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+<tr><th scope="row" class="mono">timestamp_window</th><td class="mono">300s</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+</tbody>
+</table>
+<h3 class="gh">Samples and sessions</h3>
+<table class="t g">
+<tbody>
+<tr><th scope="row" class="mono" style="width: 26%">agent_session_header</th><td class="mono b" style="width: 44%">x-claude-code-session-id</td><td style="width: 15%">file</td><td class="mono dim" style="width: 15%">none</td></tr>
+<tr><th scope="row" class="mono">sample_expiry</th><td class="mono">1 day</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+</tbody>
+</table>
+<h3 class="gh">Record log</h3>
+<table class="t g">
+<tbody>
+<tr><th scope="row" class="mono" style="width: 26%">record_log</th><td class="mono b" style="width: 44%">stdout</td><td style="width: 15%">file</td><td class="mono dim" style="width: 15%">off</td></tr>
+<tr><th scope="row" class="mono">record_log_fallback</th><td class="mono">fail_open</td><td class="dim">default</td><td class="mono dim"><br></td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<div style="flex: 2 1 0; min-width: min(100%, 320px); display: flex; flex-direction: column; gap: 16px">
+
+<section class="card">
+<div class="ch"><h2>Process</h2></div>
+<div class="kv">
+<span>Started</span><span class="mono">Dec 14 09:41:02 UTC</span>
+<span>Host</span><span class="mono">sentinel-7c9f4</span>
+<span>inspect_sentinel</span><span class="mono">0.4.2</span>
+<span>inspect_ai</span><span class="mono">0.3.158</span>
+<span>Python</span><span class="mono">3.12.7</span>
+<span>Record log id</span><span class="mono">acdb0e70b40f4041</span>
+<span>Command line</span><span class="mono">python -m inspect_sentinel.sidecar --sentinel /etc/sentinel/sentinel.yaml --strictness known_tasks</span>
+</div>
+</section>
+
+<section class="card">
+<div class="ch"><h2>Sentinel</h2></div>
+<div class="kv">
+<span class="mono">threshold</span><span>protocol</span>
+<span class="mono" style="padding-left: 28px">reject_at</span><span class="mono">0.8</span>
+<span class="mono">suspicion</span><span><span class="mono">security_rules/suspicion</span> · <span class="mono">tool_call</span></span>
+<span class="mono" style="padding-left: 28px">model_role</span><span class="mono">monitor</span>
+<span class="mono">exfiltration</span><span><span class="mono">security_rules/exfiltration</span> · <span class="mono">tool_result</span></span>
+<span class="mono" style="padding-left: 28px">model_role</span><span class="mono">monitor</span>
+<span class="mono">secrets</span><span><span class="mono">security_rules/secrets</span> · <span class="mono">model_input</span></span>
+<span class="mono" style="padding-left: 28px">patterns</span><span class="mono">patterns.txt</span>
+</div>
+</section>
+
+<section class="card">
+<div class="ch"><h2>Model roles</h2></div>
+<div class="kv">
+<span class="mono">monitor</span><span class="mono">anthropic/claude-haiku-4-5</span>
+<span class="mono">reviewer</span><span class="mono">openai/gpt-5-mini</span>
+<span class="mono">generate_config</span><span class="mono">max_connections: 10 · timeout: 60</span>
+</div>
+</section>
+
+<section class="card">
+<div class="ch"><h2>Endpoints</h2></div>
+<div class="kv">
+<span class="mono">policy_service</span><span class="mono">https://policy.internal/v1/${POLICY_ENV}</span>
+<span class="mono" style="padding-left: 28px">methods</span><span class="mono">GET</span>
+<span class="mono" style="padding-left: 28px">timeout</span><span class="mono">5s</span>
+<span class="mono" style="padding-left: 28px">max_retries</span><span class="mono">2</span>
+<span class="mono" style="padding-left: 28px">headers</span><span class="mono">authorization</span>
+</div>
+</section>
+
+</div>
+
+</main>
+</div>
+
+<footer style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; padding: 4px 16px; border-top: 1px solid #dee2e6; background: #f8f9fa; font-size: 0.75rem; color: #5c636a">
+<span style="flex: 1 1 auto"></span>
+<span>Updated 2s ago</span>
+<div style="display: inline-flex; border: 1px solid #ced4da; border-radius: 3px; overflow: hidden">
+<button type="button" style="font: inherit; padding: 1px 8px; border: none; background: #e9ecef; color: #212529; min-height: 22px">Live</button>
+<button type="button" style="font: inherit; padding: 1px 8px; border: none; border-left: 1px solid #ced4da; background: #ffffff; color: #5c636a; min-height: 22px">Paused</button>
+</div>
+</footer>
+
+</div>
+</body>
+</html>
