@@ -25,7 +25,7 @@ _PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <h1>Sign in</h1>
-{notice}<form method="post" action="/login">
+{notice}<form method="post" action="{action}">
 <label>Token <input type="password" name="token" autocomplete="off" autofocus></label>
 <button type="submit">Sign in</button>
 </form>
@@ -35,19 +35,27 @@ _PAGE = """<!DOCTYPE html>
 
 
 def session_value(token: str) -> str:
-    return hmac.new(token.encode("utf-8"), _SESSION_MESSAGE, hashlib.sha256).hexdigest()
+    return hmac.new(
+        token.encode("utf-8", "surrogatepass"), _SESSION_MESSAGE, hashlib.sha256
+    ).hexdigest()
 
 
-def _equal(a: str, b: str) -> bool:
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+def _is_token(given: str, token: str) -> bool:
+    return hmac.compare_digest(
+        session_value(given).encode(), session_value(token).encode()
+    )
 
 
 def signed_in(http: HttpRequest, token: str) -> bool:
+    if not token:
+        return False
     cookie = http.cookies.get(COOKIE)
-    if cookie is not None and _equal(cookie, session_value(token)):
+    if cookie is not None and hmac.compare_digest(
+        cookie.encode("utf-8", "surrogatepass"), session_value(token).encode()
+    ):
         return True
     presented = http.headers.get("authorization", "")
-    return _equal(presented, f"Bearer {token}")
+    return _is_token(presented, f"Bearer {token}")
 
 
 def _form_token(body: bytes) -> str:
@@ -59,10 +67,14 @@ def _form_token(body: bytes) -> str:
 
 
 def login_routes(token: str, *, secure: bool) -> list[Route]:
+    if not token:
+        raise ValueError("The health UI needs a token that is not empty.")
+
     def page(*, refused: bool) -> HTMLResponse:
         notice = "<p>That token was not accepted.</p>\n" if refused else ""
         return HTMLResponse(
-            _PAGE.format(notice=notice), status_code=401 if refused else 200
+            _PAGE.format(notice=notice, action=LOGIN_PATH),
+            status_code=401 if refused else 200,
         )
 
     async def show(http: HttpRequest) -> Response:
@@ -72,7 +84,7 @@ def login_routes(token: str, *, secure: bool) -> list[Route]:
         body = await read_within(http, MAX_LOGIN_BYTES)
         if body is None:
             return Response("The sign-in is too large.", status_code=413)
-        if not _equal(_form_token(body), token):
+        if not _is_token(_form_token(body), token):
             return page(refused=True)
         answer = RedirectResponse("/", status_code=303)
         answer.set_cookie(

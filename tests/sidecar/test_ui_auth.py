@@ -82,26 +82,54 @@ async def test_an_unreadable_sign_in_is_a_wrong_token(content: bytes) -> None:
 
 
 @pytest.mark.anyio
-async def test_a_sign_in_larger_than_the_limit_is_not_read() -> None:
+@pytest.mark.parametrize(
+    ("size", "status"), [(MAX_LOGIN_BYTES + 1, 413), (MAX_LOGIN_BYTES, 401)]
+)
+async def test_a_sign_in_larger_than_the_limit_is_not_read(
+    size: int, status: int
+) -> None:
+    body = b"token=" + b"x" * (size - len(b"token="))
+    assert len(body) == size
     async with _client() as client:
         answered = await client.post(
             LOGIN_PATH,
-            content=b"token=" + b"x" * MAX_LOGIN_BYTES,
+            content=body,
             headers={"content-type": "application/x-www-form-urlencoded"},
         )
 
-    assert answered.status_code == 413
+    assert answered.status_code == status
     assert "set-cookie" not in answered.headers
 
 
 @pytest.mark.anyio
-async def test_the_sign_in_page_is_served_to_a_get() -> None:
+async def test_a_token_in_the_url_is_not_accepted() -> None:
     async with _client() as client:
-        answered = await client.get(LOGIN_PATH)
+        answered = await client.post(f"{LOGIN_PATH}?token={TOKEN}")
 
-    assert answered.status_code == 200
-    assert 'name="token"' in answered.text
-    assert "not accepted" not in answered.text
+    assert answered.status_code == 401
+    assert "set-cookie" not in answered.headers
+
+
+def test_an_empty_token_cannot_be_served() -> None:
+    with pytest.raises(ValueError):
+        login_routes("", secure=False)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"authorization": "Bearer "}, {"cookie": f"sentinel_ui={session_value('')}"}],
+)
+def test_an_empty_token_signs_no_one_in(headers: dict[str, str]) -> None:
+    http = HttpRequest(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": [(k.encode(), v.encode()) for k, v in headers.items()],
+        }
+    )
+
+    assert signed_in(http, "") is False
 
 
 @pytest.mark.parametrize(
@@ -132,9 +160,17 @@ def test_signed_in(headers: dict[str, str], expected: bool) -> None:
 @pytest.mark.anyio
 async def test_the_sign_in_page_has_no_script_and_no_inline_style() -> None:
     async with _client() as client:
-        page = (await client.get(LOGIN_PATH)).text.lower()
+        pages = [
+            await client.get(LOGIN_PATH),
+            await client.post(LOGIN_PATH, data={"token": "wrong"}),
+        ]
 
-    assert "<script" not in page
-    assert "style" not in page
-    assert 'type="password"' in page
-    assert 'name="token"' in page
+    assert [page.status_code for page in pages] == [200, 401]
+    for page in pages:
+        text = page.text.lower()
+        assert "<script" not in text
+        assert "style" not in text
+        assert 'type="password"' in text
+        assert 'name="token"' in text
+        assert f'action="{LOGIN_PATH}"' in text
+    assert "not accepted" not in pages[0].text
