@@ -242,7 +242,7 @@ Settings are grouped. Each group starts with a heading in larger bold text with 
 | Group | Settings |
 |---|---|
 | Files | `sentinel`, `tasks`, `tls.cert`, `tls.key`, `tls.client_ca` |
-| Network | `host`, `port` (one row), `envoy.port`, `health_port`, `eval_port`, `tls.post_quantum`, `max_body_bytes` |
+| Network | `host`, `port` (one row), `ui_host`, `ui_port`, `envoy.port`, `envoy.headers`, `health_port`, `eval_port`, `tls.post_quantum`, `max_body_bytes` |
 | Judging | `judging_timeout`, `max_agent_calls`, `review_timeout`, `stream_release`, `keepalive`, `reject_status` |
 | Evals and tasks | `strictness`, `runtime_task_registration`, `withhold_results`, `task_expiry`, `max_task_registrations`, `timestamp_window` |
 | Samples and sessions | `agent_session_header`, `sample_expiry` |
@@ -286,6 +286,33 @@ Each endpoint by name with its URL as written (before `${NAME}` is replaced), th
 - The eval signing tokens.
 
 A monitor's or protocol's params are shown as given, the same as the record log does. The documentation already tells operators not to pass a secret as a param.
+
+### The settings route
+
+The Settings card reads `GET /api/configuration`. Like `/api/status`, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`. The answer is built once, when the UI's listener is, since nothing in it changes while the server runs.
+
+**Shape.** The server groups the settings, so the app draws what it is sent and needs no list of its own. The answer holds:
+
+- `groups`: the groups in order, each with a `name` and its `settings` in order, as in the Groups table above. `host` and `port` are two settings; the app may draw them as one row.
+- `tasks_loaded`: how many tasks were registered beforehand, from the tasks folder. Null when there is no tasks folder and none were given.
+- `certificate_expires`: when the certificate served on the server's ports, or one in its chain, expires. Null without TLS.
+
+The two facts sit on the answer, not on a row, because each belongs to one setting and a field on every row would be null everywhere else. The app puts the count after the `tasks` row and the expiry after the `tls.cert` row.
+
+Each setting has:
+
+- `key`: its name in the `server` stanza, such as `judging_timeout` or `tls.cert`. `sentinel` and `tasks` are the configuration file's own keys.
+- `value`: the value in force, as a JSON scalar, a list of strings, or null when it is unset. A timeout with no limit is null too, as the record log writes it. A file is its absolute path. `sentinel` is the configuration file's path, or the registered name it was given as.
+- `source`: `file`, `command line`, `default`, or null when it isn't known.
+- `default`: the built-in default, or null.
+
+A setting given under a deprecated name (`release`, `run_header`, `run_expiry`, `eval_results`, `tasks_folder`) is shown under its current name only, with the source of the name it was given under. `model_roles`, `generate_config` and `endpoints` are not settings rows; they belong to the right column.
+
+**Where the source comes from.** Click records, for each option, where its value came from. The configuration file's `server` stanza is click's default map, so a value from the stanza is `file`, one typed on the command line is `command line`, and one left alone is `default`. No option of `sentinel serve` reads an environment variable, so there is no fourth source. `sentinel serve` takes this record, with each option's default, before it builds anything, and hands it down to the UI in one small object.
+
+**Started from Python.** A server started by calling `serve()` or `apps()` has no command line. The route still answers, with the values the server and its handler run with, and with `source` and `default` null. `sentinel` is null there, since there is no configuration file, and `envoy.port`, `envoy.headers` and `record_log` are null when only `apps()` was called, since `serve()` is what knows them.
+
+**Never sent.** Only paths, never what a file holds. No token: neither `INSPECT_SENTINEL_UI_TOKEN` nor the evals' token is a setting. No environment variable's value, and no endpoint's header values: endpoints are not in this answer at all.
 
 ## Vocabulary
 
@@ -376,9 +403,8 @@ The server keeps detailed state per sample, session and call, but it keeps no ag
 - Per-monitor counters, timings or score distributions.
 - Per-role judge call and token totals.
 - Per-endpoint call counters.
-- The source of each setting, or the resolved file paths. The server keeps the resolved values only.
 
-The in-flight counts, the `max_agent_calls` limit, the settings' values, the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 
