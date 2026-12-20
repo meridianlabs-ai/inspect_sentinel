@@ -754,30 +754,37 @@ class Handler:
         # The model calls a person was asked about that have a try with the provider
         # now, by the proxy's id for that try's exchange.
         self._operations_with_provider: dict[str, _Operation] = {}
+        self._settings: dict[str, Any] = {
+            # under the names `sentinel serve` gives them
+            "stream_release": release,
+            "reject_status": reject_status,
+            "judging_timeout": judging_timeout,
+            "max_agent_calls": max_agent_calls,
+            "withhold_results": not eval_results,
+            "strictness": strictness,
+            "review_timeout": review_timeout,
+            "agent_session_header": self._run_header,
+            "record_log_fallback": record_log_fallback,
+            "keepalive": keepalive,
+            "timestamp_window": timestamp_window,
+            # the tasks registered beforehand, by name, not what they hold
+            "tasks": sorted(self._tasks),
+            "runtime_task_registration": runtime_task_registration,
+            "task_expiry": task_expiry,
+            "max_task_registrations": max_task_registrations,
+            "max_registration_bytes": max_registration_bytes,
+            # what another host's roles are isn't known
+            "model_roles": self._host.roles
+            if isinstance(self._host, SidecarHost)
+            else None,
+            "sample_expiry": self._state.expiry,
+        }
         if self._entries is not None:
-            settings: dict[str, Any] = {
-                # under the names `sentinel serve` gives them
-                "stream_release": release,
-                "reject_status": reject_status,
-                "judging_timeout": judging_timeout,
-                "max_agent_calls": max_agent_calls,
-                "withhold_results": not eval_results,
-                "strictness": strictness,
-                "review_timeout": review_timeout,
-                "agent_session_header": self._run_header,
-                "record_log_fallback": record_log_fallback,
-                "keepalive": keepalive,
-                "timestamp_window": timestamp_window,
-                # the tasks registered beforehand, by name, not what they hold
-                "tasks": sorted(self._tasks),
-                "runtime_task_registration": runtime_task_registration,
-                "task_expiry": task_expiry,
-                "max_task_registrations": max_task_registrations,
-                "max_registration_bytes": max_registration_bytes,
-                # what another host's roles are isn't known
-                "model_roles": self._host.roles
-                if isinstance(self._host, SidecarHost)
-                else None,
+            # as the record log has always written it, without the expiry
+            settings = {
+                name: value
+                for name, value in self._settings.items()
+                if name != "sample_expiry"
             }
             # what another host's endpoints are isn't known
             endpoints = (
@@ -790,6 +797,11 @@ class Handler:
                 None,
                 lambda: start_fields(sentinel_config(sentinel), settings, endpoints),
             )
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """The handler's settings, by the names `sentinel serve` gives them: those its record log's `start` entry records, and `sample_expiry`, its state's expiry. `tasks` names the tasks registered beforehand, and `model_roles` is None for a host other than a `SidecarHost`."""
+        return dict(self._settings)
 
     @property
     def release(self) -> Literal["whole", "early"]:
