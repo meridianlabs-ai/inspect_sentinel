@@ -27,7 +27,7 @@ from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
+from inspect_sentinel.sidecar import Answer, Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
 from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import ReplyStream
@@ -177,6 +177,103 @@ async def test_inspects_headers_are_taken_out_of_the_request() -> None:
     ]
 
 
+class _NotingRequests(Handler):
+    """A handler that notes each request it is handed."""
+
+    def __init__(self) -> None:
+        super().__init__(weather_rule())
+        self.requests: list[Request] = []
+
+    async def request(self, request: Request) -> Answer:
+        self.requests.append(request)
+        return await super().request(request)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        "/v1beta1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=a-key&$alt=sse",
+    ],
+    ids=["Gemini API", "Vertex AI", "Google's other name for the parameter"],
+)
+async def test_a_gemini_request_is_judged_for_the_model_its_path_names(
+    path: str,
+) -> None:
+    handler = _NotingRequests()
+    sent = {
+        ":path": path,
+        "content-type": "application/json",
+        "x-goog-api-key": "a-key",
+        "x-goog-api-client": "google-genai-sdk",
+    }
+    body = {"contents": [{"role": "user", "parts": [{"text": "Weather?"}]}]}
+
+    await _process(
+        [
+            pb.ProcessingRequest(request_headers=_headers(sent)),
+            pb.ProcessingRequest(
+                request_body=pb.HttpBody(
+                    body=json.dumps(body).encode(), end_of_stream=True
+                )
+            ),
+        ],
+        handler,
+        metadata=[
+            ("sentinel-format", "google-stream-generate-content"),
+            ("sentinel-provider", "google"),
+        ],
+        # Gemini's key is a credential, which the sentinel is never shown
+        headers=["x-goog-api-key", "x-goog-api-client"],
+    )
+
+    [request] = handler.requests
+    assert (request.provider, request.format, request.model) == (
+        "google",
+        "google-stream-generate-content",
+        "gemini-2.5-flash",
+    )
+    assert request.headers == {"x-goog-api-client": "google-genai-sdk"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("query", ["", "?key=a-key", "?alt=json", "?alt=sse&alt=json"])
+async def test_a_gemini_stream_not_asked_for_as_events_is_refused_before_gemini(
+    query: str,
+) -> None:
+    # Without `alt=sse` Gemini answers `streamGenerateContent` with a JSON
+    # array, which the sentinel server doesn't read, and would have written
+    # the reply by the time that is known
+    handler = _NotingRequests()
+    path = f"/v1beta/models/gemini-2.5-flash:streamGenerateContent{query}"
+
+    answers = await _process(
+        [
+            pb.ProcessingRequest(
+                request_headers=_headers(
+                    {":path": path, "content-type": "application/json"}
+                )
+            )
+        ],
+        handler,
+        metadata=[
+            ("sentinel-format", "google-stream-generate-content"),
+            ("sentinel-provider", "google"),
+        ],
+    )
+
+    # refused at its headers, as Gemini writes an error, with nothing judged
+    [answer] = answers
+    refused = answer.immediate_response
+    assert refused.status.code == 400
+    error = json.loads(refused.body)["error"]
+    assert (error["code"], error["status"]) == (400, "INVALID_ARGUMENT")
+    assert "alt=sse" in error["message"]
+    assert handler.requests == []
+
+
 @pytest.mark.anyio
 async def test_envoy_is_given_the_exchange_its_record_log_entries_name() -> None:
     out = io.StringIO()
@@ -243,6 +340,32 @@ def test_provider_left_out_has_no_routes() -> None:
     ]
 
 
+def _upstreams(config: dict[str, Any]) -> set[str]:
+    # the clusters Envoy's routes send model requests to
+    manager = config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][
+        0
+    ]["typed_config"]
+    routes = manager["route_config"]["virtual_hosts"][0]["routes"]
+    return {route["route"]["cluster"] for route in routes if "route" in route}
+
+
+def test_vertex_ai_is_routed_only_to_the_endpoint_the_operator_names() -> None:
+    # A Vertex AI deployment's project, region and network are its own, so no
+    # endpoint is assumed
+    assert "vertex" not in _upstreams(envoy_config())
+
+    named = envoy_config(vertex="https://europe-west4-aiplatform.googleapis.com")
+    [vertex] = [
+        cluster
+        for cluster in named["static_resources"]["clusters"]
+        if cluster["name"] == "vertex"
+    ]
+    assert "vertex" in _upstreams(named)
+    assert vertex["transport_socket"]["typed_config"]["sni"] == (
+        "europe-west4-aiplatform.googleapis.com"
+    )
+
+
 _EXAMPLES = Path(__file__).parents[2] / "examples"
 _ENVOY_EXAMPLES = ["always_sunny_envoy", "secrets_guard_envoy", "step_log_envoy"]
 
@@ -255,7 +378,9 @@ def test_examples_envoy_configuration_is_what_the_generator_writes(
     # the file's own lines say how it was written, above the generator's
     generated = written[written.index("# Generated by inspect_sentinel") :]
 
-    assert generated == envoy_yaml(sidecar_host="sidecar")
+    # without Gemini's routes, which the release the example installs
+    # doesn't read
+    assert generated == envoy_yaml(sidecar_host="sidecar", gemini=None)
 
 
 @pytest.mark.parametrize("example", _ENVOY_EXAMPLES)

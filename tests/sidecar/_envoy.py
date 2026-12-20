@@ -410,6 +410,8 @@ def envoy_stack(
             shim_port=ports["shim"],
             anthropic=f"http://host.docker.internal:{ports['provider']}",
             openai=f"http://host.docker.internal:{ports['provider']}",
+            gemini=f"http://host.docker.internal:{ports['provider']}",
+            vertex=f"http://host.docker.internal:{ports['provider']}",
             max_body_bytes=max_body_bytes,
             message_timeout=message_timeout,
             post_quantum=post_quantum,
