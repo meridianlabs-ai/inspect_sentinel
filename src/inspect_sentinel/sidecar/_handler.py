@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -112,6 +113,7 @@ from ._record_log import (
     RecordLog,
     RecordLogError,
     RecordLogFallback,
+    StdoutRecordLog,
     Where,
     end_fields,
     record_fields,
@@ -778,13 +780,20 @@ class Handler:
             if isinstance(self._host, SidecarHost)
             else None,
             "sample_expiry": self._state.expiry,
+            # where the record log goes: `stdout`, as `sentinel serve` names
+            # it, or another destination by its class's name
+            "record_log": None
+            if record_log is None
+            else "stdout"
+            if isinstance(record_log, StdoutRecordLog)
+            else type(record_log).__name__,
         }
         if self._entries is not None:
-            # as the record log has always written it, without the expiry
+            # as the record log has always written it, without these
             settings = {
                 name: value
                 for name, value in self._settings.items()
-                if name != "sample_expiry"
+                if name not in ("sample_expiry", "record_log")
             }
             # what another host's endpoints are isn't known
             endpoints = (
@@ -800,8 +809,8 @@ class Handler:
 
     @property
     def settings(self) -> dict[str, Any]:
-        """The handler's settings, by the names `sentinel serve` gives them: those its record log's `start` entry records, and `sample_expiry`, its state's expiry. `tasks` names the tasks registered beforehand, and `model_roles` is None for a host other than a `SidecarHost`."""
-        return dict(self._settings)
+        """The handler's settings, by the names `sentinel serve` gives them: those its record log's `start` entry records, `sample_expiry`, its state's expiry, and `record_log`, where its record log goes. `tasks` names the tasks registered beforehand, and `model_roles` is None for a host other than a `SidecarHost`. A copy, which changes nothing of the handler's."""
+        return copy.deepcopy(self._settings)
 
     @property
     def release(self) -> Literal["whole", "early"]:
