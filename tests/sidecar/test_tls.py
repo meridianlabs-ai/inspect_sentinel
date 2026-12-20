@@ -1438,3 +1438,14 @@ async def test_the_ui_cookie_is_secure_only_under_tls(
 def test_the_ui_port_may_not_be_the_envoy_shims() -> None:
     with pytest.raises(ValueError, match="--ui-port and --envoy-port are both 8910"):
         serve(Handler(weather_rule()), ui_port=8910, envoy_port=8910)
+
+
+def test_port_zero_for_the_ui_and_the_envoy_shim_is_not_a_clash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # with no token, serving stops at the token, after the check for a clash
+    # and before any port is bound
+    monkeypatch.delenv(UI_TOKEN_VARIABLE, raising=False)
+
+    with pytest.raises(ValueError, match=UI_TOKEN_VARIABLE):
+        serve(Handler(weather_rule()), ui_port=0, envoy_port=0)

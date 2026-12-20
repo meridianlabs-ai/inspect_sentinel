@@ -111,8 +111,10 @@ class _AppFiles(StaticFiles):
         self._policy = policy
 
     async def get_response(self, path: str, scope: Scope) -> Response:
-        # `path` is normalised, with no `..` left in it
-        if path == _API_FOLDER or path.startswith(_API_FOLDER + os.sep):
+        # `path` is normalised, with no `..` left in it; compared without case,
+        # as a filesystem that ignores case would find `api/x` for `API/x`
+        folded = path.lower()
+        if folded == _API_FOLDER or folded.startswith(_API_FOLDER + os.sep):
             # the API's paths are the API's: no file is looked up for one
             if scope["method"] in ("GET", "HEAD"):
                 raise HTTPException(status_code=404)

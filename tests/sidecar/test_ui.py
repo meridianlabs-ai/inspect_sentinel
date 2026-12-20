@@ -420,14 +420,22 @@ async def test_the_api_never_looks_up_a_file(tmp_path: Path) -> None:
     dist = _dist(tmp_path)
     (dist / "api").mkdir()
     (dist / "api" / "x.json").write_text('{"secret": true}')
+    # a filesystem that ignores case finds `api/x.json` for `API/x.json`, which
+    # this stands in for where case counts
+    (dist / "API").mkdir(exist_ok=True)
+    (dist / "API" / "x.json").write_text('{"secret": true}')
     app = _app(dist)
 
     async with _client(app) as client:
-        found = await client.get("/api/x.json", headers=SIGNED_IN)
+        found = [
+            await client.get(path, headers=SIGNED_IN)
+            for path in ["/api/x.json", "/API/x.json", "/Api/x.json"]
+        ]
         written = await client.post("/api/status", headers=SIGNED_IN)
 
-    assert found.status_code == 404
-    assert "secret" not in found.text
+    for answered in found:
+        assert answered.status_code == 404
+        assert "secret" not in answered.text
     assert written.status_code == 405
 
 
