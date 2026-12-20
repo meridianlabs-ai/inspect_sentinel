@@ -54,7 +54,7 @@ async def test_status_answers_what_the_reader_gives() -> None:
 
 
 def test_every_route_in_the_document_is_served_and_no_other() -> None:
-    served = {route.path for route in api_routes(lambda: STATUS)}  # type: ignore[attr-defined]
+    served = {route.path for route in api_routes(lambda: STATUS)}
 
     assert served == {API_PREFIX + path for path in ROUTES}
 
@@ -65,7 +65,7 @@ def test_read_status_says_whether_the_server_is_serving(failed: bool) -> None:
         _handler(failed=failed), started=STARTED, listen="127.0.0.1:8080", notice=None
     )
 
-    assert status.serving is not failed
+    assert status.serving is (not failed)
     assert status.started == STARTED
     assert status.listen == "127.0.0.1:8080"
     assert status.host == socket.gethostname()
