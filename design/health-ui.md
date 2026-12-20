@@ -303,7 +303,7 @@ Each setting has:
 
 - `key`: its name in the `server` stanza, such as `judging_timeout` or `tls.cert`. `sentinel` and `tasks` are the configuration file's own keys.
 - `value`: the value in force, as a JSON scalar, a list of strings, or null. A number is of the same type as its default, so `task_expiry` is `2592000.0` in both. A file is its absolute path as configured: made absolute against the directory the server finds it from, and normalized, but not resolved through links, so a Kubernetes secret mounted at `/etc/tls/tls.crt` shows as that and not as its `..data` target. `sentinel` is the configuration file's path, or the registered name it was given as. `port` and `ui_port` are as configured, so `0` where the system chooses; the port actually bound is on the status route.
-- `unlimited`: true when the value in force is no limit, which `value` gives as null: a time of `inf`, a `review_timeout` that isn't set, or a `keepalive` of `0`, which sends none. So null with `unlimited` false is unset, and null with `unlimited` true is "no limit".
+- `unlimited`: true when the value in force is no limit, which `value` gives as null: a time of `inf`, or a `review_timeout` that isn't set. A `keepalive` of `0`, which turns keepalives off, is shown as `0` with `unlimited` false. So null with `unlimited` false is unset, and null with `unlimited` true is "no limit".
 - `source`: `file`, `command line`, `default`, or null when it isn't known.
 - `default`: the built-in default, or null.
 - `default_unlimited`: true when the default is itself no limit, as `review_timeout`'s is. False where the default isn't known.

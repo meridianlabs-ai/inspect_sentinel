@@ -222,8 +222,8 @@ def test_a_time_with_no_limit_says_so(
         # a question waits for its answer for any time unless told otherwise
         ([], "review_timeout", None, True, None, True),
         (["--review-timeout", "45"], "review_timeout", 45.0, False, None, True),
-        # 0 sends no keepalive: a held stream may be quiet for any time
-        (["--keepalive", "0"], "keepalive", None, True, 15.0, False),
+        # 0 turns keepalives off, which is not no limit
+        (["--keepalive", "0"], "keepalive", 0.0, False, 15.0, False),
         # unset, which is no limit only where the setting says so
         ([], "agent_session_header", None, False, None, False),
     ],
@@ -242,6 +242,7 @@ def test_a_setting_whose_none_is_no_limit_says_so(
 
     assert (row["value"], row["unlimited"]) == (value, unlimited)
     assert (row["default"], row["default_unlimited"]) == (default, default_unlimited)
+    assert type(row["value"]) is type(value)
 
 
 @pytest.mark.parametrize(

@@ -103,9 +103,8 @@ _HANDLER = (
     "record_log",
 )
 
-# settings whose None is no limit: no expiry for a question, and no
-# keepalive, so a held stream may be quiet for any time
-_NONE_IS_NO_LIMIT = frozenset({"review_timeout", "keepalive"})
+# settings whose None is no limit: no expiry for a question
+_NONE_IS_NO_LIMIT = frozenset({"review_timeout"})
 
 # what an option's default stands for, where the option itself has none or
 # None, so that the command can tell a value given from none
@@ -210,6 +209,9 @@ def read_settings(
         **served,
         **given.values,
     }
+    if values["keepalive"] is None:
+        # keepalives off, which the command line gives as 0
+        values["keepalive"] = 0.0
     for key in _FILES:
         if values[key] is not None:
             # as configured, made absolute: a link, such as a mounted
