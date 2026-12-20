@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict
 from starlette.applications import Starlette
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request as HttpRequest
 from starlette.responses import (
@@ -29,7 +30,13 @@ DIST = Path(__file__).parent.parent / "_view" / "dist"
 _LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
 _POLICY_FILE = "content-security-policy.json"
 _FRAME_ANCESTORS_NONE = "frame-ancestors 'none'"
-_HEADERS = {"x-content-type-options": "nosniff", "referrer-policy": "no-referrer"}
+_HEADERS = {
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+}
+_CSP = "content-security-policy"
+_API_FOLDER = API_PREFIX.strip("/")
 _OPEN_PATHS = frozenset({HEALTH_PATH, LOGIN_PATH})
 _SIGN_IN = {"error": f"Sign in at {LOGIN_PATH}."}
 _ASSETS = "assets"
@@ -40,7 +47,7 @@ def built_app(dist: Path = DIST) -> Path:
     index = dist / "index.html"
     if not index.is_file():
         raise ValueError(
-            f"{dist} has no built UI: there is no index.html in it. Build the health UI's frontend into it."
+            f"{dist} has no built UI: there is no index.html in it. Run `git lfs pull` to fetch it, or build the health UI's frontend into it."
         )
     with index.open("rb") as file:
         start = file.read(len(_LFS_POINTER))
@@ -72,8 +79,12 @@ def _policy_string(text: str) -> str:
     if not built.directives:
         raise ValueError("it has no directives")
     parts: list[str] = []
+    seen: set[str] = set()
     for name, sources in built.directives.items():
         _token(name, "directive")
+        if name.lower() in seen:
+            raise ValueError(f"directive {name!r} is named twice")
+        seen.add(name.lower())
         if name.lower() == "frame-ancestors":
             raise ValueError("frame-ancestors is the server's to set, not the build's")
         parts.append(
@@ -90,19 +101,24 @@ def _policy(dist: Path) -> str:
         raise ValueError(
             f"{dist} has no {_POLICY_FILE}, so the UI cannot be served with its policy. Rebuild the health UI's frontend."
         ) from ex
-    except (UnicodeDecodeError, ValueError) as ex:
+    except (OSError, UnicodeDecodeError, ValueError) as ex:
         raise ValueError(f"{file} is not a valid {_POLICY_FILE}: {ex}") from ex
 
 
 class _AppFiles(StaticFiles):
     def __init__(self, dist: Path, policy: str) -> None:
-        super().__init__(directory=dist, html=True)
+        super().__init__(directory=dist, html=True, follow_symlink=False)
         self._policy = policy
 
     async def get_response(self, path: str, scope: Scope) -> Response:
         # `path` is normalised, with no `..` left in it
+        if path == _API_FOLDER or path.startswith(_API_FOLDER + os.sep):
+            # the API's paths are the API's: no file is looked up for one
+            if scope["method"] in ("GET", "HEAD"):
+                raise HTTPException(status_code=404)
+            raise HTTPException(status_code=405, headers={"allow": "GET, HEAD"})
         response = await super().get_response(path, scope)
-        response.headers["content-security-policy"] = self._policy
+        response.headers[_CSP] = self._policy
         immutable = response.status_code in (200, 304) and path.startswith(
             _ASSETS + os.sep
         )
@@ -129,6 +145,9 @@ class _Session:
                 headers = MutableHeaders(scope=message)
                 for name, value in _HEADERS.items():
                     headers[name] = value
+                if _CSP not in headers:
+                    # no answer is framed, whatever else its policy is
+                    headers[_CSP] = _FRAME_ANCESTORS_NONE
             await send(message)
 
         path: str = scope["path"]
@@ -146,7 +165,11 @@ class _Session:
 
 async def _failed(http: HttpRequest, exc: Exception) -> Response:
     # answered outside the middleware, so it carries the headers itself
-    return PlainTextResponse("Internal Server Error", status_code=500, headers=_HEADERS)
+    return PlainTextResponse(
+        "Internal Server Error",
+        status_code=500,
+        headers={**_HEADERS, _CSP: _FRAME_ANCESTORS_NONE},
+    )
 
 
 def ui_app(

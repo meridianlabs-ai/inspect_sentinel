@@ -394,6 +394,78 @@ async def test_a_failure_carries_the_headers_too(tmp_path: Path) -> None:
     assert "The notice failed." not in answered.text
     assert answered.headers["x-content-type-options"] == "nosniff"
     assert answered.headers["referrer-policy"] == "no-referrer"
+    assert answered.headers["x-frame-options"] == "DENY"
+    assert answered.headers["content-security-policy"] == "frame-ancestors 'none'"
+
+
+@pytest.mark.anyio
+async def test_a_head_not_signed_in_goes_to_the_sign_in(app: Starlette) -> None:
+    async with _client(app) as client:
+        answered = await client.head("/")
+
+    assert answered.status_code == 303
+    assert answered.headers["location"] == LOGIN_PATH
+    assert answered.content == b""
+
+
+@pytest.mark.anyio
+async def test_the_api_never_looks_up_a_file(tmp_path: Path) -> None:
+    dist = _dist(tmp_path)
+    (dist / "api").mkdir()
+    (dist / "api" / "x.json").write_text('{"secret": true}')
+    app = _app(dist)
+
+    async with _client(app) as client:
+        found = await client.get("/api/x.json", headers=SIGNED_IN)
+        written = await client.post("/api/status", headers=SIGNED_IN)
+
+    assert found.status_code == 404
+    assert "secret" not in found.text
+    assert written.status_code == 405
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "path", "headers", "status"),
+    [
+        ("GET", "/login", None, 200),
+        ("POST", "/login", None, 401),
+        ("GET", "/api/status", None, 401),
+        ("GET", "/", None, 303),
+        ("GET", "/nope", SIGNED_IN, 404),
+    ],
+)
+async def test_no_answer_can_be_framed(
+    app: Starlette,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None,
+    status: int,
+) -> None:
+    async with _client(app) as client:
+        answered = await client.request(
+            method,
+            path,
+            headers=headers,
+            data={"token": "wrong"} if method == "POST" else None,
+        )
+
+    assert answered.status_code == status
+    assert answered.headers["x-frame-options"] == "DENY"
+    assert answered.headers["content-security-policy"] == "frame-ancestors 'none'"
+
+
+@pytest.mark.anyio
+async def test_an_app_file_keeps_its_own_policy(app: Starlette) -> None:
+    async with _client(app) as client:
+        answered = await client.get("/", headers=SIGNED_IN)
+
+    assert answered.headers["x-frame-options"] == "DENY"
+    assert answered.headers.get_list("content-security-policy") == [
+        "default-src 'none'; script-src 'self' 'sha256-abc='; "
+        "connect-src 'self'; form-action 'none'; upgrade-insecure-requests; "
+        "frame-ancestors 'none'"
+    ]
 
 
 @pytest.mark.anyio
@@ -437,7 +509,7 @@ async def test_a_websocket_is_closed(app: Starlette) -> None:
     }
     await app(scope, receive, send)
 
-    assert [m["type"] for m in sent] == ["websocket.close"]
+    assert sent == [{"type": "websocket.close", "code": 1008}]
 
 
 def test_a_dist_that_was_never_fetched_is_refused(tmp_path: Path) -> None:
@@ -451,10 +523,10 @@ def test_a_dist_that_was_never_fetched_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_missing_dist_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="no built UI"):
-        built_app(tmp_path / "dist")
-    with pytest.raises(ValueError, match="no built UI"):
-        _app(tmp_path / "dist")
+    for refuse in (built_app, _app):
+        with pytest.raises(ValueError, match="no built UI") as refused:
+            refuse(tmp_path / "dist")
+        assert "git lfs pull" in str(refused.value)
 
 
 def test_a_dist_without_index_is_refused(tmp_path: Path) -> None:
@@ -493,6 +565,12 @@ def test_a_dist_without_a_policy_is_refused(tmp_path: Path) -> None:
         json.dumps({"version": 1, "directives": {"script-src": [""]}}),
         json.dumps({"version": 1, "directives": {"a b": ["'self'"]}}),
         json.dumps({"version": 1, "directives": {"Frame-Ancestors": ["*"]}}),
+        json.dumps(
+            {
+                "version": 1,
+                "directives": {"script-src": ["'none'"], "Script-Src": ["*"]},
+            }
+        ),
         LFS_POINTER,
     ],
 )
@@ -502,6 +580,17 @@ def test_a_malformed_policy_is_refused(tmp_path: Path, policy: str) -> None:
 
     with pytest.raises(ValueError, match="content-security-policy.json"):
         _app(dist)
+
+
+def test_a_policy_that_cannot_be_read_is_refused(tmp_path: Path) -> None:
+    dist = _dist(tmp_path)
+    policy = dist / "content-security-policy.json"
+    policy.unlink()
+    policy.mkdir()
+
+    with pytest.raises(ValueError, match="content-security-policy.json") as refused:
+        _app(dist)
+    assert str(policy) in str(refused.value)
 
 
 def test_an_empty_token_is_refused(tmp_path: Path) -> None:
