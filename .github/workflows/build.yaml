@@ -68,8 +68,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          # the built health UI (src/inspect_sentinel/_view/dist) is in Git LFS
-          lfs: true
+          # No Git LFS: the built health UI (src/inspect_sentinel/_view/dist)
+          # is left as pointers, which no test needs. py-build checks that the
+          # wheel holds the real build.
       - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
@@ -288,7 +289,7 @@ jobs:
           if git merge-base --is-ancestor "$SUBMODULE_SHA" "$MAIN_SHA"; then
             echo "✓ Submodule commit is on ts-mono main"
           else
-            echo "✗ Submodule commit $SUBMODULE_SHA is not on ts-mono main."
+            echo "::error::Submodule commit $SUBMODULE_SHA is not on ts-mono main."
             echo "  Merge the ts-mono pull request first, then point the submodule at"
             echo "  the merged commit (CONTRIBUTING.md, \"The health UI's frontend\")."
             exit 1
@@ -306,8 +307,9 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-          # the built health UI (src/inspect_sentinel/_view/dist) is in Git LFS
-          lfs: true
+          # No Git LFS download: the built health UI
+          # (src/inspect_sentinel/_view/dist) is left as pointers, which the
+          # dist check below compares through Git LFS's clean filter.
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -338,16 +340,36 @@ jobs:
           pnpm --filter sentinel types:generate
           if ! git diff --exit-code -- apps/sentinel/src/types/generated.ts
           then
-            echo "❌ generated.ts is out of sync with the committed openapi.json."
+            echo "::error::generated.ts is out of sync with the committed openapi.json."
             echo "In the submodule, regenerate it and land it in ts-mono first:"
             echo "  cd src/inspect_sentinel/_view/ts-mono"
             echo "  pnpm --filter sentinel types:generate"
             exit 1
           fi
 
+      # --force: on a Turbo cache hit the build neither runs nor copies.
       - name: Build
         working-directory: src/inspect_sentinel/_view/ts-mono
-        run: pnpm turbo run build --filter=sentinel
+        run: pnpm turbo run build --filter=sentinel --force
+
+      # The build copies apps/sentinel/dist into _view/dist only when it finds
+      # this repository, and says nothing when it does not. Unless the copy
+      # is whole, files left as LFS pointers would compare equal below.
+      - name: Check the build was copied into dist
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: |
+          if ! diff -r apps/sentinel/dist ../dist
+          then
+            echo "::error::The build was not copied into src/inspect_sentinel/_view/dist."
+            exit 1
+          fi
+
+      # Git compares each built file with the checked-in pointer through Git
+      # LFS's clean filter, which hashes the file into a pointer and needs no
+      # LFS objects. Configured here rather than assumed from the runner's
+      # image: without it every built file would differ from its pointer.
+      - name: Configure Git LFS's clean filter
+        run: git lfs install --local --skip-smudge
 
       # --intent-to-add so that a file the build adds shows in the diff too.
       - name: Check dist is up-to-date
@@ -355,11 +377,11 @@ jobs:
           git add --intent-to-add src/inspect_sentinel/_view/dist
           if ! git diff --exit-code src/inspect_sentinel/_view/dist
           then
-            echo "❌ dist/ is out of sync with the frontend source!"
+            echo "::error::dist/ is out of sync with the frontend source."
             echo ""
             echo "The build output has changed. Run:"
             echo "  cd src/inspect_sentinel/_view/ts-mono"
-            echo "  pnpm turbo run build --filter=sentinel"
+            echo "  pnpm turbo run build --filter=sentinel --force"
             echo ""
             echo "Then commit the updated dist/ directory."
             exit 1

@@ -111,7 +111,7 @@ These files are generated, never edited by hand:
 | --- | --- |
 | `src/inspect_sentinel/_view/openapi.json`, the UI's API, from `src/inspect_sentinel/sidecar/_ui_models.py` | `python -m inspect_sentinel.sidecar._ui_models` |
 | `apps/sentinel/src/types/generated.ts` in ts-mono, from `openapi.json` | `pnpm --filter sentinel types:generate`, in the submodule |
-| `src/inspect_sentinel/_view/dist`, the built app | `pnpm turbo run build --filter=sentinel`, in the submodule |
+| `src/inspect_sentinel/_view/dist`, the built app | `pnpm turbo run build --filter=sentinel --force`, in the submodule |
 
 `tests/sidecar/test_ui_models.py` fails when `openapi.json` doesn't match the models.
 
