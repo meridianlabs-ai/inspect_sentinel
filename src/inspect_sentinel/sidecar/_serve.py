@@ -42,7 +42,8 @@ from ._sign import TIMESTAMP_WINDOW
 from ._state import RUN_EXPIRY, MemoryState
 from ._tls import ServerTls, read_tls
 from ._ui import ui_app
-from ._ui_auth import UI_TOKEN_VARIABLE
+from ._ui_auth import MIN_TOKEN_LENGTH, UI_TOKEN_VARIABLE
+from ._ui_models import API_PREFIX
 
 
 def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
@@ -906,13 +907,17 @@ def _ui_listener(
         raise ValueError(
             f"The health UI has a port of its own, and needs a token in {UI_TOKEN_VARIABLE}."
         )
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(
+            f"The health UI's token in {UI_TOKEN_VARIABLE} must be at least {MIN_TOKEN_LENGTH} characters."
+        )
     return [
         Listener(
             ui_app(
                 handler,
                 token=token,
                 # the address proxies call, which the operator points them at
-                listen=f"{host}:{port}",
+                listen=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
                 started=datetime.now(timezone.utc),
                 secure=secure,
                 notice=notice,
@@ -1221,7 +1226,13 @@ class _HealthCheckFilter(logging.Filter):
         args = record.args
         if not isinstance(args, tuple) or len(args) != 5:
             return True
-        return str(args[2]).partition("?")[0] != HEALTH_PATH
+        path = str(args[2]).partition("?")[0]
+        # and an open tab of the health UI asks for its status as often
+        polled = args[1] == "GET" and path == _UI_STATUS and args[4] == 200
+        return path != HEALTH_PATH and not polled
+
+
+_UI_STATUS = API_PREFIX + "/status"
 
 
 def _quiet_health_checks() -> None:

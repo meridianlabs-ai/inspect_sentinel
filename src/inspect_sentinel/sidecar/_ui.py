@@ -40,7 +40,7 @@ _API_FOLDER = API_PREFIX.strip("/")
 _OPEN_PATHS = frozenset({HEALTH_PATH, LOGIN_PATH})
 _SIGN_IN = {"error": f"Sign in at {LOGIN_PATH}."}
 _ASSETS = "assets"
-_IMMUTABLE = "public, max-age=31536000, immutable"
+_IMMUTABLE = "private, max-age=31536000, immutable"
 
 
 def built_app(dist: Path = DIST) -> Path:

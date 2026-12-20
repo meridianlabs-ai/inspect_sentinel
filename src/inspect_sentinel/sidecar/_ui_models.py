@@ -1,9 +1,8 @@
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 from pydantic.json_schema import models_json_schema
 
 
@@ -15,7 +14,7 @@ class UiStatus(BaseModel):
     )
 
     serving: bool
-    started: datetime
+    started: AwareDatetime
     host: str
     listen: str
     notice: str | None = None

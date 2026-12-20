@@ -110,9 +110,14 @@ async def test_a_token_in_the_url_is_not_accepted() -> None:
     assert "set-cookie" not in answered.headers
 
 
-def test_an_empty_token_cannot_be_served() -> None:
-    with pytest.raises(ValueError):
-        login_routes("", secure=False)
+@pytest.mark.parametrize("token", ["", "x" * 15])
+def test_a_short_token_cannot_be_served(token: str) -> None:
+    with pytest.raises(ValueError, match="at least 16 characters"):
+        login_routes(token, secure=False)
+
+
+def test_a_token_of_sixteen_characters_can_be_served() -> None:
+    assert login_routes("x" * 16, secure=False)
 
 
 @pytest.mark.parametrize(

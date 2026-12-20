@@ -340,7 +340,7 @@ async def test_the_app_is_served_with_its_policy_and_headers(app: Starlette) -> 
         assert answered.headers["referrer-policy"] == "no-referrer"
     assert index.headers["cache-control"] == "no-cache"
     assert named.headers["cache-control"] == "no-cache"
-    assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert asset.headers["cache-control"] == "private, max-age=31536000, immutable"
 
 
 @pytest.mark.anyio
@@ -673,13 +673,18 @@ async def test_the_ui_is_served_only_on_its_port(
 
 
 @pytest.mark.anyio
-async def test_the_ui_shows_the_address_proxies_call(served_ui: Path) -> None:
-    ui = apps(Handler(weather_rule()), port=8900, ui_port=8910, host="127.0.0.1")[-1]
+@pytest.mark.parametrize(
+    ("host", "listen"), [("127.0.0.1", "127.0.0.1:8900"), ("::1", "[::1]:8900")]
+)
+async def test_the_ui_shows_the_address_proxies_call(
+    host: str, listen: str, served_ui: Path
+) -> None:
+    ui = apps(Handler(weather_rule()), port=8900, ui_port=8910, host=host)[-1]
 
     async with _client(ui.app) as client:
         status = await client.get("/api/status", headers=SIGNED_IN)
 
-    assert status.json()["listen"] == "127.0.0.1:8900"
+    assert status.json()["listen"] == listen
 
 
 @pytest.mark.parametrize("token", [None, ""])
@@ -693,6 +698,37 @@ def test_ui_port_without_a_token_is_refused(
 
     with pytest.raises(ValueError, match=UI_TOKEN_VARIABLE):
         apps(Handler(weather_rule()), ui_port=8910)
+
+
+def test_ui_port_with_a_short_token_is_refused(
+    served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(UI_TOKEN_VARIABLE, "x" * 15)
+
+    with pytest.raises(ValueError) as refused:
+        apps(Handler(weather_rule()), ui_port=8910)
+    assert str(refused.value) == (
+        "The health UI's token in INSPECT_SENTINEL_UI_TOKEN must be at least 16 characters."
+    )
+
+
+def test_ui_port_with_a_token_of_sixteen_characters_is_served(
+    served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(UI_TOKEN_VARIABLE, "x" * 16)
+
+    assert apps(Handler(weather_rule()), ui_port=8910)[-1].port == 8910
+
+
+def test_without_ui_port_neither_a_built_app_nor_a_token_is_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_ui, "DIST", tmp_path / "missing")
+    monkeypatch.delenv(UI_TOKEN_VARIABLE, raising=False)
+
+    listeners = apps(Handler(weather_rule()))
+
+    assert [listener.port for listener in listeners] == [8900]
 
 
 @pytest.mark.parametrize(

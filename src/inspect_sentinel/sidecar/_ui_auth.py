@@ -14,6 +14,7 @@ UI_TOKEN_VARIABLE = "INSPECT_SENTINEL_UI_TOKEN"
 COOKIE = "sentinel_ui"
 LOGIN_PATH = "/login"
 MAX_LOGIN_BYTES = 4096
+MIN_TOKEN_LENGTH = 16
 
 _SESSION_MESSAGE = b"inspect_sentinel.ui.session"
 
@@ -67,8 +68,10 @@ def _form_token(body: bytes) -> str:
 
 
 def login_routes(token: str, *, secure: bool) -> list[Route]:
-    if not token:
-        raise ValueError("The health UI needs a token that is not empty.")
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(
+            f"The health UI's token must be at least {MIN_TOKEN_LENGTH} characters."
+        )
 
     def page(*, refused: bool) -> HTMLResponse:
         notice = "<p>That token was not accepted.</p>\n" if refused else ""
