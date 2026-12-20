@@ -134,8 +134,20 @@ dist = ["twine", "build"]
 
 [tool.hatch.build]
 only-packages = true
-exclude = ["docs/", "tests/", "design/"]
-artifacts = ["src/**/py.typed"]
+exclude = [
+    "docs/",
+    "tests/",
+    "design/",
+    "src/inspect_sentinel/_view/ts-mono",
+    "src/inspect_sentinel/_view/.gitignore",
+]
+# The built health UI, but not its source maps, which stay in git only: an
+# `exclude` entry alone would not drop them, as `artifacts` wins over it.
+artifacts = [
+    "src/**/py.typed",
+    "src/inspect_sentinel/_view/dist",
+    "!src/inspect_sentinel/_view/dist/**/*.map",
+]
 
 [tool.hatch.version]
 source = "vcs"
@@ -164,8 +176,14 @@ inspect-scout = false
 openai = "6 hours"
 
 [tool.ruff]
-# generated code, from `make envoy-protos`
-extend-exclude = ["docs", "design", "src/inspect_sentinel/sidecar/envoy/_proto"]
+# generated code, from `make envoy-protos`; and the mounted frontend monorepo,
+# whose Python fixture scripts are not this package's code
+extend-exclude = [
+    "docs",
+    "design",
+    "src/inspect_sentinel/sidecar/envoy/_proto",
+    "src/inspect_sentinel/_view/ts-mono",
+]
 src = [".", "src"]
 
 [tool.ruff.lint]
@@ -195,8 +213,12 @@ timeout = 120
 # of its own.
 include = ["src/inspect_sentinel", "tests", "examples", "benchmarks"]
 # generated code, from `make envoy-protos`, which is read for its types but
-# not checked
-exclude = ["src/inspect_sentinel/sidecar/envoy/_proto"]
+# not checked. The mounted frontend monorepo holds Python fixture scripts that
+# are not this package's code.
+exclude = [
+    "src/inspect_sentinel/sidecar/envoy/_proto",
+    "src/inspect_sentinel/_view/ts-mono",
+]
 typeCheckingMode = "strict"
 pythonPlatform = "All"
 pythonVersion = "3.11"

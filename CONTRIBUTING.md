@@ -89,6 +89,38 @@ The Envoy shim's tests run a real Envoy in Docker, and are skipped where Docker 
 
 The shim's gRPC code in `src/inspect_sentinel/sidecar/envoy/_proto` is generated from Envoy's protos. Don't edit it: change `scripts/generate_envoy_protos.py`, or the Envoy release it names, and run `make envoy-protos`.
 
+## The health UI's frontend
+
+The health UI (`--ui-port`, described under "The Health UI" in `docs/server.qmd`) is a web app, `apps/sentinel` in [ts-mono](https://github.com/meridianlabs-ai/ts-mono). ts-mono is mounted here as a git submodule at `src/inspect_sentinel/_view/ts-mono`, and the built app is checked in at `src/inspect_sentinel/_view/dist`, in Git LFS.
+
+**Python-only work** needs neither Node nor the submodule. It does need Git LFS, so that the built app in your checkout is the real files rather than LFS pointers, which the server can't serve. [Install Git LFS](https://git-lfs.com/) and run `git lfs install` before you clone. In a checkout made without it, run `git lfs install` and then `git lfs pull`.
+
+**Frontend work** needs the submodule and its dependencies:
+
+```bash
+git submodule update --init
+cd src/inspect_sentinel/_view/ts-mono
+pnpm install
+```
+
+`git config submodule.recurse true` is recommended, so that `git pull` keeps the submodule's working tree in step. ts-mono's own `CONTRIBUTING.md` covers working in it.
+
+These files are generated, never edited by hand:
+
+| File | Regenerate it with |
+| --- | --- |
+| `src/inspect_sentinel/_view/openapi.json`, the UI's API, from `src/inspect_sentinel/sidecar/_ui_models.py` | `python -m inspect_sentinel.sidecar._ui_models` |
+| `apps/sentinel/src/types/generated.ts` in ts-mono, from `openapi.json` | `pnpm --filter sentinel types:generate`, in the submodule |
+| `src/inspect_sentinel/_view/dist`, the built app | `pnpm turbo run build --filter=sentinel --force`, in the submodule |
+
+`tests/sidecar/test_ui_models.py` fails when `openapi.json` doesn't match the models.
+
+A change that touches both repositories lands in ts-mono first:
+
+1. Here, change the Python side and regenerate `openapi.json`.
+2. In the submodule, on a branch: regenerate `generated.ts`, change the app, run `pnpm check` and `pnpm test`, and open a pull request in ts-mono. Wait for it to merge.
+3. Here, check out the merged commit of ts-mono's `main` in the submodule, rebuild `dist`, and commit the submodule pointer, `openapi.json` and `dist` together. The pointer must be a commit on ts-mono's `main`.
+
 ## Code style
 
 - Type-annotate all functions (including tests). Use modern syntax (`X | None`, `list[str]`).

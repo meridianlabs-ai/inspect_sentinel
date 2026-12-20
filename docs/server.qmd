@@ -1,6 +1,6 @@
 ---
 title: "Sentinel Server"
-llms-description: "python -m inspect_sentinel.sidecar --sentinel FILE runs a sentinel server beside a model proxy (Envoy or LiteLLM), which sends it each model request and reply. The configuration file holds `sentinel`, a `server` stanza whose keys are the command-line options with underscores (model_roles, generate_config, port, judging_timeout, max_agent_calls, stream_release, strictness, record_log and the rest; `envoy` and `tls` stanzas), and `tasks`. Table of every option and its default. An Inspect eval connects with --sentinel-proxy auto or required and a model base URL pointing at the proxy; the eval's --model-role and generate settings don't reach the server. --withhold-results withholds results from an eval. --strictness, the tasks folder and --no-runtime-task-registration for evals that can't be trusted. --agent-session-header for agents with no eval. GET /health. Glossary: sample and session, retry, attempt, exchange, x-irid, not judged."
+llms-description: "python -m inspect_sentinel.sidecar --sentinel FILE runs a sentinel server beside a model proxy (Envoy or LiteLLM), which sends it each model request and reply. The configuration file holds `sentinel`, a `server` stanza whose keys are the command-line options with underscores (model_roles, generate_config, port, judging_timeout, max_agent_calls, stream_release, strictness, record_log and the rest; `envoy` and `tls` stanzas), and `tasks`. Table of every option and its default. An Inspect eval connects with --sentinel-proxy auto or required and a model base URL pointing at the proxy; the eval's --model-role and generate settings don't reach the server. --withhold-results withholds results from an eval. --strictness, the tasks folder and --no-runtime-task-registration for evals that can't be trusted. --agent-session-header for agents with no eval. GET /health. --ui-port serves a health UI on a port of its own, which no proxy may route to; it listens on --ui-host, 127.0.0.1 by default, whatever --host is. On loopback it needs no token and answers only requests addressed to localhost or 127.0.0.1; INSPECT_SENTINEL_UI_TOKEN (at least 16 characters) turns sign-in on, and is required when --ui-host is beyond loopback. Glossary: sample and session, retry, attempt, exchange, x-irid, not judged."
 ---
 
 ## Overview {#overview}
@@ -263,6 +263,8 @@ You can also set every option with a `server` key in the [configuration file](#c
 | `--record-log-fallback` | `fail_open` | What the server does after it fails to write a record log entry ([Missing Entries](logging.qmd#missing-entries)). |
 | `--eval-port` | none | Serve the endpoint that evals connect to on a separate port, with a token from `INSPECT_SENTINEL_EVAL_TOKEN`. |
 | `--health-port` | none | Answer health checks on a separate plain HTTP port. |
+| `--ui-port` | none | Serve the health UI on a separate port ([The Health UI](#health-ui)). |
+| `--ui-host` | `127.0.0.1` | The address the health UI listens on. `--host` doesn't change it. Any address beyond the server's own machine needs a token in `INSPECT_SENTINEL_UI_TOKEN` ([Reaching the Port](#health-ui-reaching)). |
 | `--tls-cert`, `--tls-key` | none | Serve TLS on every port except `--health-port`. |
 | `--tls-client-ca` | none | Require a client certificate on the ports proxies call. |
 | `--tls-post-quantum` | `preferred` | Whether post-quantum key exchange is preferred or `required`. |
@@ -284,6 +286,85 @@ ok
 -   **If the TLS certificate expires within 30 days**, the answer has an extra line after `ok`. The status stays 200.
 -   **If writing the record log has failed and `--record-log-fallback` is `fail_closed`**, the server answers 503, so that whatever manages the server restarts it ([Failing Closed](logging.qmd#failing-closed)).
 -   **A health probe that can't present a client certificate** can use `--health-port`, which serves only `/health`, over plain HTTP.
+
+## The Health UI {#health-ui}
+
+The server can show its status in a web browser: whether it is serving, the machine it runs on, and the address and port the server listens on for proxies (`--host` and `--port`). The page asks again every 5 seconds. If the server stops answering, the page keeps the last status it received and says that the server could not be reached.
+
+The UI is off unless you start the server with `--ui-port`. It is served on that port and no other: not on `--port`, `--eval-port` or `--health-port`. That port is kept apart so that no proxy forwards it. The configuration that the Envoy helper writes has no route to it, so an agent that can reach the model proxy can't reach the UI.
+
+::: {.callout-warning appearance="simple"}
+Never give the UI's port a route in your model proxy, whether Envoy, LiteLLM or another. An agent could then reach the UI through the proxy, and the separate port would protect nothing.
+:::
+
+### Signing In {#health-ui-sign-in}
+
+By default the UI listens only on the server's own machine (`127.0.0.1`), and you don't sign in: start the server with `--ui-port` and open the page.
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml --ui-port 8910
+```
+
+Then open `http://127.0.0.1:8910/`.
+
+Without a token, anything that can make a request from the server's own machine can read the UI. That is meant for a setup where the agent being monitored is somewhere else and talks only to the model proxy. It is safe only if all of these hold:
+
+-   **The proxy has no route to the UI's port** (see the warning above).
+-   **The proxy can't be made to call an address the agent chooses**, for example through an upstream URL that the client supplies. Such a proxy could be pointed at `http://127.0.0.1:8910/`.
+-   **The agent doesn't run on the server's machine or share its network.** A sandbox on the same machine, a container on the host network, or another container in the same Kubernetes pod can all reach `127.0.0.1`.
+-   **Nothing on the machine forwards outside traffic to the UI's port.** A reverse proxy on the same machine that forwards to `127.0.0.1:8910` publishes the UI, and if it rewrites the host name, the address check below doesn't stop it.
+-   **You trust the other users of the machine**, who can all open the UI.
+
+If you can't be sure of all of these, set a token. The server itself refuses to start if `--ui-host` is anything but the machine itself and no token is set.
+
+Without a token, the UI answers only requests addressed to `localhost` or `127.0.0.1` (or another loopback address, such as `[::1]`). An SSH tunnel or `kubectl port-forward` still works, because you open the page as `http://127.0.0.1:8910/` on your end. A request addressed to any other host name gets a 403 answer, `This address is not served.` This stops a web page in your browser from reaching the UI through a host name that points at your machine. `/health` is the exception: it answers whatever the address, as it does on every port.
+
+To turn sign-in on, set a token of at least 16 characters in the environment variable `INSPECT_SENTINEL_UI_TOKEN`. An empty value counts as no token. The server won't read the token from the configuration file, though `ui_port` and `ui_host` can go in its `server` stanza like any other option. Make a long random token:
+
+``` bash
+export INSPECT_SENTINEL_UI_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml --ui-port 8910
+```
+
+Open `http://127.0.0.1:8910/` and enter the token on the sign-in page. The browser then keeps a cookie that signs you in until you close it. With a token set, the UI answers whatever host name you reach it by.
+
+When a token is set, a script can skip the sign-in page and send the token in an `Authorization: Bearer` header instead:
+
+``` bash
+curl -H "Authorization: Bearer $INSPECT_SENTINEL_UI_TOKEN" http://127.0.0.1:8910/api/status
+```
+
+To change the token, restart the server with a new one. The cookie is made from the token, so everyone who was signed in has to sign in again with the new token.
+
+### Reaching the Port {#health-ui-reaching}
+
+The UI listens on its own address, which `--ui-host` sets (`127.0.0.1` by default). `--host`, which sets the address of the server's other ports, doesn't change it. Reach the UI in a way that agents can't:
+
+-   **On the same machine**, open `http://127.0.0.1:8910/`.
+-   **From your own machine, through an SSH tunnel**: run `ssh -L 8910:127.0.0.1:8910 your-server`, then open `http://127.0.0.1:8910/`.
+-   **In Kubernetes**, forward the port from the server's pod: `kubectl port-forward pod/your-sentinel-pod 8910:8910`, then open `http://127.0.0.1:8910/`.
+-   **Through an internal ingress or load balancer** that operators can reach and agents' sandboxes can't. The UI must then listen beyond its own machine, with `--ui-host`, and so needs a token.
+
+So a server started with `--host 0.0.0.0`, which proxies in other containers or machines can reach, still keeps the UI on the machine itself. The SSH tunnel and `kubectl port-forward` both reach it there. To reach the UI directly from other machines, set `--ui-host` as well, for example `--ui-host 0.0.0.0`. The server then needs a token in `INSPECT_SENTINEL_UI_TOKEN`, and you should:
+
+-   **Keep the UI's port on a private network** that agents can't reach. Anyone who can reach the port can see the sign-in page and try tokens.
+-   **Use TLS.** Start the server with `--tls-cert` and `--tls-key`: without TLS, the token and the sign-in cookie cross the network unencrypted. With TLS, the browser only sends the cookie over HTTPS.
+
+When a token is set, the browser sends the sign-in cookie to every port on the same host name, not only to the UI's. If you open the UI at `http://some-host:8910/` and later open a page that another program serves on `some-host`, that program receives the cookie, and the cookie works like the token until you change the token. That is one more reason to use TLS, which keeps the cookie to HTTPS pages.
+
+The UI's port doesn't ask for a client certificate, even with `--tls-client-ca`.
+
+### If the Server Doesn't Start {#health-ui-errors}
+
+A mistake in setting up the UI stops the server as it starts. The last line of the error says what is wrong:
+
+| Message | What to do |
+|----------------------------------|-------------------------------------|
+| `--ui-port and --port are both 8910.` (or `--eval-port`, `--health-port` or `--envoy-port`) | Give the UI a port of its own. |
+| `--ui-host is empty: give the address the health UI listens on.` | Leave `--ui-host` out for `127.0.0.1`, or give an address. |
+| `The health UI listens beyond this machine (--ui-host 0.0.0.0), and needs a token in INSPECT_SENTINEL_UI_TOKEN.` | Set the variable to a token of at least 16 characters, as in [Signing In](#health-ui-sign-in), or leave `--ui-host` at `127.0.0.1`. |
+| `The health UI's token in INSPECT_SENTINEL_UI_TOKEN must be at least 16 characters.` | Make a longer token, as in [Signing In](#health-ui-sign-in). |
+| `… has no built UI: there is no index.html in it.` or `… is a Git LFS pointer` | The server was installed from a checkout of the repository without its built UI. Install [Git LFS](https://git-lfs.com/), then run `git lfs install` and `git lfs pull` in the checkout. A package installed with `pip` includes the built UI. |
 
 ## Glossary {#glossary}
 

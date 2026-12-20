@@ -1,0 +1,74 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Sentinel UI API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/status": {
+      "get": {
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "UiStatus": {
+        "additionalProperties": false,
+        "description": "What the UI's header shows of the server.",
+        "properties": {
+          "serving": {
+            "title": "Serving",
+            "type": "boolean"
+          },
+          "started": {
+            "format": "date-time",
+            "title": "Started",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "listen": {
+            "title": "Listen",
+            "type": "string"
+          },
+          "notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Notice"
+          }
+        },
+        "required": [
+          "serving",
+          "started",
+          "host",
+          "listen",
+          "notice"
+        ],
+        "title": "UiStatus",
+        "type": "object"
+      }
+    }
+  }
+}

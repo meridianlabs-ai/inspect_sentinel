@@ -68,6 +68,35 @@ class _Lines(logging.Handler):
         self.lines.append(record.getMessage())
 
 
+@pytest.mark.parametrize(
+    ("method", "path", "status", "logged"),
+    [
+        ("GET", "/api/status", 200, False),
+        ("GET", "/api/status?x=1", 200, False),
+        ("GET", "/api/status", 401, True),
+        ("GET", "/api/status", 404, True),
+        ("POST", "/api/status", 200, True),
+        ("GET", "/api/other", 200, True),
+    ],
+)
+def test_the_health_uis_polling_stays_out_of_the_access_log(
+    method: str, path: str, status: int, logged: bool
+) -> None:
+    # as uvicorn's access record holds them: client, method, path, HTTP
+    # version, status; an open tab asks for the status every few seconds
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5000", method, path, "1.1", status),
+        None,
+    )
+
+    assert _HealthCheckFilter().filter(record) is logged
+
+
 def test_health_checks_stay_out_of_the_access_log() -> None:
     # a real server, so the test reads the access log as uvicorn writes it
     server = uvicorn.Server(uvicorn.Config(proxy_app(Handler(weather_rule())), port=0))
@@ -203,6 +232,8 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
     (["--port", "9000"], "port", 9000),
     (["--eval-port", "9001"], "eval_port", 9001),
     (["--health-port", "9002"], "health_port", 9002),
+    (["--ui-port", "9004"], "ui_port", 9004),
+    (["--ui-host", "0.0.0.0"], "ui_host", "0.0.0.0"),
     (["--envoy-port", "9003"], "envoy_port", 9003),
     (
         ["--envoy-header", "x-team", "--envoy-header", "x-project"],
