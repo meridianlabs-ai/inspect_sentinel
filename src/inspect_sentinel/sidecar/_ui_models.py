@@ -10,7 +10,9 @@ from pydantic.json_schema import models_json_schema
 class UiStatus(BaseModel):
     """What the UI's header shows of the server."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
 
     serving: bool
     started: datetime

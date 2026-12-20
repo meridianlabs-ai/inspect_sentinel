@@ -63,7 +63,8 @@
           "serving",
           "started",
           "host",
-          "listen"
+          "listen",
+          "notice"
         ],
         "title": "UiStatus",
         "type": "object"
