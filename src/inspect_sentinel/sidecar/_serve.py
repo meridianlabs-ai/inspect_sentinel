@@ -800,19 +800,21 @@ def apps(
     Raises:
         ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, or no token is set for it, or no built app.
     """
-    ui = _ui_listener(
-        handler,
-        ui_port,
-        {"--port": port, "--eval-port": eval_port, "--health-port": health_port},
-        host=host,
-        tls=tls,
-    )
     notice = tls.notice if tls is not None else None
     proxy = proxy_app(handler, max_body_bytes=max_body_bytes, health_notice=notice)
 
     def out_of_service() -> bool:
         return handler.record_log_failed
 
+    ui = _ui_listener(
+        handler,
+        ui_port,
+        {"--port": port, "--eval-port": eval_port, "--health-port": health_port},
+        host=host,
+        secure=tls is not None,
+        notice=notice,
+        out_of_service=out_of_service,
+    )
     health = (
         [
             Listener(
@@ -870,23 +872,23 @@ def _ui_listener(
     others: Mapping[str, int | None],
     *,
     host: str,
-    tls: ServerTls | None,
+    secure: bool,
+    notice: Callable[[], str | None] | None,
+    out_of_service: Callable[[], bool],
 ) -> list[Listener]:
     # the health UI's listener, if it has a port: its mistakes in options are
     # reported before the environment's, and it is the only one that serves it
     if ui_port is None:
         return []
     for option, other in others.items():
-        if other == ui_port:
+        # port 0 is the system's choice of a free port, so no two clash
+        if other == ui_port and ui_port != 0:
             raise ValueError(f"--ui-port and {option} are both {ui_port}.")
     token = os.environ.get(UI_TOKEN_VARIABLE, "")
     if not token:
         raise ValueError(
             f"The health UI has a port of its own, and needs a token in {UI_TOKEN_VARIABLE}."
         )
-    # looked up as it is now, not as it was when this module was imported
-    dist = _ui.built_app(_ui.DIST)
-    notice = tls.notice if tls is not None else None
     return [
         Listener(
             ui_app(
@@ -894,10 +896,11 @@ def _ui_listener(
                 token=token,
                 listen=f"{host}:{ui_port}",
                 started=datetime.now(timezone.utc),
-                secure=tls is not None,
+                secure=secure,
                 notice=notice,
-                out_of_service=lambda: handler.record_log_failed,
-                dist=dist,
+                out_of_service=out_of_service,
+                # looked up as it is now, not as it was when this module was imported
+                dist=_ui.DIST,
             ),
             ui_port,
         )
@@ -950,7 +953,7 @@ def serve(
         # built here, so that a sidecar that can't serve still writes the
         # entries it made, its record log's start among them
         tls = read_tls(tls_cert, tls_key, tls_client_ca, tls_post_quantum)
-        if ui_port is not None and ui_port == envoy_port:
+        if ui_port is not None and ui_port != 0 and ui_port == envoy_port:
             raise ValueError(f"--ui-port and --envoy-port are both {ui_port}.")
         servers = [
             uvicorn.Server(_config(listener, host, tls, log_config))

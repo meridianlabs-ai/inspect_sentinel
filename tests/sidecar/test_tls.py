@@ -34,15 +34,17 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed448
 from cryptography.x509.oid import NameOID
 from uvicorn.config import LOGGING_CONFIG
 
-from inspect_sentinel.sidecar import Handler
+from inspect_sentinel.sidecar import Handler, _ui
 from inspect_sentinel.sidecar._eval_endpoint import INFO_PATH, PATH, TOKEN_VARIABLE
 from inspect_sentinel.sidecar._serve import (
     _config,
     _envoy_shim,
     _serve_all,
     apps,
+    serve,
 )
 from inspect_sentinel.sidecar._tls import ServerTls, read_tls
+from inspect_sentinel.sidecar._ui_auth import UI_TOKEN_VARIABLE
 from inspect_sentinel.sidecar.certs import (
     CA_FILE,
     ENVOY_CERT,
@@ -64,6 +66,7 @@ from tests.sidecar.test_serve import _RULE
 _NAMES = ["localhost", "127.0.0.1", "host.docker.internal"]
 
 _TOKEN = "a-token-of-the-endpoint-for-evals"
+_UI_TOKEN = "a-token-of-the-health-ui"
 
 
 @dataclass(frozen=True)
@@ -1385,3 +1388,53 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
 
     assert (served.text, probed.text) == ("ok", "ok")
     assert serving.returncode == 0
+
+
+@pytest.fixture
+def ui_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!DOCTYPE html><title>UI</title>\n")
+    (dist / "content-security-policy.json").write_text(
+        '{"version": 1, "directives": {"default-src": ["\'none\'"]}}\n'
+    )
+    monkeypatch.setattr(_ui, "DIST", dist)
+    monkeypatch.setenv(UI_TOKEN_VARIABLE, _UI_TOKEN)
+
+
+def test_the_ui_asks_for_no_client_certificate_where_the_proxy_requires_one(
+    issued: _Issued, ui_environment: None
+) -> None:
+    tls = _tls(issued.first, issued.first / CA_FILE)
+
+    proxy, ui = apps(Handler(weather_rule()), tls=tls, ui_port=8910)
+    verify: dict[int, ssl.VerifyMode] = {}
+    for listener in (proxy, ui):
+        # the config is loaded, with the context it serves with
+        context = _config(listener, "127.0.0.1", tls, LOGGING_CONFIG).ssl
+        assert context is not None
+        verify[listener.port] = context.verify_mode
+
+    assert verify == {8900: ssl.CERT_REQUIRED, 8910: ssl.CERT_NONE}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("secure", [True, False], ids=["tls", "plain"])
+async def test_the_ui_cookie_is_secure_only_under_tls(
+    secure: bool, issued: _Issued, ui_environment: None
+) -> None:
+    tls = _tls(issued.first, None) if secure else None
+
+    ui = apps(Handler(weather_rule()), tls=tls, ui_port=8910)[-1]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ui.app), base_url="http://sidecar"
+    ) as client:
+        signed = await client.post("/login", data={"token": _UI_TOKEN})
+
+    cookie = signed.headers["set-cookie"]
+    assert ("Secure" in cookie.split("; ")) is secure
+
+
+def test_the_ui_port_may_not_be_the_envoy_shims() -> None:
+    with pytest.raises(ValueError, match="--ui-port and --envoy-port are both 8910"):
+        serve(Handler(weather_rule()), ui_port=8910, envoy_port=8910)

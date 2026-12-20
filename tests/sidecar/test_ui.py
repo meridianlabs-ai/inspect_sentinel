@@ -637,16 +637,20 @@ async def test_without_ui_port_no_listener_serves_the_ui(served_ui: Path) -> Non
 
 
 @pytest.mark.anyio
-async def test_the_ui_is_served_only_on_its_port(served_ui: Path) -> None:
+@pytest.mark.parametrize("eval_port", [8901, None], ids=["split", "shared"])
+async def test_the_ui_is_served_only_on_its_port(
+    eval_port: int | None, served_ui: Path
+) -> None:
     listeners = apps(
         Handler(weather_rule()),
         port=8900,
-        eval_port=8901,
+        eval_port=eval_port,
         health_port=8902,
         ui_port=8910,
     )
 
-    assert [listener.port for listener in listeners] == [8900, 8901, 8902, 8910]
+    ports = [8900, 8901, 8902, 8910] if eval_port else [8900, 8902, 8910]
+    assert [listener.port for listener in listeners] == ports
     for listener in listeners:
         async with _client(listener.app) as client:
             if listener.port == 8910:
@@ -716,11 +720,7 @@ def test_ui_port_with_no_built_app_is_refused(
         apps(Handler(weather_rule()), ui_port=8910)
 
 
-def test_the_ui_listener_takes_tls_and_asks_for_no_client_certificate(
-    served_ui: Path,
-) -> None:
-    (listener,) = apps(Handler(weather_rule()), ui_port=8910)[-1:]
+def test_port_zero_for_the_ui_and_another_is_not_a_clash(served_ui: Path) -> None:
+    listeners = apps(Handler(weather_rule()), port=0, ui_port=0)
 
-    assert listener.port == 8910
-    assert listener.tls is True
-    assert listener.client_certificate is False
+    assert [listener.port for listener in listeners] == [0, 0]
