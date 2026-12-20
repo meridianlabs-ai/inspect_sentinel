@@ -134,8 +134,20 @@ dist = ["twine", "build"]
 
 [tool.hatch.build]
 only-packages = true
-exclude = ["docs/", "tests/", "design/", "src/inspect_sentinel/_view/ts-mono"]
-artifacts = ["src/**/py.typed", "src/inspect_sentinel/_view/dist"]
+exclude = [
+    "docs/",
+    "tests/",
+    "design/",
+    "src/inspect_sentinel/_view/ts-mono",
+    "src/inspect_sentinel/_view/.gitignore",
+]
+# The built health UI, but not its source maps, which stay in git only: an
+# `exclude` entry alone would not drop them, as `artifacts` wins over it.
+artifacts = [
+    "src/**/py.typed",
+    "src/inspect_sentinel/_view/dist",
+    "!src/inspect_sentinel/_view/dist/**/*.map",
+]
 
 [tool.hatch.version]
 source = "vcs"
