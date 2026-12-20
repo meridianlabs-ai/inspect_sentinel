@@ -25,7 +25,7 @@ from inspect_sentinel.sidecar._ui_auth import (
     UI_TOKEN_VARIABLE,
     session_value,
 )
-from inspect_sentinel.sidecar._ui_models import UiStatus
+from inspect_sentinel.sidecar._ui_models import UiConfiguration, UiStatus
 from tests.sidecar._traffic import weather_rule
 
 TOKEN = "a-long-enough-token-for-the-health-ui"
@@ -48,6 +48,8 @@ DIRECTIVES = {
 SIGNED_IN = {"cookie": f"{COOKIE}={session_value(TOKEN)}"}
 LOCAL = "http://localhost:8910"
 NOT_SERVED = b"This address is not served."
+CONFIGURATION = UiConfiguration(groups=[], tasks_loaded=None, certificate_expires=None)
+API = ["/api/status", "/api/configuration"]
 
 
 def _dist(root: Path) -> Path:
@@ -75,6 +77,7 @@ def _app(
         listen=lambda: "127.0.0.1:8901",
         started=STARTED,
         secure=False,
+        configuration=CONFIGURATION,
         notice=notice,
         out_of_service=out_of_service,
         dist=dist,
@@ -168,9 +171,10 @@ async def test_a_page_not_signed_in_goes_to_the_sign_in(
 
 
 @pytest.mark.anyio
-async def test_the_api_not_signed_in_is_refused(app: Starlette) -> None:
+@pytest.mark.parametrize("path", API)
+async def test_the_api_not_signed_in_is_refused(app: Starlette, path: str) -> None:
     async with _client(app) as client:
-        answered = await client.get("/api/status")
+        answered = await client.get(path)
 
     assert answered.status_code == 401
     assert "location" not in answered.headers
@@ -653,6 +657,7 @@ async def test_with_no_token_every_answer_carries_the_headers(
 _PATHS = [
     ("GET", "/"),
     ("GET", "/api/status"),
+    ("GET", "/api/configuration"),
     ("GET", "/assets/app-abc123.js"),
     ("GET", LOGIN_PATH),
     ("POST", "/api/status"),
@@ -866,6 +871,7 @@ def test_an_empty_token_is_refused(tmp_path: Path) -> None:
             listen=lambda: "127.0.0.1:8901",
             started=STARTED,
             secure=False,
+            configuration=CONFIGURATION,
             dist=_dist(tmp_path),
         )
 
@@ -890,7 +896,7 @@ async def test_without_ui_port_no_listener_serves_the_ui(served_ui: Path) -> Non
 
     for listener in listeners:
         async with _client(listener.app) as client:
-            for path in ["/", "/api/status"]:
+            for path in ["/", *API]:
                 assert (await client.get(path)).status_code in (404, 405)
 
 
@@ -919,11 +925,12 @@ async def test_the_ui_is_served_only_on_its_port(
         async with _client(listener.app, base_url=LOCAL) as client:
             if listener.port == 8910:
                 if token is None:
-                    assert (await client.get("/api/status")).status_code == 200
+                    for path in API:
+                        assert (await client.get(path)).status_code == 200
                 else:
                     assert (await client.get(LOGIN_PATH)).status_code == 200
                 continue
-            for path in ["/", LOGIN_PATH, "/api/status"]:
+            for path in ["/", LOGIN_PATH, *API]:
                 assert (await client.get(path)).status_code in (404, 405), (
                     listener.port,
                     path,

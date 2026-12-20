@@ -779,10 +779,12 @@ def test_endpoint_for_evals_is_reached_through_envoy(stack: Stack) -> None:
         "/",
         "/login",
         "/api/status",
+        "/api/configuration",
         "/sentinel/",
         "/sentinel/health",
         "/sentinel/login",
         "/sentinel/api/status",
+        "/sentinel/api/configuration",
     ],
 )
 def test_the_health_ui_cannot_be_had_through_envoy(stack: Stack, path: str) -> None:
@@ -791,7 +793,8 @@ def test_the_health_ui_cannot_be_had_through_envoy(stack: Stack, path: str) -> N
     signed_in = {"authorization": f"Bearer {_UI_TOKEN}"}
     # the UI is served, on its own port, which Envoy has no route to
     assert httpx.get(f"{stack.ui_url}{LOGIN_PATH}").status_code == 200
-    assert httpx.get(f"{stack.ui_url}/api/status", headers=signed_in).is_success
+    for api in ["/api/status", "/api/configuration"]:
+        assert httpx.get(f"{stack.ui_url}{api}", headers=signed_in).is_success
 
     answered = httpx.get(f"{stack.url}{path}", headers=signed_in)
 

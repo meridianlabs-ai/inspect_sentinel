@@ -276,8 +276,13 @@ def test_each_option_reaches_the_keyword_it_is_passed_on_as(
 
     assert keyword in plain.building or keyword in plain.serving
     for before, after in zip(plain, passed, strict=True):
-        # only its own keyword changes, wherever it is passed on
-        changed = {name: after[name] for name in after if after[name] != before[name]}
+        # only its own keyword changes, wherever it is passed on, besides the
+        # record of where every option came from, which the UI shows
+        changed = {
+            name: after[name]
+            for name in after
+            if after[name] != before[name] and name != "started_with"
+        }
         assert changed == ({keyword: value} if keyword in before else {})
 
 
