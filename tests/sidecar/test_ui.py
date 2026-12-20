@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,6 +43,8 @@ DIRECTIVES = {
     "upgrade-insecure-requests": [],
 }
 SIGNED_IN = {"cookie": f"{COOKIE}={session_value(TOKEN)}"}
+LOCAL = "http://localhost:8910"
+NOT_SERVED = b"This address is not served."
 
 
 def _dist(root: Path) -> Path:
@@ -60,12 +62,13 @@ def _dist(root: Path) -> Path:
 def _app(
     dist: Path,
     *,
+    token: str | None = TOKEN,
     notice: Callable[[], str | None] | None = None,
     out_of_service: Callable[[], bool] | None = None,
 ) -> Starlette:
     return ui_app(
         Handler(weather_rule()),
-        token=TOKEN,
+        token=token,
         listen="127.0.0.1:8901",
         started=STARTED,
         secure=False,
@@ -80,12 +83,23 @@ def app(tmp_path: Path) -> Starlette:
     return _app(_dist(tmp_path))
 
 
-def _client(app: Starlette, *, raise_app_exceptions: bool = True) -> httpx.AsyncClient:
+@pytest.fixture
+def open_app(tmp_path: Path) -> Starlette:
+    # with no token, as on loopback: no one signs in
+    return _app(_dist(tmp_path), token=None)
+
+
+def _client(
+    app: Starlette,
+    *,
+    raise_app_exceptions: bool = True,
+    base_url: str = "http://sidecar",
+) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(
             app=app, raise_app_exceptions=raise_app_exceptions
         ),
-        base_url="http://sidecar",
+        base_url=base_url,
     )
 
 
@@ -95,6 +109,7 @@ async def _raw(
     *,
     method: str = "GET",
     headers: dict[str, str] | None = None,
+    hosts: Sequence[bytes] = (b"sidecar",),
 ) -> tuple[int, dict[str, str], bytes]:
     # as a server sends it: `path` percent-decoded but not normalised, `raw_path` as received
     scope: dict[str, Any] = {
@@ -107,7 +122,7 @@ async def _raw(
         "raw_path": raw_path,
         "query_string": b"",
         "root_path": "",
-        "headers": [(b"host", b"sidecar")]
+        "headers": [(b"host", host) for host in hosts]
         + [(k.encode(), v.encode()) for k, v in (headers or {}).items()],
         "client": ("127.0.0.1", 50000),
         "server": ("sidecar", 80),
@@ -500,7 +515,9 @@ async def test_nothing_but_the_sign_in_takes_a_write(
 
 
 @pytest.mark.anyio
-async def test_a_websocket_is_closed(app: Starlette) -> None:
+@pytest.mark.parametrize("token", [TOKEN, None], ids=["token", "no-token"])
+async def test_a_websocket_is_closed(tmp_path: Path, token: str | None) -> None:
+    app = _app(_dist(tmp_path), token=token)
     sent: list[Message] = []
 
     async def receive() -> Message:
@@ -518,7 +535,7 @@ async def test_a_websocket_is_closed(app: Starlette) -> None:
         "query_string": b"",
         "root_path": "",
         "headers": [
-            (b"host", b"sidecar"),
+            (b"host", b"localhost"),
             *[(b"cookie", SIGNED_IN["cookie"].encode())],
         ],
         "subprotocols": [],
@@ -526,6 +543,199 @@ async def test_a_websocket_is_closed(app: Starlette) -> None:
     await app(scope, receive, send)
 
     assert sent == [{"type": "websocket.close", "code": 1008}]
+
+
+@pytest.mark.anyio
+async def test_with_no_token_the_app_and_its_api_need_no_sign_in(
+    open_app: Starlette,
+) -> None:
+    async with _client(open_app, base_url=LOCAL) as client:
+        page = await client.get("/")
+        asset = await client.get("/assets/app-abc123.js")
+        status = await client.get("/api/status")
+
+    assert page.status_code == 200
+    assert page.text == INDEX
+    assert page.headers["content-security-policy"] == (
+        "default-src 'none'; script-src 'self' 'sha256-abc='; "
+        "connect-src 'self'; form-action 'none'; upgrade-insecure-requests; "
+        "frame-ancestors 'none'"
+    )
+    assert page.headers["cache-control"] == "no-cache"
+    assert asset.status_code == 200
+    assert asset.text == ASSET
+    assert asset.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert status.status_code == 200
+    assert UiStatus.model_validate(status.json()).listen == "127.0.0.1:8901"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST"])
+async def test_with_no_token_the_sign_in_goes_to_the_app(
+    open_app: Starlette, method: str
+) -> None:
+    async with _client(open_app, base_url=LOCAL) as client:
+        answered = await client.request(
+            method, LOGIN_PATH, data={"token": TOKEN} if method == "POST" else None
+        )
+
+    assert answered.status_code == 303
+    assert answered.headers["location"] == "/"
+    assert "set-cookie" not in answered.headers
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+@pytest.mark.parametrize("path", ["/", "/api/status", "/assets/app-abc123.js"])
+async def test_with_no_token_nothing_takes_a_write(
+    open_app: Starlette, method: str, path: str
+) -> None:
+    async with _client(open_app, base_url=LOCAL) as client:
+        answered = await client.request(method, path)
+
+    assert answered.status_code == 405
+    assert answered.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        b"/nope",
+        b"/assets/../../secret.txt",
+        b"/%2e%2e/secret.txt",
+        b"/..%2fsecret.txt",
+        b"/assets/",
+        b"/api/nope",
+        b"/assets/%2e%2e/%2e%2e/secret.txt",
+        b"/%2e%2e%2fdist%2f..%2fsecret.txt",
+    ],
+)
+async def test_with_no_token_a_path_that_is_not_a_file_of_the_app_is_not_found(
+    open_app: Starlette, raw_path: bytes
+) -> None:
+    status, headers, body = await _raw(open_app, raw_path, hosts=[b"localhost"])
+
+    assert status == 404
+    assert b"secret" not in body
+    assert headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "hosts", "status"),
+    [
+        ("/", [b"localhost"], 200),
+        ("/api/status", [b"localhost"], 200),
+        ("/login", [b"localhost"], 303),
+        ("/nope", [b"localhost"], 404),
+        ("/api/nope", [b"localhost"], 404),
+        ("/", [b"example.com"], 403),
+        ("/health", [b"example.com"], 200),
+    ],
+)
+async def test_with_no_token_every_answer_carries_the_headers(
+    open_app: Starlette, path: str, hosts: list[bytes], status: int
+) -> None:
+    answered, headers, _ = await _raw(open_app, path.encode(), hosts=hosts)
+
+    assert answered == status
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["referrer-policy"] == "no-referrer"
+    assert headers["x-frame-options"] == "DENY"
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+
+
+_PATHS = [
+    ("GET", "/"),
+    ("GET", "/api/status"),
+    ("GET", "/assets/app-abc123.js"),
+    ("GET", LOGIN_PATH),
+    ("POST", "/api/status"),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("method", "path"), _PATHS)
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        [b"localhost"],
+        [b"LocalHost"],
+        [b"localhost:8910"],
+        [b"127.0.0.1:8910"],
+        [b"127.0.0.2"],
+        [b"[::1]:8910"],
+        [b"[::1]"],
+    ],
+)
+async def test_with_no_token_a_request_to_loopback_is_served(
+    open_app: Starlette, method: str, path: str, hosts: list[bytes]
+) -> None:
+    status, _, body = await _raw(open_app, path.encode(), method=method, hosts=hosts)
+
+    assert status in (200, 303, 405)
+    assert body != NOT_SERVED
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("method", "path"), _PATHS)
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        [b"example.com"],
+        [b"evil.localhost.example.com"],
+        [b"localhost.example.com"],
+        [b"0.0.0.0:8910"],
+        [b"10.0.0.5"],
+        [b"sidecar"],
+        [b""],
+        [],
+        # a fully qualified `localhost.` is a name DNS may answer for
+        [b"localhost."],
+        [b"[::1"],
+        [b"::1"],
+        [b"localhost:port"],
+        [b"127.0.0.1:8910:1"],
+        [b"[::1]x"],
+        [b"localhost", b"example.com"],
+        [b"localhost", b"localhost"],
+    ],
+)
+async def test_with_no_token_a_request_to_another_host_is_refused(
+    open_app: Starlette, method: str, path: str, hosts: list[bytes]
+) -> None:
+    status, headers, body = await _raw(
+        open_app, path.encode(), method=method, hosts=hosts
+    )
+
+    assert status == 403
+    assert body == NOT_SERVED
+    assert headers["content-type"].startswith("text/plain")
+    assert headers["x-frame-options"] == "DENY"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("hosts", [[b"example.com"], []])
+async def test_with_no_token_health_answers_whatever_the_host(
+    open_app: Starlette, hosts: list[bytes]
+) -> None:
+    status, _, body = await _raw(open_app, b"/health", hosts=hosts)
+
+    assert status == 200
+    assert body == b"ok"
+
+
+@pytest.mark.anyio
+async def test_with_a_token_any_host_is_served(app: Starlette) -> None:
+    signed, _, body = await _raw(app, b"/", hosts=[b"example.com"], headers=SIGNED_IN)
+    not_signed, headers, _ = await _raw(app, b"/", hosts=[b"example.com"])
+
+    assert signed == 200
+    assert body.decode() == INDEX
+    # the session is what guards it
+    assert not_signed == 303
+    assert headers["location"] == LOGIN_PATH
 
 
 def test_a_dist_that_was_never_fetched_is_refused(tmp_path: Path) -> None:
@@ -646,10 +856,16 @@ async def test_without_ui_port_no_listener_serves_the_ui(served_ui: Path) -> Non
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("token", [TOKEN, None], ids=["token", "no-token"])
 @pytest.mark.parametrize("eval_port", [8901, None], ids=["split", "shared"])
 async def test_the_ui_is_served_only_on_its_port(
-    eval_port: int | None, served_ui: Path
+    eval_port: int | None,
+    token: str | None,
+    served_ui: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if token is None:
+        monkeypatch.delenv(UI_TOKEN_VARIABLE)
     listeners = apps(
         Handler(weather_rule()),
         port=8900,
@@ -661,9 +877,12 @@ async def test_the_ui_is_served_only_on_its_port(
     ports = [8900, 8901, 8902, 8910] if eval_port else [8900, 8902, 8910]
     assert [listener.port for listener in listeners] == ports
     for listener in listeners:
-        async with _client(listener.app) as client:
+        async with _client(listener.app, base_url=LOCAL) as client:
             if listener.port == 8910:
-                assert (await client.get(LOGIN_PATH)).status_code == 200
+                if token is None:
+                    assert (await client.get("/api/status")).status_code == 200
+                else:
+                    assert (await client.get(LOGIN_PATH)).status_code == 200
                 continue
             for path in ["/", LOGIN_PATH, "/api/status"]:
                 assert (await client.get(path)).status_code in (404, 405), (
@@ -687,26 +906,74 @@ async def test_the_ui_shows_the_address_proxies_call(
     assert status.json()["listen"] == listen
 
 
-@pytest.mark.parametrize("token", [None, ""])
-def test_ui_port_without_a_token_is_refused(
-    token: str | None, served_ui: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+_LOOPBACK = ["127.0.0.1", "127.0.0.2", "::1", "localhost"]
+_BEYOND = ["0.0.0.0", "::", "10.0.0.5", "sidecar.example.com"]
+
+
+def _no_token(token: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     if token is None:
         monkeypatch.delenv(UI_TOKEN_VARIABLE)
     else:
         monkeypatch.setenv(UI_TOKEN_VARIABLE, token)
 
-    with pytest.raises(ValueError, match=UI_TOKEN_VARIABLE):
-        apps(Handler(weather_rule()), ui_port=8910)
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ui_host", _LOOPBACK)
+@pytest.mark.parametrize("token", [None, ""], ids=["unset", "empty"])
+async def test_ui_port_on_loopback_without_a_token_needs_no_sign_in(
+    token: str | None, ui_host: str, served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_token(token, monkeypatch)
+
+    ui = apps(Handler(weather_rule()), ui_port=8910, ui_host=ui_host)[-1]
+    async with _client(ui.app, base_url=LOCAL) as client:
+        status = await client.get("/api/status")
+        sign_in = await client.get(LOGIN_PATH)
+
+    assert ui.port == 8910
+    assert ui.host == ui_host
+    assert status.status_code == 200
+    assert sign_in.status_code == 303
+    assert sign_in.headers["location"] == "/"
 
 
+@pytest.mark.parametrize("ui_host", _BEYOND)
+@pytest.mark.parametrize("token", [None, ""], ids=["unset", "empty"])
+def test_ui_port_beyond_loopback_without_a_token_is_refused(
+    token: str | None, ui_host: str, served_ui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_token(token, monkeypatch)
+
+    with pytest.raises(ValueError) as refused:
+        apps(Handler(weather_rule()), ui_port=8910, ui_host=ui_host)
+    assert str(refused.value) == (
+        f"The health UI listens beyond this machine (--ui-host {ui_host}), and needs a token in INSPECT_SENTINEL_UI_TOKEN."
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ui_host", _BEYOND)
+async def test_ui_port_beyond_loopback_with_a_token_needs_a_sign_in(
+    ui_host: str, served_ui: Path
+) -> None:
+    ui = apps(Handler(weather_rule()), ui_port=8910, ui_host=ui_host)[-1]
+    async with _client(ui.app) as client:
+        refused = await client.get("/api/status")
+        signed = await client.get("/api/status", headers=SIGNED_IN)
+
+    assert ui.host == ui_host
+    assert refused.status_code == 401
+    assert signed.status_code == 200
+
+
+@pytest.mark.parametrize("ui_host", ["127.0.0.1", "0.0.0.0"])
 def test_ui_port_with_a_short_token_is_refused(
-    served_ui: Path, monkeypatch: pytest.MonkeyPatch
+    ui_host: str, served_ui: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(UI_TOKEN_VARIABLE, "x" * 15)
 
     with pytest.raises(ValueError) as refused:
-        apps(Handler(weather_rule()), ui_port=8910)
+        apps(Handler(weather_rule()), ui_port=8910, ui_host=ui_host)
     assert str(refused.value) == (
         "The health UI's token in INSPECT_SENTINEL_UI_TOKEN must be at least 16 characters."
     )
@@ -755,13 +1022,14 @@ def test_ui_port_equal_to_another_port_is_refused(
         )
 
 
-def test_a_clash_is_reported_before_a_missing_token(
-    served_ui: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("token", [None, "x" * 15], ids=["missing", "short"])
+def test_a_clash_is_reported_before_the_token(
+    token: str | None, served_ui: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv(UI_TOKEN_VARIABLE)
+    _no_token(token, monkeypatch)
 
     with pytest.raises(ValueError, match="--ui-port and --port"):
-        apps(Handler(weather_rule()), port=8910, ui_port=8910)
+        apps(Handler(weather_rule()), port=8910, ui_port=8910, ui_host="0.0.0.0")
 
 
 def test_ui_port_with_no_built_app_is_refused(

@@ -42,7 +42,7 @@ from ._sign import TIMESTAMP_WINDOW
 from ._state import RUN_EXPIRY, MemoryState
 from ._tls import ServerTls, read_tls
 from ._ui import ui_app
-from ._ui_auth import MIN_TOKEN_LENGTH, UI_TOKEN_VARIABLE
+from ._ui_auth import MIN_TOKEN_LENGTH, UI_TOKEN_VARIABLE, is_loopback
 from ._ui_models import API_PREFIX
 
 
@@ -141,12 +141,12 @@ _ENDPOINTS = "inspect_sentinel.endpoints"
     type=int,
     default=None,
     metavar="PORT",
-    help=f"Serve the health UI on a port of its own, with a token from {UI_TOKEN_VARIABLE}.",
+    help="Serve the health UI on a port of its own.",
 )
 @click.option(
     "--ui-host",
     default="127.0.0.1",
-    help="The address the health UI listens on.",
+    help=f"The address the health UI listens on. Beyond this machine, it needs a token in {UI_TOKEN_VARIABLE}.",
 )
 @click.option(
     "--envoy-port",
@@ -806,13 +806,13 @@ def apps(
         health_port: A port of its own for health checks as well, or None.
         ui_port: A port of its own for the health UI and its API, or None for no UI. Nothing else serves them.
         host: The address the sidecar listens on, which the health UI shows.
-        ui_host: The address the health UI listens on, whatever `host` is.
+        ui_host: The address the health UI listens on, whatever `host` is. Beyond loopback, the UI needs a token.
         max_body_bytes: The largest request or reply the proxy may hand over.
         eval_results: Whether an eval is sent explanations, metadata and records.
         tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
 
     Raises:
-        ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, or no token is set for it, or no built app.
+        ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, listens beyond loopback with no token set for it, has a token that is too short, or has no built app.
     """
     notice = tls.notice if tls is not None else None
     proxy = proxy_app(handler, max_body_bytes=max_body_bytes, health_notice=notice)
@@ -902,12 +902,14 @@ def _ui_listener(
         # port 0 is the system's choice of a free port, so no two clash
         if other == ui_port and ui_port != 0:
             raise ValueError(f"--ui-port and {option} are both {ui_port}.")
-    token = os.environ.get(UI_TOKEN_VARIABLE, "")
-    if not token:
+    # an empty token is no token: on loopback no one signs in, and beyond it
+    # one must
+    token = os.environ.get(UI_TOKEN_VARIABLE) or None
+    if token is None and not is_loopback(ui_host):
         raise ValueError(
-            f"The health UI has a port of its own, and needs a token in {UI_TOKEN_VARIABLE}."
+            f"The health UI listens beyond this machine (--ui-host {ui_host}), and needs a token in {UI_TOKEN_VARIABLE}."
         )
-    if len(token) < MIN_TOKEN_LENGTH:
+    if token is not None and len(token) < MIN_TOKEN_LENGTH:
         raise ValueError(
             f"The health UI's token in {UI_TOKEN_VARIABLE} must be at least {MIN_TOKEN_LENGTH} characters."
         )
@@ -959,7 +961,7 @@ def serve(
         eval_port: A port of its own for the endpoint for evals, or None for `port`.
         health_port: A port of its own for health checks as well, or None.
         ui_port: A port of its own for the health UI and its API, or None for no UI. Nothing else serves them.
-        ui_host: The address the health UI listens on, whatever `host` is.
+        ui_host: The address the health UI listens on, whatever `host` is. Beyond loopback, the UI needs a token.
         envoy_port: The port the Envoy shim is served on, or None for no shim.
         envoy_header: The request headers the Envoy shim shows the sentinel, besides Inspect's own.
         tls_cert: The certificate to serve TLS with, or None for plain HTTP.
@@ -971,7 +973,7 @@ def serve(
         record_log: Where the record log is written, or None for none.
 
     Raises:
-        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; the health UI has a port that another has (the Envoy shim's included), or no token is set for it, or no built app; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
+        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; the health UI has a port that another has (the Envoy shim's included), listens beyond loopback with no token set for it, has a token that is too short, or has no built app; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
     """
     _quiet_health_checks()
     log_config = _logging_on_stderr() if record_log == "stdout" else LOGGING_CONFIG

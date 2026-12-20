@@ -7,6 +7,7 @@ from inspect_sentinel.sidecar._ui_auth import (
     COOKIE,
     LOGIN_PATH,
     MAX_LOGIN_BYTES,
+    is_loopback,
     login_routes,
     session_value,
     signed_in,
@@ -179,3 +180,31 @@ async def test_the_sign_in_page_has_no_script_and_no_inline_style() -> None:
         assert 'name="token"' in text
         assert f'action="{LOGIN_PATH}"' in text
     assert "not accepted" not in pages[0].text
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("localhost", True),
+        ("LocalHost", True),
+        ("127.0.0.1", True),
+        ("127.0.0.2", True),
+        ("127.255.255.254", True),
+        ("::1", True),
+        ("0:0:0:0:0:0:0:1", True),
+        ("0.0.0.0", False),
+        ("::", False),
+        ("10.0.0.5", False),
+        ("192.168.1.10", False),
+        ("fe80::1", False),
+        ("sidecar.example.com", False),
+        ("localhost.", False),
+        ("localhost.example.com", False),
+        ("evil.localhost", False),
+        ("[::1]", False),
+        ("127.1", False),
+        ("", False),
+    ],
+)
+def test_is_loopback(host: str, expected: bool) -> None:
+    assert is_loopback(host) is expected

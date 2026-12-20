@@ -22,7 +22,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from ._handler import Handler
 from ._http import HEALTH_PATH, health_route
 from ._ui_api import api_routes, read_status
-from ._ui_auth import LOGIN_PATH, login_routes, signed_in
+from ._ui_auth import (
+    LOGIN_PATH,
+    addressed_to_loopback,
+    login_routes,
+    no_login_routes,
+    signed_in,
+)
 from ._ui_models import API_PREFIX
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
@@ -39,6 +45,7 @@ _CSP = "content-security-policy"
 _API_FOLDER = API_PREFIX.strip("/")
 _OPEN_PATHS = frozenset({HEALTH_PATH, LOGIN_PATH})
 _SIGN_IN = {"error": f"Sign in at {LOGIN_PATH}."}
+_NOT_SERVED = "This address is not served."
 _ASSETS = "assets"
 _IMMUTABLE = "private, max-age=31536000, immutable"
 
@@ -129,7 +136,9 @@ class _AppFiles(StaticFiles):
 
 
 class _Session:
-    def __init__(self, app: ASGIApp, token: str) -> None:
+    # with no token, a request must be addressed to loopback: a page that
+    # reaches it through a name pointed at loopback is not served
+    def __init__(self, app: ASGIApp, token: str | None) -> None:
         self._app = app
         self._token = token
 
@@ -153,6 +162,14 @@ class _Session:
             await send(message)
 
         path: str = scope["path"]
+        if self._token is None:
+            hosts = [value for name, value in scope["headers"] if name == b"host"]
+            if path == HEALTH_PATH or addressed_to_loopback(hosts):
+                await self._app(scope, receive, send_with_headers)
+                return
+            refused = PlainTextResponse(_NOT_SERVED, status_code=403)
+            await refused(scope, receive, send_with_headers)
+            return
         if path in _OPEN_PATHS or signed_in(HttpRequest(scope), self._token):
             await self._app(scope, receive, send_with_headers)
             return
@@ -177,7 +194,7 @@ async def _failed(http: HttpRequest, exc: Exception) -> Response:
 def ui_app(
     handler: Handler,
     *,
-    token: str,
+    token: str | None,
     listen: str,
     started: datetime,
     secure: bool,
@@ -185,7 +202,8 @@ def ui_app(
     out_of_service: Callable[[], bool] | None = None,
     dist: Path = DIST,
 ) -> Starlette:
-    sign_in = login_routes(token, secure=secure)
+    # with no token, no one signs in: the server listens on loopback only
+    sign_in = no_login_routes() if token is None else login_routes(token, secure=secure)
     files = _AppFiles(built_app(dist), _policy(dist))
     return Starlette(
         routes=[
