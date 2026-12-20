@@ -1,0 +1,516 @@
+import json
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+import anyio
+import httpx
+import pytest
+from starlette.applications import Starlette
+from starlette.types import Message
+
+from inspect_sentinel.sidecar import Handler
+from inspect_sentinel.sidecar._ui import built_app, ui_app
+from inspect_sentinel.sidecar._ui_auth import COOKIE, LOGIN_PATH, session_value
+from inspect_sentinel.sidecar._ui_models import UiStatus
+from tests.sidecar._traffic import weather_rule
+
+TOKEN = "a-long-enough-token-for-the-health-ui"
+STARTED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+INDEX = "<!DOCTYPE html><html><head><title>Sentinel UI</title></head></html>\n"
+ASSET = "console.log('app');\n"
+SECRET = "secret beside the dist"
+LFS_POINTER = (
+    "version https://git-lfs.github.com/spec/v1\n"
+    "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n"
+    "size 12345\n"
+)
+DIRECTIVES = {
+    "default-src": ["'none'"],
+    "script-src": ["'self'", "'sha256-abc='"],
+    "connect-src": ["'self'"],
+    "form-action": ["'none'"],
+    "upgrade-insecure-requests": [],
+}
+SIGNED_IN = {"cookie": f"{COOKIE}={session_value(TOKEN)}"}
+
+
+def _dist(root: Path) -> Path:
+    dist = root / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text(INDEX)
+    (dist / "assets" / "app-abc123.js").write_text(ASSET)
+    (dist / "content-security-policy.json").write_text(
+        json.dumps({"version": 1, "directives": DIRECTIVES}, indent=2) + "\n"
+    )
+    (root / "secret.txt").write_text(SECRET)
+    return dist
+
+
+def _app(
+    dist: Path,
+    *,
+    notice: Callable[[], str | None] | None = None,
+    out_of_service: Callable[[], bool] | None = None,
+) -> Starlette:
+    return ui_app(
+        Handler(weather_rule()),
+        token=TOKEN,
+        listen="127.0.0.1:8901",
+        started=STARTED,
+        secure=False,
+        notice=notice,
+        out_of_service=out_of_service,
+        dist=dist,
+    )
+
+
+@pytest.fixture
+def app(tmp_path: Path) -> Starlette:
+    return _app(_dist(tmp_path))
+
+
+def _client(app: Starlette, *, raise_app_exceptions: bool = True) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(
+            app=app, raise_app_exceptions=raise_app_exceptions
+        ),
+        base_url="http://sidecar",
+    )
+
+
+async def _raw(
+    app: Starlette,
+    raw_path: bytes,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    # as a server sends it: `path` percent-decoded but not normalised, `raw_path` as received
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": unquote(raw_path.decode("ascii")),
+        "raw_path": raw_path,
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"sidecar")]
+        + [(k.encode(), v.encode()) for k, v in (headers or {}).items()],
+        "client": ("127.0.0.1", 50000),
+        "server": ("sidecar", 80),
+    }
+    sent: list[Message] = []
+
+    requested = False
+
+    async def receive() -> Message:
+        # the request once, then nothing: the client stays connected
+        nonlocal requested
+        if requested:
+            await anyio.sleep_forever()
+        requested = True
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await app(scope, receive, send)
+    start = sent[0]
+    assert start["type"] == "http.response.start"
+    answer_headers = {k.decode(): v.decode() for k, v in start["headers"]}
+    body = b"".join(m.get("body", b"") for m in sent[1:])
+    return start["status"], answer_headers, body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["/", "/index.html", "/assets/app-abc123.js", "/nope"])
+async def test_a_page_not_signed_in_goes_to_the_sign_in(
+    app: Starlette, path: str
+) -> None:
+    async with _client(app) as client:
+        answered = await client.get(path)
+
+    assert answered.status_code == 303
+    assert answered.headers["location"] == LOGIN_PATH
+    assert "Sentinel UI" not in answered.text
+    assert "app" not in answered.text
+
+
+@pytest.mark.anyio
+async def test_the_api_not_signed_in_is_refused(app: Starlette) -> None:
+    async with _client(app) as client:
+        answered = await client.get("/api/status")
+
+    assert answered.status_code == 401
+    assert "location" not in answered.headers
+    assert answered.headers["content-type"] == "application/json"
+    assert answered.json() == {"error": "Sign in at /login."}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
+@pytest.mark.parametrize("path", ["/", "/api/status", "/nope"])
+async def test_a_write_not_signed_in_is_refused(
+    app: Starlette, method: str, path: str
+) -> None:
+    async with _client(app) as client:
+        answered = await client.request(method, path)
+
+    assert answered.status_code == 401
+    assert "location" not in answered.headers
+    assert answered.json() == {"error": "Sign in at /login."}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        b"/login/../index.html",
+        b"/health/../index.html",
+        b"/login/",
+        b"/health/",
+        b"/login%2f..%2findex.html",
+        b"/api/../index.html",
+        b"//index.html",
+    ],
+)
+async def test_a_path_dressed_as_an_open_one_still_needs_a_session(
+    app: Starlette, raw_path: bytes
+) -> None:
+    status, headers, body = await _raw(app, raw_path)
+
+    assert status in (303, 401)
+    assert b"Sentinel UI" not in body
+    assert headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.anyio
+async def test_a_wrong_cookie_or_bearer_is_not_a_session(app: Starlette) -> None:
+    wrong = [
+        {"cookie": f"{COOKIE}={session_value('another-token')}"},
+        {"cookie": f"{COOKIE}={TOKEN}"},
+        {"authorization": "Bearer wrong"},
+    ]
+    async with _client(app) as client:
+        for headers in wrong:
+            page = await client.get("/", headers=headers)
+            api = await client.get("/api/status", headers=headers)
+
+            assert page.status_code == 303
+            assert api.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_signed_in_the_app_and_its_api_are_served(app: Starlette) -> None:
+    async with _client(app) as client:
+        signed = await client.post(LOGIN_PATH, data={"token": TOKEN})
+        assert signed.status_code == 303
+        page = await client.get("/")
+        status = await client.get("/api/status")
+
+    assert page.status_code == 200
+    assert page.text == INDEX
+    assert status.status_code == 200
+    read = UiStatus.model_validate(status.json())
+    assert read.serving is True
+    assert read.started == STARTED
+    assert read.listen == "127.0.0.1:8901"
+
+
+@pytest.mark.anyio
+async def test_a_bearer_token_is_a_session(app: Starlette) -> None:
+    async with _client(app) as client:
+        answered = await client.get(
+            "/assets/app-abc123.js", headers={"authorization": f"Bearer {TOKEN}"}
+        )
+
+    assert answered.status_code == 200
+    assert answered.text == ASSET
+
+
+@pytest.mark.anyio
+async def test_the_status_carries_the_notice(tmp_path: Path) -> None:
+    app = _app(_dist(tmp_path), notice=lambda: "The certificate expires soon.")
+    async with _client(app) as client:
+        answered = await client.get("/api/status", headers=SIGNED_IN)
+
+    assert UiStatus.model_validate(answered.json()).notice == (
+        "The certificate expires soon."
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        b"/nope",
+        b"/assets/../../secret.txt",
+        b"/%2e%2e/secret.txt",
+        b"/..%2fsecret.txt",
+        b"/assets/",
+        b"/assets",
+        b"/api/nope",
+        b"/assets/%2e%2e/%2e%2e/secret.txt",
+        b"/%2e%2e%2fdist%2f..%2fsecret.txt",
+    ],
+)
+async def test_a_path_that_is_not_a_file_of_the_app_is_not_found(
+    app: Starlette, raw_path: bytes
+) -> None:
+    status, _, body = await _raw(app, raw_path, headers=SIGNED_IN)
+
+    assert status == 404
+    assert b"secret" not in body
+
+
+@pytest.mark.anyio
+async def test_a_link_out_of_the_dist_is_not_followed(tmp_path: Path) -> None:
+    dist = _dist(tmp_path)
+    (dist / "assets" / "linked.js").symlink_to(tmp_path / "secret.txt")
+    app = _app(dist)
+
+    async with _client(app) as client:
+        answered = await client.get("/assets/linked.js", headers=SIGNED_IN)
+
+    assert answered.status_code == 404
+    assert "secret" not in answered.text
+
+
+@pytest.mark.anyio
+async def test_health_needs_no_sign_in(app: Starlette) -> None:
+    async with _client(app) as client:
+        answered = await client.get("/health")
+
+    assert answered.status_code == 200
+    assert answered.text == "ok"
+    assert answered.headers["x-content-type-options"] == "nosniff"
+    assert answered.headers["referrer-policy"] == "no-referrer"
+
+
+@pytest.mark.anyio
+async def test_health_answers_as_on_every_port(tmp_path: Path) -> None:
+    app = _app(_dist(tmp_path), notice=lambda: "Heads up.", out_of_service=lambda: True)
+    async with _client(app) as client:
+        out = await client.get("/health")
+
+    assert out.status_code == 503
+
+    app = _app(
+        _dist(tmp_path / "again"),
+        notice=lambda: "Heads up.",
+        out_of_service=lambda: False,
+    )
+    async with _client(app) as client:
+        told = await client.get("/health")
+
+    assert told.status_code == 200
+    assert told.text == "ok\nHeads up.\n"
+
+
+@pytest.mark.anyio
+async def test_the_app_is_served_with_its_policy_and_headers(app: Starlette) -> None:
+    async with _client(app) as client:
+        index = await client.get("/", headers=SIGNED_IN)
+        named = await client.get("/index.html", headers=SIGNED_IN)
+        asset = await client.get("/assets/app-abc123.js", headers=SIGNED_IN)
+
+    for answered in (index, named, asset):
+        assert answered.status_code == 200
+        policy = answered.headers["content-security-policy"]
+        assert "script-src 'self' 'sha256-abc='" in policy
+        assert policy == (
+            "default-src 'none'; script-src 'self' 'sha256-abc='; "
+            "connect-src 'self'; form-action 'none'; upgrade-insecure-requests; "
+            "frame-ancestors 'none'"
+        )
+        assert answered.headers["x-content-type-options"] == "nosniff"
+        assert answered.headers["referrer-policy"] == "no-referrer"
+    assert index.headers["cache-control"] == "no-cache"
+    assert named.headers["cache-control"] == "no-cache"
+    assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+@pytest.mark.anyio
+async def test_a_revalidated_file_keeps_its_policy(app: Starlette) -> None:
+    async with _client(app) as client:
+        first = await client.get("/", headers=SIGNED_IN)
+        again = await client.get(
+            "/", headers={**SIGNED_IN, "if-none-match": first.headers["etag"]}
+        )
+
+    assert again.status_code == 304
+    assert "frame-ancestors 'none'" in again.headers["content-security-policy"]
+    assert again.headers["cache-control"] == "no-cache"
+
+
+@pytest.mark.anyio
+async def test_an_index_reached_through_assets_is_not_cached_forever(
+    app: Starlette,
+) -> None:
+    status, headers, body = await _raw(app, b"/assets/../index.html", headers=SIGNED_IN)
+
+    assert status == 200
+    assert body.decode() == INDEX
+    assert headers["cache-control"] == "no-cache"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "signed_in", "status"),
+    [
+        ("/login", False, 200),
+        ("/api/status", False, 401),
+        ("/", False, 303),
+        ("/nope", True, 404),
+        ("/api/nope", True, 404),
+    ],
+)
+async def test_every_answer_carries_the_headers(
+    app: Starlette, path: str, signed_in: bool, status: int
+) -> None:
+    async with _client(app) as client:
+        answered = await client.get(path, headers=SIGNED_IN if signed_in else None)
+
+    assert answered.status_code == status
+    assert answered.headers["x-content-type-options"] == "nosniff"
+    assert answered.headers["referrer-policy"] == "no-referrer"
+
+
+@pytest.mark.anyio
+async def test_a_failure_carries_the_headers_too(tmp_path: Path) -> None:
+    def notice() -> str | None:
+        raise RuntimeError("The notice failed.")
+
+    app = _app(_dist(tmp_path), notice=notice)
+    async with _client(app, raise_app_exceptions=False) as client:
+        answered = await client.get("/api/status", headers=SIGNED_IN)
+
+    assert answered.status_code == 500
+    assert "The notice failed." not in answered.text
+    assert answered.headers["x-content-type-options"] == "nosniff"
+    assert answered.headers["referrer-policy"] == "no-referrer"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+async def test_nothing_but_the_sign_in_takes_a_write(
+    app: Starlette, method: str
+) -> None:
+    async with _client(app) as client:
+        api = await client.request(method, "/api/status", headers=SIGNED_IN)
+        page = await client.request(method, "/", headers=SIGNED_IN)
+
+    assert api.status_code == 405
+    assert page.status_code == 405
+    assert api.headers["x-content-type-options"] == "nosniff"
+    assert page.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.anyio
+async def test_a_websocket_is_closed(app: Starlette) -> None:
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+        "scheme": "ws",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"sidecar"),
+            *[(b"cookie", SIGNED_IN["cookie"].encode())],
+        ],
+        "subprotocols": [],
+    }
+    await app(scope, receive, send)
+
+    assert [m["type"] for m in sent] == ["websocket.close"]
+
+
+def test_a_dist_that_was_never_fetched_is_refused(tmp_path: Path) -> None:
+    dist = _dist(tmp_path)
+    (dist / "index.html").write_text(LFS_POINTER)
+
+    with pytest.raises(ValueError, match="git lfs pull"):
+        built_app(dist)
+    with pytest.raises(ValueError, match="git lfs pull"):
+        _app(dist)
+
+
+def test_a_missing_dist_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no built UI"):
+        built_app(tmp_path / "dist")
+    with pytest.raises(ValueError, match="no built UI"):
+        _app(tmp_path / "dist")
+
+
+def test_a_dist_without_index_is_refused(tmp_path: Path) -> None:
+    dist = _dist(tmp_path)
+    (dist / "index.html").unlink()
+
+    with pytest.raises(ValueError, match="no built UI"):
+        built_app(dist)
+
+
+def test_a_built_dist_is_returned(tmp_path: Path) -> None:
+    dist = _dist(tmp_path)
+
+    assert built_app(dist) == dist
+
+
+def test_a_dist_without_a_policy_is_refused(tmp_path: Path) -> None:
+    dist = _dist(tmp_path)
+    (dist / "content-security-policy.json").unlink()
+
+    with pytest.raises(ValueError, match="content-security-policy.json"):
+        _app(dist)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "not json",
+        json.dumps([]),
+        json.dumps({"version": 2, "directives": DIRECTIVES}),
+        json.dumps({"version": True, "directives": DIRECTIVES}),
+        json.dumps({"version": 1, "directives": {}}),
+        json.dumps({"version": 1, "directives": {"script-src": "'self'"}}),
+        json.dumps({"version": 1, "directives": {"script-src": ["'self'; x"]}}),
+        json.dumps({"version": 1, "directives": {"script-src": ["a\r\nx: y"]}}),
+        json.dumps({"version": 1, "directives": {"script-src": [""]}}),
+        json.dumps({"version": 1, "directives": {"a b": ["'self'"]}}),
+        json.dumps({"version": 1, "directives": {"Frame-Ancestors": ["*"]}}),
+        LFS_POINTER,
+    ],
+)
+def test_a_malformed_policy_is_refused(tmp_path: Path, policy: str) -> None:
+    dist = _dist(tmp_path)
+    (dist / "content-security-policy.json").write_text(policy)
+
+    with pytest.raises(ValueError, match="content-security-policy.json"):
+        _app(dist)
+
+
+def test_an_empty_token_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        ui_app(
+            Handler(weather_rule()),
+            token="",
+            listen="127.0.0.1:8901",
+            started=STARTED,
+            secure=False,
+            dist=_dist(tmp_path),
+        )
