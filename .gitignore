@@ -11,6 +11,8 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+# the built health UI is checked in (see .gitattributes)
+!src/inspect_sentinel/_view/dist/
 downloads/
 eggs/
 .eggs/

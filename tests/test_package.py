@@ -1,3 +1,5 @@
+import shutil
+
 import anyio
 import pytest
 from inspect_ai._sentinel._config import Sentinels as InspectAISentinels
@@ -5,6 +7,7 @@ from inspect_ai._sentinel._config import Sentinels as InspectAISentinels
 import inspect_sentinel
 import inspect_sentinel._integration
 import inspect_sentinel.config
+from inspect_sentinel.sidecar._ui import DIST, built_app
 
 
 def test_version_is_exposed() -> None:
@@ -171,3 +174,14 @@ def test_sentinels_fit_inspect_ai_sentinel_parameter() -> None:
     # its signatures type check without this package; pyright checks that every
     # `Sentinels` still fits that copy
     assert _fits_inspect_ai_sentinel_parameter
+
+
+def test_the_checkout_holds_a_built_ui() -> None:
+    # built_app() raises when index.html is missing or is a Git LFS pointer
+    index = DIST / "index.html"
+    is_pointer = index.is_file() and index.read_bytes().startswith(
+        b"version https://git-lfs"
+    )
+    if is_pointer and shutil.which("git-lfs") is None:
+        pytest.skip("index.html is a Git LFS pointer and git lfs is not installed")
+    assert built_app() == DIST
