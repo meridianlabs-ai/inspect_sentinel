@@ -374,6 +374,7 @@ jobs:
       # --intent-to-add so that a file the build adds shows in the diff too.
       - name: Check dist is up-to-date
         run: |
+          # reproducing this by hand, trust `git diff`, not `git status`: LFS pointers and real files differ in size
           git add --intent-to-add src/inspect_sentinel/_view/dist
           if ! git diff --exit-code src/inspect_sentinel/_view/dist
           then
