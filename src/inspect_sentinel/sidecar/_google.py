@@ -650,9 +650,9 @@ def _offered_view(request: dict[str, Any]) -> dict[str, Any]:
     tools: object = view.get("tools")
     if isinstance(tools, list):
         view["tools"] = [_tool_view(tool) for tool in cast("list[object]", tools)]
-    for field, inner, schema in (
-        ("toolConfig", "functionCallingConfig", None),
-        ("generationConfig", "thinkingConfig", "responseSchema"),
+    for field, inner in (
+        ("toolConfig", "functionCallingConfig"),
+        ("generationConfig", "thinkingConfig"),
     ):
         held: object = view.get(field)
         if not isinstance(held, dict):
@@ -660,8 +660,10 @@ def _offered_view(request: dict[str, Any]) -> dict[str, Any]:
         named = json_names(cast("dict[str, Any]", held))
         if isinstance(named.get(inner), dict):
             named[inner] = json_names(named[inner])
-        if schema is not None and schema in named:
-            named[schema] = _schema_view(named[schema])
+        # a response schema of Gemini's own, and one that is JSON Schema
+        for schema, own in (("responseSchema", True), ("responseJsonSchema", False)):
+            if field == "generationConfig" and schema in named:
+                named[schema] = _schema_view(named[schema], own=own)
         view[field] = named
     return view
 
@@ -691,18 +693,46 @@ def _declaration_view(declaration: object) -> object:
     return view
 
 
-def _schema_view(schema: object) -> object:
-    # A schema of Gemini's own, a message like any other, as JSON Schema: its
-    # fields under their JSON names, as google-genai writes `any_of` and
-    # `min_items` in one, and its type in lower case, as Gemini writes
-    # `OBJECT`. The schemas it holds are read the same way. The names of an
-    # object's properties, and of its definitions, are the declaration's own,
-    # and stay, as do the values it gives as an example, a default or an
-    # enum, whatever is in them: a default of `{"type": "ADMIN"}` is a value,
-    # not a schema.
+# The fields of a schema that hold schemas of their own: by name, one, or
+# several. JSON Schema's are listed, of which Gemini's own schema has some.
+_SCHEMAS_BY_NAME = (
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "defs",
+    "$defs",
+    "definitions",
+)
+_SCHEMA = (
+    "items",
+    "additionalProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "propertyNames",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+)
+_SCHEMAS = ("anyOf", "oneOf", "allOf", "prefixItems", "items")
+
+
+def _schema_view(schema: object, *, own: bool = True) -> object:
+    # A schema as the JSON Schema inspect_ai reads, with its type in lower
+    # case, as Gemini writes `OBJECT`, and the schemas it holds read the same
+    # way. A schema of Gemini's `own` is a message like any other, so its
+    # fields are put under their JSON names too, as google-genai writes
+    # `any_of` and `min_items` in one; one that is JSON Schema already keeps
+    # its names. The names of an object's properties, and of its definitions,
+    # are the declaration's own, and stay, as do the values it gives as an
+    # example, a default or an enum, whatever is in them: a default of
+    # `{"type": "ADMIN"}` is a value, not a schema. inspect_ai's own converter
+    # lowers every `type` it finds, that one too.
     if not isinstance(schema, dict):
         return schema
-    view = json_names(cast("dict[str, Any]", schema))
+    found = cast("dict[str, Any]", schema)
+    view = json_names(found) if own else dict(found)
     kind: object = view.get("type")
     if isinstance(kind, str):
         view["type"] = kind.lower()
@@ -711,19 +741,22 @@ def _schema_view(schema: object) -> object:
             held.lower() if isinstance(held, str) else held
             for held in cast("list[object]", kind)
         ]
-    for field in ("properties", "defs", "$defs"):
+    for field in _SCHEMAS_BY_NAME:
         named: object = view.get(field)
         if isinstance(named, dict):
             view[field] = {
-                name: _schema_view(value)
+                name: _schema_view(value, own=own)
                 for name, value in cast("dict[str, object]", named).items()
             }
-    for field in ("items", "additionalProperties"):
-        if field in view:
-            view[field] = _schema_view(view[field])
-    any_of: object = view.get("anyOf")
-    if isinstance(any_of, list):
-        view["anyOf"] = [_schema_view(held) for held in cast("list[object]", any_of)]
+    for field in _SCHEMA:
+        if isinstance(view.get(field), dict):
+            view[field] = _schema_view(view[field], own=own)
+    for field in _SCHEMAS:
+        several: object = view.get(field)
+        if isinstance(several, list):
+            view[field] = [
+                _schema_view(held, own=own) for held in cast("list[object]", several)
+            ]
     return view
 
 

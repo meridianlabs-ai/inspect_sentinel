@@ -358,16 +358,19 @@ def google_offered(
 ) -> tuple[list[ToolInfo], ToolChoice | None, GenerateConfig]:
     """The tools, tool choice and configuration a Gemini `generateContent` request sends the model.
 
-    A `toolConfig` that allows only some functions offers the model only those, as inspect_ai's bridge reads it. The request is given with its fields under Gemini's JSON names, and each declaration's `parameters` as JSON Schema, which the bridge's readers take (`_google.offered`).
+    A `toolConfig` that allows only some functions offers the model only those, as inspect_ai's bridge reads it. The request is given with its fields under Gemini's JSON names, and each declaration's `parameters` and its response schema as JSON Schema, which the bridge's readers take (`_google.offered`).
 
     Asked of inspect_ai: as for `anthropic_offered`.
     """
     from inspect_ai.agent._bridge.google_api_impl import (
+        _GEMINI_SCHEMA_KEYWORDS,  # pyright: ignore[reportPrivateUsage]
         _google_tool_config,  # pyright: ignore[reportPrivateUsage]
         _require_allowed_functions_declared,  # pyright: ignore[reportPrivateUsage]
         generate_config_from_google,
         tools_from_google_tools,
     )
+    from inspect_ai.agent._bridge.util import client_json_schema
+    from inspect_ai.model import ResponseSchema
 
     def read(declaration: Any) -> list[ToolInfo | Tool]:
         return tools_from_google_tools(
@@ -380,13 +383,49 @@ def google_offered(
     _require_allowed_functions_declared(allowed, cast(Any, tools))
     if allowed is not None:
         tools = [tool for tool in tools if tool.name in allowed]
-    return (
-        tools,
-        chosen.tool_choice,
-        generate_config_from_google(
-            _either(request, "generationConfig", "generation_config")
-        ),
-    )
+    # The bridge's reader lowers every `type` it finds in a response schema,
+    # the one in a value the schema gives as a default among them. So the
+    # schema is kept from it, and parsed as it was prepared, with its types
+    # lowered at its own nodes alone.
+    settings: object = _either(request, "generationConfig", "generation_config")
+    schemas: dict[str, Any] = {}
+    if isinstance(settings, dict):
+        given = cast("dict[str, Any]", settings)
+        schemas = {
+            name: given[name]
+            for name in _RESPONSE_SCHEMAS
+            if given.get(name) is not None
+        }
+        settings = {
+            name: value
+            for name, value in given.items()
+            if name not in _RESPONSE_SCHEMAS
+        }
+    if len(schemas) > 1:
+        # Gemini's API takes one or the other: where `responseJsonSchema` is
+        # set, `responseSchema` must be left out. So nothing says which of
+        # them a request that sets both is answered by.
+        raise UnreadableError(
+            "The request gives both `responseSchema` and `responseJsonSchema`, of which Gemini takes one."
+        )
+    config = generate_config_from_google(settings)
+    for name, schema in schemas.items():
+        config.response_schema = ResponseSchema(
+            name="response",
+            json_schema=client_json_schema(
+                schema,
+                name,
+                dialect_keywords=_GEMINI_SCHEMA_KEYWORDS
+                if _RESPONSE_SCHEMAS[name]
+                else frozenset(),
+            ),
+        )
+    return tools, chosen.tool_choice, config
+
+
+# a Gemini request's fields for a response schema, and whether each is of
+# Gemini's own dialect of JSON Schema
+_RESPONSE_SCHEMAS = {"responseSchema": True, "responseJsonSchema": False}
 
 
 def _either(request: dict[str, Any], camel: str, snake: str) -> Any:

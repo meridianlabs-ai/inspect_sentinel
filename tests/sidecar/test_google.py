@@ -520,6 +520,48 @@ def test_a_schemas_types_are_read_and_the_values_it_gives_are_left() -> None:
     assert items is not None and items.type == "string"
 
 
+@pytest.mark.parametrize(
+    ("field", "kind"),
+    [("responseSchema", "OBJECT"), ("responseJsonSchema", "object")],
+)
+def test_a_response_schemas_types_are_read_and_the_values_it_gives_are_left(
+    field: str, kind: str
+) -> None:
+    # inspect_ai's own reader lowers every `type` in a response schema, the
+    # one in a value the schema gives as a default among them
+    schema = {
+        "type": kind,
+        "properties": {
+            "role": {"type": kind, "default": {"type": "ADMIN"}},
+            "tags": {
+                "type": kind.replace("object", "array").replace("OBJECT", "ARRAY")
+            },
+        },
+    }
+    body = json.dumps({"contents": [_ASKED], "generationConfig": {field: schema}})
+
+    config = offered("google", body.encode(), _WHOLE).config
+
+    assert config.response_schema is not None
+    read = config.response_schema.json_schema
+    properties = read.properties or {}
+    assert (read.type, properties["tags"].type) == ("object", "array")
+    assert (properties["role"].type, properties["role"].default) == (
+        "object",
+        {"type": "ADMIN"},
+    )
+
+
+def test_a_request_with_a_response_schema_of_each_kind_is_unreadable() -> None:
+    # Gemini's API takes one or the other, so nothing says which it answers by
+    schema = {"type": "object", "properties": {"role": {"type": "string"}}}
+    settings = {"responseSchema": schema, "response_json_schema": schema}
+    body = json.dumps({"contents": [_ASKED], "generationConfig": settings})
+
+    with pytest.raises(UnreadableError, match="both"):
+        offered("google", body.encode(), _WHOLE)
+
+
 @pytest.mark.parametrize("sent", _recorded("generation settings"))
 def test_the_settings_google_genai_sends_are_read(sent: dict[str, Any]) -> None:
     config = offered("google", json.dumps(sent["body"]).encode(), _WHOLE).config
