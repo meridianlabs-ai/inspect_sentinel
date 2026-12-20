@@ -158,7 +158,6 @@ jobs:
             jsonschema
             httpx
             anthropic>=2
-            google-genai
             pyright
             opentelemetry-api<1.46
       - name: Run the guardrail's tests

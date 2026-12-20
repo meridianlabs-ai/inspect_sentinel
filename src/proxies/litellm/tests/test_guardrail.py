@@ -38,7 +38,7 @@ import pytest
 import uvicorn
 from fastapi import HTTPException
 from openai.types.responses import Response, ResponseReasoningItem
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request as HttpRequest
 from starlette.responses import JSONResponse, StreamingResponse
@@ -2199,6 +2199,10 @@ def test_two_sentinels_on_one_litellm_each_judge_their_own_exchange(
         "atext_completion",
         "pass_through_endpoint",
         "allm_passthrough_route",
+        # LiteLLM's own Gemini routes, on which it writes the request again
+        # after a guardrail has run
+        "agenerate_content",
+        "agenerate_content_stream",
         "_arealtime",
         "aembedding",
         # one no LiteLLM has yet
@@ -6347,506 +6351,65 @@ def test_guardrails_of_one_name_that_differ_but_for_where_their_sidecars_are_are
     assert "'sentinel'" in message and "unreachable_fallback" in message
 
 
-# Gemini, on LiteLLM's native Google routes: `/v1beta/models/<model>:generateContent`
-# and `:streamGenerateContent`, which LiteLLM serves for a model of any
-# provider, writing the reply as Gemini's.
-
-_GEMINI_TOOLS = [
-    {
-        "functionDeclarations": [
-            {
-                "name": "get_weather",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"location": {"type": "string"}},
-                },
-            }
-        ]
-    }
-]
-
-
-def _gemini_asked(question: str = "What is the weather?") -> dict[str, Any]:
-    """A Gemini request's body, as google-genai writes it."""
-    return {
-        "contents": [{"role": "user", "parts": [{"text": question}]}],
-        "tools": _GEMINI_TOOLS,
-    }
-
-
-# what LiteLLM's Google routes add to the request's fields: the model named in
-# the path and, on the stream route, `stream` and LiteLLM's flags for writing
-# the stream
-_GEMINI_ROUTE_ADDS: dict[str, Any] = {"model": "gemini-test"}
-_GEMINI_STREAM_ROUTE_ADDS: dict[str, Any] = {
-    "model": "gemini-test",
-    "stream": True,
-    "_litellm_skip_openai_stream_done": True,
-    "_litellm_raw_sse_stream": True,
-}
-
-
-def _gemini_reply(*cities: str) -> dict[str, Any]:
-    # a turn that looks up the weather in each city, its calls without ids,
-    # as Gemini often sends them
-    parts = [
-        {"functionCall": {"name": "get_weather", "args": {"location": city}}}
-        for city in cities
-    ]
-    return {
-        "candidates": [
-            {
-                "content": {"role": "model", "parts": parts},
-                "finishReason": "STOP",
-                "index": 0,
-            }
-        ],
-        "usageMetadata": {
-            "promptTokenCount": 5,
-            "candidatesTokenCount": 3,
-            "totalTokenCount": 8,
-        },
-        "modelVersion": "gemini-test",
-    }
-
-
-def _gemini_whole(*cities: str) -> Callable[[], Any]:
-    """The reply LiteLLM hands a guardrail for a Gemini model: its own class."""
-
-    def whole() -> Any:
-        kind: Any = importlib.import_module("litellm.types.google_genai.main")
-        reply = kind.GenerateContentResponse(**_gemini_reply(*cities))
-        reply._hidden_params = _notes()
-        return reply
-
-    return whole
-
-
-def _gemini_converted(*cities: str) -> Callable[[], Any]:
-    """The reply LiteLLM hands a guardrail for a model of another provider, which it converts to Gemini's: a dict."""
-    return lambda: _gemini_reply(*cities) | {"_hidden_params": _notes()}
-
-
-def _gemini_stream(*cities: str) -> Callable[[], list[Any]]:
-    """A Gemini stream as LiteLLM hands it to a guardrail: the provider's events, as bytes, a call in each and the last ending the turn."""
-
-    def stream() -> list[Any]:
-        whole = _gemini_reply(*cities)
-        [candidate] = whole["candidates"]
-        chunks = [
-            {
-                "candidates": [
-                    {"content": {"role": "model", "parts": [part]}, "index": 0}
-                ]
-            }
-            for part in candidate["content"]["parts"][:-1]
-        ]
-        last = {
-            **candidate,
-            "content": {"role": "model", "parts": candidate["content"]["parts"][-1:]},
-        }
-        chunks.append({**whole, "candidates": [last]})
-        return [f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks]
-
-    return stream
-
-
-def _gemini_on(
-    streamed: bool, *cities: str, question: str = "What is the weather?"
-) -> _On:
-    if streamed:
-        return _On(
-            "agenerate_content_stream",
-            "google",
-            "google-stream-generate-content",
-            _gemini_asked(question) | _GEMINI_STREAM_ROUTE_ADDS,
-            _gemini_whole(*cities),
-            _gemini_stream(*cities),
-            notes="metadata",
-        )
-    return _On(
-        "agenerate_content",
-        "google",
-        "google-generate-content",
-        _gemini_asked(question) | _GEMINI_ROUTE_ADDS,
-        _gemini_whole(*cities),
-        _gemini_stream(*cities),
-        notes="metadata",
-    )
-
-
-def _gemini_calls(reply: Any, streamed: bool) -> list[dict[str, Any]]:
-    # the turn's calls, as the caller is sent them
-    if streamed:
-        chunks = stream_events(b"".join(reply))
-    else:
-        chunks = [_written(reply) if isinstance(reply, BaseModel) else reply]
-    return [
-        part["functionCall"]
-        for chunk in chunks
-        for candidate in chunk["candidates"]
-        for part in candidate["content"]["parts"]
-    ]
-
-
-@pytest.mark.parametrize(
-    ("streamed", "converted"),
-    [(False, False), (False, True), (True, False)],
-    ids=["whole", "whole, converted by LiteLLM", "streamed"],
-)
-def test_a_gemini_turn_is_judged_on_litellms_google_routes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, streamed: bool, converted: bool
-) -> None:
-    def on(*cities: str, question: str) -> _On:
-        route = _gemini_on(streamed, *cities, question=question)
-        return replace(route, whole=_gemini_converted(*cities)) if converted else route
-
-    allowed = on("Paris", question="Weather in Paris?")
-    rejected = on("Paris", "Tokyo", question="Weather in Paris and Tokyo?")
-    refusal: HTTPException | None = None
-    refused: Any = None
-    with _sidecar("Tokyo", tmp_path) as url:
-        _, passed = _exchange(
-            _make(monkeypatch, url), allowed, _data(allowed), streamed
-        )
-        try:
-            _, refused = _exchange(
-                _make(monkeypatch, url), rejected, _data(rejected), streamed
-            )
-        except HTTPException as raised:
-            refusal = raised
-
-    # The call had no id, so the caller is handed it under the one the
-    # sidecar issued, in the form LiteLLM had the reply.
-    if not streamed:
-        assert type(passed) is type(allowed.whole())
-    [call] = _gemini_calls(passed, streamed)
-    assert call["id"].startswith("call_sentinel_")
-    assert call["args"] == {"location": "Paris"}
-    # A turn with a rejected call is refused whole, in Gemini's own error.
-    if streamed:
-        [event] = refused
-        [error] = stream_events(event.encode())
-        assert (error["error"]["code"], error["error"]["status"]) == (
-            400,
-            "INVALID_ARGUMENT",
-        )
-        assert "Tokyo is not allowed." in error["error"]["message"]
-    else:
-        assert refusal is not None
-        assert refusal.status_code == 400
-        assert "Tokyo is not allowed." in str(refusal.detail)
-
-
-@pytest.mark.parametrize("streamed", [False, True], ids=["whole", "streamed"])
-def test_the_sidecar_is_shown_a_gemini_request_without_what_litellms_route_adds(
-    monkeypatch: pytest.MonkeyPatch, streamed: bool
-) -> None:
-    on = _gemini_on(streamed, "Paris")
-    data = _data(on)
-    added = _GEMINI_STREAM_ROUTE_ADDS if streamed else _GEMINI_ROUTE_ADDS
-    replacement = _gemini_asked("A call was rejected.")
-    calls: list[Any] = []
-
-    with _serving(
-        _scripted(
-            calls,
-            _result({"action": "replace", "body": replacement}),
-            _result({"action": "pass"}),
-        )
-    ) as url:
-        _exchange(_make(monkeypatch, url), on, data, streamed)
-
-    params = calls[0]["params"]
-    assert (params["provider"], params["format"], params["model"]) == (
-        "google",
-        on.format,
-        "gemini-test",
-    )
-    # the request as Gemini reads it, the model and stream named by the path
-    assert params["body"] == _gemini_asked()
-    # the replacement is sent on, and what the route added stays as it was
-    assert {name: data[name] for name in replacement} == replacement
-    assert {name: data[name] for name in added} == added
-
-
-@pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
-@pytest.mark.parametrize("config", [{"temperature": 2}, {}, [], "", False], ids=repr)
-def test_a_gemini_request_that_sets_config_is_refused_unasked(
-    monkeypatch: pytest.MonkeyPatch, fallback: str, config: object
-) -> None:
-    # LiteLLM's Google routes take the generation settings from `config`, in
-    # place of the `generationConfig` the sidecar would judge. An empty one
-    # counts: for it LiteLLM 1.105.0 sends Gemini no settings at all.
-    calls: list[Any] = []
-    on = _gemini_on(False, "Paris")
-    data = _data(on) | {
-        "generationConfig": {"maxOutputTokens": 5},
-        "config": config,
-    }
-
-    with _serving(_scripted(calls)) as url:
-        with pytest.raises(HTTPException) as refused:
-            _exchange(
-                _make(monkeypatch, url, unreachable_fallback=fallback), on, data, False
-            )
-
-    assert refused.value.status_code == 400
-    assert "`config`" in str(refused.value.detail)
-    assert calls == []
-
-
-def _read_by_google_genai(written: bytes, status: int, content_type: str) -> list[Any]:
-    """The chunks google-genai reads from what LiteLLM answered a streamed Gemini request with."""
-    genai: Any = importlib.import_module("google.genai")
-
-    async def answer(_: HttpRequest) -> HttpResponse:
-        return HttpResponse(written, status_code=status, media_type=content_type)
-
-    async def read(url: str) -> list[Any]:
-        client = genai.Client(
-            api_key="a-key",
-            http_options={"base_url": url, "api_version": "v1beta"},
-        )
-        stream = await client.aio.models.generate_content_stream(
-            model="gemini-test", contents="What is the weather?"
-        )
-        return [chunk async for chunk in stream]
-
-    path = "/v1beta/models/gemini-test:streamGenerateContent"
-    with _serving(Starlette(routes=[Route(path, answer, methods=["POST"])])) as url:
-        return asyncio.run(read(url))
-
-
-_GEMINI_KEEPALIVE = base64.b64encode(b"\n").decode()
-
-
-@pytest.mark.parametrize(
-    "kept_alive", [False, True], ids=["at once", "after a keepalive"]
-)
-def test_a_refused_gemini_stream_is_raised_by_google_genai_from_what_litellm_writes(
-    monkeypatch: pytest.MonkeyPatch, kept_alive: bool
-) -> None:
-    on = _gemini_on(True, "Paris")
-    refusal = {"kind": "refuse", "status": 403, "message": "Not allowed."}
-    outputs = (
-        [{"kind": "release", "data": _GEMINI_KEEPALIVE}, refusal]
-        if kept_alive
-        else [refusal]
-    )
-
-    def answer(method: str, params: dict[str, Any]) -> Any:
-        if method == "judge_request":
-            return {"action": "pass", "release": "early"}
-        if method == "next_release":
-            if params["after"] == 0:
-                return {"position": len(outputs), "outputs": outputs}
-            return {"position": params["after"], "outputs": []}
-        return {"taken": True}
-
-    with _serving(_stand_in(answer)) as url:
-        _, let_go = _within(
-            10, lambda: _exchange(_make(monkeypatch, url), on, _data(on), True)
-        )
-    status, content_type, written = _as_litellm_answers(on, let_go, _data(on))
-    errors: Any = importlib.import_module("google.genai.errors")
-
-    # nothing went out, so LiteLLM answers with the refusal's status; after a
-    # keepalive, the refusal ends the stream
-    assert status == (200 if kept_alive else 403)
-    with pytest.raises(errors.ClientError) as raised:
-        _read_by_google_genai(written, status, content_type)
-    assert (raised.value.code, raised.value.status, raised.value.message) == (
-        403,
-        "PERMISSION_DENIED",
-        "Not allowed.",
-    )
-
-
-def test_a_gemini_keepalive_reaches_the_caller_before_the_reply(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    on = _gemini_on(True, "Paris")
-    [sent] = on.stream()
-
-    def answer(method: str, params: dict[str, Any]) -> Any:
-        if method == "judge_request":
-            return {"action": "pass", "release": "early"}
-        if method == "next_release":
-            released = [
-                {"kind": "release", "data": _GEMINI_KEEPALIVE},
-                {"kind": "release", "data": base64.b64encode(sent).decode()},
-                {"kind": "finished"},
-            ]
-            if params["after"] == 0:
-                return {"position": len(released), "outputs": released}
-            return {"position": params["after"], "outputs": []}
-        return {"taken": True}
-
-    with _serving(_stand_in(answer)) as url:
-        _, let_go = _within(
-            10, lambda: _exchange(_make(monkeypatch, url), on, _data(on), True)
-        )
-    proxy: Any = importlib.import_module("litellm.proxy.proxy_server")
-
-    async def write() -> list[str]:
-        written = proxy.async_data_generator(_chunks(let_go), _USER, _data(on))
-        return [part async for part in written]
-
-    # LiteLLM sends the caller whole events alone, so the keepalive goes out
-    # as one, ahead of the reply, and google-genai skips it
-    parts = asyncio.run(write())
-    assert parts == ["\n\n", sent.decode()]
-    [chunk] = _read_by_google_genai("".join(parts).encode(), 200, _EVENT_STREAM)
-    assert chunk.function_calls[0].args == {"location": "Paris"}
-
-
-@pytest.mark.parametrize("fallback", ["fail_open", "fail_closed"])
-def test_a_gemini_reply_kept_alive_then_not_judged_goes_as_unjudged_replies_do(
-    monkeypatch: pytest.MonkeyPatch, fallback: str
-) -> None:
-    on = _gemini_on(True, "Paris")
-    error = b'data: {"error": {"code": 503, "message": "Not judged.", "status": "UNAVAILABLE"}}\n\n'
-
-    def answer(method: str, params: dict[str, Any]) -> Any:
-        if method == "judge_request":
-            return {"action": "pass", "release": "early"}
-        if method == "next_release":
-            if params["after"] == 0:
-                return {
-                    "position": 1,
-                    "outputs": [{"kind": "release", "data": _GEMINI_KEEPALIVE}],
-                }
-            if params["after"] == 1:
-                ended = {
-                    "kind": "error_event",
-                    "data": base64.b64encode(error).decode(),
-                    "not_judged": "error",
-                }
-                return {"position": 2, "outputs": [ended]}
-            return {"position": params["after"], "outputs": []}
-        return {"taken": True}
-
-    with _serving(_stand_in(answer)) as url:
-        guardrail = _make(monkeypatch, url, unreachable_fallback=fallback)
-        _, reply = _within(10, lambda: _exchange(guardrail, on, _data(on), True))
-
-    # Gemini's keepalive is a blank line, and holds nothing of the reply, so
-    # the setting for a reply not judged still holds after it
-    expected = b"".join(on.stream()) if fallback == "fail_open" else error
-    assert b"".join(reply) == b"\n\n" + expected
-
-
-# A request as google-genai 3.9.0 sent it to a stand-in for the Gemini API,
-# recorded over HTTP: a tool it declares with `parameters_json_schema`, which
-# LiteLLM's rewriting of a Gemini request for another provider leaves out
-_GENAI_ASKED: dict[str, Any] = {
-    "contents": [{"parts": [{"text": "Weather?"}], "role": "user"}],
+# A Gemini request's body, as google-genai writes it
+_GEMINI_ASKED: dict[str, Any] = {
+    "contents": [{"role": "user", "parts": [{"text": "What is the weather?"}]}],
     "tools": [
         {
             "functionDeclarations": [
                 {
-                    "description": "The weather in a city.",
                     "name": "get_weather",
-                    "parameters_json_schema": {
+                    "parameters": {
                         "type": "object",
                         "properties": {"location": {"type": "string"}},
-                        "required": ["location"],
                     },
                 }
             ]
         }
     ],
-    "generationConfig": {"maxOutputTokens": 50},
 }
 
 
-@pytest.mark.parametrize("streamed", [False, True], ids=["whole", "streamed"])
-def test_a_gemini_request_litellm_would_rewrite_for_another_provider_is_refused(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, streamed: bool
-) -> None:
-    # Through LiteLLM's own app and router, with a model at an OpenAI
-    # provider. LiteLLM writes the request again as a chat completion once the
-    # sentinel has judged it, with `get_weather` taking no parameters, so the
-    # model would be given other than what was judged.
-    calls: list[Any] = []
-    asked: list[str] = []
-    method = "streamGenerateContent?alt=sse" if streamed else "generateContent"
-    with (
-        _serving(_stand_in_provider(asked)) as provider,
-        _serving(
-            _scripted(calls, _result({"action": "pass"}), _result({"taken": True}))
-        ) as sidecar,
-        _litellm_with(monkeypatch, tmp_path, provider, [{"api_base": sidecar}]),
-    ):
-        answer = _through_litellm(f"/v1beta/models/a-model:{method}", _GENAI_ASKED)
-
-    # the sentinel judged the Gemini request, and the provider was never asked
-    assert [call["method"] for call in calls][:1] == ["judge_request"]
-    assert calls[0]["params"]["format"] == (
-        "google-stream-generate-content" if streamed else "google-generate-content"
-    )
-    assert asked == []
-    assert answer.status_code == 400
-    assert "another provider" in answer.text
-    # and it is handed the refusal as how the call ended, rather than left
-    # waiting for a reply
-    [ended] = calls[1:]
-    assert (ended["method"], ended["params"]["status"]) == ("judge_reply", 400)
-
-
 @pytest.mark.parametrize(
-    ("call_type", "model", "refused"),
+    ("method", "call_type"),
     [
-        # as LiteLLM sends a Gemini request to a model it serves as Gemini
-        ("agenerate_content", "gemini/gemini-test", False),
-        ("agenerate_content_stream", "gemini/gemini-test", False),
-        ("agenerate_content", "vertex_ai/gemini-2.5-flash", False),
-        # and to one it serves by writing the request again
-        ("agenerate_content", "openai/gpt-test", True),
-        ("agenerate_content_stream", "anthropic/claude-test", True),
-        ("agenerate_content", "vertex_ai/claude-sonnet-4@20250514", True),
-        # what it then wrote, in another API
-        ("acompletion", "openai/gpt-test", True),
-        ("aresponses", "openai/gpt-test", True),
-        ("anthropic_messages", "anthropic/claude-test", True),
-        # not a model turn of an API the sentinel judges, so not a rewriting
-        ("aembedding", "openai/an-embedding", False),
+        ("generateContent", "agenerate_content"),
+        ("streamGenerateContent?alt=sse", "agenerate_content_stream"),
     ],
 )
-def test_an_attempt_litellm_rewrites_from_the_gemini_request_judged_is_refused(
-    monkeypatch: pytest.MonkeyPatch, call_type: str, model: str, refused: bool
+@pytest.mark.parametrize("passed", [False, True], ids=["refused", "let through"])
+def test_litellms_own_gemini_routes_are_not_judged(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    method: str,
+    call_type: str,
+    passed: bool,
 ) -> None:
-    # LiteLLM runs the per-attempt hook with the request as it sends it to a
-    # model, and the model's provider: Gemini's own request for a model it
-    # serves as Gemini, and for any other that request and then its rewriting
-    on = _gemini_on(False, "Paris")
-    data = _data(on)
-    errors: Any = importlib.import_module("litellm.exceptions")
+    # Through LiteLLM's own app. LiteLLM writes a request on these routes
+    # again after a guardrail has run, so the guardrail judges none: each is
+    # refused as a call type it doesn't judge, before anything reaches a
+    # provider, unless `pass_unjudged` names it.
+    calls: list[Any] = []
+    asked: list[str] = []
+    settings = {"pass_unjudged": [call_type]} if passed else {}
+    with (
+        _serving(_stand_in_provider(asked)) as provider,
+        _serving(_scripted(calls)) as sidecar,
+        _litellm_with(
+            monkeypatch, tmp_path, provider, [{"api_base": sidecar} | settings]
+        ),
+    ):
+        answer = _through_litellm(f"/v1beta/models/a-model:{method}", _GEMINI_ASKED)
 
-    async def run(url: str) -> Any:
-        guardrail = _make(monkeypatch, url)
-        try:
-            await guardrail.async_pre_call_hook(_USER, None, data, on.call_type)
-            attempt = {
-                "model": model,
-                "custom_llm_provider": model.partition("/")[0],
-                "proxy_server_request": data["proxy_server_request"],
-            }
-            return await guardrail.async_pre_call_deployment_hook(attempt, call_type)
-        finally:
-            await guardrail.aclose()
-
-    with _serving(_scripted([], _result({"action": "pass"}))) as url:
-        if refused:
-            with pytest.raises((HTTPException, errors.BadRequestError)) as refusal:
-                asyncio.run(run(url))
-            assert refusal.value.status_code == 400
-            assert "another provider" in str(
-                getattr(refusal.value, "detail", refusal.value)
-            )
-        else:
-            asyncio.run(run(url))
+    # the sentinel server is asked nothing either way
+    assert calls == []
+    if passed:
+        assert asked == ["openai-chat"]
+        assert answer.status_code == 200
+    else:
+        assert asked == []
+        assert answer.status_code == 400
+        assert f"`{call_type}`" in answer.text and "pass_unjudged" in answer.text
 
 
 # The paths of a request on LiteLLM's passthrough routes to Gemini and Vertex
@@ -6952,7 +6515,7 @@ def test_a_gemini_turn_on_litellms_passthrough_routes_is_refused_unasked(
     user = importlib.import_module("litellm.proxy._types").UserAPIKeyAuth(
         user_id="user-1", request_route=route
     )
-    data: dict[str, Any] = {"contents": _gemini_asked()["contents"]}
+    data: dict[str, Any] = {"contents": _GEMINI_ASKED["contents"]}
     as_sent = json.loads(json.dumps(data))
     logging_obj = object()
     data["litellm_logging_obj"] = logging_obj
@@ -7002,7 +6565,7 @@ def test_litellm_refuses_a_gemini_turn_on_its_passthrough_route_and_forwards_the
             transport=httpx.ASGITransport(app=proxy.app), base_url="http://litellm"
         ) as client:
             return await client.post(
-                path, json=_gemini_asked(), headers={"x-irid": "an-irid"}, timeout=30
+                path, json=_GEMINI_ASKED, headers={"x-irid": "an-irid"}, timeout=30
             )
 
     stand_in = Starlette(routes=[Route("/{rest:path}", google, methods=["POST"])])

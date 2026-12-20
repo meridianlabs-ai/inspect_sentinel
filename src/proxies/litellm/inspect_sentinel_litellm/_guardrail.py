@@ -31,7 +31,6 @@ import collections
 import dataclasses
 import importlib
 import importlib.metadata
-import inspect
 import json
 import logging
 import posixpath
@@ -52,7 +51,6 @@ import aiohttp
 import httpx
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from litellm.exceptions import BadRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms.litellm_proxy.skills.constants import (  # pyright: ignore[reportMissingTypeStubs]
     LITELLM_SKILL_ID_PREFIX,
@@ -78,11 +76,6 @@ _RESPONSES = "openai-responses"
 # OpenAI's native compaction: a Responses request with a reply of its own
 _COMPACT = "openai-responses-compact"
 _CHAT = "openai-chat"
-# Gemini's `generateContent` and `streamGenerateContent`, which take the same
-# body: the route alone says whether the reply is a stream
-_GEMINI = "google-generate-content"
-_GEMINI_STREAM = "google-stream-generate-content"
-_GEMINI_FORMATS = frozenset({_GEMINI, _GEMINI_STREAM})
 # LiteLLM's name for the route a request came in on, and what a body on that
 # route is written in whichever provider serves the model: whose API, and which.
 # These are the call types the guardrail judges. A call of any other type is
@@ -96,17 +89,7 @@ _APIS: dict[str, tuple[str, str]] = {
     "responses": ("openai", _RESPONSES),
     "acompact_responses": ("openai", _COMPACT),
     "compact_responses": ("openai", _COMPACT),
-    "agenerate_content": ("google", _GEMINI),
-    "generate_content": ("google", _GEMINI),
-    "agenerate_content_stream": ("google", _GEMINI_STREAM),
-    "generate_content_stream": ("google", _GEMINI_STREAM),
 }
-# The fields LiteLLM's Google routes add to a request: the model named in the
-# path, and on the stream route `stream` and LiteLLM's own flags for writing
-# the stream, which start with `_litellm_`. None of them is Gemini's, so the
-# sidecar is shown none, and a replaced request keeps them as they were.
-_GEMINI_ROUTE_FIELDS = frozenset({"model", "stream"})
-_LITELLM_FLAG = "_litellm_"
 # LiteLLM's name for a request on one of its passthrough routes, which forward
 # any path to a provider. LiteLLM shows a guardrail the request but never the
 # reply on its own passthrough routes, so a model turn on them can't be judged.
@@ -301,29 +284,6 @@ _REWRITTEN_FROM = frozenset(
         "supports_system_message",
     }
 )
-# The same on LiteLLM's Google routes, where LiteLLM takes the request's
-# generation settings from `config`, in place of Gemini's own
-# `generationConfig`, which is what the sidecar reads. Any `config` but null
-# counts, an empty one too: LiteLLM 1.105.0 and 1.108.33 send Gemini no
-# settings for `"config": {}`, so a `maxOutputTokens` the sidecar judged is
-# gone, where 1.113.6 and 1.114.1 fall back to `generationConfig`.
-_GEMINI_CONFIG = "config"
-# Gemini's name for each status of an error, as google-genai reads it; any
-# other client error fails a precondition, and any other server error is
-# internal
-_GOOGLE_STATUSES = {
-    400: "INVALID_ARGUMENT",
-    401: "UNAUTHENTICATED",
-    403: "PERMISSION_DENIED",
-    404: "NOT_FOUND",
-    409: "ABORTED",
-    429: "RESOURCE_EXHAUSTED",
-    499: "CANCELLED",
-    500: "INTERNAL",
-    501: "UNIMPLEMENTED",
-    503: "UNAVAILABLE",
-    504: "DEADLINE_EXCEEDED",
-}
 # the code a failed Responses stream gives for each status of a refusal, as
 # LiteLLM's own failed event gives them; any other client error is an
 # invalid request, and only a server error is one a client tries again
@@ -339,24 +299,8 @@ _ERROR_CODES = {
 _GEMINI_PASSTHROUGH_REFUSED = (
     "LiteLLM never shows a guardrail the reply on its Gemini and Vertex AI "
     "passthrough routes, so a model request on them can't be judged, and is "
-    "refused. Send it to a route the sentinel judges: LiteLLM's own Gemini "
-    "route, /v1beta/models/<model>:generateContent or :streamGenerateContent, "
-    "or its /chat/completions or /responses route."
-)
-# The refusal of an attempt at a model that LiteLLM serves on a Gemini route
-# by writing the request again in another provider's API, after the sidecar
-# judged it. What it writes is not what was judged: of a request as
-# google-genai sends it, LiteLLM 1.105.0 and 1.113.6 leave out the parameters
-# of each tool, the searches Gemini ran, and which functions are allowed, and
-# 1.105.0 the images and files too (measured through LiteLLM's own app, with a
-# stand-in OpenAI provider).
-_GEMINI_REWRITTEN = (
-    "LiteLLM serves this model on its Gemini route by writing the request "
-    "again for another provider, after the sentinel judged it, and what it "
-    "writes is not what was judged: it can leave out a tool's parameters, "
-    "images and files. So the call is refused. Send it on the route for the "
-    "model's own API, such as /chat/completions, or serve LiteLLM's Gemini "
-    "routes with a Gemini model."
+    "refused. Send it to a route the sentinel judges, /chat/completions or "
+    "/v1/messages, which LiteLLM serves Gemini models on."
 )
 _GATEWAY_TOOLS = (
     "A request with an MCP tool that LiteLLM's MCP gateway would run can't be "
@@ -459,40 +403,6 @@ def _gateway_runs(tools: object) -> bool:
     return bool(claims(tools=listed))
 
 
-def _litellm_rewrites(sent: dict[str, Any]) -> bool:
-    # Whether LiteLLM would write a Gemini request again in another API for
-    # the model of an attempt, by the test LiteLLM itself makes before it
-    # sends one: whether it has a handler of Gemini's API for the model and
-    # its provider. False where that can't be told: where the attempt names
-    # no provider, LiteLLM's test can't be asked, or the provider is a handler
-    # of the operator's own, which later releases may hand the request as it
-    # is. The attempt LiteLLM then makes in another API is refused instead.
-    provider, model = sent.get("custom_llm_provider"), sent.get("model")
-    if not isinstance(provider, str) or not isinstance(model, str):
-        return False
-    try:
-        litellm: Any = importlib.import_module("litellm")
-        test: Any = importlib.import_module(
-            "litellm.utils"
-        ).ProviderConfigManager.get_provider_google_genai_generate_content_config
-        if any(
-            item.get("provider") == provider for item in litellm.custom_provider_map
-        ):
-            return False
-        asked: dict[str, Any] = {
-            "model": model.removeprefix(f"{provider}/"),
-            "provider": litellm.LlmProviders(provider),
-        }
-    except (ImportError, AttributeError, ValueError):
-        return False
-    if "litellm_params" in inspect.signature(test).parameters:
-        # what later releases tell a Gemini model on Vertex AI by
-        asked["litellm_params"] = {
-            name: sent.get(name) for name in ("base_model", "api_base")
-        }
-    return test(**asked) is None
-
-
 def _refuse_gemini_passthrough_generation(route: object) -> None:
     # `route` is the path LiteLLM was called on, which LiteLLM sets on the
     # caller's key. A passthrough route forwards the rest of the path as
@@ -588,7 +498,7 @@ _SETTINGS_BY_NAME: dict[str, dict[str, Any]] = {}
 class LiteLLMGuardrail(CustomGuardrail):
     """Puts each of LiteLLM's model requests and replies to a sentinel sidecar.
 
-    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes, and to its Gemini routes. A model request on LiteLLM's passthrough routes to Gemini and Vertex AI is refused, since LiteLLM never shows a guardrail its reply, even when `pass_unjudged` names `pass_through_endpoint`. A call of any other LiteLLM call type is refused, unless `pass_unjudged` names its type, and then it goes on unread.
+    The requests it reads are those to LiteLLM's `/v1/messages`, `/chat/completions`, `/responses` and `/responses/compact` routes. A call of any other LiteLLM call type is refused, unless `pass_unjudged` names its type, and then it goes on unread. That includes LiteLLM's own Gemini routes, `agenerate_content` and `agenerate_content_stream`, on which LiteLLM writes the request again after a guardrail has run. A model request on LiteLLM's passthrough routes to Gemini and Vertex AI is refused even when `pass_unjudged` names `pass_through_endpoint`, since LiteLLM never shows a guardrail its reply.
 
     A sentinel that is on by default, with LiteLLM's `default_on`, runs on every request LiteLLM shows it, and no request, key or team opts out. It judges the kinds of call above, and refuses the rest, or passes those `pass_unjudged` names. One that is not on by default is shown the requests LiteLLM chooses, those of a request or key that names it.
 
@@ -768,8 +678,6 @@ class LiteLLMGuardrail(CustomGuardrail):
             for name in _REWRITTEN_FROM
             if data.get(name) not in (None, "", {}, [])
         )
-        if api[1] in _GEMINI_FORMATS and data.get(_GEMINI_CONFIG) is not None:
-            rewritten = sorted([*rewritten, _GEMINI_CONFIG])
         if rewritten:
             # Refused whatever `unreachable_fallback` says, since nothing could
             # judge what the provider would be sent
@@ -814,7 +722,7 @@ class LiteLLMGuardrail(CustomGuardrail):
             raise HTTPException(400, _NO_RECORD)
         try:
             record = _record(data)
-            sent = _body(data, record, api[1])
+            sent = _body(data, record)
             shown, as_sent = _readable_request(api[1], sent)
             headers = _headers(record)
             told: dict[str, Any] = {
@@ -1052,16 +960,12 @@ class LiteLLMGuardrail(CustomGuardrail):
 
         LiteLLM runs this as it sends each attempt at a request to a model, its retries and fallbacks among them. A guardrail switched on for the request, proxy-wide, by the request, key or team, or on the first model asked for, was shown the request before any attempt, and lets the attempt go. One switched on only for a model that LiteLLM applies only here, on a fallback, or for every call on the image generation, moderation, speech and rerank routes, was never shown the request, and its reply hooks may never run, so the attempt is refused with an error that names the call type and says how to switch the guardrail on.
 
-        It also refuses an attempt LiteLLM wrote again in another provider's API from a Gemini request the sentinel judged.
-
         Raises:
-            HTTPException: The guardrail was switched on only for this model, and was never shown the request, or LiteLLM would write the attempt's Gemini request again for another provider.
-            BadRequestError: The attempt is a Gemini request that LiteLLM wrote again for another provider. It is LiteLLM's own error for a bad request.
+            HTTPException: The guardrail was switched on only for this model, and was never shown the request.
         """
         if not isinstance(kwargs, dict):
             return kwargs
         sent = cast("dict[str, Any]", kwargs)
-        self._refuse_rewritten_gemini(sent, call_type)
         named: Any = sent.get("guardrails")
         # LiteLLM takes a model's guardrails as a list or as one name
         if isinstance(named, str):
@@ -1089,41 +993,6 @@ class LiteLLMGuardrail(CustomGuardrail):
             return sent
         raise HTTPException(
             400, _not_shown(str(getattr(call_type, "value", call_type)))
-        )
-
-    def _refuse_rewritten_gemini(self, sent: dict[str, Any], call_type: Any) -> None:
-        # LiteLLM serves a model that isn't Gemini on its Gemini routes by
-        # writing the request again as a chat completion, after the sidecar
-        # judged it. It runs this hook twice for such an attempt: with the
-        # Gemini request and the model's provider, and then, inside its own
-        # call, with what it wrote, under that API's call type. An attempt at
-        # a model LiteLLM serves as Gemini comes once, and goes on.
-        api = _APIS.get(str(getattr(call_type, "value", call_type)))
-        if api is None:
-            return
-        exchanges = _exchanges(sent)
-        if exchanges is None or not any(
-            self._same_name(entry.owner) and entry.told["format"] in _GEMINI_FORMATS
-            for entry in exchanges.entries
-        ):
-            # not a request this guardrail's sidecar judged as Gemini's
-            return
-        # Both refusals hold whatever `unreachable_fallback` says, since
-        # nothing judged what the provider would be sent.
-        if api[1] in _GEMINI_FORMATS:
-            if _litellm_rewrites(sent):
-                raise HTTPException(400, _GEMINI_REWRITTEN)
-            return
-        # A model turn in another API than the one judged: LiteLLM's own
-        # rewriting, whatever its test said above. LiteLLM writes any error
-        # from inside its call but one of its own as a provider's failure. Its
-        # own bad request goes to the caller as a 400 from LiteLLM 1.113.6;
-        # 1.105.0 writes that too as a failure, a 500 it tries again, which
-        # is why the attempt is refused above where that can be told.
-        raise BadRequestError(
-            message=_GEMINI_REWRITTEN,
-            model=str(sent.get("model") or ""),
-            llm_provider=str(sent.get("custom_llm_provider") or ""),
         )
 
     async def async_post_call_success_deployment_hook(
@@ -1585,11 +1454,11 @@ class _Relay:
                     kind = output.get("kind")
                     if kind == "release":
                         data = _decoded(output)
-                        if _only_keepalive(data):
+                        if _only_comments(data):
                             # a keepalive holds nothing, so the reply may still
                             # be let through unjudged after it
                             committed = True
-                            yield _whole_event(data)
+                            yield data
                             continue
                         for chunk in _released(data, self._format, self._samples()):
                             if not sent:
@@ -2071,7 +1940,7 @@ def _record(data: dict[str, Any]) -> dict[str, Any]:
     return cast("dict[str, Any]", record)
 
 
-def _body(data: dict[str, Any], record: dict[str, Any], format: str) -> dict[str, Any]:
+def _body(data: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     # `data` holds the request's own fields among LiteLLM's working state, some
     # of which is not JSON. The fields that are the request's are those in
     # LiteLLM's record of what the caller sent. Their values are taken from
@@ -2087,12 +1956,6 @@ def _body(data: dict[str, Any], record: dict[str, Any], format: str) -> dict[str
     own = {"litellm_metadata"} if "litellm_metadata" in data else {"metadata"}
     hidden = own | _NOT_SHOWN | set(all_litellm_params)
     asked = cast("dict[str, Any]", sent)
-    if format in _GEMINI_FORMATS:
-        asked = {
-            name: value
-            for name, value in asked.items()
-            if name not in _GEMINI_ROUTE_FIELDS and not name.startswith(_LITELLM_FLAG)
-        }
     # `stream` alone is the caller's own value: the caller reads its reply in
     # the mode it asked for, whatever an earlier guardrail made of the field.
     return {
@@ -2495,7 +2358,7 @@ def _refused_mid_stream(held: list[Any], refused: HTTPException, format: str) ->
     # provider's SDK raises on, in the provider's own form.
     if format == _RESPONSES:
         return _response_failed(held, refused)
-    if format == _CHAT or format in _GEMINI_FORMATS:
+    if format == _CHAT:
         return _refused_stream(held, refused, format)
     error = {
         "type": "error",
@@ -2504,21 +2367,10 @@ def _refused_mid_stream(held: list[Any], refused: HTTPException, format: str) ->
     return f"event: error\ndata: {json.dumps(error)}\n\n".encode()
 
 
-def _only_keepalive(data: bytes) -> bool:
-    # a keepalive: SSE comments and blank lines, and nothing else. Gemini's is
-    # a blank line, since google-genai reads a comment as JSON.
-    lines = _LINE_END.split(data.decode())
-    return bool(data) and all(line.startswith(":") for line in lines if line)
-
-
-def _whole_event(keepalive: bytes) -> bytes:
-    # LiteLLM's Google routes send the caller a stream only in whole events,
-    # and hold back what doesn't end one until more comes. Gemini's keepalive,
-    # one blank line, ends none, so it goes out as two, which google-genai
-    # skips as it skips one.
-    if keepalive.endswith((b"\n\n", b"\r\n\r\n", b"\r\r")):
-        return keepalive
-    return keepalive + b"\n"
+def _only_comments(data: bytes) -> bool:
+    # a keepalive: SSE comments, and nothing else
+    lines = [line for line in _LINE_END.split(data.decode()) if line]
+    return bool(lines) and all(line.startswith(":") for line in lines)
 
 
 def _passes_bytes_on() -> bool:
@@ -2583,15 +2435,6 @@ def _refused_stream(held: list[Any], refused: HTTPException, format: str) -> Any
     if format == _RESPONSES:
         # a Responses client is told of a failed response by its own event
         return _response_failed(held, refused)
-    if format in _GEMINI_FORMATS:
-        # Gemini's own error, which LiteLLM sends whole under its code and
-        # google-genai raises on in a stream too
-        status = refused.status_code
-        named = _GOOGLE_STATUSES.get(
-            status, "INTERNAL" if status >= 500 else "FAILED_PRECONDITION"
-        )
-        gemini = {"code": status, "message": str(refused.detail), "status": named}
-        return f"data: {json.dumps({'error': gemini})}\n\n"
     error: dict[str, Any] = {
         "message": str(refused.detail),
         "type": _error_code(refused.status_code),
