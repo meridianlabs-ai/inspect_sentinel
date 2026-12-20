@@ -7,7 +7,14 @@ import copy
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol, TypeAlias, cast
 
-from ._wire import LINE_END_KEPT, Format, StreamEvent, UnreadableError, stream_event
+from ._wire import (
+    GEMINI_FORMATS,
+    LINE_END_KEPT,
+    Format,
+    StreamEvent,
+    UnreadableError,
+    stream_event,
+)
 
 
 class EventReader:
@@ -223,6 +230,52 @@ class ResponsesTurn:
         return "release" if kind in self._RELEASED[item_type] else "held"
 
 
+class GeminiTurn:
+    """A Gemini `streamGenerateContent` reply stream: chunks that hold only text and reasoning go out as they arrive."""
+
+    # what a chunk, its candidate and the candidate's parts can hold for the
+    # chunk to go out as it arrives
+    _CHUNK = frozenset({"candidates", "usageMetadata", "modelVersion", "responseId"})
+    _CANDIDATE = frozenset({"content", "index"})
+    _PART = frozenset({"text", "thought", "thoughtSignature"})
+
+    def place(self, event: StreamEvent) -> Role:
+        if all(not line for line, _ in event.lines):
+            # google-genai skips a blank line, but reads a comment as JSON
+            return "filler"
+        data = event.data
+        if data is None or set(data) - self._CHUNK:
+            return "held"
+        if any(not line.startswith("data: ") for line, _ in event.lines if line):
+            return "held"
+        candidates: object = data.get("candidates")
+        if (
+            not isinstance(candidates, list)
+            or len(cast("list[object]", candidates)) != 1
+        ):
+            return "held"
+        candidate: object = cast("list[object]", candidates)[0]
+        if not isinstance(candidate, dict):
+            return "held"
+        entry = cast("dict[str, Any]", candidate)
+        if set(entry) - self._CANDIDATE or entry.get("index", 0) != 0:
+            return "held"
+        content: object = entry.get("content")
+        if not isinstance(content, dict):
+            return "held"
+        parts: object = cast("dict[str, Any]", content).get("parts")
+        if cast("dict[str, Any]", content).get("role", "model") != "model" or not (
+            isinstance(parts, list)
+            and all(
+                isinstance(part, dict)
+                and set(cast("dict[str, Any]", part)) <= self._PART
+                for part in cast("list[object]", parts)
+            )
+        ):
+            return "held"
+        return "release"
+
+
 class ClientCheck:
     """Gives each event released early to the provider SDK's own accumulator first, as a client's SDK will take it, so that an event it can't take is never sent."""
 
@@ -241,6 +294,8 @@ class ClientCheck:
             )
 
             self._state = ResponseStreamState(input_tools=omit, text_format=omit)
+        elif format in GEMINI_FORMATS:
+            pass
         else:
             import inspect
 
@@ -281,6 +336,13 @@ class ClientCheck:
 
             self._state.handle_event(
                 construct_type(type_=cast(Any, ResponseStreamEvent), value=data)
+            )
+        elif self._format in GEMINI_FORMATS:
+            # as google-genai builds each chunk it receives
+            from google.genai.types import GenerateContentResponse
+
+            GenerateContentResponse._from_response(  # pyright: ignore[reportPrivateUsage]
+                response=data, kwargs={}
             )
         elif data.get("type") not in ("ping", "error"):
             from anthropic._models import construct_type

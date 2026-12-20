@@ -97,6 +97,9 @@ anthropic = ["anthropic>=2.0.0"]
 # higher, so the extra names it too.
 scout = ["inspect-scout>=0.6.4"]
 openai = ["openai>=3.4.0"]
+# inspect-ai's Gemini converters read a reply with google-genai's types. 3.3.0
+# is the floor of inspect-ai's own Google provider.
+google = ["google-genai>=3.3.0"]
 # The docs tools are in `doc`, which `dev` leaves out: CI installs `dev` and
 # never builds the docs, and quarto-cli has no wheel, so installing it builds it
 # from source.
@@ -108,10 +111,10 @@ dev = [
     "pytest-timeout>=2.4.0",
     # async tests run on both anyio backends (tests/conftest.py)
     "trio",
-    # the sidecar's tests read recorded Anthropic and OpenAI traffic, call its
-    # server through httpx and its Envoy shim through grpcio, and hold its
-    # answers to its schema file
-    "inspect_sentinel[anthropic,envoy,openai,server]",
+    # the sidecar's tests read recorded Anthropic, OpenAI and Gemini traffic,
+    # call its server through httpx and its Envoy shim through grpcio, and
+    # hold its answers to its schema file
+    "inspect_sentinel[anthropic,envoy,google,openai,server]",
     # the Envoy shim's generated code is typed against these
     "types-grpcio",
     "types-protobuf",
