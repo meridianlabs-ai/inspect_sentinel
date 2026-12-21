@@ -23,9 +23,9 @@ from inspect_sentinel.sidecar._handler import PENDING
 from inspect_sentinel.sidecar._ui_api import read_calls
 from inspect_sentinel.sidecar._ui_calls import (
     BASE_SECONDS,
-    JUDGING_BINS,
-    JUDGING_EDGES,
     RING_LENGTH,
+    TIME_BINS,
+    TIME_EDGES,
     WINDOWS,
     CallCounts,
 )
@@ -266,7 +266,7 @@ def _bin_of(seconds: float) -> tuple[float, float]:
     # the lower and upper edges of the bin `seconds` falls in, by the edges
     # themselves: a bin holds its lower edge and not its upper
     lower = 0.0
-    for edge in JUDGING_EDGES:
+    for edge in TIME_EDGES:
         if seconds < edge:
             return lower, edge
         lower = edge
@@ -293,10 +293,10 @@ _STEP = 10.0**0.1
 
 
 def test_the_bins_run_from_a_millisecond_to_1000_seconds_ten_a_decade() -> None:
-    assert JUDGING_BINS == len(JUDGING_EDGES) + 1 == 62
-    assert (JUDGING_EDGES[0], JUDGING_EDGES[-1]) == (0.001, 1000.0)
-    assert JUDGING_EDGES[10::10] == (0.01, 0.1, 1.0, 10.0, 100.0, 1000.0)
-    assert all(b / a == pytest.approx(_STEP) for a, b in pairwise(JUDGING_EDGES))
+    assert TIME_BINS == len(TIME_EDGES) + 1 == 62
+    assert (TIME_EDGES[0], TIME_EDGES[-1]) == (0.001, 1000.0)
+    assert TIME_EDGES[10::10] == (0.01, 0.1, 1.0, 10.0, 100.0, 1000.0)
+    assert all(b / a == pytest.approx(_STEP) for a, b in pairwise(TIME_EDGES))
 
 
 def _geometric(lower: float, into: float) -> float:
@@ -396,9 +396,9 @@ def test_a_percentile_is_within_its_bin_of_the_exact_one(seed: int) -> None:
     for fraction, read in [(0.5, p50), (0.95, p95)]:
         exact = _nth(times, fraction)
         assert read is not None and _in_bin_of(read, exact)
-        if JUDGING_EDGES[0] <= exact < JUDGING_EDGES[-1]:
+        if TIME_EDGES[0] <= exact < TIME_EDGES[-1]:
             assert 1 / _STEP <= read / exact <= _STEP * (1 + 1e-12)
-        elif exact < JUDGING_EDGES[0]:
+        elif exact < TIME_EDGES[0]:
             assert abs(read - exact) <= 0.001
         else:
             assert read == 1000.0 <= exact
