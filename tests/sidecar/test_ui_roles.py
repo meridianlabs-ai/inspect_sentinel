@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import anyio
 import pytest
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import (
     ChatMessage,
     GenerateConfig,
@@ -22,6 +23,7 @@ from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeGenerate
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, SidecarHost
+from inspect_sentinel.sidecar import _host as sidecar_host
 from inspect_sentinel.sidecar._host import ModelUsed, noting_models
 from inspect_sentinel.sidecar._ui_api import read_model_roles
 from inspect_sentinel.sidecar._ui_models import UiModelRoles
@@ -65,6 +67,38 @@ class _Billing(ModelAPI):
 
     def connection_key(self) -> str:
         return ACCOUNT if self.model_name.startswith("shared-") else self.model_name
+
+
+@modelapi(name="needs-key")
+class _NeedsKey(ModelAPI):
+    # a provider whose API key isn't set, as inspect_ai's own refuse to be made
+    def __init__(self, model_name: str, **kwargs: Any) -> None:
+        raise PrerequisiteError(f"needs-key/{model_name} needs NEEDS_KEY_API_KEY set.")
+
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        raise AssertionError("never made")
+
+
+@modelapi(name="unkeyed")
+class _Unkeyed(ModelAPI):
+    # a provider whose connection pool key can't be made
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        raise AssertionError("never called")
+
+    def connection_key(self) -> str:
+        raise LookupError("no account for this model")
 
 
 def _counting(host: SidecarHost) -> RoleCounts:
@@ -219,6 +253,171 @@ async def test_roles_sharing_a_pool_show_one_pool_and_its_calls_in_flight() -> N
     assert "secret" not in after.model_dump_json()
 
 
+async def _raised(host: SidecarHost, **named: Any) -> tuple[type, str]:
+    with pytest.raises(Exception) as raised:
+        await host.generate("one two", **named)
+    return type(raised.value), str(raised.value)
+
+
+@pytest.mark.anyio
+@_ON_ASYNCIO
+@pytest.mark.parametrize(
+    "named",
+    [
+        pytest.param({"role": "made-up"}, id="a role not configured"),
+        pytest.param({"model": "no-such-provider/x"}, id="an unknown provider"),
+        pytest.param({"model": "needs-key/x"}, id="a missing API key"),
+        pytest.param({"model": "unkeyed/x"}, id="a pool key that raises"),
+    ],
+)
+async def test_a_call_that_never_reaches_a_model_is_counted_failed_and_raises_unchanged(
+    named: dict[str, Any],
+) -> None:
+    uncounted = await _raised(SidecarHost({"monitor": "billing/a"}), **named)
+    host = SidecarHost({"monitor": "billing/a"})
+    counts = _counting(host)
+
+    counted = await _raised(host, **named)
+
+    assert counted == uncounted
+    read = _read(counts)
+    assert read.other is not None
+    assert (read.other.calls, read.other.failed) == (1, 1)
+    assert _used(_row(read, "monitor")) == (0, 0, 0, 0)
+    assert _row(read, "monitor")["connections"] == 0
+
+
+@pytest.mark.anyio
+@_ON_ASYNCIO
+async def test_a_call_ends_out_of_flight_even_if_adding_its_usage_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuses(*args: Any) -> None:
+        raise RuntimeError("usage refused")
+
+    monkeypatch.setattr(sidecar_host, "add_usage", refuses)
+    host = SidecarHost({"monitor": "billing/a"})
+    counts = _counting(host)
+
+    with noting_models(), pytest.raises(RuntimeError, match="usage refused"):
+        await host.generate("one two")
+
+    row = _row(_read(counts), "monitor")
+    assert row["connections"] == 0
+    # the model's call itself returned, billed, before the host's own
+    # bookkeeping raised
+    assert _used(row) == (1, 0, 2, 2)
+
+
+@pytest.mark.anyio
+@_ON_ASYNCIO
+async def test_a_call_cancelled_after_it_was_billed_adds_what_it_was_billed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect_ai.hooks._hooks as hooks
+
+    billed = anyio.Event()
+
+    async def held(**kwargs: Any) -> None:
+        # inspect_ai has counted the call's usage, and tells its hooks of it
+        billed.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(hooks, "emit_model_usage", held)
+    host = SidecarHost({"monitor": "billing/a"})
+    counts = _counting(host)
+
+    with noting_models() as noted:
+        async with anyio.create_task_group() as group:
+            group.start_soon(lambda: host.generate("one two three"))
+            await billed.wait()
+            group.cancel_scope.cancel()
+
+    row = _row(_read(counts), "monitor")
+    assert _used(row) == (1, 0, 3, 2)
+    assert row["connections"] == 0
+    # as the record log has it
+    usage = noted.billed[ModelUsed("monitor", "billing/a")]
+    assert (usage.input_tokens, usage.output_tokens) == (3, 2)
+
+
+@pytest.mark.anyio
+@_ON_ASYNCIO
+async def test_connections_pass_the_limit_while_calls_wait_for_one() -> None:
+    _GATE[:] = [anyio.Event()]
+    host = SidecarHost(
+        {
+            "monitor": ModelConfig(
+                model="billing/one-at-a-time", config=GenerateConfig(max_connections=1)
+            )
+        }
+    )
+    counts = _counting(host)
+    during: UiModelRoles | None = None
+
+    async with anyio.create_task_group() as group:
+        for n in range(3):
+            group.start_soon(host.generate, f"wait {n}")
+        await anyio.wait_all_tasks_blocked()
+        during = _read(counts)
+        _GATE[0].set()
+
+    assert during is not None
+    row = _row(during, "monitor")
+    assert (row["connections"], row["max_connections"]) == (3, 1)
+    assert _row(_read(counts), "monitor")["connections"] == 0
+
+
+@pytest.mark.parametrize(
+    ("connections", "limit", "adaptive"),
+    [
+        pytest.param({"max_connections": 6}, 6, None, id="set by the operator"),
+        pytest.param(
+            {"adaptive_connections": False}, 10, None, id="the provider's default"
+        ),
+        pytest.param({"adaptive_connections": 40}, None, 40, id="adapting"),
+    ],
+)
+def test_a_pools_limit_is_the_operators_the_providers_or_adapting(
+    connections: dict[str, Any], limit: int | None, adaptive: int | None
+) -> None:
+    host = SidecarHost(
+        {
+            "monitor": ModelConfig(
+                model="billing/a", config=GenerateConfig(**connections)
+            )
+        }
+    )
+
+    (row,) = host.role_rows()
+
+    # inspect_ai's default for a provider that sets none of its own
+    assert (row.max_connections, row.adaptive_max_connections) == (limit, adaptive)
+
+
+@pytest.mark.parametrize("default", [RuntimeError("no default"), 0])
+def test_a_providers_default_that_cant_be_read_is_no_limit(
+    default: BaseException | int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def read(self: ModelAPI) -> int:
+        if isinstance(default, BaseException):
+            raise default
+        return default
+
+    host = SidecarHost(
+        {
+            "monitor": ModelConfig(
+                model="billing/a", config=GenerateConfig(adaptive_connections=False)
+            )
+        }
+    )
+    monkeypatch.setattr(ModelAPI, "max_connections", read)
+
+    (row,) = host.role_rows()
+
+    assert row.max_connections is None
+
+
 @pytest.mark.anyio
 @_ON_ASYNCIO
 async def test_a_role_not_configured_adds_no_row() -> None:
@@ -292,16 +491,14 @@ class _Lines:
         return [json.loads(line) for line in self.lines]
 
 
-# what differs between two runs however they are counted
-_VARYING = frozenset(
-    {"time", "judging_time", "record_log", "id", "sequence", "sample_sequence"}
-)
+_CLOCKED = frozenset({"time", "judging_time", "record_log"})
+"""The only keys of the record log's entries that differ between two runs of the same traffic, counted or not: when each entry was written, how long the judging took, and the id of each run's record log. Every other key, and the entries' order, is compared."""
 
 
 def _steady(entry: Any) -> Any:
     if isinstance(entry, dict):
         return {
-            key: None if key in _VARYING else _steady(value)
+            key: None if key in _CLOCKED else _steady(value)
             for key, value in cast(dict[str, Any], entry).items()
         }
     if isinstance(entry, list):
@@ -311,9 +508,11 @@ def _steady(entry: Any) -> Any:
 
 @pytest.mark.anyio
 @_ON_ASYNCIO
-async def test_counting_roles_leaves_the_outcome_and_the_record_log_as_they_were() -> (
+async def test_counting_roles_leaves_the_outcomes_and_the_record_log_in_order_but_for_its_clock() -> (
     None
 ):
+    # the same traffic, uncounted and counted: the entries are compared in the
+    # order written, with only the keys in _CLOCKED masked
     runs: list[tuple[list[str], list[str]]] = []
     billed: list[tuple[int, int]] = []
     for counting in (False, True):
@@ -331,7 +530,7 @@ async def test_counting_roles_leaves_the_outcome_and_the_record_log_as_they_were
                 repr(await handler.reply(reply(message(weather("Oslo")), id=f"c-{n}")))
             )
         entries = lines.entries(handler)
-        runs.append((answers, sorted(json.dumps(_steady(e)) for e in entries)))
+        runs.append((answers, [json.dumps(_steady(e)) for e in entries]))
         if counts is not None:
             row = _row(_read(counts), "monitor")
             billed.append((row["input_tokens"], row["output_tokens"]))
