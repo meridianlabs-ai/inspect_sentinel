@@ -711,6 +711,7 @@ class Handler:
         self._group: anyio.abc.TaskGroup | None = None
         self._release: Literal["whole", "early"] = release
         self._keepalive = keepalive
+        self._sentinel = sentinel
         self._protocol = resolve_sentinel(sentinel)
         self._sentinel_name = registry_unqualified_name(registry_info(self._protocol))
         # a stage nothing watches is never built, as in Inspect's own process
@@ -789,23 +790,33 @@ class Handler:
             else type(record_log).__name__,
         }
         if self._entries is not None:
-            # as the record log has always written it, without these
-            settings = {
-                name: value
-                for name, value in self._settings.items()
-                if name not in ("sample_expiry", "record_log")
-            }
-            # what another host's endpoints are isn't known
-            endpoints = (
-                self._host.endpoints if isinstance(self._host, SidecarHost) else None
-            )
             # the first entry, written once the handler is whole; made by the
             # writer, so that one that can't be made is lost, as any entry is
-            self._entries.write(
-                "start",
-                None,
-                lambda: start_fields(sentinel_config(sentinel), settings, endpoints),
-            )
+            self._entries.write("start", None, self.start_entry)
+
+    def start_entry(self) -> dict[str, Any]:
+        """The fields of its record log's `start` entry, as `start_fields` makes them, whether or not it writes a record log: the versions, the host, the sentinel's configuration, its settings, and a `SidecarHost`'s endpoints."""
+        # as the record log has always written it, without these
+        settings = {
+            name: value
+            for name, value in self._settings.items()
+            if name not in ("sample_expiry", "record_log")
+        }
+        # what another host's endpoints are isn't known
+        endpoints = (
+            self._host.endpoints if isinstance(self._host, SidecarHost) else None
+        )
+        return start_fields(sentinel_config(self._sentinel), settings, endpoints)
+
+    @property
+    def sentinel(self) -> Sentinels:
+        """The monitors and protocols the handler was created with, as given."""
+        return self._sentinel
+
+    @property
+    def host(self) -> HostNative:
+        """The host the handler's sentinel runs with."""
+        return self._host
 
     @property
     def settings(self) -> dict[str, Any]:

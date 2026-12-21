@@ -262,6 +262,7 @@ class SidecarHost:
         everywhere = judge_model_settings(
             generate_config or GenerateConfig(), "generate_config"
         )
+        self._generate_config = everywhere
         self._settings = _call_settings(everywhere)
         self._connections = _Connections.of(everywhere) or _Connections(
             None, AdaptiveConcurrency(max=ADAPTIVE_CONNECTIONS)
@@ -295,6 +296,11 @@ class SidecarHost:
     def roles(self) -> dict[str, str]:
         """The model each role generates with."""
         return {name: str(role.model) for name, role in self._roles.items()}
+
+    @property
+    def generate_config(self) -> GenerateConfig:
+        """The operator's settings for every judge model, as given. A copy."""
+        return self._generate_config.model_copy(deep=True)
 
     @property
     def endpoints(self) -> dict[str, dict[str, Any]]:
