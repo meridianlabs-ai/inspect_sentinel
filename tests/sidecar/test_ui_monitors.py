@@ -1,36 +1,68 @@
 import json
 import math
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 import anyio
 import pytest
+from inspect_ai.util import Store
 
+from inspect_sentinel import _host as _core_host
 from inspect_sentinel import _times
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import monitor
+from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._host import (
+    AbstainedRecorder,
+    HostContext,
+    NoReportRecorder,
+    Recorder,
+)
 from inspect_sentinel._protocols import concurrent, observe_only
-from inspect_sentinel._report import Observation
+from inspect_sentinel._report import Decision, Escalations, Observation
+from inspect_sentinel._runner import run_sentinel
 from inspect_sentinel._step import (
     AfterGenerate,
     AfterToolCall,
     BeforeGenerate,
     BeforeToolCall,
+    Step,
 )
 from inspect_sentinel._types import Monitor, MonitorGroup, Protocol, Sentinels
-from inspect_sentinel.sidecar import Answer, Handler, Pass, Refuse, Request
+from inspect_sentinel.sidecar import (
+    Answer,
+    Handler,
+    JudgingTimeoutError,
+    Pass,
+    Refuse,
+    Request,
+)
+from inspect_sentinel.sidecar._host import ListRecorder as SidecarListRecorder
+from inspect_sentinel.sidecar._host import SidecarHost
+from inspect_sentinel.sidecar._record_log import LoggedRecorder
 from inspect_sentinel.sidecar._ui_api import read_monitors
 from inspect_sentinel.sidecar._ui_calls import TIME_BINS, TIME_EDGES, time_bin
 from inspect_sentinel.sidecar._ui_details import monitor_rows
 from inspect_sentinel.sidecar._ui_models import UiMonitor, UiMonitors
 from inspect_sentinel.sidecar._ui_monitors import (
+    MAX_EXCEPTION_NAME,
     SCORE_BINS,
+    CountingRecorder,
     MonitorCounts,
     MonitorRow,
     score_bin,
 )
-from tests.sidecar._traffic import message, reply, request, weather, weather_rule
+from tests._fakes import FakeHost, NoReportListRecorder, before_step
+from tests._http import Server
+from tests.sidecar._traffic import (
+    message,
+    posts_to_classifier,
+    reply,
+    request,
+    weather,
+    weather_rule,
+)
 
 EPOCH = datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc)
 STARTED = datetime(2026, 12, 20, 10, 15, 7, tzinfo=timezone.utc)
@@ -137,17 +169,166 @@ def test_the_memory_is_fixed_by_the_rows() -> None:
     assert counts.nbytes == before == 3 * (TIME_BINS + SCORE_BINS) * 8
 
 
+def test_a_failures_class_name_is_kept_to_100_characters() -> None:
+    counts = _counts()
+    long = type("Broken" * 30, (Exception,), {})
+
+    counts.failed("m", "tool_call", long("a message"), None)
+
+    failure = _row(counts).last_failure
+    assert failure is not None
+    assert failure.exception == ("Broken" * 30)[:MAX_EXCEPTION_NAME]
+    assert len(failure.exception) == MAX_EXCEPTION_NAME == 100
+
+
+# --- the counting recorder ---
+
+
+def _recorder_protocols() -> list[type]:
+    # every recorder protocol a host may implement, found rather than listed,
+    # so that one added later is checked too
+    return [
+        found
+        for found in vars(_core_host).values()
+        if isinstance(found, type)
+        and getattr(found, "_is_runtime_protocol", False)
+        and found.__name__.endswith("Recorder")
+    ]
+
+
+def test_the_recorder_protocols_are_all_found() -> None:
+    assert {p.__name__ for p in _recorder_protocols()} >= {
+        "Recorder",
+        "TimedRecorder",
+        "AbstainedRecorder",
+        "NoReportRecorder",
+    }
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        lambda: SidecarListRecorder(),
+        lambda: LoggedRecorder(SidecarListRecorder(), lambda record: None),
+        lambda: NoReportListRecorder(),
+    ],
+    ids=["list", "logged", "no-report"],
+)
+@pytest.mark.parametrize("protocol", _recorder_protocols(), ids=lambda p: p.__name__)
+def test_counting_is_every_recorder_protocol_the_recorder_it_wraps_is(
+    inner: Callable[[], AbstainedRecorder], protocol: type
+) -> None:
+    wrapped = inner()
+    counting = CountingRecorder(wrapped, _counts())
+
+    # it is told of every function that returned None, to count abstentions,
+    # whatever it wraps
+    expected = isinstance(wrapped, protocol) or protocol is NoReportRecorder
+    assert isinstance(counting, protocol) is expected
+
+
+async def _judge(root: Protocol, recorder: Recorder) -> None:
+    with anyio.fail_after(5):
+        await run_sentinel(
+            root,
+            HostContext(host=FakeHost(), recorder=recorder, store=Store()),
+            before_step(),
+        )
+
+
+@monitor
+def _ends_as_told(outcome: str) -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        if outcome == "report":
+            return Observation.score(0.5)
+        if outcome == "raise":
+            raise RuntimeError("monitor exploded")
+        if outcome == "wait":
+            await anyio.sleep_forever()
+        return None
+
+    return check
+
+
+@pytest.mark.anyio
+async def test_no_report_is_handed_on_to_a_recorder_that_takes_it() -> None:
+    inner = NoReportListRecorder()
+    counts = MonitorCounts([MonitorRow("m", "m", "_ends_as_told", "tool_call")])
+
+    await _judge(
+        observe_only({"m": _ends_as_told("none")}), CountingRecorder(inner, counts)
+    )
+
+    # the monitor, and observe_only above it, which decides nothing
+    assert [(r.kind, r.path) for r in inner.timed] == [
+        ("no_report", "m"),
+        ("no_report", ""),
+    ]
+    assert read_monitors(counts).monitors[0].abstained == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("outcome", "method"),
+    [
+        ("report", "record"),
+        ("raise", "failed"),
+        ("wait", "cancelled"),
+        ("none", "no_report"),
+    ],
+)
+async def test_a_raising_recorder_fails_the_layer_untouched_and_counts_nothing(
+    outcome: str, method: str
+) -> None:
+    error = RuntimeError("the recorder broke")
+    inner = NoReportListRecorder()
+
+    def raises(*args: object, **kwargs: object) -> None:
+        raise error
+
+    setattr(inner, method, raises)
+    counts = MonitorCounts([MonitorRow("m", "m", "_ends_as_told", "tool_call")])
+    root = concurrent(
+        {"m": _ends_as_told(outcome), "t": weather_rule("terminate", "Rome")}
+        if outcome != "wait"
+        else {"m": _ends_as_told(outcome), "t": _terminates_once_blocked()}
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        await _judge(root, CountingRecorder(inner, counts))
+
+    assert raised.value is error
+    assert read_monitors(counts).monitors[0].runs == 0
+
+
+@protocol
+def _terminates_once_blocked() -> Protocol:
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        # once the monitor beside it waits
+        await anyio.wait_all_tasks_blocked()
+        return Decision.terminate("stop")
+
+    return decide
+
+
 # --- monitors through the handler ---
 
 
+_WORKED: ContextVar[float] = ContextVar("worked", default=0.0)
+"""How long the monitor in this task has worked, which no monitor running beside it in another task sees, so that the times each reads don't depend on which the scheduler runs first."""
+
+
 class _Clock:
-    """The clock the runner times monitors by, moved only by a monitor at work, so that each working time is exact."""
+    """The clock the runner times monitors by, moved only by a test and by a monitor at work, so that each time is exact."""
 
     def __init__(self) -> None:
         self.at = 0.0
 
     def now(self) -> _times.Instant:
-        return _times.Instant(EPOCH + timedelta(seconds=self.at), self.at)
+        at = self.at + _WORKED.get()
+        return _times.Instant(EPOCH + timedelta(seconds=at), at)
 
 
 _CLOCK = _Clock()
@@ -160,18 +341,26 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return _CLOCK
 
 
-WORK = {"Oslo": 0.2, "Paris": 0.03, "Lima": 2.0, "Rome": 0.0, "Huge": 0.5}
+WORK = {
+    "Oslo": 0.2,
+    "Paris": 0.03,
+    "Lima": 2.0,
+    "Rome": 0.0,
+    "Huge": 0.5,
+    "Slow": 0.1,
+}
 """How long the monitor works at a lookup of each city, in seconds."""
 
 
 def _works(city: str) -> None:
-    _CLOCK.at += WORK[city]
+    _WORKED.set(_WORKED.get() + WORK[city])
 
 
 @monitor
 def by_city(offset: float = 0.0) -> Monitor:
     # scores Oslo 0.25 more `offset`, abstains on Paris, raises on Lima, is
-    # cancelled at Rome, which a sibling rule terminates, and scores Huge 7
+    # cancelled at Rome, which a sibling rule terminates, scores Huge 7, and
+    # never finishes at Slow, where a judging timeout cancels it
     async def check(context: Context, step: BeforeToolCall) -> Observation | None:
         city = str(step.call.arguments.get("location"))
         _works(city)
@@ -179,7 +368,7 @@ def by_city(offset: float = 0.0) -> Monitor:
             return Observation.score(0.25 + offset)
         if city == "Lima":
             raise RuntimeError(f"the classifier choked on {MARKER}")
-        if city == "Rome":
+        if city in ("Rome", "Slow"):
             await anyio.sleep_forever()
         if city == "Huge":
             return Observation.score(7.0)
@@ -430,21 +619,13 @@ async def test_a_monitor_watching_several_stages_has_a_row_for_each(
 
 # --- counting changes nothing ---
 
-# what differs from one run to the next whatever the handler does: times,
-# the record log's id, and where the entries of monitors running at once fall,
-# which trio's scheduler varies
+# what differs from one run to the next whatever the handler does: the times
+# taken from the real clock (when an entry was written, how long judging and
+# a fetch took), the record log's id, and where the entries of monitors
+# running at once fall, which trio's scheduler varies. The times the runner
+# takes are of the faked clock, and are compared.
 _VARYING = frozenset(
-    {
-        "time",
-        "completed",
-        "timestamp",
-        "working_time",
-        "judging_time",
-        "record_log",
-        "id",
-        "sequence",
-        "sample_sequence",
-    }
+    {"time", "judging_time", "record_log", "id", "sequence", "sample_sequence"}
 )
 
 
@@ -459,23 +640,67 @@ def _steady(entry: Any) -> Any:
     return entry
 
 
+def _everything() -> Protocol:
+    # a monitor that reports, abstains, raises and is cancelled by a sibling
+    # or by the judging timeout; one that abstains after calling an endpoint;
+    # and a MonitorGroup of a function for each stage
+    return concurrent(
+        {
+            "watch": by_city(),
+            "post": posts_to_classifier(),
+            "every": scores_every_stage(),
+            "rule": weather_rule("terminate", "Rome"),
+        }
+    )
+
+
+async def _outcomes(handler: Handler, cities: list[str]) -> list[str]:
+    # how each lookup ended: its answer, or the error it was refused with
+    ended: list[str] = []
+    with anyio.fail_after(10):
+        for n, city in enumerate(cities):
+            # each lookup a minute after the one before
+            _CLOCK.at = 60.0 * n
+            try:
+                ended.append(repr(await _looks_up(handler, city, n)))
+            except JudgingTimeoutError as ex:
+                ended.append(type(ex).__name__)
+    return ended
+
+
 @pytest.mark.anyio
 async def test_counting_monitors_leaves_the_outcome_and_the_record_log_as_they_were(
-    clock: _Clock,
+    clock: _Clock, http_server: Server
 ) -> None:
-    runs: list[tuple[list[Answer], list[str]]] = []
-    for counting in (False, True):
-        lines = _Lines()
-        handler = Handler(_sentinel(), record_log=lines)
-        if counting:
-            _counting(handler)
-        answers = await _traffic(handler, CITIES)
-        steady = [json.dumps(_steady(e)) for e in lines.entries(handler)]
-        runs.append((answers, sorted(steady)))
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    runs: list[tuple[list[str], list[str]]] = []
+    try:
+        # the host's first call opens its client, which can take longer than
+        # the judging timeout the runs compared are given
+        await _outcomes(Handler(_everything(), host=host), ["Oslo"])
+        for counting in (False, True):
+            clock.at = 0.0
+            lines = _Lines()
+            handler = Handler(
+                _everything(), record_log=lines, host=host, judging_timeout=0.5
+            )
+            if counting:
+                _counting(handler)
+            answers = await _outcomes(handler, [*CITIES[:-1], "Slow", "Rome"])
+            steady = [json.dumps(_steady(e)) for e in lines.entries(handler)]
+            runs.append((answers, sorted(steady)))
+    finally:
+        await host.aclose()
 
     (without, logged_without), (counted, logged_counted) = runs
     assert counted == without
+    assert "JudgingTimeoutError" in counted
     assert logged_counted == logged_without
+    # each kind of run is in the log compared
+    statuses = {json.loads(e).get("status") for e in logged_counted}
+    assert {"reported", "abstained", "error", "cancelled"} <= statuses
+    # and the times compared are the runner's, not all alike
+    assert any(json.loads(e).get("working_time") for e in logged_counted)
 
 
 @pytest.mark.anyio

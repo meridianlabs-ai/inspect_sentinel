@@ -12,7 +12,7 @@ from inspect_sentinel._context import Context, EvalContext
 from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._final import decide_final
 from inspect_sentinel._host import Host, HostContext, HostNative, HumanAnswer
-from inspect_sentinel._integration import Fetched
+from inspect_sentinel._integration import Fetched, FunctionTimes
 from inspect_sentinel._protocols import concurrent, observe_only
 from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._runner import run_children, run_sentinel
@@ -499,6 +499,77 @@ async def test_a_recorder_told_of_no_report_is_told_of_every_function_that_retur
         (r.kind, r.path, r.name) for r in told.timed if r.kind != "no_report"
     ) == sorted((r.kind, r.path, r.name) for r in plain.timed)
     assert sorted(carried(told)) == sorted(carried(plain))
+
+
+@monitor
+def raises_at_once() -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        raise RuntimeError("monitor exploded")
+
+    return check
+
+
+@monitor
+def waits_until_cancelled(started: anyio.Event) -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        started.set()
+        await anyio.sleep_forever()
+        return None
+
+    return check
+
+
+@pytest.mark.anyio
+async def test_no_report_is_not_told_of_a_function_that_failed_or_was_cancelled() -> (
+    None
+):
+    started = anyio.Event()
+    root = concurrent(
+        {
+            "boom": raises_at_once(),
+            "wait": waits_until_cancelled(started),
+            "none": abstains(),
+            "t": terminates_once(started),
+        }
+    )
+    told = NoReportListRecorder()
+
+    await run_with(root, FakeHost(), told)
+
+    kinds = {(r.kind, r.path) for r in told.timed}
+    assert {("failed", "boom"), ("cancelled", "wait")} <= kinds
+    assert [r.path for r in told.timed if r.kind == "no_report"] == ["none"]
+
+
+class _NoReportRaises(NoReportListRecorder):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def no_report(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        raise self.error
+
+
+@pytest.mark.anyio
+async def test_a_recorder_whose_no_report_raises_fails_the_layer() -> None:
+    # as one whose record() raises: the recorder's failure is not tolerated
+    error = RuntimeError("the recorder broke")
+
+    with pytest.raises(RuntimeError) as raised:
+        await run_with(
+            observe_only({"none": abstains()}), FakeHost(), _NoReportRaises(error)
+        )
+
+    assert raised.value is error
 
 
 @pytest.mark.parametrize(
