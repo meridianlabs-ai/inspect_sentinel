@@ -134,6 +134,23 @@
           }
         }
       }
+    },
+    "/api/endpoints": {
+      "get": {
+        "operationId": "endpoints",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiEndpoints"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -435,6 +452,86 @@
           "headers"
         ],
         "title": "UiEndpoint",
+        "type": "object"
+      },
+      "UiEndpointUse": {
+        "additionalProperties": false,
+        "description": "One endpoint monitors may call with `Host.fetch`: a row of the Overview page's Endpoints table, counted since the server began counting.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P50"
+          },
+          "p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95"
+          }
+        },
+        "required": [
+          "name",
+          "calls",
+          "errors",
+          "p50",
+          "p95"
+        ],
+        "title": "UiEndpointUse",
+        "type": "object"
+      },
+      "UiEndpoints": {
+        "additionalProperties": false,
+        "description": "What each endpoint of the server's host has been called since the server began counting, as the Overview page's Endpoints table shows it: counts and times only, naming no call, run or eval, and holding no URL, header, query, body, status or error message.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "endpoints": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UiEndpointUse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Endpoints"
+          }
+        },
+        "required": [
+          "since",
+          "endpoints"
+        ],
+        "title": "UiEndpoints",
         "type": "object"
       },
       "UiError": {

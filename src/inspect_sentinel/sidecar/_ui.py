@@ -24,6 +24,7 @@ from ._http import HEALTH_PATH, health_route
 from ._ui_api import (
     api_routes,
     read_calls,
+    read_endpoint_calls,
     read_in_flight,
     read_model_roles,
     read_monitors,
@@ -38,6 +39,7 @@ from ._ui_auth import (
 )
 from ._ui_calls import CallCounts
 from ._ui_details import monitor_rows
+from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, UiConfiguration
 from ._ui_monitors import MonitorCounts
 from ._ui_roles import RoleCounts
@@ -229,9 +231,13 @@ def ui_app(
     # aren't the server's to count
     host = handler.host
     roles: RoleCounts | None = None
+    # and each endpoint it may call, as `/api/configuration` lists them
+    endpoints: EndpointCounts | None = None
     if isinstance(host, SidecarHost):
         roles = RoleCounts(host.role_rows())
         host.count_roles(roles)
+        endpoints = EndpointCounts(list(host.endpoints))
+        host.count_endpoints(endpoints)
     return Starlette(
         routes=[
             health_route(notice, out_of_service),
@@ -250,6 +256,7 @@ def ui_app(
                 lambda window: read_calls(counts, window),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
+                lambda: read_endpoint_calls(endpoints, configuration.process.started),
             ),
             Mount("/", app=files),
         ],

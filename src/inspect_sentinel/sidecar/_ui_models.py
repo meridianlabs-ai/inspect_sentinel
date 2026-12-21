@@ -491,6 +491,43 @@ class UiModelRoles(BaseModel):
     """The calls that named a model with `model=` rather than through a configured role, or None for a host other than the server's own."""
 
 
+class UiEndpointUse(BaseModel):
+    """One endpoint monitors may call with `Host.fetch`: a row of the Overview page's Endpoints table, counted since the server began counting."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    """The endpoint's name, as `/configuration` names it."""
+
+    calls: int
+    """Calls made to the endpoint, a monitor's or protocol's `Host.fetch` each, counted once each has ended, however it ended, as the record log writes one entry of a run's `fetches` for each. A call the host sent again, as its endpoint's retries allow, counts once. A call the monitor got wrong however the endpoint is configured, as with a `timeout` that isn't positive, raises `ValueError` before any request, isn't written to the record log, and isn't counted."""
+
+    errors: int
+    """Calls that raised a `FetchError`: the endpoint doesn't allow the method, so no request was sent; the request couldn't be sent or its connection broke; the time limit passed; or the response was too large. They are among `calls`. A response returned, whatever its status, as a 404 or a 503 after the retries were used up, is not an error: the monitor is handed it to judge. A call cancelled, as when a sibling decided `terminate` or the judging ran out of time, is not an error."""
+
+    p50: float | None
+    """The median time of the calls that returned or raised, in seconds, from when the monitor called `fetch` until it was answered, with every retry and wait between: read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value. A cancelled call's time isn't counted. None where no call returned or raised."""
+
+    p95: float | None
+    """The 95th percentile time of the calls that returned or raised, in seconds, as `p50` is read. None where no call returned or raised."""
+
+
+class UiEndpoints(BaseModel):
+    """What each endpoint of the server's host has been called since the server began counting, as the Overview page's Endpoints table shows it: counts and times only, naming no call, run or eval, and holding no URL, header, query, body, status or error message."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI."""
+
+    endpoints: list[UiEndpointUse] | None
+    """Each endpoint, in the order of `/configuration`'s `endpoints`, whether or not it has been called; empty where none is configured, and None for a host other than the server's own, whose calls aren't counted. A call naming an endpoint that isn't configured is in no row."""
+
+
 API_PREFIX = "/api"
 ROUTES: dict[str, type[BaseModel]] = {
     "/status": UiStatus,
@@ -499,6 +536,7 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/calls": UiCalls,
     "/monitors": UiMonitors,
     "/model-roles": UiModelRoles,
+    "/endpoints": UiEndpoints,
 }
 
 QUERIES: dict[str, list[dict[str, Any]]] = {

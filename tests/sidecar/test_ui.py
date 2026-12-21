@@ -23,6 +23,7 @@ from inspect_sentinel._step import BeforeGenerate
 from inspect_sentinel._types import Monitor
 from inspect_sentinel.sidecar import Handler, Pass, SidecarHost, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
+from inspect_sentinel.sidecar._host import RunHost
 from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
 from inspect_sentinel.sidecar._ui import built_app, ui_app
 from inspect_sentinel.sidecar._ui_auth import (
@@ -38,6 +39,7 @@ from inspect_sentinel.sidecar._ui_models import (
     UiVersions,
 )
 from tests._fakes import FakeHost
+from tests._http import Server
 from tests.sidecar._traffic import (
     asks_judge,
     message,
@@ -92,6 +94,7 @@ API = [
     "/api/calls",
     "/api/monitors",
     "/api/model-roles",
+    "/api/endpoints",
 ]
 
 
@@ -705,6 +708,7 @@ _PATHS = [
     ("GET", "/api/calls"),
     ("GET", "/api/monitors"),
     ("GET", "/api/model-roles"),
+    ("GET", "/api/endpoints"),
     ("GET", "/assets/app-abc123.js"),
     ("GET", LOGIN_PATH),
     ("POST", "/api/status"),
@@ -1384,3 +1388,68 @@ async def test_the_ui_counts_no_judge_model_call_of_another_host(
         "roles": None,
         "other": None,
     }
+
+
+@pytest.mark.anyio
+async def test_the_ui_counts_the_calls_to_endpoints_made_once_it_is_built(
+    tmp_path: Path, http_server: Server
+) -> None:
+    # a server with no UI counts nothing, so a call before it isn't counted
+    host = SidecarHost(
+        endpoints={"scorer": http_server.url, "classifier": http_server.url}
+    )
+    try:
+        await RunHost(host, eval=None).fetch("classifier")
+        app = ui_app(
+            Handler(weather_rule(), host=host),
+            token=TOKEN,
+            listen=lambda: "127.0.0.1:8901",
+            secure=False,
+            configuration=CONFIGURATION,
+            dist=_dist(tmp_path),
+        )
+        await RunHost(host, eval=None).fetch("classifier")
+    finally:
+        await host.aclose()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/endpoints", headers=SIGNED_IN)
+        refused = await client.get("/api/endpoints")
+
+    assert refused.status_code == 401
+    assert answered.status_code == 200
+    assert answered.headers["cache-control"] == "no-store"
+    scorer, classifier = answered.json()["endpoints"]
+    assert (scorer["name"], scorer["calls"], scorer["p95"]) == ("scorer", 0, None)
+    assert (classifier["name"], classifier["calls"], classifier["errors"]) == (
+        "classifier",
+        1,
+        0,
+    )
+    assert classifier["p95"] > 0
+
+
+@pytest.mark.anyio
+async def test_the_ui_counts_no_call_to_an_endpoint_of_another_host(
+    tmp_path: Path,
+) -> None:
+    app = ui_app(
+        Handler(weather_rule(), host=FakeHost()),
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/endpoints", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    assert answered.json() == {"since": "2026-01-02T03:04:05Z", "endpoints": None}

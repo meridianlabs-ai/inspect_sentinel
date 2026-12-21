@@ -1331,7 +1331,7 @@ class _HealthCheckFilter(logging.Filter):
         path = str(args[2]).partition("?")[0]
         # and an open tab of the health UI asks for its status, and the
         # Overview page for the calls in flight, the calls chart, the
-        # monitors and the model roles, as often
+        # monitors, the model roles and the endpoints, as often
         polled = args[1] == "GET" and path in _UI_POLLED and args[4] == 200
         return path != HEALTH_PATH and not polled
 
@@ -1343,6 +1343,7 @@ _UI_POLLED = frozenset(
         API_PREFIX + "/calls",
         API_PREFIX + "/monitors",
         API_PREFIX + "/model-roles",
+        API_PREFIX + "/endpoints",
     }
 )
 

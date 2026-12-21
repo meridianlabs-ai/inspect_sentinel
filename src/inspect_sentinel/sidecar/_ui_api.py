@@ -8,12 +8,15 @@ from starlette.routing import Route
 
 from ._handler import Handler
 from ._ui_calls import WINDOWS, CallCounts, percentile
+from ._ui_endpoints import EndpointCounts
 from ._ui_models import (
     API_PREFIX,
     DEFAULT_WINDOW,
     UiCalls,
     UiCallsBucket,
     UiConfiguration,
+    UiEndpoints,
+    UiEndpointUse,
     UiError,
     UiInFlight,
     UiModelRoles,
@@ -159,6 +162,25 @@ def _model_use(used: Used) -> UiModelUse:
     )
 
 
+def read_endpoint_calls(counts: EndpointCounts | None, since: datetime) -> UiEndpoints:
+    if counts is None:
+        # a host other than the server's own, whose calls aren't counted
+        return UiEndpoints(since=since, endpoints=None)
+    return UiEndpoints(
+        since=datetime.fromtimestamp(counts.since, timezone.utc),
+        endpoints=[
+            UiEndpointUse(
+                name=counted.name,
+                calls=counted.calls,
+                errors=counted.errors,
+                p50=percentile(counted.times, 0.5),
+                p95=percentile(counted.times, 0.95),
+            )
+            for counted in counts.read()
+        ],
+    )
+
+
 _WINDOWS: dict[str, Window] = {window: window for window in get_args(Window)}
 _BAD_WINDOW = UiError(
     error=f"The window must be given once, as one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
@@ -172,6 +194,7 @@ def api_routes(
     calls: Callable[[Window], UiCalls],
     monitors: Callable[[], UiMonitors],
     model_roles: Callable[[], UiModelRoles],
+    endpoints: Callable[[], UiEndpoints],
 ) -> list[Route]:
     async def get_status(request: Request) -> JSONResponse:
         return JSONResponse(
@@ -217,6 +240,12 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_endpoints(request: Request) -> JSONResponse:
+        return JSONResponse(
+            endpoints().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     return [
         Route(f"{API_PREFIX}/status", get_status, methods=["GET"]),
         Route(f"{API_PREFIX}/configuration", get_configuration, methods=["GET"]),
@@ -224,4 +253,5 @@ def api_routes(
         Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
         Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
+        Route(f"{API_PREFIX}/endpoints", get_endpoints, methods=["GET"]),
     ]
