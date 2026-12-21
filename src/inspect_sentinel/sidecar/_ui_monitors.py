@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Final, cast
 
 from .._context import Context
-from .._host import AbstainedRecorder
+from .._host import AbstainedRecorder, NoReportRecorder
 from .._report import Decision, Failed, Observation, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
@@ -20,6 +20,9 @@ SCORE_EDGES: Final = tuple(tenth / 10 for tenth in range(1, 10))
 
 SCORE_BINS: Final = len(SCORE_EDGES) + 1
 """How many bins of scores a monitor has, 10."""
+
+MAX_EXCEPTION_NAME: Final = 100
+"""The most characters of a failure's exception class name kept, so that the memory stays fixed: the name is whatever the monitor's code named the class."""
 
 
 def score_bin(score: float) -> int:
@@ -98,7 +101,7 @@ class MonitorCounted:
     """Scores reported outside 0 to 1, or that were not a number."""
 
     last_failure: tuple[str, datetime] | None
-    """The class name of the exception of the last run that raised, and when it raised, in UTC."""
+    """The class name of the exception of the last run that raised, cut to `MAX_EXCEPTION_NAME` characters, and when it raised, in UTC."""
 
 
 class _Tally:
@@ -205,7 +208,7 @@ class MonitorCounts:
     def failed(
         self, path: str, stage: Stage, error: BaseException, times: FunctionTimes | None
     ) -> None:
-        """Count a run that raised, with its working time, and keep its exception's class name, and never its message, as the last failure."""
+        """Count a run that raised, with its working time, and keep its exception's class name, cut to `MAX_EXCEPTION_NAME` characters, and never its message, as the last failure."""
         tally = self._tallies.get((path, stage))
         if tally is None:
             return
@@ -216,7 +219,7 @@ class MonitorCounts:
             if times is not None
             else datetime.fromtimestamp(self._wall(), timezone.utc)
         )
-        tally.last_failure = (type(error).__name__, at)
+        tally.last_failure = (type(error).__name__[:MAX_EXCEPTION_NAME], at)
 
     def cancelled(self, path: str, stage: Stage) -> None:
         """Count a run that was cancelled. Its working time isn't counted: it was cut short, and for an instance of several functions it spans those that ran before it too."""
@@ -251,7 +254,7 @@ class MonitorCounts:
 
 
 class CountingRecorder:
-    """Hands everything the runner records to `recorder`, as it would have been handed, and then counts each run of a monitor in `counts`: a report, a failure, a cancellation, and, as a `NoReportRecorder`, a function that returned None."""
+    """Hands everything the runner records to `recorder`, as it would have been handed, and then counts each run of a monitor in `counts`: a report, a failure, a cancellation, and, as a `NoReportRecorder`, a function that returned None. It is every recorder protocol `recorder` is, and a `NoReportRecorder` whether or not `recorder` is one: `no_report` is handed on only to a `recorder` that has it. A `recorder` that raises fails the layer as it would unwrapped, and the record is not counted."""
 
     takes_times = True
 
@@ -343,4 +346,7 @@ class CountingRecorder:
         *,
         times: FunctionTimes | None = None,
     ) -> None:
+        inner = self._recorder
+        if isinstance(inner, NoReportRecorder) and inner.takes_times:
+            inner.no_report(context, factory, step, name, function, times=times)
         self._counts.abstained(context.path, stage(step), times)

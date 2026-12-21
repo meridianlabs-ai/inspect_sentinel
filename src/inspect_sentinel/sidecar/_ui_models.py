@@ -343,7 +343,7 @@ class UiMonitorFailure(BaseModel):
     )
 
     exception: str
-    """The class name of the exception it raised, such as `TimeoutError`, and never its message or traceback, which can hold what the agent sent or a secret."""
+    """The class name of the exception it raised, such as `TimeoutError`, and never its message or traceback, which can hold what the agent sent or a secret. The name is whatever the monitor's code named the class, cut to 100 characters."""
 
     at: AwareDatetime
     """When it raised, in UTC, as the record log's entry for it says."""
