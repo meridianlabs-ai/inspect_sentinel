@@ -230,6 +230,43 @@ The answer holds four numbers and nothing else: no call, session, sample, eval o
 
 **Cost.** Reading the counts takes no lock and waits for nothing, so polling never holds up a call. The three are read together in one step, with nothing awaited, so they describe one moment. A try whose reply never comes, and that the proxy never reports as cut off, stays in `running` until the server drops it after the sample expiry. A try that outlives the sample expiry leaves `running` then, even if its reply arrives later.
 
+### The calls route
+
+The Calls chart and its legend read `GET /api/calls?window=1h`. Like the in-flight route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. `window` is `15m`, `1h`, `6h` or `24h`; left out, it is `1h`. Any other value, an empty one included, is refused with a 400 and `{"error": "..."}`, as the sign-in refusal is worded.
+
+**What is counted, and when.** A call is counted once, when it ends, in the bucket it ended in, and its outcome with it. So a call and its mark always fall in the same bucket, and a bucket's `terminate`, `reject` and `errors` are never more than its `calls`. A call still being judged, sent on, or waiting for a person isn't counted yet: the in-flight strip shows those. One a person takes an hour over is counted in the bucket of the hour it ended in.
+
+"Ends" is the moment the record log writes the call's `end` entry, whether or not the server writes a record log: each try of an eval's call, and each exchange of a call no eval names, once it has been settled and no judging of it still runs. So the counts are the record log's `end` entries, but for `discarded` ones, and the chart can be checked against the log. What this means for tries:
+
+- A call its client sends again is counted again, as each try has its own `end`: one refused as `busy` and then sent again and judged is two calls, one of them an error. The chart counts what the server was sent; a busy spell shows as more calls, not fewer.
+- A try that joins a call already paused for a person isn't another call: the paused call is one, however many times it is sent, and is counted when it ends.
+- An Inspect retry has an `x-irid` of its own, so it is another call.
+
+Each call is sorted by what `request_result` and the record log already say of it, not by a rule of the chart's own: `terminate` and `reject` by the outcome; `errors` by a reason not judged of `error`, `judging_timeout` or `busy`. Every other outcome or reason is a call and nothing more. A call refused because a sentinel had already ended its run is decided `terminate`, as `request_result` reports it, so an agent that keeps calling after a terminate adds a `terminate` mark for each call.
+
+**Buckets.** Each window has its own bucket size, so the chart has 60 to 96 points whatever the window:
+
+| Window | Bucket | Buckets |
+|---|---|---|
+| `15m` | 15 seconds | 60 |
+| `1h` | 1 minute | 60 |
+| `6h` | 5 minutes | 72 |
+| `24h` | 15 minutes | 96 |
+
+This settles open question 4. The 15m window's buckets are 15 seconds rather than the minute drawn, since 15 points would make a poor line; the app scales a bucket's count by `60 / bucket_seconds` for the "/ min" axis, or labels the axis by the bucket. Buckets start on whole multiples of their size in UTC, such as 12:05:00 for 5 minutes, so the x-axis labels read cleanly. The buckets come oldest first, with none missing, and the last is the one now falls in, counted so far: it is partial, and the chart should not read its dip as a fall in traffic. So a window spans its buckets less what is yet to come of the last.
+
+**Shape.** `window`, `bucket_seconds`, `since`, the window's totals `calls`, `terminate`, `reject` and `errors` (the sum of its buckets', for the card's title and the legend buttons), and `buckets`, each with its `start` in UTC and the same four counts.
+
+**Since the server started.** The counts are kept in memory from when the UI's listener is built, as the server starts, and are lost when it stops. `since` says when counting began. A bucket that ends before it holds zeros that mean nothing, and the one it falls in is counted only from it; the app should draw the time before `since` as no data, not as a line at zero.
+
+**Memory and cost.** The server keeps the counts in buckets of 15 seconds, 5,760 of them for 24 hours, in a ring: five fixed arrays of 5,760 eight-byte integers (the four counts, and which 15 seconds each slot holds now), 230,400 bytes in all, set aside when counting starts. A slot more than a day old is reused by the next call to land in it, so the memory never grows, however busy the server is. A window's buckets are added up from these when asked. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, so it cannot fail, hold up the call, or change how it ends; it is not wrapped in a handler of its own, as nothing in it can raise. A server with no `--ui-port` has no recorder and counts nothing.
+
+**Clocks.** Buckets are placed on the wall clock, as the chart labels them, but measured from the moment counting began on the monotonic clock, so a change to the wall clock while the server runs, as a time sync steps it, neither moves nor mixes them; the labels can drift from the wall clock by as much as it was stepped. The monotonic clock never goes back; were it to, a call would be counted in the latest bucket counted.
+
+**Never kept.** Nothing names a call, session, sample, eval or agent: the recorder is told only how each call ended, and keeps only counts. It is not the record log and does not depend on it.
+
+**Judging time, later.** The judging-time strip (section 3) needs p50 and p95 per bucket, which can't be added up from percentiles. It is to be built the same way: for each 15-second slot, a fixed histogram of judging times in a set of time bins, added up bin by bin into a window's buckets, and the percentiles read from the sum. That is more arrays of the same length, indexed the same way, so the counts above don't change shape.
+
 ## Configuration
 
 The page shows the configuration the server is running with: every setting, its value, and where the value came from. Nothing here changes while the server runs.
@@ -428,22 +465,21 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 ### What the server does not hold today
 
-The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history. As of this design, none of the following exists in memory:
+The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's counts. None of the following exists in memory:
 
-- Counts per time bucket, or any per-window totals.
-- Judging-time percentiles.
+- Judging-time percentiles, per bucket or over a window.
 - Per-monitor counters, timings or score distributions.
 - Per-role judge call and token totals.
 - Per-endpoint call counters.
 
-The in-flight counts, the `max_agent_calls` limit, the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors per time bucket and over each window, since the server started (see "The calls route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 
 1. **Route.** `/sentinel/health` or `/sentinel/admin`. `GET /health` is already the plain-text health check on every port, so the UI's route must not collide with it.
 2. **Tabs in the first build.** The header design shows six tabs but only two pages are in this packet. Either show only Overview and Configuration until the rest are built, or show all six with the unbuilt ones disabled. Showing only two is the cleaner first build.
 3. **Refresh interval.** The reference reads "Updated 2s ago". The interval should be chosen with the cost of producing the data in mind.
-4. **Bucket size per window.** One minute for 15m and 1h is drawn. 6h and 24h need a coarser bucket so the chart stays readable, and the y-axis label ("/ min") has to follow.
+4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
 5. **`busy` as an error.** It is counted as an error because it is the server refusing work. It is also a capacity signal, and could be left out.
 6. **Notice dismissal.** Whether a dismissed notice stays hidden for the browser session, for a fixed time, or until the notice's text changes.
 7. **Authentication.** The health check needs no credentials. This UI shows configuration, including file paths and the command line, and should not be reachable by everything that can reach the model proxy. Decided: the UI has a port of its own that no proxy routes to, on loopback by default, where it needs no token when the agent reaches only the proxy and nothing else on the machine (the conditions are in sidecar.md); a token in `INSPECT_SENTINEL_UI_TOKEN` turns sign-in on, and is required once the UI listens beyond loopback ([sidecar.md](sidecar.md), section 10).
