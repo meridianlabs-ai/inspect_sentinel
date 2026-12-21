@@ -31,7 +31,7 @@ from . import _ui
 from ._eval_endpoint import TOKEN_VARIABLE, eval_routes
 from ._exchange import MAX_BODY_BYTES
 from ._handler import Handler
-from ._host import SidecarHost, judge_model_settings
+from ._host import SidecarHost, judge_model_settings, model_role_option
 from ._http import HEALTH_PATH, health_route
 from ._load import JUDGING_TIMEOUT, MAX_AGENT_CALLS
 from ._proxy_endpoint import proxy_app
@@ -756,13 +756,13 @@ def handler_from_options(
 def _model_role(role: str) -> tuple[str, str | ModelConfig]:
     # `ROLE=MODEL`, or `ROLE={model: MODEL, ...}` with the role's settings
     # beside the model, in YAML or JSON, as `inspect eval --model-role` takes it
-    name, sep, model = role.partition("=")
-    model = model.strip()
-    if not sep or not name or not model:
+    split = model_role_option(role)
+    if split is None:
         raise ValueError(
             f"--model-role takes ROLE=MODEL or ROLE={{model: MODEL, ...}}, not {role!r}."
         )
-    if not model.startswith("{"):
+    name, model, mapping = split
+    if not mapping:
         return name, model
     try:
         given = yaml.safe_load(model)

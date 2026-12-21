@@ -9,7 +9,7 @@ from inspect_ai.log import SentinelConfig, SentinelEntry
 from .._decorators import CHILDREN_ATTR, watched_stages
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall
 from ._handler import Handler
-from ._host import SidecarHost
+from ._host import SidecarHost, model_role_option
 from ._ui_models import (
     UiEndpoint,
     UiGenerateSetting,
@@ -46,10 +46,10 @@ _SHOWN_SETTINGS = frozenset(
 
 
 def _free_form_role(value: str) -> bool:
-    # anything but ROLE=MODEL: the mapping form holds the role's settings
-    name, sep, model = value.partition("=")
-    model = model.strip()
-    return not (name and sep and model) or model.startswith("{")
+    # anything but ROLE=MODEL, as `sentinel serve` reads it: the mapping form
+    # holds the role's settings
+    split = model_role_option(value)
+    return split is None or split[2]
 
 
 def _not_a_file(value: str) -> bool:
