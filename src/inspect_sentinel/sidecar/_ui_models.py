@@ -6,7 +6,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue
 from pydantic.json_schema import models_json_schema
 
 
-class UiStatus(BaseModel):
+class StatusResponse(BaseModel):
     """What the UI's header shows of the server."""
 
     model_config = ConfigDict(
@@ -20,7 +20,7 @@ class UiStatus(BaseModel):
     notice: str | None = None
 
 
-class UiInFlight(BaseModel):
+class InFlightResponse(BaseModel):
     """The agent model calls in flight now, as the Overview page's in-flight strip counts them: counts only, naming no call, run or eval."""
 
     model_config = ConfigDict(
@@ -47,7 +47,7 @@ DEFAULT_WINDOW: Window = "1h"
 """The window the calls route answers for when it isn't given one."""
 
 
-class UiCallsBucket(BaseModel):
+class CallsBucket(BaseModel):
     """The calls that ended in one bucket of time."""
 
     model_config = ConfigDict(
@@ -79,7 +79,7 @@ class UiCallsBucket(BaseModel):
     """The 95th percentile judging time of the bucket's judged calls, in seconds, as `judging_p50` is read. None where the bucket has no judged call."""
 
 
-class UiCalls(BaseModel):
+class CallsResponse(BaseModel):
     """The agent model calls that ended in each bucket of a window ending now, as the Overview page's Calls chart draws them: counts only, naming no call, run or eval. A call is counted once, in the bucket it ended in."""
 
     model_config = ConfigDict(
@@ -116,11 +116,11 @@ class UiCalls(BaseModel):
     judging_p95: float | None
     """The 95th percentile judging time of the whole window's judged calls, in seconds, as `judging_p50` is read. None where the window has no judged call."""
 
-    buckets: list[UiCallsBucket]
+    buckets: list[CallsBucket]
     """The buckets, oldest first and none missing, the last being the one now falls in, counted so far."""
 
 
-class UiError(BaseModel):
+class ErrorResponse(BaseModel):
     """Why a request to the API was refused."""
 
     model_config = ConfigDict(
@@ -137,7 +137,7 @@ SettingSource = Literal["file", "command line", "default"]
 """Where a setting's value came from: the configuration file's `server` stanza, the command line, or the option's own default."""
 
 
-class UiSetting(BaseModel):
+class SettingInfo(BaseModel):
     """One setting of the server, as the Configuration page lists it."""
 
     model_config = ConfigDict(
@@ -163,7 +163,7 @@ class UiSetting(BaseModel):
     """Whether the default is no limit, as `review_timeout`'s is, which `default` gives as None. False where the default isn't known."""
 
 
-class UiSettingGroup(BaseModel):
+class SettingGroup(BaseModel):
     """Settings the Configuration page shows together, under a heading."""
 
     model_config = ConfigDict(
@@ -171,10 +171,10 @@ class UiSettingGroup(BaseModel):
     )
 
     name: str
-    settings: list[UiSetting]
+    settings: list[SettingInfo]
 
 
-class UiVersions(BaseModel):
+class VersionsInfo(BaseModel):
     """The versions the server runs, as the record log's `start` entry writes them."""
 
     model_config = ConfigDict(
@@ -186,7 +186,7 @@ class UiVersions(BaseModel):
     python: str
 
 
-class UiProcess(BaseModel):
+class ProcessInfo(BaseModel):
     """The server's process, as the Configuration page's Process card shows it."""
 
     model_config = ConfigDict(
@@ -199,7 +199,7 @@ class UiProcess(BaseModel):
     host: str
     """The machine's host name, as `/api/status` gives it."""
 
-    versions: UiVersions
+    versions: VersionsInfo
 
     record_log_id: str | None
     """The id every entry of the record log names, or None without a record log."""
@@ -208,11 +208,11 @@ class UiProcess(BaseModel):
     """The command as click names it, such as `sentinel serve`, then each argument as given, with the value of an option that can hold free-form settings as `…`; None for a server started from Python."""
 
 
-UiStage = Literal["model_input", "model_output", "tool_call", "tool_result"]
+StageName = Literal["model_input", "model_output", "tool_call", "tool_result"]
 """A stage of an agent's step that a monitor or protocol may watch."""
 
 
-class UiSentinelNode(BaseModel):
+class SentinelNodeInfo(BaseModel):
     """A monitor or protocol of the running sentinel, as the record log's `start` entry records it."""
 
     model_config = ConfigDict(
@@ -228,7 +228,7 @@ class UiSentinelNode(BaseModel):
     kind: Literal["monitor", "protocol"] | None
     """Whether it is a monitor or a protocol, or None where that isn't known."""
 
-    stages: list[UiStage] | None
+    stages: list[StageName] | None
     """The stages it, or anything nested in it, watches, or None where they aren't known."""
 
     version: int | None
@@ -237,11 +237,11 @@ class UiSentinelNode(BaseModel):
     params: dict[str, JsonValue]
     """Its params as the `start` entry writes them, but for those holding nested monitors or protocols."""
 
-    children: list["UiSentinelChildren"]
+    children: list["SentinelChildrenInfo"]
     """The monitors and protocols nested in it, by the param that holds them."""
 
 
-class UiSentinelChildren(BaseModel):
+class SentinelChildrenInfo(BaseModel):
     """The monitors and protocols one param of a monitor or protocol holds."""
 
     model_config = ConfigDict(
@@ -249,10 +249,10 @@ class UiSentinelChildren(BaseModel):
     )
 
     param: str
-    nodes: list[UiSentinelNode]
+    nodes: list[SentinelNodeInfo]
 
 
-class UiModelRole(BaseModel):
+class ModelRoleInfo(BaseModel):
     """A judge model role and the model it resolves to."""
 
     model_config = ConfigDict(
@@ -267,7 +267,7 @@ GenerateValue = bool | int | float | list[str] | dict[str, int | float] | None
 """A setting for every judge model as the UI is sent it: a limit as a number, `adaptive_connections` as on or off, a number or its bounds by name, `extra_headers` as the names of the headers, and None where the value is withheld."""
 
 
-class UiGenerateSetting(BaseModel):
+class GenerateSettingInfo(BaseModel):
     """One of the settings for every judge model, `generate_config`."""
 
     model_config = ConfigDict(
@@ -283,7 +283,7 @@ class UiGenerateSetting(BaseModel):
     """Whether its value isn't sent, as it may be a secret: only the key is."""
 
 
-class UiEndpoint(BaseModel):
+class EndpointInfo(BaseModel):
     """An endpoint monitors may call with `Host.fetch`, as the record log's `start` entry records it."""
 
     model_config = ConfigDict(
@@ -304,14 +304,14 @@ class UiEndpoint(BaseModel):
     """The names of the headers it sends, never their values."""
 
 
-class UiConfiguration(BaseModel):
+class ConfigurationResponse(BaseModel):
     """The settings the server runs with, which don't change while it runs."""
 
     model_config = ConfigDict(
         extra="forbid", json_schema_serialization_defaults_required=True
     )
 
-    groups: list[UiSettingGroup]
+    groups: list[SettingGroup]
     """Every setting, each in one group, in the order they are shown."""
 
     tasks_loaded: int | None
@@ -320,22 +320,22 @@ class UiConfiguration(BaseModel):
     certificate_expires: AwareDatetime | None
     """When the certificate in `tls.cert`, or one in its chain, expires, or None without TLS."""
 
-    process: UiProcess
+    process: ProcessInfo
 
-    sentinel: list[UiSentinelNode]
+    sentinel: list[SentinelNodeInfo]
     """The sentinel's top layer: one node, or each of a list or mapping of them, in order."""
 
-    model_roles: list[UiModelRole] | None
+    model_roles: list[ModelRoleInfo] | None
     """Each judge model role, or None for a host other than the server's own, whose roles aren't known."""
 
-    generate_config: list[UiGenerateSetting] | None
+    generate_config: list[GenerateSettingInfo] | None
     """The settings for every judge model that were given, in order, or None for a host other than the server's own."""
 
-    endpoints: list[UiEndpoint]
+    endpoints: list[EndpointInfo]
     """The endpoints, in order; empty where there are none."""
 
 
-class UiMonitorFailure(BaseModel):
+class MonitorFailureInfo(BaseModel):
     """The last run of a monitor that raised."""
 
     model_config = ConfigDict(
@@ -349,7 +349,7 @@ class UiMonitorFailure(BaseModel):
     """When it raised, in UTC, as the record log's entry for it says."""
 
 
-class UiMonitor(BaseModel):
+class MonitorInfo(BaseModel):
     """One monitor instance of the running sentinel at one stage it watches: a row of the Overview page's Monitors table, counted since the server began counting. Each run of the monitor's functions at the stage is counted once, as the runner classified it, so `runs` is `reported + abstained + failed + cancelled`."""
 
     model_config = ConfigDict(
@@ -365,7 +365,7 @@ class UiMonitor(BaseModel):
     registry_name: str
     """Its registry name, as the sentinel tree of `/configuration` writes it."""
 
-    stage: UiStage
+    stage: StageName
     """The stage counted. A monitor that watches several stages has a row for each."""
 
     runs: int
@@ -398,11 +398,11 @@ class UiMonitor(BaseModel):
     out_of_range: int
     """Reports whose score was outside 0 to 1, which `scores` and `mean_score` count as 0 or 1, or was not a number, which they leave out."""
 
-    last_failure: UiMonitorFailure | None
+    last_failure: MonitorFailureInfo | None
     """The last run that raised, or None where none has."""
 
 
-class UiMonitors(BaseModel):
+class MonitorsResponse(BaseModel):
     """How each monitor of the running sentinel has fared since the server began counting, as the Overview page's Monitors table shows it: counts only, naming no call, run or eval, and holding no explanation, exception message or score of any one call."""
 
     model_config = ConfigDict(
@@ -412,11 +412,11 @@ class UiMonitors(BaseModel):
     since: AwareDatetime
     """When the server began counting, as it started its UI."""
 
-    monitors: list[UiMonitor]
+    monitors: list[MonitorInfo]
     """Each monitor instance at each stage it watches, in the order of the sentinel tree of `/configuration` and of the stages, whether or not it has run."""
 
 
-class UiModelUse(BaseModel):
+class ModelUse(BaseModel):
     """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
 
     model_config = ConfigDict(
@@ -436,7 +436,7 @@ class UiModelUse(BaseModel):
     """Output tokens billed."""
 
 
-class UiModelRoleUse(BaseModel):
+class ModelRoleUse(BaseModel):
     """One judge model role: a row of the Overview page's Model roles table, counted since the server began counting."""
 
     model_config = ConfigDict(
@@ -474,7 +474,7 @@ class UiModelRoleUse(BaseModel):
     """The role's connection pool, numbered from 1 in the order of the roles. Roles of one number share one pool, and one limit, as models of one provider's account can: the pool's own name isn't sent, as it can hold the account or the provider's address."""
 
 
-class UiModelRoles(BaseModel):
+class ModelRolesResponse(BaseModel):
     """What each judge model role has called since the server began counting, as the Overview page's Model roles table shows it: counts only, naming no call, run or eval, and holding no prompt, reply or error message."""
 
     model_config = ConfigDict(
@@ -484,14 +484,14 @@ class UiModelRoles(BaseModel):
     since: AwareDatetime
     """When the server began counting, as it started its UI."""
 
-    roles: list[UiModelRoleUse] | None
+    roles: list[ModelRoleUse] | None
     """Each judge model role, in the order of `/configuration`'s `model_roles`, whether or not it has been called; empty where none is configured, and None for a host other than the server's own, whose calls aren't counted."""
 
-    other: UiModelUse | None
+    other: ModelUse | None
     """The calls that named a model with `model=` rather than through a configured role, or None for a host other than the server's own."""
 
 
-class UiEndpointUse(BaseModel):
+class EndpointUse(BaseModel):
     """One endpoint monitors may call with `Host.fetch`: a row of the Overview page's Endpoints table, counted since the server began counting."""
 
     model_config = ConfigDict(
@@ -514,7 +514,7 @@ class UiEndpointUse(BaseModel):
     """The 95th percentile time of the calls that were sent and returned or raised, in seconds, as `p50` is read. None where no call was sent and returned or raised."""
 
 
-class UiEndpoints(BaseModel):
+class EndpointsResponse(BaseModel):
     """What each endpoint of the server's host has been called since the server began counting, as the Overview page's Endpoints table shows it: counts and times only, naming no call, run or eval, and holding no URL, header, query, body, status or error message."""
 
     model_config = ConfigDict(
@@ -524,19 +524,19 @@ class UiEndpoints(BaseModel):
     since: AwareDatetime
     """When the server began counting, as it started its UI."""
 
-    endpoints: list[UiEndpointUse] | None
+    endpoints: list[EndpointUse] | None
     """Each endpoint, in the order of `/configuration`'s `endpoints`, whether or not it has been called; empty where none is configured, and None for a host other than the server's own, whose calls aren't counted. A call naming an endpoint that isn't configured is in no row."""
 
 
 API_PREFIX = "/api"
 ROUTES: dict[str, type[BaseModel]] = {
-    "/status": UiStatus,
-    "/configuration": UiConfiguration,
-    "/in-flight": UiInFlight,
-    "/calls": UiCalls,
-    "/monitors": UiMonitors,
-    "/model-roles": UiModelRoles,
-    "/endpoints": UiEndpoints,
+    "/status": StatusResponse,
+    "/configuration": ConfigurationResponse,
+    "/in-flight": InFlightResponse,
+    "/calls": CallsResponse,
+    "/monitors": MonitorsResponse,
+    "/model-roles": ModelRolesResponse,
+    "/endpoints": EndpointsResponse,
 }
 
 QUERIES: dict[str, list[dict[str, Any]]] = {
@@ -560,7 +560,7 @@ QUERIES: dict[str, list[dict[str, Any]]] = {
 def openapi() -> dict[str, Any]:
     """The OpenAPI 3.1 document of the health UI's API, with one `get` for each of `ROUTES`."""
     _, definitions = models_json_schema(
-        [(model, "serialization") for model in [*ROUTES.values(), UiError]],
+        [(model, "serialization") for model in [*ROUTES.values(), ErrorResponse]],
         ref_template="#/components/schemas/{model}",
     )
     return {
@@ -579,7 +579,9 @@ def _operation(path: str, model: type[BaseModel]) -> dict[str, Any]:
     operation: dict[str, Any] = {"operationId": path.removeprefix("/")}
     if path in QUERIES:
         operation["parameters"] = QUERIES[path]
-        responses["400"] = _response("A query parameter is not one taken", UiError)
+        responses["400"] = _response(
+            "A query parameter is not one taken", ErrorResponse
+        )
     operation["responses"] = responses
     return operation
 

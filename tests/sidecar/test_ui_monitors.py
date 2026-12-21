@@ -44,7 +44,7 @@ from inspect_sentinel.sidecar._record_log import LoggedRecorder
 from inspect_sentinel.sidecar._ui_api import read_monitors
 from inspect_sentinel.sidecar._ui_calls import TIME_BINS, TIME_EDGES, time_bin
 from inspect_sentinel.sidecar._ui_details import monitor_rows
-from inspect_sentinel.sidecar._ui_models import UiMonitor, UiMonitors
+from inspect_sentinel.sidecar._ui_models import MonitorInfo, MonitorsResponse
 from inspect_sentinel.sidecar._ui_monitors import (
     MAX_EXCEPTION_NAME,
     SCORE_BINS,
@@ -100,7 +100,7 @@ def _counts(*rows: MonitorRow) -> MonitorCounts:
     return MonitorCounts(rows or [ROW], wall=lambda: STARTED.timestamp())
 
 
-def _row(counts: MonitorCounts, index: int = 0) -> UiMonitor:
+def _row(counts: MonitorCounts, index: int = 0) -> MonitorInfo:
     return read_monitors(counts).monitors[index]
 
 
@@ -490,10 +490,10 @@ async def test_a_monitor_that_never_ran_is_a_row_of_zeros(clock: _Clock) -> None
 
     counted = read_monitors(_counting(handler))
 
-    assert counted == UiMonitors(
+    assert counted == MonitorsResponse(
         since=STARTED,
         monitors=[
-            UiMonitor(
+            MonitorInfo(
                 name="watch",
                 path="watch",
                 registry_name="by_city",

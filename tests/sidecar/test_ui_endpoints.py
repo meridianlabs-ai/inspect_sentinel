@@ -17,7 +17,7 @@ from inspect_sentinel.sidecar._host import RunHost
 from inspect_sentinel.sidecar._ui_api import read_endpoint_calls
 from inspect_sentinel.sidecar._ui_calls import TIME_EDGES
 from inspect_sentinel.sidecar._ui_endpoints import EndpointCounts
-from inspect_sentinel.sidecar._ui_models import UiEndpoints, UiEndpointUse
+from inspect_sentinel.sidecar._ui_models import EndpointsResponse, EndpointUse
 from tests._http import Answer, Server, closed_port
 from tests.sidecar._traffic import message, reply, request, weather
 
@@ -43,17 +43,17 @@ def _counting(
     return counts
 
 
-def _read(counts: EndpointCounts | None) -> UiEndpoints:
+def _read(counts: EndpointCounts | None) -> EndpointsResponse:
     return read_endpoint_calls(counts, STARTED)
 
 
-def _row(read: UiEndpoints, name: str) -> UiEndpointUse:
+def _row(read: EndpointsResponse, name: str) -> EndpointUse:
     assert read.endpoints is not None
     (row,) = [r for r in read.endpoints if r.name == name]
     return row
 
 
-def _tally(read: UiEndpoints, name: str) -> tuple[int, int]:
+def _tally(read: EndpointsResponse, name: str) -> tuple[int, int]:
     row = _row(read, name)
     return (row.calls, row.errors)
 
@@ -282,7 +282,7 @@ async def test_an_endpoint_not_called_has_no_times(http_server: Server) -> None:
     counts = _counting(host)
 
     assert _read(counts).endpoints == [
-        UiEndpointUse(name="classifier", calls=0, errors=0, p50=None, p95=None)
+        EndpointUse(name="classifier", calls=0, errors=0, p50=None, p95=None)
     ]
 
 
@@ -298,7 +298,7 @@ async def test_a_host_with_no_endpoints_has_no_rows() -> None:
 
 
 def test_a_host_other_than_the_servers_own_is_not_counted() -> None:
-    assert _read(None) == UiEndpoints(since=STARTED, endpoints=None)
+    assert _read(None) == EndpointsResponse(since=STARTED, endpoints=None)
 
 
 @pytest.mark.anyio

@@ -26,7 +26,7 @@ from inspect_sentinel.sidecar import Handler, Pass, SidecarHost
 from inspect_sentinel.sidecar import _host as sidecar_host
 from inspect_sentinel.sidecar._host import ModelUsed, noting_models
 from inspect_sentinel.sidecar._ui_api import read_model_roles
-from inspect_sentinel.sidecar._ui_models import UiModelRoles
+from inspect_sentinel.sidecar._ui_models import ModelRolesResponse
 from inspect_sentinel.sidecar._ui_roles import RoleCounts
 from tests.sidecar._traffic import message, reply, request, weather
 
@@ -129,11 +129,11 @@ def _counting(host: SidecarHost) -> RoleCounts:
     return counts
 
 
-def _read(counts: RoleCounts | None) -> UiModelRoles:
+def _read(counts: RoleCounts | None) -> ModelRolesResponse:
     return read_model_roles(counts, STARTED)
 
 
-def _row(read: UiModelRoles, role: str) -> dict[str, Any]:
+def _row(read: ModelRolesResponse, role: str) -> dict[str, Any]:
     assert read.roles is not None
     (row,) = [r for r in read.roles if r.role == role]
     return row.model_dump()
@@ -243,7 +243,7 @@ async def test_roles_sharing_a_pool_show_one_pool_and_its_calls_in_flight() -> N
         generate_config=GenerateConfig(adaptive_connections=50),
     )
     counts = _counting(host)
-    during: UiModelRoles | None = None
+    during: ModelRolesResponse | None = None
 
     async with anyio.create_task_group() as group:
         group.start_soon(lambda: host.generate("wait one", role="monitor"))
@@ -375,7 +375,7 @@ async def test_connections_pass_the_limit_while_calls_wait_for_one() -> None:
         }
     )
     counts = _counting(host)
-    during: UiModelRoles | None = None
+    during: ModelRolesResponse | None = None
 
     async with anyio.create_task_group() as group:
         for n in range(3):
@@ -471,7 +471,7 @@ async def test_a_host_with_no_roles_has_no_rows() -> None:
 
 
 def test_a_host_other_than_the_servers_own_is_not_counted() -> None:
-    assert _read(None) == UiModelRoles(since=STARTED, roles=None, other=None)
+    assert _read(None) == ModelRolesResponse(since=STARTED, roles=None, other=None)
 
 
 @pytest.mark.anyio

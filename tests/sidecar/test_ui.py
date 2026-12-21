@@ -33,10 +33,10 @@ from inspect_sentinel.sidecar._ui_auth import (
     session_value,
 )
 from inspect_sentinel.sidecar._ui_models import (
-    UiConfiguration,
-    UiProcess,
-    UiStatus,
-    UiVersions,
+    ConfigurationResponse,
+    ProcessInfo,
+    StatusResponse,
+    VersionsInfo,
 )
 from tests._fakes import FakeHost
 from tests._http import Server
@@ -69,14 +69,14 @@ DIRECTIVES = {
 SIGNED_IN = {"cookie": f"{COOKIE}={session_value(TOKEN)}"}
 LOCAL = "http://localhost:8910"
 NOT_SERVED = b"This address is not served."
-CONFIGURATION = UiConfiguration(
+CONFIGURATION = ConfigurationResponse(
     groups=[],
     tasks_loaded=None,
     certificate_expires=None,
-    process=UiProcess(
+    process=ProcessInfo(
         started=STARTED,
         host="sidecar-host",
-        versions=UiVersions(
+        versions=VersionsInfo(
             inspect_sentinel="1.0.0", inspect_ai="0.3.1", python="3.13.1"
         ),
         record_log_id=None,
@@ -291,7 +291,7 @@ async def test_signed_in_the_app_and_its_api_are_served(app: Starlette) -> None:
     assert page.status_code == 200
     assert page.text == INDEX
     assert status.status_code == 200
-    read = UiStatus.model_validate(status.json())
+    read = StatusResponse.model_validate(status.json())
     assert read.serving is True
     assert read.started == STARTED
     assert read.host == "sidecar-host"
@@ -315,7 +315,7 @@ async def test_the_status_carries_the_notice(tmp_path: Path) -> None:
     async with _client(app) as client:
         answered = await client.get("/api/status", headers=SIGNED_IN)
 
-    assert UiStatus.model_validate(answered.json()).notice == (
+    assert StatusResponse.model_validate(answered.json()).notice == (
         "The certificate expires soon."
     )
 
@@ -620,7 +620,7 @@ async def test_with_no_token_the_app_and_its_api_need_no_sign_in(
     assert asset.text == ASSET
     assert asset.headers["cache-control"] == "private, max-age=31536000, immutable"
     assert status.status_code == 200
-    assert UiStatus.model_validate(status.json()).listen == "127.0.0.1:8901"
+    assert StatusResponse.model_validate(status.json()).listen == "127.0.0.1:8901"
 
 
 @pytest.mark.anyio

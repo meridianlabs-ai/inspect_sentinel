@@ -17,21 +17,21 @@ from .._types import Group
 from ._handler import Handler
 from ._host import SidecarHost, model_role_option
 from ._ui_models import (
-    UiEndpoint,
-    UiGenerateSetting,
-    UiModelRole,
-    UiProcess,
-    UiSentinelChildren,
-    UiSentinelNode,
-    UiStage,
-    UiVersions,
+    EndpointInfo,
+    GenerateSettingInfo,
+    ModelRoleInfo,
+    ProcessInfo,
+    SentinelChildrenInfo,
+    SentinelNodeInfo,
+    StageName,
+    VersionsInfo,
 )
 from ._ui_monitors import MonitorRow
 
 HIDDEN = "…"
 """What the command line shows in place of a value that may hold a secret."""
 
-_STAGES: dict[type[Any], UiStage] = {
+_STAGES: dict[type[Any], StageName] = {
     BeforeGenerate: "model_input",
     AfterGenerate: "model_output",
     BeforeToolCall: "tool_call",
@@ -101,17 +101,17 @@ def read_process(
     start: Mapping[str, Any],
     started: datetime,
     command_line: Sequence[str] | None,
-) -> UiProcess:
-    return UiProcess(
+) -> ProcessInfo:
+    return ProcessInfo(
         started=started,
         host=start["host"],
-        versions=UiVersions.model_validate(start["versions"]),
+        versions=VersionsInfo.model_validate(start["versions"]),
         record_log_id=handler.record_log_id,
         command_line=list(command_line) if command_line is not None else None,
     )
 
 
-def read_sentinel(handler: Handler, start: Mapping[str, Any]) -> list[UiSentinelNode]:
+def read_sentinel(handler: Handler, start: Mapping[str, Any]) -> list[SentinelNodeInfo]:
     # the configuration as the start entry writes it, beside the instances it
     # was recorded from, which alone know what each watches
     config = SentinelConfig.model_validate(start["sentinel_config"])
@@ -179,7 +179,7 @@ def _instance_rows(instance: object, path: str, rows: list[MonitorRow]) -> None:
 def _layer(
     layer: SentinelEntry | list[SentinelEntry] | dict[str, SentinelEntry],
     given: object,
-) -> list[UiSentinelNode]:
+) -> list[SentinelNodeInfo]:
     if isinstance(layer, SentinelEntry):
         return [_node(registry_unqualified_name(layer.name), layer, given)]
     if isinstance(layer, list):
@@ -200,10 +200,10 @@ def _layer(
     return [_node(name, entry, named.get(name)) for name, entry in layer.items()]
 
 
-def _node(name: str, entry: SentinelEntry, instance: object) -> UiSentinelNode:
+def _node(name: str, entry: SentinelEntry, instance: object) -> SentinelNodeInfo:
     known = instance is not None and hasattr(instance, CHILDREN_ATTR)
     children: Mapping[str, object] = getattr(instance, CHILDREN_ATTR) if known else {}
-    return UiSentinelNode(
+    return SentinelNodeInfo(
         name=name,
         registry_name=entry.name,
         kind=cast(Literal["monitor", "protocol"], registry_info(instance).type)
@@ -213,7 +213,7 @@ def _node(name: str, entry: SentinelEntry, instance: object) -> UiSentinelNode:
         version=entry.version,
         params=entry.params,
         children=[
-            UiSentinelChildren(
+            SentinelChildrenInfo(
                 param=param, nodes=_layer(layer.root, children.get(param))
             )
             for param, layer in entry.nested.items()
@@ -221,19 +221,19 @@ def _node(name: str, entry: SentinelEntry, instance: object) -> UiSentinelNode:
     )
 
 
-def _stages(instance: object) -> list[UiStage]:
+def _stages(instance: object) -> list[StageName]:
     watched = watched_stages(cast(Any, instance))
     return [stage for step, stage in _STAGES.items() if step in watched]
 
 
-def read_model_roles(start: Mapping[str, Any]) -> list[UiModelRole] | None:
+def read_model_roles(start: Mapping[str, Any]) -> list[ModelRoleInfo] | None:
     roles: dict[str, str] | None = start["settings"]["model_roles"]
     if roles is None:
         return None
-    return [UiModelRole(role=role, model=model) for role, model in roles.items()]
+    return [ModelRoleInfo(role=role, model=model) for role, model in roles.items()]
 
 
-def read_generate_config(handler: Handler) -> list[UiGenerateSetting] | None:
+def read_generate_config(handler: Handler) -> list[GenerateSettingInfo] | None:
     host = handler.host
     if not isinstance(host, SidecarHost):
         return None
@@ -241,19 +241,19 @@ def read_generate_config(handler: Handler) -> list[UiGenerateSetting] | None:
     return [_generate_setting(key, value) for key, value in given.items()]
 
 
-def _generate_setting(key: str, value: Any) -> UiGenerateSetting:
+def _generate_setting(key: str, value: Any) -> GenerateSettingInfo:
     if key in _SHOWN_SETTINGS:
-        return UiGenerateSetting(key=key, value=value, withheld=False)
+        return GenerateSettingInfo(key=key, value=value, withheld=False)
     if key == "extra_headers":
         # as an endpoint's headers are shown: by name
         names = sorted(cast(Mapping[str, Any], value))
-        return UiGenerateSetting(key=key, value=list(names), withheld=False)
-    return UiGenerateSetting(key=key, value=None, withheld=True)
+        return GenerateSettingInfo(key=key, value=list(names), withheld=False)
+    return GenerateSettingInfo(key=key, value=None, withheld=True)
 
 
-def read_endpoints(start: Mapping[str, Any]) -> list[UiEndpoint]:
+def read_endpoints(start: Mapping[str, Any]) -> list[EndpointInfo]:
     endpoints: dict[str, dict[str, Any]] = start.get("endpoints", {})
     return [
-        UiEndpoint.model_validate({"name": name, **described})
+        EndpointInfo.model_validate({"name": name, **described})
         for name, described in endpoints.items()
     ]
