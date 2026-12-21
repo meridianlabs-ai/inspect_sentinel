@@ -117,6 +117,23 @@
           }
         }
       }
+    },
+    "/api/model-roles": {
+      "get": {
+        "operationId": "model-roles",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiModelRoles"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -540,6 +557,152 @@
           "model"
         ],
         "title": "UiModelRole",
+        "type": "object"
+      },
+      "UiModelRoleUse": {
+        "additionalProperties": false,
+        "description": "One judge model role: a row of the Overview page's Model roles table, counted since the server began counting.",
+        "properties": {
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "connections": {
+            "title": "Connections",
+            "type": "integer"
+          },
+          "max_connections": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Connections"
+          },
+          "adaptive_max_connections": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adaptive Max Connections"
+          },
+          "pool": {
+            "title": "Pool",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role",
+          "model",
+          "calls",
+          "failed",
+          "input_tokens",
+          "output_tokens",
+          "connections",
+          "max_connections",
+          "adaptive_max_connections",
+          "pool"
+        ],
+        "title": "UiModelRoleUse",
+        "type": "object"
+      },
+      "UiModelRoles": {
+        "additionalProperties": false,
+        "description": "What each judge model role has called since the server began counting, as the Overview page's Model roles table shows it: counts only, naming no call, run or eval, and holding no prompt, reply or error message.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UiModelRoleUse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Roles"
+          },
+          "other": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UiModelUse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "roles",
+          "other"
+        ],
+        "title": "UiModelRoles",
+        "type": "object"
+      },
+      "UiModelUse": {
+        "additionalProperties": false,
+        "description": "The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows.",
+        "properties": {
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "calls",
+          "failed",
+          "input_tokens",
+          "output_tokens"
+        ],
+        "title": "UiModelUse",
         "type": "object"
       },
       "UiMonitor": {

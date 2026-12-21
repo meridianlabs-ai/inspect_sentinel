@@ -16,6 +16,9 @@ from ._ui_models import (
     UiConfiguration,
     UiError,
     UiInFlight,
+    UiModelRoles,
+    UiModelRoleUse,
+    UiModelUse,
     UiMonitor,
     UiMonitorFailure,
     UiMonitors,
@@ -23,6 +26,7 @@ from ._ui_models import (
     Window,
 )
 from ._ui_monitors import MonitorCounts
+from ._ui_roles import RoleCounts, Used
 
 
 def read_status(
@@ -120,6 +124,41 @@ def read_monitors(counts: MonitorCounts) -> UiMonitors:
     )
 
 
+def read_model_roles(counts: RoleCounts | None, since: datetime) -> UiModelRoles:
+    if counts is None:
+        # a host other than the server's own, whose calls aren't counted
+        return UiModelRoles(since=since, roles=None, other=None)
+    roles = [
+        UiModelRoleUse(
+            role=counted.row.role,
+            model=counted.row.model,
+            calls=counted.used.calls,
+            failed=counted.used.failed,
+            input_tokens=counted.used.input_tokens,
+            output_tokens=counted.used.output_tokens,
+            connections=counted.connections,
+            max_connections=counted.row.max_connections,
+            adaptive_max_connections=counted.row.adaptive_max_connections,
+            pool=counted.row.pool,
+        )
+        for counted in counts.read()
+    ]
+    return UiModelRoles(
+        since=datetime.fromtimestamp(counts.since, timezone.utc),
+        roles=roles,
+        other=_model_use(counts.other()),
+    )
+
+
+def _model_use(used: Used) -> UiModelUse:
+    return UiModelUse(
+        calls=used.calls,
+        failed=used.failed,
+        input_tokens=used.input_tokens,
+        output_tokens=used.output_tokens,
+    )
+
+
 _WINDOWS: dict[str, Window] = {window: window for window in get_args(Window)}
 _BAD_WINDOW = UiError(
     error=f"The window must be given once, as one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
@@ -132,6 +171,7 @@ def api_routes(
     in_flight: Callable[[], UiInFlight],
     calls: Callable[[Window], UiCalls],
     monitors: Callable[[], UiMonitors],
+    model_roles: Callable[[], UiModelRoles],
 ) -> list[Route]:
     async def get_status(request: Request) -> JSONResponse:
         return JSONResponse(
@@ -171,10 +211,17 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_model_roles(request: Request) -> JSONResponse:
+        return JSONResponse(
+            model_roles().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     return [
         Route(f"{API_PREFIX}/status", get_status, methods=["GET"]),
         Route(f"{API_PREFIX}/configuration", get_configuration, methods=["GET"]),
         Route(f"{API_PREFIX}/in-flight", get_in_flight, methods=["GET"]),
         Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
+        Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
     ]

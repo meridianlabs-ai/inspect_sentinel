@@ -19,11 +19,13 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._handler import Handler
+from ._host import SidecarHost
 from ._http import HEALTH_PATH, health_route
 from ._ui_api import (
     api_routes,
     read_calls,
     read_in_flight,
+    read_model_roles,
     read_monitors,
     read_status,
 )
@@ -38,6 +40,7 @@ from ._ui_calls import CallCounts
 from ._ui_details import monitor_rows
 from ._ui_models import API_PREFIX, UiConfiguration
 from ._ui_monitors import MonitorCounts
+from ._ui_roles import RoleCounts
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
 
@@ -222,6 +225,13 @@ def ui_app(
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
     handler.count_monitors(monitors)
+    # each judge model role of the server's own host; another host's calls
+    # aren't the server's to count
+    host = handler.host
+    roles: RoleCounts | None = None
+    if isinstance(host, SidecarHost):
+        roles = RoleCounts(host.role_rows())
+        host.count_roles(roles)
     return Starlette(
         routes=[
             health_route(notice, out_of_service),
@@ -239,6 +249,7 @@ def ui_app(
                 lambda: read_in_flight(handler),
                 lambda window: read_calls(counts, window),
                 lambda: read_monitors(monitors),
+                lambda: read_model_roles(roles, configuration.process.started),
             ),
             Mount("/", app=files),
         ],
