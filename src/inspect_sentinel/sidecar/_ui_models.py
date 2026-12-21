@@ -450,10 +450,10 @@ class UiModelRoleUse(BaseModel):
     """The model the role resolves to, as `/configuration` names it."""
 
     calls: int
-    """Calls the host made with the role's model, a monitor's `generate` each, counted once each has ended, however it ended. A call inspect_ai retried counts once, and one answered from inspect_ai's cache counts too."""
+    """Calls made through the role, a monitor's `generate` each, counted once each has ended, however it ended, even one that raised before reaching the model. A call inspect_ai retried counts once, and one answered from inspect_ai's cache counts too."""
 
     failed: int
-    """Calls that raised an error, as when the provider refused them or inspect_ai gave up retrying. They are among `calls`. A call cancelled, as when its judging ran out of time, is not a failure."""
+    """Calls that raised an error, as when the provider refused them, inspect_ai gave up retrying, or the model couldn't be reached at all, as for a missing API key. They are among `calls`. A call cancelled, as when its judging ran out of time, is not a failure."""
 
     input_tokens: int
     """Input tokens billed for the role's calls, as inspect_ai counts them and the record log writes the judging's usage: a reply from inspect_ai's cache adds none. Some providers count tokens read from or written to their prompt cache apart, and those aren't added here."""
@@ -465,7 +465,7 @@ class UiModelRoleUse(BaseModel):
     """Calls in flight now in the role's connection pool, whichever role made them, or a monitor naming a model in the pool with `model=`: the calls the host has begun and not ended, waiting for a connection or holding one. Counted by the host, not read from inspect_ai's pool, so it can pass `max_connections` while calls wait for one. Roles of one `pool` show the same number."""
 
     max_connections: int | None
-    """The pool's fixed limit on connections at once, or None where it has none fixed: where the pool adapts its limit, up to `adaptive_max_connections`, or has inspect_ai's default for its provider."""
+    """The pool's fixed limit on connections at once: the one the operator set, or, where the pool neither adapts nor sets one, the provider's default, which inspect_ai gives it. None where the pool adapts its limit, up to `adaptive_max_connections`, or where the provider's default couldn't be read."""
 
     adaptive_max_connections: int | None
     """The most connections at once the pool may adapt up to, or None where it doesn't adapt. The limit it has adapted to now isn't sent."""

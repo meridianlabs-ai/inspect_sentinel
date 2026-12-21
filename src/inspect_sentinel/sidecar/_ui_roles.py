@@ -19,7 +19,7 @@ class RoleRow:
     """The role's connection pool, numbered from 1 in the order of the roles: roles of one number share one pool."""
 
     max_connections: int | None
-    """The pool's fixed limit on connections at once, or None where the pool adapts its limit, or has inspect_ai's default for its provider."""
+    """The pool's fixed limit on connections at once: the operator's, or the provider's default where the pool neither adapts nor sets one. None where the pool adapts its limit, or the provider's default couldn't be read."""
 
     adaptive_max_connections: int | None
     """The most connections at once the pool may adapt up to, or None where it doesn't adapt."""
@@ -70,7 +70,7 @@ class _Tally:
 class RoleCounts:
     """What each judge model role of the server's host has called since counting began, for the health UI's Model roles table.
 
-    A call is one `generate` the host made with a role's model, counted once it ends, however it ended: one that inspect_ai retried counts once, and one that raised counts too, in `failed` as well. Its tokens are what the host already reads as billed for it, which the record log writes as the judging's usage: a reply from inspect_ai's cache, and a call that failed before the provider billed it, add none. A call that names a model with `model=` rather than through a configured role is counted in one tally of its own, `other`, never under the model's name, so that the names a monitor's code chooses can't add rows.
+    A call is one `generate` the host was asked to make for a role, counted once it ends, however it ended: one that inspect_ai retried counts once, and one that raised counts too, in `failed` as well, even one that raised before reaching a model, as for a provider that doesn't exist or is missing its API key. Its tokens are what the host already reads as billed for it, which the record log writes as the judging's usage: a reply from inspect_ai's cache, and a call that failed before the provider billed it, add none. A call that names a model with `model=` rather than through a configured role is counted in one tally of its own, `other`, never under the model's name, so that the names a monitor's code chooses can't add rows.
 
     It also counts the calls in flight in each role's connection pool: those the host began and hasn't ended, waiting for a connection or holding one, made through a role in the pool or naming, with `model=`, a model in it. They are what the host itself began, not read from inspect_ai's pool, so a call waiting for a free connection counts, and the count can pass the pool's limit while calls queue.
 
@@ -113,7 +113,7 @@ class RoleCounts:
         *,
         failed: bool,
     ) -> None:
-        """Count a call that ended, of `role`, or of no role where None or a role not counted, with what it was billed, and take it out of those in flight in `pool`."""
+        """Count a call that ended, of `role`, or of no role where None or a role not counted, with what it was billed, and take it out of those in flight in `pool`: the pool `began` was given, or None for a call that ended before it began, as one whose model couldn't be resolved."""
         if pool is not None and 0 < pool <= len(self._in_flight):
             self._in_flight[pool - 1] -= 1
         tally = (
