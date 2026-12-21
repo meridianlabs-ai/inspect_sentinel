@@ -71,7 +71,7 @@ CONFIGURATION = UiConfiguration(
     generate_config=None,
     endpoints=[],
 )
-API = ["/api/status", "/api/configuration"]
+API = ["/api/status", "/api/configuration", "/api/in-flight"]
 
 
 def _dist(root: Path) -> Path:
@@ -680,6 +680,7 @@ _PATHS = [
     ("GET", "/"),
     ("GET", "/api/status"),
     ("GET", "/api/configuration"),
+    ("GET", "/api/in-flight"),
     ("GET", "/assets/app-abc123.js"),
     ("GET", LOGIN_PATH),
     ("POST", "/api/status"),

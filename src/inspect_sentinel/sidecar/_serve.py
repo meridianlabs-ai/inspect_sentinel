@@ -1329,12 +1329,13 @@ class _HealthCheckFilter(logging.Filter):
         if not isinstance(args, tuple) or len(args) != 5:
             return True
         path = str(args[2]).partition("?")[0]
-        # and an open tab of the health UI asks for its status as often
-        polled = args[1] == "GET" and path == _UI_STATUS and args[4] == 200
+        # and an open tab of the health UI asks for its status, and the
+        # Overview page for the calls in flight, as often
+        polled = args[1] == "GET" and path in _UI_POLLED and args[4] == 200
         return path != HEALTH_PATH and not polled
 
 
-_UI_STATUS = API_PREFIX + "/status"
+_UI_POLLED = frozenset({API_PREFIX + "/status", API_PREFIX + "/in-flight"})
 
 
 def _quiet_health_checks() -> None:
