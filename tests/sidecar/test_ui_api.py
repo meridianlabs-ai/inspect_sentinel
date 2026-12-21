@@ -583,7 +583,16 @@ async def test_the_calls_route_answers_for_the_window_asked(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "query", ["?window=", "?window=1H", "?window=2h", "?window=60", "?window=1h%20"]
+    "query",
+    [
+        "?window=",
+        "?window=1H",
+        "?window=2h",
+        "?window=60",
+        "?window=1h%20",
+        "?window=1h&window=1h",
+        "?window=1h&window=6h",
+    ],
 )
 async def test_the_calls_route_refuses_another_window(query: str) -> None:
     asked: list[str] = []
@@ -603,7 +612,7 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
     assert answered.status_code == 400
     assert answered.headers["cache-control"] == "no-store"
     assert answered.json() == {
-        "error": "The window must be one of 15m, 1h, 6h, 24h, or left out for 1h."
+        "error": "The window must be given once, as one of 15m, 1h, 6h, 24h, or left out for 1h."
     }
     assert UiError.model_validate(answered.json())
     assert asked == []

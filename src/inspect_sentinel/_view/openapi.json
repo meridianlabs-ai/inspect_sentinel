@@ -64,7 +64,7 @@
             "name": "window",
             "in": "query",
             "required": false,
-            "description": "The window, ending now. Anything else is refused with a 400.",
+            "description": "The window, ending now. Anything else, or the window given more than once, is refused with a 400.",
             "schema": {
               "type": "string",
               "enum": [

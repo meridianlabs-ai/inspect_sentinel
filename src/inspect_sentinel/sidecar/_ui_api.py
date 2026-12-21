@@ -74,7 +74,7 @@ def read_calls(counts: CallCounts, window: Window) -> UiCalls:
 
 _WINDOWS: dict[str, Window] = {window: window for window in get_args(Window)}
 _BAD_WINDOW = UiError(
-    error=f"The window must be one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
+    error=f"The window must be given once, as one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
 )
 
 
@@ -102,8 +102,9 @@ def api_routes(
         )
 
     async def get_calls(request: Request) -> JSONResponse:
-        given = request.query_params.get("window", DEFAULT_WINDOW)
-        window = _WINDOWS.get(given)
+        given = request.query_params.getlist("window") or [DEFAULT_WINDOW]
+        # given twice is refused rather than one of them taken
+        window = _WINDOWS.get(given[0]) if len(given) == 1 else None
         if window is None:
             return JSONResponse(
                 _BAD_WINDOW.model_dump(mode="json"),

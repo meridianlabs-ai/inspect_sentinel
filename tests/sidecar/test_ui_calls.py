@@ -1,9 +1,9 @@
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
-from typing import get_args
+from typing import Any, cast, get_args
 
 import anyio
 import pytest
@@ -474,34 +474,232 @@ def _escalates() -> Protocol:
     return decide
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("logged", [False, True], ids=["unlogged", "logged"])
-async def test_a_try_that_joins_a_call_paused_for_a_person_is_not_another_call(
-    logged: bool,
-) -> None:
-    lines = _Lines()
-    handler = await holding(
-        Handler(
-            sequential([_escalates(), human(stages=["tool_call"])]),
-            record_log=lines if logged else None,
-        )
+# --- tries of one call, and the record log with counting on and off ---
+
+
+@dataclass
+class _Run:
+    """One run of a scenario: with a record log or none, counting or not."""
+
+    lines: _Lines | None
+    counting: bool
+    counts: CallCounts = field(default_factory=lambda: _counts(_Clock()))
+    handlers: list[Handler] = field(default_factory=list[Handler])
+
+    async def handler(self, sentinel: Protocol, **settings: Any) -> Handler:
+        handler = await holding(Handler(sentinel, record_log=self.lines, **settings))
+        if self.counting:
+            handler.count_calls(self.counts)
+        self.handlers.append(handler)
+        return handler
+
+    def entries(self) -> list[dict[str, Any]]:
+        assert self.lines is not None
+        for handler in self.handlers:
+            assert handler.flush_record_log(5)
+        return [json.loads(line) for line in self.lines.lines]
+
+
+async def _unwound(handler: Handler) -> None:
+    # A call let go while it waits for a person unwinds after the step that
+    # let it go returns; the handler has no hook for that moment, so this
+    # looks again until nothing is in flight. The test's time limit fails it.
+    while astuple(handler.in_flight())[:3] != (0, 0, 0):
+        await anyio.sleep(0.01)
+
+
+@protocol
+def _holds_the_first(asked: anyio.Event, release: anyio.Event) -> Protocol:
+    # holds the first try's request until `release` is set, setting `asked`
+    # once it holds it, then has a person asked; any later try goes ahead
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        if asked.is_set():
+            return Decision.proceed()
+        asked.set()
+        await release.wait()
+        return Decision.escalate("the first request is checked by a person")
+
+    return decide
+
+
+def _again(id: str) -> Request:
+    # another try of the eval's call `irid-1`: the same request, another exchange
+    return replace(_from_eval("x", "irid-1"), id=id)
+
+
+async def _joins_then_approved(run: _Run) -> None:
+    # two tries reach the provider, the first's reply has a person asked,
+    # and the second's joins the paused call, which a person then approves
+    handler = await run.handler(sequential([_escalates(), human(stages=["tool_call"])]))
+    async with handler.serving():
+        assert await handler.request(_again("x")) == Pass()
+        assert await handler.request(_again("x2")) == Pass()
+        assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+        text = message({"type": "text", "text": "Sunny."}, stop_reason="end_turn")
+        assert await handler.reply(reply(text, id="x2")) is PENDING
+        (question,) = await handler.reviews.list_pending("eval_789")
+        handler.answer_question("eval_789", question.id, "approve", None)
+        judged = await handler.request_result("irid-1", "eval_789", wait=5)
+        assert not isinstance(judged, str)
+        assert judged.latest.state == "decided"
+        await _unwound(handler)
+
+
+async def _left_behind(run: _Run) -> None:
+    # the first try is judged on while a second try of the call is judged,
+    # sent on and decided; the first then asks nobody, as its call has ended
+    asked, release = anyio.Event(), anyio.Event()
+    handler = await run.handler(
+        sequential([_holds_the_first(asked, release), human(stages=["model_input"])])
     )
-    counts = _counts(_Clock())
-    handler.count_calls(counts)
+    answered: list[object] = []
+
+    async def first() -> None:
+        answered.append(await handler.request(_again("x")))
+
+    async with handler.serving(), anyio.create_task_group() as group:
+        group.start_soon(first)
+        await asked.wait()
+        assert await handler.request(_again("x2")) == Pass()
+        await handler.reply(reply(message(weather("Oslo")), id="x2"))
+        judged = await handler.request_result("irid-1", "eval_789", wait=5)
+        assert not isinstance(judged, str)
+        assert judged.latest.state == "decided"
+        release.set()
+    assert [type(answer) for answer in answered] == [Refuse]
+
+
+async def _joins_then_cancelled(run: _Run) -> None:
+    # a try sent while its call waits for a person joins it, and the eval
+    # cancels the call
+    handler = await run.handler(sequential([_escalates(), human(stages=["tool_call"])]))
+    async with handler.serving():
+        assert await handler.request(_again("x")) == Pass()
+        assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+        assert await handler.request(_again("x2")) is PENDING
+        assert await handler.cancel_paused_request("irid-1", "eval_789")
+        await _unwound(handler)
+
+
+async def _busy_then_sent_again(run: _Run, from_eval: bool) -> None:
+    gate = Gate()
+    handler = await run.handler(waits_at_requests(gate), max_agent_calls=1)
+
+    def sent(id: str) -> Request:
+        return _from_eval(id, f"irid-{id}") if from_eval else _asking(id)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(handler.request, sent("a"))
+        await gate.holds(1)
+        refused = await handler.request(sent("b"))
+        assert isinstance(refused, Refuse) and refused.status == 429
+        gate.open.set()
+    assert await handler.request(replace(sent("b"), id="b-2")) == Pass()
+    for id in ("a", "b-2"):
+        await handler.reply(reply(message(weather("Oslo")), id=id))
+
+
+def _simple(scenario: Scenario, from_eval: bool) -> Callable[[_Run], Awaitable[None]]:
+    async def run(run: _Run) -> None:
+        await scenario(_Traffic(await run.handler(_rules()), from_eval))
+
+    return run
+
+
+_TRIES: dict[str, tuple[Callable[[_Run], Awaitable[None]], list[str]]] = {
+    "joins then approved": (_joins_then_approved, ["discarded", "decided"]),
+    "left behind": (_left_behind, ["decided", "discarded"]),
+    "joins then cancelled": (_joins_then_cancelled, ["not_judged"]),
+}
+"""Scenarios with a try that joins another's call, each with the states of its `end` entries in order: the call is counted once."""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", list(_TRIES))
+@pytest.mark.parametrize("logged", [False, True], ids=["unlogged", "logged"])
+async def test_a_try_that_joins_another_of_its_call_is_not_another_call(
+    name: str, logged: bool
+) -> None:
+    scenario, ends = _TRIES[name]
+    run = _Run(_Lines() if logged else None, counting=True)
 
     with anyio.fail_after(10):
-        async with handler.serving():
-            assert await handler.request(_from_eval("x", "irid-1")) == Pass()
-            assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
-            again = replace(_from_eval("x", "irid-1"), id="x2")
-            assert await handler.request(again) is PENDING
-            paused = _totals(counts)
-            assert await handler.cancel_paused_request("irid-1", "eval_789")
-            while _totals(counts)["calls"] == 0:
-                await anyio.sleep(0.01)
+        await scenario(run)
 
-    assert paused == _totals_of()
-    # cancelled by its eval: not the sentinel's failure
-    assert _totals(counts) == _totals_of(1)
+    assert _totals(run.counts)["calls"] == 1
     if logged:
-        assert lines.ends(handler) == 1
+        assert [e["state"] for e in run.entries() if e["type"] == "end"] == ends
+
+
+_SCENARIOS: dict[str, Callable[[_Run], Awaitable[None]]] = {
+    **{
+        f"{scenario.__name__.strip('_')} ({'eval' if from_eval else 'agent'})": (
+            _simple(scenario, from_eval)
+        )
+        for scenario in (
+            _allowed,
+            _terminated,
+            _rejected,
+            _sentinel_raised,
+            _provider_failed,
+            _cut_off,
+        )
+        for from_eval in (False, True)
+    },
+    "busy then sent again (agent)": lambda run: _busy_then_sent_again(run, False),
+    "busy then sent again (eval)": lambda run: _busy_then_sent_again(run, True),
+    **{name: scenario for name, (scenario, _) in _TRIES.items()},
+}
+
+# what differs from one run to the next whatever the handler does: times,
+# the record log's id, a question's id, and the ids issued for tool calls
+_VARYING = frozenset(
+    {
+        "time",
+        "completed",
+        "timestamp",
+        "working_time",
+        "judging_time",
+        "asked",
+        "answered",
+        "resolved",
+        "record_log",
+        "id",
+    }
+)
+
+
+def _steady(entry: Any) -> Any:
+    if isinstance(entry, dict):
+        return {
+            key: None
+            if key in _VARYING
+            else {call: None for call in value}
+            if key == "issued_call_ids"
+            else _steady(value)
+            for key, value in cast(dict[str, Any], entry).items()
+        }
+    if isinstance(entry, list):
+        return [_steady(item) for item in cast(list[Any], entry)]
+    return entry
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", list(_SCENARIOS))
+async def test_counting_calls_leaves_the_record_log_as_it_was(name: str) -> None:
+    scenario = _SCENARIOS[name]
+    runs = [_Run(_Lines(), counting=False), _Run(_Lines(), counting=True)]
+
+    with anyio.fail_after(10):
+        for run in runs:
+            await scenario(run)
+
+    without, counting = ([_steady(e) for e in run.entries()] for run in runs)
+    assert counting == without
+    # and the calls counted are those the record log has end
+    ends = [e for e in runs[1].entries() if e["type"] == "end"]
+    assert _totals(runs[1].counts)["calls"] == sum(
+        1 for e in ends if e["state"] != "discarded"
+    )

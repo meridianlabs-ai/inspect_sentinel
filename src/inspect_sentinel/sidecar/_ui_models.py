@@ -331,7 +331,7 @@ QUERIES: dict[str, list[dict[str, Any]]] = {
             "name": "window",
             "in": "query",
             "required": False,
-            "description": "The window, ending now. Anything else is refused with a 400.",
+            "description": "The window, ending now. Anything else, or the window given more than once, is refused with a 400.",
             "schema": {
                 "type": "string",
                 "enum": list(get_args(Window)),
