@@ -40,6 +40,7 @@ from pydantic import JsonValue
 
 from .._context import EvalContext, InspectSample, ProxyContext
 from .._host import (
+    AbstainedRecorder,
     HostNative,
     HumanAnswer,
     HumanQuestion,
@@ -183,6 +184,7 @@ from ._state import (
     resolve_input,
 )
 from ._ui_calls import CallCounts
+from ._ui_monitors import CountingRecorder, MonitorCounts
 from ._wire import (
     Amendment,
     Edited,
@@ -736,6 +738,7 @@ class Handler:
         )
         # how many calls ended in each span of time, once the health UI asks
         self._calls: CallCounts | None = None
+        self._monitors: MonitorCounts | None = None
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._judging_timeout = judging_timeout
@@ -967,6 +970,21 @@ class Handler:
         if self._calls is not None:
             raise ValueError("The handler already counts its calls.")
         self._calls = counts
+
+    def count_monitors(self, counts: MonitorCounts) -> None:
+        """Count each run of a monitor in `counts`, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
+
+        A run is counted as the runner classifies it, where it records it: reported, failed or cancelled as the record log's entries say, and abstained where the runner says that a function returned None, which the record log has no entry for unless the function made calls. What is recorded, and written to the record log, is as it would be without counting.
+
+        Args:
+            counts: Where to count them.
+
+        Raises:
+            ValueError: If the handler already counts its monitors.
+        """
+        if self._monitors is not None:
+            raise ValueError("The handler already counts its monitors.")
+        self._monitors = counts
 
     async def request(self, request: Request) -> Answer:
         """Judge a request before the proxy sends it.
@@ -3526,7 +3544,7 @@ class Handler:
         where = held.where
         step_id = call if call is not None else where.generate_id
         entries = self._entries
-        recorder = (
+        recorder: AbstainedRecorder = (
             held.recorder
             if entries is None
             else LoggedRecorder(
@@ -3536,6 +3554,10 @@ class Handler:
                 ),
             )
         )
+        if self._monitors is not None:
+            # for the health UI: everything is recorded as it would be, then
+            # counted
+            recorder = CountingRecorder(recorder, self._monitors)
         questions = (
             nullcontext()
             if entries is None

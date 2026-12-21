@@ -3,11 +3,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from inspect_ai._util.registry import registry_info, registry_unqualified_name
+from inspect_ai._util.registry import (
+    is_registry_object,
+    registry_info,
+    registry_unqualified_name,
+)
 from inspect_ai.log import SentinelConfig, SentinelEntry
 
+from .._config import config_name
 from .._decorators import CHILDREN_ATTR, watched_stages
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall
+from .._types import Group
 from ._handler import Handler
 from ._host import SidecarHost, model_role_option
 from ._ui_models import (
@@ -20,6 +26,7 @@ from ._ui_models import (
     UiStage,
     UiVersions,
 )
+from ._ui_monitors import MonitorRow
 
 HIDDEN = "…"
 """What the command line shows in place of a value that may hold a secret."""
@@ -109,6 +116,64 @@ def read_sentinel(handler: Handler, start: Mapping[str, Any]) -> list[UiSentinel
     # was recorded from, which alone know what each watches
     config = SentinelConfig.model_validate(start["sentinel_config"])
     return _layer(config.root, handler.sentinel)
+
+
+def monitor_rows(handler: Handler) -> list[MonitorRow]:
+    """The rows of the Overview page's Monitors table: each monitor instance of the running sentinel, in configuration order, at each stage it watches, with the path the runner records it at.
+
+    They are found from the instances themselves, as the sentinel tree's nodes are given their kind and stages, and named as the tree names them. A monitor given alone to a protocol's param, as in `threshold(suspicion())`, has a row too, though the `start` entry, and so the tree, records it as a param's value rather than a node of its own.
+    """
+    rows: list[MonitorRow] = []
+    given = handler.sentinel
+    if _given_root(given):
+        _instance_rows(given, "", rows)
+    else:
+        for name, child in _named(given):
+            _instance_rows(child, name, rows)
+    return rows
+
+
+def _given_root(given: object) -> bool:
+    # whether the one protocol given is the root, at the empty path, as
+    # resolve_sentinel takes it; any other configuration is run under a
+    # concurrent() of its own, so its top layer's paths are their names
+    return (
+        is_registry_object(given)
+        and not isinstance(given, Group)
+        and registry_info(given).type == "protocol"
+    )
+
+
+def _named(layer: object) -> list[tuple[str, object]]:
+    # a layer's instances by the names the runner gives them: a mapping's
+    # keys, otherwise registry names without the package
+    if isinstance(layer, Mapping):
+        mapping = cast(Mapping[object, object], layer)
+        return [(str(k), v) for k, v in mapping.items() if is_registry_object(v)]
+    items: list[object] = (
+        list(cast(Sequence[object], layer))
+        if isinstance(layer, Sequence) and not isinstance(layer, str)
+        else [layer]
+    )
+    return [
+        (registry_unqualified_name(registry_info(item)), item)
+        for item in items
+        if is_registry_object(item)
+    ]
+
+
+def _instance_rows(instance: object, path: str, rows: list[MonitorRow]) -> None:
+    info = registry_info(instance)
+    if info.type == "monitor":
+        name = path.rpartition("/")[2]
+        rows.extend(
+            MonitorRow(path, name, config_name(info.name), stage)
+            for stage in _stages(instance)
+        )
+    children: Mapping[str, object] = getattr(instance, CHILDREN_ATTR, {})
+    for layer in children.values():
+        for name, child in _named(layer):
+            _instance_rows(child, f"{path}/{name}" if path else name, rows)
 
 
 def _layer(

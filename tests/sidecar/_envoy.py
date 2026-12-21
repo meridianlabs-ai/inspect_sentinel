@@ -217,7 +217,7 @@ class Switched:
     def __getattr__(self, name: str) -> Any:
         if name in _READ_BY_THE_UI:
             # the health UI reads them once, as it is built, before a test
-            # sets its handler: a handler's defaults; the calls it then counts
+            # sets its handler: a handler's defaults; the calls and monitors it then counts
             # are a throwaway handler's, as no test here reads them
             return getattr(self.handler or Handler(weather_rule()), name)
         # the endpoint for evals asks the handler more than this
@@ -226,7 +226,15 @@ class Switched:
 
 
 _READ_BY_THE_UI = frozenset(
-    {"settings", "start_entry", "sentinel", "host", "record_log_id", "count_calls"}
+    {
+        "settings",
+        "start_entry",
+        "sentinel",
+        "host",
+        "record_log_id",
+        "count_calls",
+        "count_monitors",
+    }
 )
 
 
