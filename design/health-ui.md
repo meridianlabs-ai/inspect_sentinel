@@ -196,9 +196,9 @@ A card with one table, one row per judge model role.
 | Model | The model the role resolves to |
 | Calls | Judge calls made |
 | Input, Output | Tokens billed, abbreviated (41.2M, 88K) |
-| Connections | A bar and "9 / 10": connections in use against the limit |
+| Connections | A bar and "9 / 10": connections in use against the limit, or the calls in flight alone where the limit adapts; roles sharing one pool say so |
 
-Since the server started.
+Since the server started. See "The model roles route".
 
 ### 6. Endpoints
 
@@ -302,6 +302,30 @@ Each row has `name`, `path`, `registry_name` and `stage`, and:
 **Where the counts come from.** From what the runner records of each run, where the server's recorder is handed it, as the calls chart counts the record log's `end` entries: a report, a failure and a cancellation each come to the recorder already, with the times the record log writes. The one thing the recorder isn't told is a function that returned None without calling an endpoint, which the record log has no entry for, so the runner has one small hook: a recorder that is a `NoReportRecorder` is told of every function that returned None, after any `abstained` record of it, with its times and no calls. It is optional, as `AbstainedRecorder` is, so the record log's recorder, and inspect_ai's, are called as before; it adds no `try` around a monitor, and is called only after the runner has classified the run, so it cannot change a run's outcome. While the UI counts, each step's recorder is wrapped in one that hands every record on, as it would have been handed, and then counts it (it is every recorder protocol the recorder it wraps is, handing on `no_report` too to one that takes it; a record the wrapped recorder raises on fails the layer as it would unwrapped, and is not counted), so the record log and every outcome are as they would be without counting. A server with no `--ui-port` has no wrapper and counts nothing; the runner's only added work then is one type check for each function that returns None.
 
 **Memory and cost.** Fixed when counting starts: for each row, four counts, a sum and a count for out-of-range scores, the class name, of at most 100 characters, and time of the last failure, 62 eight-byte counts of working time and 10 of scores, 576 bytes of arrays; a sentinel of ten monitors, 5,760 bytes. Eight bytes, as these counts never start again while the server runs. Counting a run is a dictionary lookup and a few integer additions, with nothing awaited and no lock; it is written so that nothing in it can raise, as a recorder that raises would fail the step. A run of a path or stage that has no row is not counted. Reading the route reads the percentiles from each row's bins, 62 additions a row.
+
+### The model roles route
+
+The Model roles table reads `GET /api/model-roles`. Like the monitors route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Rows.** One for each judge model role of the server's host, in the order `/api/configuration`'s `model_roles` lists them, whether or not it has been called, with its `role` and `model` named as there. The roles don't change while the server runs, so the rows are fixed when counting starts. With no role configured, `roles` is empty. A host other than the server's own, as one given from Python, isn't counted: `roles` and `other` are `null`, as `model_roles` is in the configuration.
+
+| Field | What it is |
+|---|---|
+| `calls` | Calls the host made with the role's model: each `generate` a monitor or protocol made through the role, counted once it has ended, however it ended. A call inspect_ai retried inside itself counts once; one answered from inspect_ai's cache counts. `input_budget` and `count_tokens` are not calls. |
+| `failed` | Calls that raised, as when the provider refused them or inspect_ai gave up retrying. They are among `calls`. A call cancelled, as when a sibling decided `terminate` or the judging ran out of time, is not a failure. |
+| `input_tokens`, `output_tokens` | The tokens billed for the role's calls, as inspect_ai counts them: the very usage the host already reads for the record log's `judging_usage`, so the two agree. A reply from inspect_ai's cache, and a call that failed before the provider billed it, add none; a call cancelled after it was billed adds what it was billed, as in the record log. Some providers count tokens read from or written to their prompt cache apart, and those aren't added. |
+| `connections` | The calls in flight now in the role's connection pool, whichever role made them, or a monitor naming a model in the pool with `model=`: those the host has begun and not ended. |
+| `max_connections` | The pool's fixed limit, or `null` where none is fixed: where the pool adapts its limit, or has inspect_ai's default for its provider. |
+| `adaptive_max_connections` | The most connections the pool may adapt up to, or `null` where it doesn't adapt. |
+| `pool` | The role's connection pool, numbered from 1 in the order of the roles. Roles of one number share one pool and one limit, as models of one provider's account can. |
+
+`other` adds up, in `calls`, `failed`, `input_tokens` and `output_tokens`, the calls that named a model with `model=` rather than a configured role, or a role that isn't configured, whatever the model: they are counted, never by the model's name, so the names a monitor's code chooses add no row. `since` says when counting began, as for the calls route.
+
+**Where the counts come from.** The host counts each call itself, in the one place it already reads what the call was billed: a call is counted in flight as the host begins it and counted, with what it was billed, as it ends, however it ended. `connections` is that count of calls begun and not ended, not read from inspect_ai's pool: inspect_ai keeps its pools in a registry it doesn't make public, which a deployment may replace with one shared between processes, and an adaptive pool's limit of the moment is held only there. So a call waiting for a free connection counts, and `connections` can pass `max_connections` while calls queue; where the pool adapts, the app shows the calls in flight without a limit of the moment. A pool is named only by its number: inspect_ai's key for it is made by the provider from its account, and can hold the account's id or the provider's address.
+
+**Never sent.** No prompt, reply, error message, header, API key, base URL or the pool's key; nothing that names a call, session, sample, eval or agent. Only counts, and each role's name and model, as the configuration already shows them.
+
+**Memory and cost.** Fixed when counting starts: four counts for each role and for `other`, and one for each pool. A server with no `--ui-port` counts nothing: the host has nowhere to count and checks only that. Counting a call is a dictionary lookup and a few integer additions as it begins and ends, with nothing awaited and no lock, and nothing in it can raise; a call through no configured role has its pool's key read once more, as the host reads it for the call anyway. What is written to the record log is as it would be without counting.
 
 ## Configuration
 
@@ -501,12 +525,11 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 ### What the server does not hold today
 
-The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's and the monitors' counts. None of the following exists in memory:
+The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's, the monitors' and the model roles' counts. None of the following exists in memory:
 
-- Per-role judge call and token totals.
 - Per-endpoint call counters.
 
-The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 
