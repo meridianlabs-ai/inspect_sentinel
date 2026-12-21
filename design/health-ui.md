@@ -314,7 +314,21 @@ A setting given under a deprecated name (`release`, `run_header`, `run_expiry`, 
 
 **Started from Python.** A server started by calling `serve()` or `apps()` has no command line. The route still answers, with the values the server and its handler run with, and with `source` and `default` null. `sentinel` is null there, since there is no configuration file, and `envoy.port` and `envoy.headers` are null when only `apps()` was called, since `serve()` is what knows them. `record_log` comes from the handler, which is what writes it, in every start path: `stdout`, or another destination by its class's name.
 
-**Never sent.** Only paths, never what a file holds. No token: neither `INSPECT_SENTINEL_UI_TOKEN` nor the evals' token is a setting. No environment variable's value, and no endpoint's header values: endpoints are not in this answer at all.
+**Never sent.** Only paths, never what a file holds. No token: neither `INSPECT_SENTINEL_UI_TOKEN` nor the evals' token is a setting. No environment variable's value. Model role settings and `generate_config` are not settings rows; the right column's data below says what of them is sent.
+
+### The right column's data
+
+The four cards of the right column read the same `GET /api/configuration`, which carries them as fields beside `groups`. They are built once, with the settings.
+
+The rule is that the page shows no more than the record log's `start` entry already writes, plus the facts of the process. So the sentinel, the model roles and the endpoints are read from the very fields the `start` entry is made of, whether or not the server writes a record log.
+
+- `process`: `started` and `host`, the same values `/api/status` sends, so the two can't disagree; `versions` of `inspect_sentinel`, `inspect_ai` and Python, as the `start` entry writes them; `record_log_id`, null without a record log; and `command_line`, null for a server started from Python.
+- `sentinel`: the top layer of the sentinel, each node with its instance name (its key in a mapping, otherwise its registry name without the package), its registry name as the `start` entry writes it, its `version` where that isn't 0, and its `params` as the `start` entry writes them. A protocol's nested monitors and protocols are under `children`, by the parameter that holds them, in the nesting the `start` entry has. Each node also has its `kind`, monitor or protocol, and the `stages` it watches, which the `start` entry doesn't hold: the server reads them from the running instances. Params are not redacted: the documentation tells operators not to pass a secret as a param, and the eval log records them too.
+- `model_roles`: each role and the model it resolves to, exactly what the `start` entry's `model_roles` holds. Null for a host other than the server's own, whose roles aren't known. A role's own `config` is never sent.
+- `generate_config`: the settings for every judge model. The `start` entry doesn't write these at all, so this is the one addition, and it is held to settings that can't be a secret: the connection, retry and time limits (`max_connections`, `adaptive_connections`, `max_retries`, `timeout`, `attempt_timeout`, `stream_idle_timeout`) are sent with their values; `extra_headers` is sent as the names of its headers, never their values; any other key is sent by name only, with `withheld` true. The server takes no other key today, so that rule is for a setting it takes later. Null for a host other than the server's own.
+- `endpoints`: each endpoint as the `start` entry writes it: its URL as written, with `${NAME}` unreplaced, its methods, timeout, retry limit, whether it is idempotent, and the names of its headers. Empty when there are none, and the app omits the card. A URL can't carry a user and password: the server refuses one at start.
+
+**The command line** is the command as click names it, such as `sentinel serve`, then each argument as given. Two options can hold free-form settings, and so a header or a key: `--model-role` in its mapping form, `ROLE={model: ..., config: ...}`, and `--generate-config` given anything but the path of a file. Their value is replaced by `…`, whether it is the next argument or after `=`. A plain `ROLE=MODEL` and a file's path are shown. The shell has already replaced any environment variable it was given, so no other value can be told from a secret either; every other option takes a path, a name, a number or a choice.
 
 ## Vocabulary
 
