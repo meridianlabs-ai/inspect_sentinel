@@ -335,12 +335,94 @@ class UiConfiguration(BaseModel):
     """The endpoints, in order; empty where there are none."""
 
 
+class UiMonitorFailure(BaseModel):
+    """The last run of a monitor that raised."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    exception: str
+    """The class name of the exception it raised, such as `TimeoutError`, and never its message or traceback, which can hold what the agent sent or a secret."""
+
+    at: AwareDatetime
+    """When it raised, in UTC, as the record log's entry for it says."""
+
+
+class UiMonitor(BaseModel):
+    """One monitor instance of the running sentinel at one stage it watches: a row of the Overview page's Monitors table, counted since the server began counting. Each run of the monitor's functions at the stage is counted once, as the runner classified it, so `runs` is `reported + abstained + failed + cancelled`."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    """Its instance name, as the sentinel tree of `/configuration` names it."""
+
+    path: str
+    """Its instance path, as the record log names it: its name under those of the protocols above it, so two instances of one name in different places are told apart."""
+
+    registry_name: str
+    """Its registry name, as the sentinel tree of `/configuration` writes it."""
+
+    stage: UiStage
+    """The stage counted. A monitor that watches several stages has a row for each."""
+
+    runs: int
+    """Times one of its functions ran at the stage and ended, however it ended: the sum of `reported`, `abstained`, `failed` and `cancelled`."""
+
+    reported: int
+    """Runs that returned an observation."""
+
+    abstained: int
+    """Runs that returned no report."""
+
+    failed: int
+    """Runs that raised, which the runner recorded as failed. A cancellation, or a limit of the eval reached while it ran, is not a failure."""
+
+    cancelled: int
+    """Runs cancelled before they finished: as a sibling decided `terminate` or raised, or the judging ran out of time or its client went."""
+
+    working_p50: float | None
+    """The median working time of the runs that finished, reported, abstained or failed, in seconds, less any time waiting for a person, read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value. None where no run finished."""
+
+    working_p95: float | None
+    """The 95th percentile working time of the runs that finished, in seconds, as `working_p50` is read. None where no run finished."""
+
+    mean_score: float | None
+    """The mean of the scores counted in `scores`, each brought into 0 to 1 first. None where it counted none."""
+
+    scores: list[int]
+    """How many of its reports scored in each tenth from 0 to 1: [0, 0.1), [0.1, 0.2) and so on to [0.9, 1.0], ten of them. A structured score counts as its highest dimension, as `threshold()` reads it. A score below 0 is counted in the first and above 1 in the last."""
+
+    out_of_range: int
+    """Reports whose score was outside 0 to 1, which `scores` and `mean_score` count as 0 or 1, or was not a number, which they leave out."""
+
+    last_failure: UiMonitorFailure | None
+    """The last run that raised, or None where none has."""
+
+
+class UiMonitors(BaseModel):
+    """How each monitor of the running sentinel has fared since the server began counting, as the Overview page's Monitors table shows it: counts only, naming no call, run or eval, and holding no explanation, exception message or score of any one call."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI."""
+
+    monitors: list[UiMonitor]
+    """Each monitor instance at each stage it watches, in the order of the sentinel tree of `/configuration` and of the stages, whether or not it has run."""
+
+
 API_PREFIX = "/api"
 ROUTES: dict[str, type[BaseModel]] = {
     "/status": UiStatus,
     "/configuration": UiConfiguration,
     "/in-flight": UiInFlight,
     "/calls": UiCalls,
+    "/monitors": UiMonitors,
 }
 
 QUERIES: dict[str, list[dict[str, Any]]] = {
