@@ -1,4 +1,3 @@
-import socket
 from collections.abc import Callable
 from datetime import datetime, timezone
 
@@ -14,9 +13,16 @@ from inspect_sentinel.sidecar._ui_models import (
     API_PREFIX,
     ROUTES,
     UiConfiguration,
+    UiEndpoint,
+    UiGenerateSetting,
+    UiModelRole,
+    UiProcess,
+    UiSentinelChildren,
+    UiSentinelNode,
     UiSetting,
     UiSettingGroup,
     UiStatus,
+    UiVersions,
 )
 from tests.sidecar._traffic import weather_rule
 
@@ -67,6 +73,57 @@ CONFIGURATION = UiConfiguration(
     ],
     tasks_loaded=4,
     certificate_expires=STARTED,
+    process=UiProcess(
+        started=STARTED,
+        host="sidecar-host",
+        versions=UiVersions(
+            inspect_sentinel="1.0.0", inspect_ai="0.3.1", python="3.13.1"
+        ),
+        record_log_id="0123abcd",
+        command_line=["sentinel serve", "--sentinel", "sentinel.yaml"],
+    ),
+    sentinel=[
+        UiSentinelNode(
+            name="threshold",
+            registry_name="threshold",
+            kind="protocol",
+            stages=["tool_call"],
+            version=None,
+            params={"reject_at": 0.8},
+            children=[
+                UiSentinelChildren(
+                    param="monitors",
+                    nodes=[
+                        UiSentinelNode(
+                            name="suspicion",
+                            registry_name="security_rules/suspicion",
+                            kind="monitor",
+                            stages=["tool_call"],
+                            version=2,
+                            params={"rules": ["a", "b"]},
+                            children=[],
+                        )
+                    ],
+                )
+            ],
+        )
+    ],
+    model_roles=[UiModelRole(role="monitor", model="mockllm/model")],
+    generate_config=[
+        UiGenerateSetting(key="timeout", value=60, withheld=False),
+        UiGenerateSetting(key="extra_headers", value=["x-team"], withheld=False),
+    ],
+    endpoints=[
+        UiEndpoint(
+            name="policy",
+            url="https://policy.internal/${ENV}",
+            methods=["GET"],
+            timeout=5.0,
+            max_retries=2,
+            idempotent=False,
+            headers=["authorization"],
+        )
+    ],
 )
 
 
@@ -113,13 +170,17 @@ def test_every_route_in_the_document_is_served_and_no_other() -> None:
 @pytest.mark.parametrize("failed", [False, True])
 def test_read_status_says_whether_the_server_is_serving(failed: bool) -> None:
     status = read_status(
-        _handler(failed=failed), started=STARTED, listen="127.0.0.1:8080", notice=None
+        _handler(failed=failed),
+        started=STARTED,
+        host="sidecar-host",
+        listen="127.0.0.1:8080",
+        notice=None,
     )
 
     assert status.serving is (not failed)
     assert status.started == STARTED
     assert status.listen == "127.0.0.1:8080"
-    assert status.host == socket.gethostname()
+    assert status.host == "sidecar-host"
 
 
 def test_read_status_carries_the_notice() -> None:
@@ -127,6 +188,7 @@ def test_read_status_carries_the_notice() -> None:
         return read_status(
             _handler(failed=False),
             started=STARTED,
+            host="sidecar-host",
             listen="127.0.0.1:8080",
             notice=notice,
         )

@@ -72,9 +72,17 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
 # `--sentinel` as given, which the option's value is not
 _ENDPOINTS = "inspect_sentinel.endpoints"
 _SENTINEL = "inspect_sentinel.sentinel"
+_ARGUMENTS = "inspect_sentinel.arguments"
 
 
-@click.command("serve", context_settings={"show_default": True})
+class _ServeCommand(click.Command):
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        # as given, before click takes them apart, for the health UI to show
+        ctx.meta[_ARGUMENTS] = list(args)
+        return super().parse_args(ctx, args)
+
+
+@click.command("serve", cls=_ServeCommand, context_settings={"show_default": True})
 @click.option(
     "--sentinel",
     required=True,
@@ -386,7 +394,7 @@ def serve_command(
             withhold_results = not eval_results
     eval_results = not withhold_results
     # where each option's value came from, as click recorded it
-    started_with = command_line_settings(ctx, ctx.meta[_SENTINEL])
+    started_with = command_line_settings(ctx, ctx.meta[_SENTINEL], ctx.meta[_ARGUMENTS])
     # before the sentinel, and any code of its, is loaded
     entries = reserve_standard_output() if record_log == "stdout" else None
     handler = handler_from_options(
@@ -831,7 +839,7 @@ def apps(
     def out_of_service() -> bool:
         return handler.record_log_failed
 
-    def configuration() -> UiConfiguration:
+    def configuration(started: datetime) -> UiConfiguration:
         served = {
             "host": host,
             "port": port,
@@ -841,7 +849,7 @@ def apps(
             "eval_port": eval_port,
             "max_body_bytes": max_body_bytes,
         }
-        return read_settings(handler, served, tls, started_with)
+        return read_settings(handler, served, tls, started_with, started)
 
     ui = _ui_listener(
         handler,
@@ -912,7 +920,7 @@ def _ui_listener(
     ui_port: int | None,
     others: Mapping[str, int | None],
     *,
-    configuration: Callable[[], UiConfiguration],
+    configuration: Callable[[datetime], UiConfiguration],
     host: str,
     port: int,
     bound_port: Callable[[], int | None] | None,
@@ -958,9 +966,8 @@ def _ui_listener(
                 handler,
                 token=token,
                 listen=listen,
-                started=datetime.now(timezone.utc),
                 secure=secure,
-                configuration=configuration(),
+                configuration=configuration(datetime.now(timezone.utc)),
                 notice=notice,
                 out_of_service=out_of_service,
                 # looked up as it is now, not as it was when this module was imported

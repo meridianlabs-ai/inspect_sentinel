@@ -214,16 +214,19 @@ class Switched:
         assert self.handler is not None
         return await self.handler.reply(reply)
 
-    @property
-    def settings(self) -> dict[str, Any]:
-        # the health UI reads them once, as it is built, before a test sets
-        # its handler: a handler's defaults
-        return (self.handler or Handler(weather_rule())).settings
-
     def __getattr__(self, name: str) -> Any:
+        if name in _READ_BY_THE_UI:
+            # the health UI reads them once, as it is built, before a test
+            # sets its handler: a handler's defaults
+            return getattr(self.handler or Handler(weather_rule()), name)
         # the endpoint for evals asks the handler more than this
         assert self.handler is not None
         return getattr(self.handler, name)
+
+
+_READ_BY_THE_UI = frozenset(
+    {"settings", "start_entry", "sentinel", "host", "record_log_id"}
+)
 
 
 @dataclass

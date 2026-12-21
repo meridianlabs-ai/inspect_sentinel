@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue
 from pydantic.json_schema import models_json_schema
 
 
@@ -64,6 +64,132 @@ class UiSettingGroup(BaseModel):
     settings: list[UiSetting]
 
 
+class UiVersions(BaseModel):
+    """The versions the server runs, as the record log's `start` entry writes them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    inspect_sentinel: str
+    inspect_ai: str
+    python: str
+
+
+class UiProcess(BaseModel):
+    """The server's process, as the Configuration page's Process card shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    started: AwareDatetime
+    """When the server started, as `/api/status` gives it."""
+
+    host: str
+    """The machine's host name, as `/api/status` gives it."""
+
+    versions: UiVersions
+
+    record_log_id: str | None
+    """The id every entry of the record log names, or None without a record log."""
+
+    command_line: list[str] | None
+    """The command as click names it, such as `sentinel serve`, then each argument as given, with the value of an option that can hold free-form settings as `…`; None for a server started from Python."""
+
+
+UiStage = Literal["model_input", "model_output", "tool_call", "tool_result"]
+"""A stage of an agent's step that a monitor or protocol may watch."""
+
+
+class UiSentinelNode(BaseModel):
+    """A monitor or protocol of the running sentinel, as the record log's `start` entry records it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    """Its instance name: its key in a mapping, otherwise its registry name without the package."""
+
+    registry_name: str
+    """Its registry name, as the `start` entry writes it: an `inspect_sentinel` one without the package."""
+
+    kind: Literal["monitor", "protocol"] | None
+    """Whether it is a monitor or a protocol, or None where that isn't known."""
+
+    stages: list[UiStage] | None
+    """The stages it, or anything nested in it, watches, or None where they aren't known."""
+
+    version: int | None
+    """Its factory's version, or None where that is 0."""
+
+    params: dict[str, JsonValue]
+    """Its params as the `start` entry writes them, but for those holding nested monitors or protocols."""
+
+    children: list["UiSentinelChildren"]
+    """The monitors and protocols nested in it, by the param that holds them."""
+
+
+class UiSentinelChildren(BaseModel):
+    """The monitors and protocols one param of a monitor or protocol holds."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    param: str
+    nodes: list[UiSentinelNode]
+
+
+class UiModelRole(BaseModel):
+    """A judge model role and the model it resolves to."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    role: str
+    model: str
+
+
+class UiGenerateSetting(BaseModel):
+    """One of the settings for every judge model, `generate_config`."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    key: str
+
+    value: JsonValue
+    """Its value; for `extra_headers` the names of the headers, never their values; None where it is withheld."""
+
+    withheld: bool
+    """Whether its value isn't sent, as it may be a secret: only the key is."""
+
+
+class UiEndpoint(BaseModel):
+    """An endpoint monitors may call with `Host.fetch`, as the record log's `start` entry records it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+
+    url: str
+    """The URL as written, before `${NAME}` is replaced."""
+
+    methods: list[str]
+    timeout: float
+    max_retries: int
+    idempotent: bool
+
+    headers: list[str]
+    """The names of the headers it sends, never their values."""
+
+
 class UiConfiguration(BaseModel):
     """The settings the server runs with, which don't change while it runs."""
 
@@ -79,6 +205,20 @@ class UiConfiguration(BaseModel):
 
     certificate_expires: AwareDatetime | None
     """When the certificate in `tls.cert`, or one in its chain, expires, or None without TLS."""
+
+    process: UiProcess
+
+    sentinel: list[UiSentinelNode]
+    """The sentinel's top layer: one node, or each of a list or mapping of them, in order."""
+
+    model_roles: list[UiModelRole] | None
+    """Each judge model role, or None for a host other than the server's own, whose roles aren't known."""
+
+    generate_config: list[UiGenerateSetting] | None
+    """The settings for every judge model that were given, in order, or None for a host other than the server's own."""
+
+    endpoints: list[UiEndpoint]
+    """The endpoints, in order; empty where there are none."""
 
 
 API_PREFIX = "/api"

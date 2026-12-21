@@ -25,7 +25,12 @@ from inspect_sentinel.sidecar._ui_auth import (
     UI_TOKEN_VARIABLE,
     session_value,
 )
-from inspect_sentinel.sidecar._ui_models import UiConfiguration, UiStatus
+from inspect_sentinel.sidecar._ui_models import (
+    UiConfiguration,
+    UiProcess,
+    UiStatus,
+    UiVersions,
+)
 from tests.sidecar._traffic import weather_rule
 
 TOKEN = "a-long-enough-token-for-the-health-ui"
@@ -48,7 +53,24 @@ DIRECTIVES = {
 SIGNED_IN = {"cookie": f"{COOKIE}={session_value(TOKEN)}"}
 LOCAL = "http://localhost:8910"
 NOT_SERVED = b"This address is not served."
-CONFIGURATION = UiConfiguration(groups=[], tasks_loaded=None, certificate_expires=None)
+CONFIGURATION = UiConfiguration(
+    groups=[],
+    tasks_loaded=None,
+    certificate_expires=None,
+    process=UiProcess(
+        started=STARTED,
+        host="sidecar-host",
+        versions=UiVersions(
+            inspect_sentinel="1.0.0", inspect_ai="0.3.1", python="3.13.1"
+        ),
+        record_log_id=None,
+        command_line=None,
+    ),
+    sentinel=[],
+    model_roles=None,
+    generate_config=None,
+    endpoints=[],
+)
 API = ["/api/status", "/api/configuration"]
 
 
@@ -75,7 +97,6 @@ def _app(
         Handler(weather_rule()),
         token=token,
         listen=lambda: "127.0.0.1:8901",
-        started=STARTED,
         secure=False,
         configuration=CONFIGURATION,
         notice=notice,
@@ -249,6 +270,7 @@ async def test_signed_in_the_app_and_its_api_are_served(app: Starlette) -> None:
     read = UiStatus.model_validate(status.json())
     assert read.serving is True
     assert read.started == STARTED
+    assert read.host == "sidecar-host"
     assert read.listen == "127.0.0.1:8901"
 
 
@@ -869,7 +891,6 @@ def test_an_empty_token_is_refused(tmp_path: Path) -> None:
             Handler(weather_rule()),
             token="",
             listen=lambda: "127.0.0.1:8901",
-            started=STARTED,
             secure=False,
             configuration=CONFIGURATION,
             dist=_dist(tmp_path),

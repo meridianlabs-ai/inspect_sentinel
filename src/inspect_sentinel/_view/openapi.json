@@ -42,6 +42,7 @@
   },
   "components": {
     "schemas": {
+      "JsonValue": {},
       "UiConfiguration": {
         "additionalProperties": false,
         "description": "The settings the server runs with, which don't change while it runs.",
@@ -75,14 +76,319 @@
               }
             ],
             "title": "Certificate Expires"
+          },
+          "process": {
+            "$ref": "#/components/schemas/UiProcess"
+          },
+          "sentinel": {
+            "items": {
+              "$ref": "#/components/schemas/UiSentinelNode"
+            },
+            "title": "Sentinel",
+            "type": "array"
+          },
+          "model_roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UiModelRole"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Roles"
+          },
+          "generate_config": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UiGenerateSetting"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generate Config"
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/UiEndpoint"
+            },
+            "title": "Endpoints",
+            "type": "array"
           }
         },
         "required": [
           "groups",
           "tasks_loaded",
-          "certificate_expires"
+          "certificate_expires",
+          "process",
+          "sentinel",
+          "model_roles",
+          "generate_config",
+          "endpoints"
         ],
         "title": "UiConfiguration",
+        "type": "object"
+      },
+      "UiEndpoint": {
+        "additionalProperties": false,
+        "description": "An endpoint monitors may call with `Host.fetch`, as the record log's `start` entry records it.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          },
+          "methods": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Methods",
+            "type": "array"
+          },
+          "timeout": {
+            "title": "Timeout",
+            "type": "number"
+          },
+          "max_retries": {
+            "title": "Max Retries",
+            "type": "integer"
+          },
+          "idempotent": {
+            "title": "Idempotent",
+            "type": "boolean"
+          },
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "url",
+          "methods",
+          "timeout",
+          "max_retries",
+          "idempotent",
+          "headers"
+        ],
+        "title": "UiEndpoint",
+        "type": "object"
+      },
+      "UiGenerateSetting": {
+        "additionalProperties": false,
+        "description": "One of the settings for every judge model, `generate_config`.",
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "value": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "withheld": {
+            "title": "Withheld",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "withheld"
+        ],
+        "title": "UiGenerateSetting",
+        "type": "object"
+      },
+      "UiModelRole": {
+        "additionalProperties": false,
+        "description": "A judge model role and the model it resolves to.",
+        "properties": {
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "model"
+        ],
+        "title": "UiModelRole",
+        "type": "object"
+      },
+      "UiProcess": {
+        "additionalProperties": false,
+        "description": "The server's process, as the Configuration page's Process card shows it.",
+        "properties": {
+          "started": {
+            "format": "date-time",
+            "title": "Started",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "versions": {
+            "$ref": "#/components/schemas/UiVersions"
+          },
+          "record_log_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record Log Id"
+          },
+          "command_line": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command Line"
+          }
+        },
+        "required": [
+          "started",
+          "host",
+          "versions",
+          "record_log_id",
+          "command_line"
+        ],
+        "title": "UiProcess",
+        "type": "object"
+      },
+      "UiSentinelChildren": {
+        "additionalProperties": false,
+        "description": "The monitors and protocols one param of a monitor or protocol holds.",
+        "properties": {
+          "param": {
+            "title": "Param",
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/UiSentinelNode"
+            },
+            "title": "Nodes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "param",
+          "nodes"
+        ],
+        "title": "UiSentinelChildren",
+        "type": "object"
+      },
+      "UiSentinelNode": {
+        "additionalProperties": false,
+        "description": "A monitor or protocol of the running sentinel, as the record log's `start` entry records it.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "registry_name": {
+            "title": "Registry Name",
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "monitor",
+                  "protocol"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "stages": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "model_input",
+                    "model_output",
+                    "tool_call",
+                    "tool_result"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stages"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "params": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Params",
+            "type": "object"
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/UiSentinelChildren"
+            },
+            "title": "Children",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "registry_name",
+          "kind",
+          "stages",
+          "version",
+          "params",
+          "children"
+        ],
+        "title": "UiSentinelNode",
         "type": "object"
       },
       "UiSetting": {
@@ -246,6 +552,31 @@
           "notice"
         ],
         "title": "UiStatus",
+        "type": "object"
+      },
+      "UiVersions": {
+        "additionalProperties": false,
+        "description": "The versions the server runs, as the record log's `start` entry writes them.",
+        "properties": {
+          "inspect_sentinel": {
+            "title": "Inspect Sentinel",
+            "type": "string"
+          },
+          "inspect_ai": {
+            "title": "Inspect Ai",
+            "type": "string"
+          },
+          "python": {
+            "title": "Python",
+            "type": "string"
+          }
+        },
+        "required": [
+          "inspect_sentinel",
+          "inspect_ai",
+          "python"
+        ],
+        "title": "UiVersions",
         "type": "object"
       }
     }
