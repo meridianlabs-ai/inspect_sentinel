@@ -508,10 +508,10 @@ class UiEndpointUse(BaseModel):
     """Calls that raised a `FetchError`: the endpoint doesn't allow the method, so no request was sent; the request couldn't be sent or its connection broke; the time limit passed; or the response was too large. They are among `calls`. A response returned, whatever its status, as a 404 or a 503 after the retries were used up, is not an error: the monitor is handed it to judge. A call cancelled, as when a sibling decided `terminate` or the judging ran out of time, is not an error."""
 
     p50: float | None
-    """The median time of the calls that returned or raised, in seconds, from when the monitor called `fetch` until it was answered, with every retry and wait between: read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value. A cancelled call's time isn't counted. None where no call returned or raised."""
+    """The median time of the calls that were sent and returned or raised, in seconds, from when the monitor called `fetch` until it was answered, with every retry and wait between: read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value; a time under a millisecond reads as under a millisecond, and one of 1000 seconds or more as 1000. A cancelled call's time isn't counted, nor that of a call refused before any request was sent, as for a method the endpoint doesn't allow. None where no call was sent and returned or raised."""
 
     p95: float | None
-    """The 95th percentile time of the calls that returned or raised, in seconds, as `p50` is read. None where no call returned or raised."""
+    """The 95th percentile time of the calls that were sent and returned or raised, in seconds, as `p50` is read. None where no call was sent and returned or raised."""
 
 
 class UiEndpoints(BaseModel):

@@ -600,9 +600,11 @@ class SidecarHost:
                 headers=headers,
                 timeout=timeout,
             )
-        # counted as the record log writes the call: one that returned or
-        # raised a `FetchError`, or was cancelled; one the monitor got wrong,
-        # which raises `ValueError` before any request, isn't written or counted
+        # counted as the record log writes a call to a configured endpoint:
+        # one that returned or raised a `FetchError`, or was cancelled; one
+        # the monitor got wrong, which raises `ValueError` before any request,
+        # isn't written or counted, and a fetch naming an unknown endpoint has
+        # no row. One that raised before any request was sent isn't timed
         began = counts.began()
         try:
             response = await self._endpoints.fetch(
@@ -613,8 +615,8 @@ class SidecarHost:
                 headers=headers,
                 timeout=timeout,
             )
-        except FetchError:
-            counts.ended(endpoint, began, "failed")
+        except FetchError as ex:
+            counts.ended(endpoint, began, "failed" if ex.attempts > 0 else "refused")
             raise
         except anyio.get_cancelled_exc_class():
             counts.ended(endpoint, began, "cancelled")

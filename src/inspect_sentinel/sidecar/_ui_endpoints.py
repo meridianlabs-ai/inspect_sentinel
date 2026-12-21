@@ -6,8 +6,8 @@ from typing import Literal, TypeAlias
 
 from ._ui_calls import TIME_BINS, time_bin
 
-Ended: TypeAlias = Literal["returned", "failed", "cancelled"]
-"""How a call through `Host.fetch` ended: it returned a response, whatever its status; it raised a `FetchError`; or it was cancelled before it ended."""
+Ended: TypeAlias = Literal["returned", "failed", "refused", "cancelled"]
+"""How a call through `Host.fetch` ended: it returned a response, whatever its status; it raised a `FetchError` after sending a request; it raised a `FetchError` before sending any, as for a method the endpoint doesn't allow; or it was cancelled before it ended."""
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ class EndpointCounted:
     """Calls that raised a `FetchError`."""
 
     times: tuple[int, ...]
-    """How many of the calls that returned or raised took each bin of time, `TIME_BINS` of them."""
+    """How many of the calls that were sent and returned or raised took each bin of time, `TIME_BINS` of them."""
 
 
 class _Tally:
@@ -42,7 +42,7 @@ class EndpointCounts:
 
     A call is one `Host.fetch` a monitor or protocol made to an endpoint, counted once it ends, as the record log writes one entry of a run's `fetches` for it: one the host sent again counts once, whatever its attempts. It is counted however it ended: it returned a response, whatever its status, which the monitor is handed to judge; it raised a `FetchError`, which is also an error, even one raised before any request was sent, as for a method the endpoint doesn't allow; or it was cancelled, which is not an error. A call the monitor got wrong however the endpoint is configured, which raises `ValueError` before any request, is not a call, as the record log doesn't write it. A call naming an endpoint that isn't configured is not counted: it has no row, and was never sent.
 
-    The time of a call that returned or raised is how long it took, as the monitor waited for it, with its retries and the waits between them, counted in one of `TIME_BINS` bins of time, so that its percentiles can be read as the judging time's are. A cancelled call's time is not counted, as it didn't finish.
+    The time of a call that was sent and returned or raised is how long it took, as the monitor waited for it, with its retries and the waits between them, counted in one of `TIME_BINS` bins of time, so that its percentiles can be read as the judging time's are. A cancelled call's time is not counted, as it didn't finish, and nor is that of a call refused before any request was sent, so that many refusals can't make an endpoint look fast.
 
     Its memory is fixed when it is made: for each endpoint, two integers and `TIME_BINS` 8-byte integers. Counting is a dictionary lookup, a clock's reading and a few integer operations, with nothing awaited and no lock, and can't raise.
     """
@@ -80,10 +80,10 @@ class EndpointCounts:
         if tally is None:
             return
         tally.calls += 1
-        if ended == "cancelled":
-            return
-        if ended == "failed":
+        if ended == "failed" or ended == "refused":
             tally.errors += 1
+        if ended == "cancelled" or ended == "refused":
+            return
         tally.times[time_bin(self._clock() - began)] += 1
 
     def read(self) -> list[EndpointCounted]:
