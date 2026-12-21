@@ -334,6 +334,8 @@ When a token is set, a script can skip the sign-in page and send the token in an
 curl -H "Authorization: Bearer $INSPECT_SENTINEL_UI_TOKEN" http://127.0.0.1:8910/api/status
 ```
 
+`/api/configuration` answers the same way with the settings the server runs with: each setting's value, whether it came from the configuration file, the command line or the default, and the default. Files are given by their paths. The answer never holds a file's contents, a token, an environment variable's value or an endpoint's header values.
+
 To change the token, restart the server with a new one. The cookie is made from the token, so everyone who was signed in has to sign in again with the new token.
 
 ### Reaching the Port {#health-ui-reaching}

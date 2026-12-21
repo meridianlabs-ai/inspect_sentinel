@@ -38,6 +38,7 @@ from inspect_sentinel.sidecar.certs import (
 )
 from inspect_sentinel.sidecar.envoy import ENVOY_VERSION, envoy_config
 from inspect_sentinel.sidecar.envoy._shim import bind_envoy_server
+from tests.sidecar._traffic import weather_rule
 
 IMAGE = os.environ.get("SENTINEL_ENVOY_IMAGE", f"envoyproxy/envoy:v{ENVOY_VERSION}")
 """The Envoy the tests run, which `SENTINEL_ENVOY_IMAGE` changes, to test another release."""
@@ -212,6 +213,12 @@ class Switched:
     async def reply(self, reply: Reply) -> Answer:
         assert self.handler is not None
         return await self.handler.reply(reply)
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        # the health UI reads them once, as it is built, before a test sets
+        # its handler: a handler's defaults
+        return (self.handler or Handler(weather_rule())).settings
 
     def __getattr__(self, name: str) -> Any:
         # the endpoint for evals asks the handler more than this

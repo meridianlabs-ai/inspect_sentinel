@@ -8,7 +8,7 @@ import os
 import ssl
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, cast
@@ -43,7 +43,8 @@ from ._state import RUN_EXPIRY, MemoryState
 from ._tls import ServerTls, read_tls
 from ._ui import ui_app
 from ._ui_auth import MIN_TOKEN_LENGTH, UI_TOKEN_VARIABLE, is_loopback
-from ._ui_models import API_PREFIX
+from ._ui_models import API_PREFIX, UiConfiguration
+from ._ui_settings import StartedWith, command_line_settings, read_settings
 
 
 def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
@@ -53,6 +54,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     # the `sentinel` of a file that holds more than a sentinel.
     if ctx.resilient_parsing:
         return config
+    ctx.meta[_SENTINEL] = config
     sentinel, settings, tasks_folder = read_configuration(config)
     base = Path(config).resolve().parent
     defaults: dict[str, Any] = {}
@@ -66,8 +68,10 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     return sentinel
 
 
-# where `_configuration` leaves the stanza's endpoints for the command
+# where `_configuration` leaves the stanza's endpoints for the command, and
+# `--sentinel` as given, which the option's value is not
 _ENDPOINTS = "inspect_sentinel.endpoints"
+_SENTINEL = "inspect_sentinel.sentinel"
 
 
 @click.command("serve", context_settings={"show_default": True})
@@ -381,6 +385,8 @@ def serve_command(
         if withhold_results is None:
             withhold_results = not eval_results
     eval_results = not withhold_results
+    # where each option's value came from, as click recorded it
+    started_with = command_line_settings(ctx, ctx.meta[_SENTINEL])
     # before the sentinel, and any code of its, is loaded
     entries = reserve_standard_output() if record_log == "stdout" else None
     handler = handler_from_options(
@@ -425,6 +431,7 @@ def serve_command(
         max_body_bytes=max_body_bytes,
         eval_results=eval_results,
         record_log=record_log,
+        started_with=started_with,
     )
 
 
@@ -797,6 +804,7 @@ def apps(
     eval_results: bool = True,
     tls: ServerTls | None = None,
     bound_port: Callable[[], int | None] | None = None,
+    started_with: StartedWith | None = None,
 ) -> list[Listener]:
     """The apps to serve, each on its port: the endpoints for proxies and for evals together, or each on a port of its own, and the health port and the health UI's if they have one.
 
@@ -812,6 +820,7 @@ def apps(
         eval_results: Whether an eval is sent explanations, metadata and records.
         tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
         bound_port: The port the endpoint for proxies is bound to, or None until it is, which the health UI shows in place of `port`: with port 0 the system chooses it. None for `port` itself.
+        started_with: What the health UI shows of the settings beyond those these apps are given: where each came from, and the values of those only the caller knows. None shows only the values known here, with no source or default.
 
     Raises:
         ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, has an empty `ui_host`, listens beyond loopback with no token set for it, has a token that is too short, or has no built app.
@@ -822,10 +831,23 @@ def apps(
     def out_of_service() -> bool:
         return handler.record_log_failed
 
+    def configuration() -> UiConfiguration:
+        served = {
+            "host": host,
+            "port": port,
+            "ui_host": ui_host,
+            "ui_port": ui_port,
+            "health_port": health_port,
+            "eval_port": eval_port,
+            "max_body_bytes": max_body_bytes,
+        }
+        return read_settings(handler, served, tls, started_with)
+
     ui = _ui_listener(
         handler,
         ui_port,
         {"--port": port, "--eval-port": eval_port, "--health-port": health_port},
+        configuration=configuration,
         host=host,
         port=port,
         bound_port=bound_port,
@@ -890,6 +912,7 @@ def _ui_listener(
     ui_port: int | None,
     others: Mapping[str, int | None],
     *,
+    configuration: Callable[[], UiConfiguration],
     host: str,
     port: int,
     bound_port: Callable[[], int | None] | None,
@@ -937,6 +960,7 @@ def _ui_listener(
                 listen=listen,
                 started=datetime.now(timezone.utc),
                 secure=secure,
+                configuration=configuration(),
                 notice=notice,
                 out_of_service=out_of_service,
                 # looked up as it is now, not as it was when this module was imported
@@ -966,6 +990,7 @@ def serve(
     max_body_bytes: int = MAX_BODY_BYTES,
     eval_results: bool = True,
     record_log: Literal["stdout"] | None = None,
+    started_with: StartedWith | None = None,
 ) -> None:
     """Serve the endpoints for proxies and for evals, the Envoy shim if it has a port, and the health port and the health UI's if they have one.
 
@@ -986,6 +1011,7 @@ def serve(
         max_body_bytes: The largest request or reply the proxy may hand over.
         eval_results: Whether an eval is sent explanations, metadata and records.
         record_log: Where the record log is written, or None for none.
+        started_with: What the health UI shows of the settings beyond these: where each came from, and the values of those only the caller knows. None shows only the values known here, with no source or default.
 
     Raises:
         ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; the health UI has a port that another has (the Envoy shim's included), has an empty `ui_host`, listens beyond loopback with no token set for it, has a token that is too short, or has no built app; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
@@ -998,6 +1024,13 @@ def serve(
         tls = read_tls(tls_cert, tls_key, tls_client_ca, tls_post_quantum)
         if ui_port is not None and ui_port != 0 and ui_port == envoy_port:
             raise ValueError(f"--ui-port and --envoy-port are both {ui_port}.")
+        given = started_with if started_with is not None else StartedWith()
+        # known here, and not to the listeners
+        known = {
+            "envoy.port": envoy_port,
+            "envoy.headers": list(envoy_header),
+            "tls.post_quantum": tls_post_quantum,
+        }
         servers = _servers(
             handler,
             host,
@@ -1010,6 +1043,7 @@ def serve(
             ui_host=ui_host,
             max_body_bytes=max_body_bytes,
             eval_results=eval_results,
+            started_with=replace(given, values={**known, **given.values}),
         )
         shim = _envoy_shim(
             handler,
@@ -1093,6 +1127,7 @@ def _servers(
     ui_host: str = "127.0.0.1",
     max_body_bytes: int = MAX_BODY_BYTES,
     eval_results: bool = True,
+    started_with: StartedWith | None = None,
 ) -> list[uvicorn.Server]:
     servers: list[uvicorn.Server] = []
 
@@ -1119,6 +1154,7 @@ def _servers(
             eval_results=eval_results,
             tls=tls,
             bound_port=bound_port,
+            started_with=started_with,
         )
     )
     return servers

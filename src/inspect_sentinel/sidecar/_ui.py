@@ -29,7 +29,7 @@ from ._ui_auth import (
     no_login_routes,
     signed_in,
 )
-from ._ui_models import API_PREFIX
+from ._ui_models import API_PREFIX, UiConfiguration
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
 
@@ -200,6 +200,7 @@ def ui_app(
     listen: Callable[[], str],
     started: datetime,
     secure: bool,
+    configuration: UiConfiguration,
     notice: Callable[[], str | None] | None = None,
     out_of_service: Callable[[], bool] | None = None,
     dist: Path = DIST,
@@ -214,7 +215,8 @@ def ui_app(
             *api_routes(
                 lambda: read_status(
                     handler, started=started, listen=listen(), notice=notice
-                )
+                ),
+                configuration,
             ),
             Mount("/", app=files),
         ],

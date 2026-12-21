@@ -21,10 +21,189 @@
           }
         }
       }
+    },
+    "/api/configuration": {
+      "get": {
+        "operationId": "configuration",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiConfiguration"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "UiConfiguration": {
+        "additionalProperties": false,
+        "description": "The settings the server runs with, which don't change while it runs.",
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/UiSettingGroup"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "tasks_loaded": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tasks Loaded"
+          },
+          "certificate_expires": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Certificate Expires"
+          }
+        },
+        "required": [
+          "groups",
+          "tasks_loaded",
+          "certificate_expires"
+        ],
+        "title": "UiConfiguration",
+        "type": "object"
+      },
+      "UiSetting": {
+        "additionalProperties": false,
+        "description": "One setting of the server, as the Configuration page lists it.",
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "unlimited": {
+            "title": "Unlimited",
+            "type": "boolean"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "file",
+                  "command line",
+                  "default"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "default": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default"
+          },
+          "default_unlimited": {
+            "title": "Default Unlimited",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "unlimited",
+          "source",
+          "default",
+          "default_unlimited"
+        ],
+        "title": "UiSetting",
+        "type": "object"
+      },
+      "UiSettingGroup": {
+        "additionalProperties": false,
+        "description": "Settings the Configuration page shows together, under a heading.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "settings": {
+            "items": {
+              "$ref": "#/components/schemas/UiSetting"
+            },
+            "title": "Settings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "settings"
+        ],
+        "title": "UiSettingGroup",
+        "type": "object"
+      },
       "UiStatus": {
         "additionalProperties": false,
         "description": "What the UI's header shows of the server.",

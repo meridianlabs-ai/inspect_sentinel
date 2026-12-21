@@ -242,7 +242,7 @@ Settings are grouped. Each group starts with a heading in larger bold text with 
 | Group | Settings |
 |---|---|
 | Files | `sentinel`, `tasks`, `tls.cert`, `tls.key`, `tls.client_ca` |
-| Network | `host`, `port` (one row), `envoy.port`, `health_port`, `eval_port`, `tls.post_quantum`, `max_body_bytes` |
+| Network | `host`, `port` (one row), `ui_host`, `ui_port`, `envoy.port`, `envoy.headers`, `health_port`, `eval_port`, `tls.post_quantum`, `max_body_bytes` |
 | Judging | `judging_timeout`, `max_agent_calls`, `review_timeout`, `stream_release`, `keepalive`, `reject_status` |
 | Evals and tasks | `strictness`, `runtime_task_registration`, `withhold_results`, `task_expiry`, `max_task_registrations`, `timestamp_window` |
 | Samples and sessions | `agent_session_header`, `sample_expiry` |
@@ -253,7 +253,7 @@ The grouping is the design's own; the documentation lists options in one flat ta
 **Details**
 
 - Columns keep the same widths in every group, so values line up down the whole card.
-- The Files group shows resolved absolute paths.
+- The Files group shows absolute paths, as configured: a link, such as a mounted secret's, is shown as itself and not as the file it points to.
 - The `tasks` row shows a count ("4 tasks") after the path. It links to the Tasks tab once that exists.
 - The `tls.cert` row shows the expiry date after the path, in amber when it is within 30 days.
 - Long values wrap inside the Value column; they do not widen the table.
@@ -286,6 +286,35 @@ Each endpoint by name with its URL as written (before `${NAME}` is replaced), th
 - The eval signing tokens.
 
 A monitor's or protocol's params are shown as given, the same as the record log does. The documentation already tells operators not to pass a secret as a param.
+
+### The settings route
+
+The Settings card reads `GET /api/configuration`. Like `/api/status`, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`. The answer is built once, when the UI's listener is, since nothing in it changes while the server runs.
+
+**Shape.** The server groups the settings, so the app draws what it is sent and needs no list of its own. The answer holds:
+
+- `groups`: the groups in order, each with a `name` and its `settings` in order, as in the Groups table above. `host` and `port` are two settings; the app may draw them as one row.
+- `tasks_loaded`: how many tasks were registered beforehand, from the tasks folder. Null when there is no tasks folder and none were given.
+- `certificate_expires`: when the certificate served on the server's ports, or one in its chain, expires. Null without TLS. A CA in `tls.client_ca` that expires sooner doesn't change it; the health check's notice warns of that one.
+
+The two facts sit on the answer, not on a row, because each belongs to one setting and a field on every row would be null everywhere else. The app puts the count after the `tasks` row and the expiry after the `tls.cert` row.
+
+Each setting has:
+
+- `key`: its name in the `server` stanza, such as `judging_timeout` or `tls.cert`. `sentinel` and `tasks` are the configuration file's own keys.
+- `value`: the value in force, as a JSON scalar, a list of strings, or null. A number is of the same type as its default where the default is known, so from the command line `task_expiry` is `2592000.0` in both; started from Python, a number is as the caller gave it. A file is its absolute path as configured: made absolute against the directory the server finds it from, and normalized, but not resolved through links, so a Kubernetes secret mounted at `/etc/tls/tls.crt` shows as that and not as its `..data` target. `sentinel` is the configuration file's path, or the registered name it was given as. `port` and `ui_port` are as configured, so `0` where the system chooses; the port actually bound is on the status route.
+- `unlimited`: true when the value in force is no limit, which `value` gives as null: a time of `inf`, or a `review_timeout` that isn't set. A `keepalive` of `0`, which turns keepalives off, is shown as `0` with `unlimited` false. So null with `unlimited` false is unset, and null with `unlimited` true is "no limit".
+- `source`: `file`, `command line`, `default`, or null when it isn't known.
+- `default`: the built-in default, or null.
+- `default_unlimited`: true when the default is itself no limit, as `review_timeout`'s is. False where the default isn't known.
+
+A setting given under a deprecated name (`release`, `run_header`, `run_expiry`, `eval_results`, `tasks_folder`) is shown under its current name only, with the source of the name it was given under. `model_roles`, `generate_config` and `endpoints` are not settings rows; they belong to the right column.
+
+**Where the source comes from.** Click records, for each option, where its value came from. The configuration file's `server` stanza is click's default map, so a value from the stanza is `file`, one typed on the command line is `command line`, and one left alone is `default`. No option of `sentinel serve` reads an environment variable, so there is no fourth source. `sentinel serve` takes this record, with each option's default, before it builds anything, and hands it down to the UI in one small object.
+
+**Started from Python.** A server started by calling `serve()` or `apps()` has no command line. The route still answers, with the values the server and its handler run with, and with `source` and `default` null. `sentinel` is null there, since there is no configuration file, and `envoy.port` and `envoy.headers` are null when only `apps()` was called, since `serve()` is what knows them. `record_log` comes from the handler, which is what writes it, in every start path: `stdout`, or another destination by its class's name.
+
+**Never sent.** Only paths, never what a file holds. No token: neither `INSPECT_SENTINEL_UI_TOKEN` nor the evals' token is a setting. No environment variable's value, and no endpoint's header values: endpoints are not in this answer at all.
 
 ## Vocabulary
 
@@ -361,7 +390,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 ### Configuration
 
 - Every server setting with its value, its source (file, command line or default) and its default.
-- The resolved paths of the configuration file, the tasks folder and the TLS files, the number of tasks loaded, and the certificate's expiry.
+- The absolute paths, as configured, of the configuration file, the tasks folder and the TLS files, the number of tasks loaded, and the certificate's expiry.
 - Process facts: start time, host, versions, record log id, command line.
 - The sentinel's configuration tree, as the record log's `start` entry records it.
 - Model roles and the shared generate settings.
@@ -376,9 +405,8 @@ The server keeps detailed state per sample, session and call, but it keeps no ag
 - Per-monitor counters, timings or score distributions.
 - Per-role judge call and token totals.
 - Per-endpoint call counters.
-- The source of each setting, or the resolved file paths. The server keeps the resolved values only.
 
-The in-flight counts, the `max_agent_calls` limit, the settings' values, the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 

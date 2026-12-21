@@ -4,12 +4,20 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+from pydantic import BaseModel
 from starlette.applications import Starlette
 
 from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._record_log import RecordLogError
 from inspect_sentinel.sidecar._ui_api import api_routes, read_status
-from inspect_sentinel.sidecar._ui_models import API_PREFIX, ROUTES, UiStatus
+from inspect_sentinel.sidecar._ui_models import (
+    API_PREFIX,
+    ROUTES,
+    UiConfiguration,
+    UiSetting,
+    UiSettingGroup,
+    UiStatus,
+)
 from tests.sidecar._traffic import weather_rule
 
 STARTED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -19,6 +27,46 @@ STATUS = UiStatus(
     host="sidecar-host",
     listen="127.0.0.1:8080",
     notice="A notice.",
+)
+CONFIGURATION = UiConfiguration(
+    groups=[
+        UiSettingGroup(
+            name="Judging",
+            settings=[
+                UiSetting(
+                    key="judging_timeout",
+                    value=30.0,
+                    unlimited=False,
+                    source="file",
+                    default=600.0,
+                    default_unlimited=False,
+                ),
+                UiSetting(
+                    key="review_timeout",
+                    value=None,
+                    unlimited=True,
+                    source=None,
+                    default=None,
+                    default_unlimited=False,
+                ),
+            ],
+        ),
+        UiSettingGroup(
+            name="Network",
+            settings=[
+                UiSetting(
+                    key="envoy.headers",
+                    value=["x-team"],
+                    unlimited=False,
+                    source="command line",
+                    default=[],
+                    default_unlimited=False,
+                )
+            ],
+        ),
+    ],
+    tasks_loaded=4,
+    certificate_expires=STARTED,
 )
 
 
@@ -40,21 +88,24 @@ def _handler(*, failed: bool) -> Handler:
 
 
 @pytest.mark.anyio
-async def test_status_answers_what_the_reader_gives() -> None:
-    app = Starlette(routes=api_routes(lambda: STATUS))
+@pytest.mark.parametrize(
+    ("path", "given"), [("/status", STATUS), ("/configuration", CONFIGURATION)]
+)
+async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) -> None:
+    app = Starlette(routes=api_routes(lambda: STATUS, CONFIGURATION))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
     ) as client:
-        answered = await client.get(f"{API_PREFIX}/status")
+        answered = await client.get(f"{API_PREFIX}{path}")
 
     assert answered.status_code == 200
     assert answered.headers["cache-control"] == "no-store"
-    assert answered.json() == STATUS.model_dump(mode="json")
-    assert UiStatus.model_validate(answered.json()) == STATUS
+    assert answered.json() == given.model_dump(mode="json")
+    assert ROUTES[path].model_validate(answered.json()) == given
 
 
 def test_every_route_in_the_document_is_served_and_no_other() -> None:
-    served = {route.path for route in api_routes(lambda: STATUS)}
+    served = {route.path for route in api_routes(lambda: STATUS, CONFIGURATION)}
 
     assert served == {API_PREFIX + path for path in ROUTES}
 

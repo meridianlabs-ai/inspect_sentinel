@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -112,6 +113,7 @@ from ._record_log import (
     RecordLog,
     RecordLogError,
     RecordLogFallback,
+    StdoutRecordLog,
     Where,
     end_fields,
     record_fields,
@@ -754,30 +756,44 @@ class Handler:
         # The model calls a person was asked about that have a try with the provider
         # now, by the proxy's id for that try's exchange.
         self._operations_with_provider: dict[str, _Operation] = {}
+        self._settings: dict[str, Any] = {
+            # under the names `sentinel serve` gives them
+            "stream_release": release,
+            "reject_status": reject_status,
+            "judging_timeout": judging_timeout,
+            "max_agent_calls": max_agent_calls,
+            "withhold_results": not eval_results,
+            "strictness": strictness,
+            "review_timeout": review_timeout,
+            "agent_session_header": self._run_header,
+            "record_log_fallback": record_log_fallback,
+            "keepalive": keepalive,
+            "timestamp_window": timestamp_window,
+            # the tasks registered beforehand, by name, not what they hold
+            "tasks": sorted(self._tasks),
+            "runtime_task_registration": runtime_task_registration,
+            "task_expiry": task_expiry,
+            "max_task_registrations": max_task_registrations,
+            "max_registration_bytes": max_registration_bytes,
+            # what another host's roles are isn't known
+            "model_roles": self._host.roles
+            if isinstance(self._host, SidecarHost)
+            else None,
+            "sample_expiry": self._state.expiry,
+            # where the record log goes: `stdout`, as `sentinel serve` names
+            # it, or another destination by its class's name
+            "record_log": None
+            if record_log is None
+            else "stdout"
+            if isinstance(record_log, StdoutRecordLog)
+            else type(record_log).__name__,
+        }
         if self._entries is not None:
-            settings: dict[str, Any] = {
-                # under the names `sentinel serve` gives them
-                "stream_release": release,
-                "reject_status": reject_status,
-                "judging_timeout": judging_timeout,
-                "max_agent_calls": max_agent_calls,
-                "withhold_results": not eval_results,
-                "strictness": strictness,
-                "review_timeout": review_timeout,
-                "agent_session_header": self._run_header,
-                "record_log_fallback": record_log_fallback,
-                "keepalive": keepalive,
-                "timestamp_window": timestamp_window,
-                # the tasks registered beforehand, by name, not what they hold
-                "tasks": sorted(self._tasks),
-                "runtime_task_registration": runtime_task_registration,
-                "task_expiry": task_expiry,
-                "max_task_registrations": max_task_registrations,
-                "max_registration_bytes": max_registration_bytes,
-                # what another host's roles are isn't known
-                "model_roles": self._host.roles
-                if isinstance(self._host, SidecarHost)
-                else None,
+            # as the record log has always written it, without these
+            settings = {
+                name: value
+                for name, value in self._settings.items()
+                if name not in ("sample_expiry", "record_log")
             }
             # what another host's endpoints are isn't known
             endpoints = (
@@ -790,6 +806,11 @@ class Handler:
                 None,
                 lambda: start_fields(sentinel_config(sentinel), settings, endpoints),
             )
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """The handler's settings, by the names `sentinel serve` gives them: those its record log's `start` entry records, `sample_expiry`, its state's expiry, and `record_log`, where its record log goes. `tasks` names the tasks registered beforehand, and `model_roles` is None for a host other than a `SidecarHost`. A copy, which changes nothing of the handler's."""
+        return copy.deepcopy(self._settings)
 
     @property
     def release(self) -> Literal["whole", "early"]:

@@ -46,6 +46,9 @@ class ServerTls:
     expiring: Path
     """The file that holds the certificate that expires first."""
 
+    cert_expires: datetime
+    """When the first of the certificates in `cert` expires: the one served, or one in its chain."""
+
     post_quantum: PostQuantum
     """Whether key exchange with a post-quantum component is preferred or required."""
 
@@ -198,6 +201,7 @@ def read_tls(
         client_ca_certs=ca_certs,
         expires=first.not_valid_after_utc,
         expiring=expiring,
+        cert_expires=min(certificate.not_valid_after_utc for certificate in chain),
         post_quantum=post_quantum,
     )
 
