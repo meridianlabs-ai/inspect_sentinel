@@ -465,7 +465,7 @@ class UiModelRoleUse(BaseModel):
     """Calls in flight now in the role's connection pool, whichever role made them, or a monitor naming a model in the pool with `model=`: the calls the host has begun and not ended, waiting for a connection or holding one. Counted by the host, not read from inspect_ai's pool, so it can pass `max_connections` while calls wait for one. Roles of one `pool` show the same number."""
 
     max_connections: int | None
-    """The pool's fixed limit on connections at once: the one the operator set, or, where the pool neither adapts nor sets one, the provider's default, which inspect_ai gives it. None where the pool adapts its limit, up to `adaptive_max_connections`, or where the provider's default couldn't be read."""
+    """The pool's limit on connections at once, the same for every role of one `pool`: the one the operator set, or, where the pool neither adapts nor sets one, the provider's default, which inspect_ai gives it, read for the pool's first role. None where the pool adapts its limit, up to `adaptive_max_connections`, or where the provider's default couldn't be read. The operator's value is sent as written, even 0 or less."""
 
     adaptive_max_connections: int | None
     """The most connections at once the pool may adapt up to, or None where it doesn't adapt. The limit it has adapted to now isn't sent."""

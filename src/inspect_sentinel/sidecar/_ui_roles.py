@@ -19,7 +19,7 @@ class RoleRow:
     """The role's connection pool, numbered from 1 in the order of the roles: roles of one number share one pool."""
 
     max_connections: int | None
-    """The pool's fixed limit on connections at once: the operator's, or the provider's default where the pool neither adapts nor sets one. None where the pool adapts its limit, or the provider's default couldn't be read."""
+    """The pool's limit on connections at once, the same for every role of the pool: the operator's, or the provider's default for the pool's first role's model where the pool neither adapts nor sets one. None where the pool adapts its limit, or the provider's default couldn't be read. The operator's value is sent as written, even 0 or less."""
 
     adaptive_max_connections: int | None
     """The most connections at once the pool may adapt up to, or None where it doesn't adapt."""

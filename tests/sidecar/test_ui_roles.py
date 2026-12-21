@@ -101,6 +101,28 @@ class _Unkeyed(ModelAPI):
         raise LookupError("no account for this model")
 
 
+@modelapi(name="defaults")
+class _Defaults(ModelAPI):
+    # models of one pool whose provider's default limit depends on the model:
+    # 7 for `a`, 9 for `b`, and it raises for `raises`
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        raise AssertionError("never called")
+
+    def connection_key(self) -> str:
+        return "one-pool"
+
+    def max_connections(self) -> int:
+        if self.model_name == "raises":
+            raise RuntimeError("no default for this model")
+        return {"a": 7, "b": 9}[self.model_name]
+
+
 def _counting(host: SidecarHost) -> RoleCounts:
     counts = RoleCounts(host.role_rows(), wall=lambda: STARTED.timestamp())
     host.count_roles(counts)
@@ -614,3 +636,30 @@ async def test_the_answer_holds_counts_and_nothing_else() -> None:
     assert MARKER not in sent
     assert "secret" not in sent
     assert "acct" not in sent
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "limit"),
+    [
+        pytest.param("a", "b", 7, id="defaults differing by model"),
+        pytest.param("a", "raises", 7, id="the second's default raising"),
+        pytest.param("raises", "a", None, id="the first's default raising"),
+    ],
+)
+def test_roles_of_one_pool_have_its_one_limit_from_its_first_role(
+    first: str, second: str, limit: int | None
+) -> None:
+    unset = GenerateConfig(adaptive_connections=False)
+    host = SidecarHost(
+        {
+            "monitor": ModelConfig(model=f"defaults/{first}", config=unset),
+            "reviewer": ModelConfig(model=f"defaults/{second}", config=unset),
+        }
+    )
+
+    rows = host.role_rows()
+
+    assert [(row.pool, row.max_connections) for row in rows] == [
+        (1, limit),
+        (1, limit),
+    ]

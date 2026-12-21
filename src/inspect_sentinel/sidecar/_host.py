@@ -326,13 +326,19 @@ class SidecarHost:
         return {name: str(role.model) for name, role in self._roles.items()}
 
     def role_rows(self) -> list[RoleRow]:
-        """Each role as a row of the health UI's Model roles table, in the order the roles were given: its model, as `roles` names it, and its connection pool's number and limits. A pool that neither adapts nor sets a limit has its provider's default, read here, once. Never the pool's key, which can hold a provider's account or address."""
+        """Each role as a row of the health UI's Model roles table, in the order the roles were given: its model, as `roles` names it, and its connection pool's number and limits. A pool has one limit, read here once, from its first role: a pool that neither adapts nor sets a limit has the provider's default for that role's model. Never the pool's key, which can hold a provider's account or address."""
+        # each pool's limit, from the first of its roles, so that every role
+        # of one pool has the same
+        limits: dict[int, int | None] = {}
+        for role in self._roles.values():
+            if role.pool not in limits:
+                limits[role.pool] = _limit(role.model, role.connections)
         return [
             RoleRow(
                 role=name,
                 model=str(role.model),
                 pool=role.pool,
-                max_connections=_limit(role.model, role.connections),
+                max_connections=limits[role.pool],
                 adaptive_max_connections=role.connections.adaptive_connections.max
                 if isinstance(
                     role.connections.adaptive_connections, AdaptiveConcurrency
