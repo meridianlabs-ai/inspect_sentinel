@@ -55,11 +55,152 @@
           }
         }
       }
+    },
+    "/api/calls": {
+      "get": {
+        "operationId": "calls",
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "required": false,
+            "description": "The window, ending now. Anything else is refused with a 400.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "15m",
+                "1h",
+                "6h",
+                "24h"
+              ],
+              "default": "1h"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiCalls"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
       "JsonValue": {},
+      "UiCalls": {
+        "additionalProperties": false,
+        "description": "The agent model calls that ended in each bucket of a window ending now, as the Overview page's Calls chart draws them: counts only, naming no call, run or eval. A call is counted once, in the bucket it ended in.",
+        "properties": {
+          "window": {
+            "enum": [
+              "15m",
+              "1h",
+              "6h",
+              "24h"
+            ],
+            "title": "Window",
+            "type": "string"
+          },
+          "bucket_seconds": {
+            "title": "Bucket Seconds",
+            "type": "integer"
+          },
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "terminate": {
+            "title": "Terminate",
+            "type": "integer"
+          },
+          "reject": {
+            "title": "Reject",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "buckets": {
+            "items": {
+              "$ref": "#/components/schemas/UiCallsBucket"
+            },
+            "title": "Buckets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "window",
+          "bucket_seconds",
+          "since",
+          "calls",
+          "terminate",
+          "reject",
+          "errors",
+          "buckets"
+        ],
+        "title": "UiCalls",
+        "type": "object"
+      },
+      "UiCallsBucket": {
+        "additionalProperties": false,
+        "description": "The calls that ended in one bucket of time.",
+        "properties": {
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "terminate": {
+            "title": "Terminate",
+            "type": "integer"
+          },
+          "reject": {
+            "title": "Reject",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "calls",
+          "terminate",
+          "reject",
+          "errors"
+        ],
+        "title": "UiCallsBucket",
+        "type": "object"
+      },
       "UiConfiguration": {
         "additionalProperties": false,
         "description": "The settings the server runs with, which don't change while it runs.",
@@ -202,6 +343,21 @@
           "headers"
         ],
         "title": "UiEndpoint",
+        "type": "object"
+      },
+      "UiError": {
+        "additionalProperties": false,
+        "description": "Why a request to the API was refused.",
+        "properties": {
+          "error": {
+            "title": "Error",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "UiError",
         "type": "object"
       },
       "UiGenerateSetting": {

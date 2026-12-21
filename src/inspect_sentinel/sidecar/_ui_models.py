@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue
 from pydantic.json_schema import models_json_schema
@@ -38,6 +38,78 @@ class UiInFlight(BaseModel):
 
     max_agent_calls: int
     """How many calls are judged at once, which `judging` is measured against. Always a number, at least 1: the limit can't be turned off."""
+
+
+Window = Literal["15m", "1h", "6h", "24h"]
+"""A span of time the Calls chart can show, ending now."""
+
+DEFAULT_WINDOW: Window = "1h"
+"""The window the calls route answers for when it isn't given one."""
+
+
+class UiCallsBucket(BaseModel):
+    """The calls that ended in one bucket of time."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    start: AwareDatetime
+    """When the bucket starts, in UTC. It ends where the next starts, or, for the last, `bucket_seconds` after it starts."""
+
+    calls: int
+    """Calls that ended in the bucket, however they ended."""
+
+    terminate: int
+    """Calls that ended with the outcome `terminate`."""
+
+    reject: int
+    """Calls that ended with the outcome `reject`."""
+
+    errors: int
+    """Calls the sentinel failed to judge for its own reasons: not judged with the reason `error`, `judging_timeout` or `busy`."""
+
+
+class UiCalls(BaseModel):
+    """The agent model calls that ended in each bucket of a window ending now, as the Overview page's Calls chart draws them: counts only, naming no call, run or eval. A call is counted once, in the bucket it ended in."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    window: Window
+    """The window the buckets cover."""
+
+    bucket_seconds: int
+    """How long each bucket is, in seconds: 15 for `15m`, 60 for `1h`, 300 for `6h` and 900 for `24h`."""
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI. Nothing before it is known, so a bucket that ends before it holds zeros that mean nothing, and the bucket it falls in is counted only from it."""
+
+    calls: int
+    """Calls in the whole window: the sum of the buckets'."""
+
+    terminate: int
+    """Calls in the whole window that ended with the outcome `terminate`."""
+
+    reject: int
+    """Calls in the whole window that ended with the outcome `reject`."""
+
+    errors: int
+    """Calls in the whole window the sentinel failed to judge for its own reasons."""
+
+    buckets: list[UiCallsBucket]
+    """The buckets, oldest first and none missing, the last being the one now falls in, counted so far."""
+
+
+class UiError(BaseModel):
+    """Why a request to the API was refused."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    error: str
 
 
 SettingValue = bool | int | float | str | list[str] | None
@@ -250,39 +322,62 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/status": UiStatus,
     "/configuration": UiConfiguration,
     "/in-flight": UiInFlight,
+    "/calls": UiCalls,
 }
+
+QUERIES: dict[str, list[dict[str, Any]]] = {
+    "/calls": [
+        {
+            "name": "window",
+            "in": "query",
+            "required": False,
+            "description": "The window, ending now. Anything else is refused with a 400.",
+            "schema": {
+                "type": "string",
+                "enum": list(get_args(Window)),
+                "default": DEFAULT_WINDOW,
+            },
+        }
+    ],
+}
+"""The query parameters a route takes, for the routes that take any."""
 
 
 def openapi() -> dict[str, Any]:
     """The OpenAPI 3.1 document of the health UI's API, with one `get` for each of `ROUTES`."""
     _, definitions = models_json_schema(
-        [(model, "serialization") for model in ROUTES.values()],
+        [(model, "serialization") for model in [*ROUTES.values(), UiError]],
         ref_template="#/components/schemas/{model}",
     )
     return {
         "openapi": "3.1.0",
         "info": {"title": "Sentinel UI API", "version": "1.0.0"},
         "paths": {
-            API_PREFIX + path: {
-                "get": {
-                    "operationId": path.removeprefix("/"),
-                    "responses": {
-                        "200": {
-                            "description": "Success",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": f"#/components/schemas/{model.__name__}"
-                                    }
-                                }
-                            },
-                        }
-                    },
-                }
-            }
+            API_PREFIX + path: {"get": _operation(path, model)}
             for path, model in ROUTES.items()
         },
         "components": {"schemas": definitions.get("$defs", {})},
+    }
+
+
+def _operation(path: str, model: type[BaseModel]) -> dict[str, Any]:
+    responses: dict[str, Any] = {"200": _response("Success", model)}
+    operation: dict[str, Any] = {"operationId": path.removeprefix("/")}
+    if path in QUERIES:
+        operation["parameters"] = QUERIES[path]
+        responses["400"] = _response("A query parameter is not one taken", UiError)
+    operation["responses"] = responses
+    return operation
+
+
+def _response(description: str, model: type[BaseModel]) -> dict[str, Any]:
+    return {
+        "description": description,
+        "content": {
+            "application/json": {
+                "schema": {"$ref": f"#/components/schemas/{model.__name__}"}
+            }
+        },
     }
 
 

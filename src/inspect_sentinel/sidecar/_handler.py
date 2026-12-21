@@ -182,6 +182,7 @@ from ._state import (
     reached,
     resolve_input,
 )
+from ._ui_calls import CallCounts
 from ._wire import (
     Amendment,
     Edited,
@@ -733,6 +734,8 @@ class Handler:
             if record_log is not None
             else None
         )
+        # how many calls ended in each span of time, once the health UI asks
+        self._calls: CallCounts | None = None
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._judging_timeout = judging_timeout
@@ -950,6 +953,21 @@ class Handler:
             max_agent_calls=self._judged_now.limit,
         )
 
+    def count_calls(self, counts: CallCounts) -> None:
+        """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
+
+        A call is counted where the record log writes its `end` entry, whether or not the handler writes one: each try of an eval's call, and each exchange of a call no eval names, once it has ended, but for a try that joined a call already paused for a person, which the call's own end counts.
+
+        Args:
+            counts: Where to count them.
+
+        Raises:
+            ValueError: If the handler already counts its calls.
+        """
+        if self._calls is not None:
+            raise ValueError("The handler already counts its calls.")
+        self._calls = counts
+
     async def request(self, request: Request) -> Answer:
         """Judge a request before the proxy sends it.
 
@@ -1029,7 +1047,7 @@ class Handler:
             where.sample, where.request_id = signed.sample, signed.request_id
             where.try_id = attempt.tried.number
             tried = attempt.tried
-            if self._entries is not None:
+            if self._entries is not None or self._calls is not None:
                 attempt.where = where
                 attempt.on_settled = self._log_settled
             # an attempt that is never judged has records too: none
@@ -2004,38 +2022,39 @@ class Handler:
         where = judging.attempt.where
         # A try refused as no eval's, or as a closed attempt's, has its end
         # already: the one written as it was refused.
-        if (
-            self._entries is not None
-            and where is not None
-            and not judging.attempt.end_logged
-        ):
+        if where is not None and not judging.attempt.end_logged:
             # Nor in what the record log has the call come to: the try's one
             # end, after the steps it is known not to have judged. Its judge
             # models' usage, and for a call a person was asked about its time,
             # are in the end of the try they were added to, unless that end is
             # already written, as a call decided before this try was discarded
             # has, or there is none: then they are in this one, so that the
-            # log counts each once.
+            # log counts each once. Nor is it a call of its own in the counts
+            # of calls: the call it joined is.
             judging.attempt.end_logged = True
-            if judging.attempt.settled.is_set():
-                self._log_unjudged_steps(where, judging.attempt.tried)
-            counted = (
-                into is not None and into is not judging.attempt and not into.end_logged
-            )
-            billed = None if counted else judging.attempt.judging_usage
-            spent = (
-                judging.attempt.judging_time
-                if operation is not None and not counted
-                else None
-            )
-            self._entries.write(
-                "end",
-                where,
-                lambda: end_fields("discarded", judging_time=spent, billed=billed),
-            )
+            self._log_discarded(where, judging, into, operation is not None)
         # nor is it in the sample's totals
         judging.attempt.tried.forgotten = True
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
+
+    def _log_discarded(
+        self, where: Where, judging: _Judging, into: Attempt | None, paused: bool
+    ) -> None:
+        # the end of a try that joined another's call, in the record log
+        if self._entries is None:
+            return
+        if judging.attempt.settled.is_set():
+            self._log_unjudged_steps(where, judging.attempt.tried)
+        counted = (
+            into is not None and into is not judging.attempt and not into.end_logged
+        )
+        billed = None if counted else judging.attempt.judging_usage
+        spent = judging.attempt.judging_time if paused and not counted else None
+        self._entries.write(
+            "end",
+            where,
+            lambda: end_fields("discarded", judging_time=spent, billed=billed),
+        )
 
     def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
         # The answer for a try that is being judged when another try of the same model
@@ -3866,7 +3885,10 @@ class Handler:
         # An exchange no eval follows has come to an end: the steps it didn't
         # judge, worked out as an eval's attempt's are so that the two read
         # alike, and how it ended, with what its judging took and what its
-        # `reply`, where one was read, was billed.
+        # `reply`, where one was read, was billed. It is a call, counted for
+        # the health UI as it ends.
+        if self._calls is not None:
+            self._calls.ended(outcome, unjudged if outcome is None else None)
         if self._entries is None:
             return
         # A request refused as busy reached no stage, as an eval's attempt
@@ -3895,16 +3917,21 @@ class Handler:
         # So what a judging records as it unwinds, as a monitor stopped with
         # its attempt does, comes before the attempt's end, and a try found to
         # have reattached to another's call has the one end, `discarded`.
+        # It is a call, counted for the health UI as it ends, the record log
+        # or none.
         where = attempt.where
         if (
-            self._entries is None
-            or where is None
+            where is None
             or attempt.end_logged
             or not attempt.settled.is_set()
             or attempt.judgings
         ):
             return
         attempt.end_logged = True
+        if self._calls is not None:
+            self._calls.ended(attempt.outcome, attempt.reason)
+        if self._entries is None:
+            return
         self._log_unjudged_steps(where, attempt.tried)
         self._entries.write(
             "end",

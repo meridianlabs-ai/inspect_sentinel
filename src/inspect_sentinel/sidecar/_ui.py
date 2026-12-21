@@ -20,7 +20,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._handler import Handler
 from ._http import HEALTH_PATH, health_route
-from ._ui_api import api_routes, read_in_flight, read_status
+from ._ui_api import api_routes, read_calls, read_in_flight, read_status
 from ._ui_auth import (
     LOGIN_PATH,
     addressed_to_loopback,
@@ -28,6 +28,7 @@ from ._ui_auth import (
     no_login_routes,
     signed_in,
 )
+from ._ui_calls import CallCounts
 from ._ui_models import API_PREFIX, UiConfiguration
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
@@ -206,6 +207,10 @@ def ui_app(
     # with no token, no one signs in: the server listens on loopback only
     sign_in = no_login_routes() if token is None else login_routes(token, secure=secure)
     files = _AppFiles(built_app(dist), _policy(dist))
+    # counted from now, for as long as the UI is served: a server with no UI
+    # counts nothing
+    counts = CallCounts()
+    handler.count_calls(counts)
     return Starlette(
         routes=[
             health_route(notice, out_of_service),
@@ -221,6 +226,7 @@ def ui_app(
                 ),
                 configuration,
                 lambda: read_in_flight(handler),
+                lambda window: read_calls(counts, window),
             ),
             Mount("/", app=files),
         ],
