@@ -28,15 +28,11 @@ ERRORS: Final = frozenset({"error", "judging_timeout", "busy"})
 """The reasons a call was not judged that are the sentinel's own failures, which the chart counts as errors. A call not judged for another reason, as the provider failed or the client went, is only a call."""
 
 
-JUDGING_EDGES: Final = tuple(
-    float(f"{mantissa}e{exponent}")
-    for exponent in range(-3, 3)
-    for mantissa in ("1", "1.6", "2.5", "4", "6.3")
-) + (1000.0,)
-"""Where the bins of judging time meet, in seconds: the R5 preferred numbers, five a decade, from a millisecond to 1000 seconds. Each is at most 1.6 times the one before."""
+JUDGING_EDGES: Final = tuple(10.0 ** (tenth / 10) for tenth in range(-30, 31))
+"""Where the bins of judging time meet, in seconds: ten a decade, evenly spaced on a log scale, from a millisecond to 1000 seconds. Each is 10 ** 0.1, about 1.259, times the one before."""
 
 JUDGING_BINS: Final = len(JUDGING_EDGES) + 1
-"""How many bins of judging time each span has, 32: under a millisecond, one between each two edges, and 1000 seconds or more."""
+"""How many bins of judging time each span has, 62: under a millisecond, one between each two edges, and 1000 seconds or more."""
 
 
 def judging_bin(seconds: float) -> int:
@@ -47,7 +43,7 @@ def judging_bin(seconds: float) -> int:
 def percentile(histogram: Sequence[int], fraction: float) -> float | None:
     """A percentile of the judging times counted in `histogram`, read from its bins, or None where it counts none.
 
-    Of `n` times, the percentile is the `k`th smallest, `k` being `fraction * n` rounded up. Its bin is known, but not where in it, so the rank `fraction * n` is placed in the bin by linear interpolation from the bin's lower edge to its upper, as though its times were spread evenly. The result is in the same bin as the true percentile, so within a factor of 1.6 of it; under a millisecond, within a millisecond of it. The last bin has no upper edge, and gives its lower, 1000 seconds, as a floor.
+    Of `n` times, the percentile is the `k`th smallest, `k` being `fraction * n` rounded up. Its bin is known, but not where in it, so the rank `fraction * n` is placed in the bin by geometric interpolation from the bin's lower edge to its upper, as though its times were spread evenly on the log scale the bins are; in the first bin, which starts at 0, by linear interpolation. The result is in the same bin as the true percentile, so within a factor of 10 ** 0.1, about 1.259, of it; under a millisecond, within a millisecond of it. The last bin has no upper edge, and gives its lower, 1000 seconds, as a floor.
 
     Args:
         histogram: How many times fell in each bin, `JUDGING_BINS` of them.
@@ -63,9 +59,12 @@ def percentile(histogram: Sequence[int], fraction: float) -> float | None:
         if below + held >= nth:
             if index == JUDGING_BINS - 1:
                 return JUDGING_EDGES[-1]
-            lower = JUDGING_EDGES[index - 1] if index > 0 else 0.0
             upper = JUDGING_EDGES[index]
-            return lower + (upper - lower) * (rank - below) / held
+            into = (rank - below) / held
+            if index == 0:
+                return upper * into
+            lower = JUDGING_EDGES[index - 1]
+            return lower * (upper / lower) ** into
         below += held
     return None
 

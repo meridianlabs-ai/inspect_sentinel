@@ -70,10 +70,10 @@ class UiCallsBucket(BaseModel):
     """Calls the sentinel failed to judge for its own reasons: not judged with the reason `error`, `judging_timeout` or `busy`."""
 
     judged: int
-    """Calls whose judging time is counted: those that ended decided at a step the sentinel judged. The percentiles are of these calls alone."""
+    """Calls whose judging time is counted: those that ended decided, with at least one step of them judged. The percentiles are of these calls alone."""
 
     judging_p50: float | None
-    """The median judging time of the bucket's judged calls, in seconds, read from bins of time and so within a factor of 1.6 of the exact value. None where the bucket has no judged call."""
+    """The median judging time of the bucket's judged calls, in seconds, read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value. None where the bucket has no judged call."""
 
     judging_p95: float | None
     """The 95th percentile judging time of the bucket's judged calls, in seconds, as `judging_p50` is read. None where the bucket has no judged call."""

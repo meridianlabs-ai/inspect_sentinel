@@ -4240,10 +4240,11 @@ def _run_over(held: Held, run: Run) -> bool:
 
 def _judged_for(outcome: str | None, tried: Tried, judging_time: float) -> float | None:
     # The judging time a call that ended counts in the health UI's judging
-    # time, the one its `end` entry has: only for a call decided at a step the
-    # sentinel judged. One not judged, as refused busy or failed, has none,
-    # and nor has one decided without the sentinel judging a step of it, as a
-    # call refused because its run had already ended.
+    # time, the one its `end` entry has: only for a call decided, with at
+    # least one step of it judged. One not judged, as refused busy or failed,
+    # has none, and nor has one decided without any step of it judged, as a
+    # call refused because its run had already ended, whatever its `end` says
+    # it took.
     if outcome is None or not any(stage.judged for stage in tried.stages):
         return None
     return judging_time
