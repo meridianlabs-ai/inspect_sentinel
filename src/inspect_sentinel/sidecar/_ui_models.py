@@ -69,6 +69,15 @@ class UiCallsBucket(BaseModel):
     errors: int
     """Calls the sentinel failed to judge for its own reasons: not judged with the reason `error`, `judging_timeout` or `busy`."""
 
+    judged: int
+    """Calls whose judging time is counted: those that ended decided at a step the sentinel judged. The percentiles are of these calls alone."""
+
+    judging_p50: float | None
+    """The median judging time of the bucket's judged calls, in seconds, read from bins of time and so within a factor of 1.6 of the exact value. None where the bucket has no judged call."""
+
+    judging_p95: float | None
+    """The 95th percentile judging time of the bucket's judged calls, in seconds, as `judging_p50` is read. None where the bucket has no judged call."""
+
 
 class UiCalls(BaseModel):
     """The agent model calls that ended in each bucket of a window ending now, as the Overview page's Calls chart draws them: counts only, naming no call, run or eval. A call is counted once, in the bucket it ended in."""
@@ -97,6 +106,15 @@ class UiCalls(BaseModel):
 
     errors: int
     """Calls in the whole window the sentinel failed to judge for its own reasons."""
+
+    judged: int
+    """Calls in the whole window whose judging time is counted: the sum of the buckets'."""
+
+    judging_p50: float | None
+    """The median judging time of the whole window's judged calls, in seconds: read from the buckets' bins of time added up, not from their percentiles. None where the window has no judged call."""
+
+    judging_p95: float | None
+    """The 95th percentile judging time of the whole window's judged calls, in seconds, as `judging_p50` is read. None where the window has no judged call."""
 
     buckets: list[UiCallsBucket]
     """The buckets, oldest first and none missing, the last being the one now falls in, counted so far."""

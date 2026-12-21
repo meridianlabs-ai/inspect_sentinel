@@ -144,6 +144,32 @@
             "title": "Errors",
             "type": "integer"
           },
+          "judged": {
+            "title": "Judged",
+            "type": "integer"
+          },
+          "judging_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P50"
+          },
+          "judging_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P95"
+          },
           "buckets": {
             "items": {
               "$ref": "#/components/schemas/UiCallsBucket"
@@ -160,6 +186,9 @@
           "terminate",
           "reject",
           "errors",
+          "judged",
+          "judging_p50",
+          "judging_p95",
           "buckets"
         ],
         "title": "UiCalls",
@@ -189,6 +218,32 @@
           "errors": {
             "title": "Errors",
             "type": "integer"
+          },
+          "judged": {
+            "title": "Judged",
+            "type": "integer"
+          },
+          "judging_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P50"
+          },
+          "judging_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P95"
           }
         },
         "required": [
@@ -196,7 +251,10 @@
           "calls",
           "terminate",
           "reject",
-          "errors"
+          "errors",
+          "judged",
+          "judging_p50",
+          "judging_p95"
         ],
         "title": "UiCallsBucket",
         "type": "object"
