@@ -341,6 +341,22 @@ class TimedListRecorder(TimedOnlyListRecorder):
         self.timed.append(TimedRecord("abstained", context.path, function, times))
 
 
+class NoReportListRecorder(TimedListRecorder):
+    """A `TimedListRecorder` that is also a `NoReportRecorder`: a `no_report` record's `name` is its function's."""
+
+    def no_report(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        self.timed.append(TimedRecord("no_report", context.path, function, times))
+
+
 def eval_context() -> EvalContext:
     return EvalContext(
         task="t",

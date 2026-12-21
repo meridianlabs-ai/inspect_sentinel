@@ -717,6 +717,36 @@ class AbstainedRecorder(TimedRecorder, TypingProtocol):
         ...
 
 
+@runtime_checkable
+class NoReportRecorder(TimedRecorder, TypingProtocol):
+    """A `TimedRecorder` that is also told of every function that returned None, so that a host can count the functions that ran and made no report. Runner-facing; authors never call it.
+
+    It records nothing the log needs: a function that returned None after making calls through `Host.fetch` is recorded as `abstained` with them, where the recorder is an `AbstainedRecorder`, and this is called after that, with no calls. Like every method of a recorder, one that raises fails the layer, so an implementation must not raise.
+    """
+
+    def no_report(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """Be told that a function returned None, and made no report, whether or not it made calls.
+
+        Args:
+            context: The child's context; its `path` identifies the instance.
+            factory: Registry name of the instance's factory, package prefix included.
+            step: The step the child examined.
+            name: The child's instance name.
+            function: The name of the function that returned None.
+            times: The times of the function, without its calls, which go with an `abstained` record.
+        """
+        ...
+
+
 class _Untimed:
     # a recorder that takes no times, as the runner calls every recorder
     takes_times = True

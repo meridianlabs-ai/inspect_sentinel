@@ -21,6 +21,7 @@ from inspect_sentinel._types import Monitor, MonitorGroup, Protocol, Sentinels
 from tests._fakes import (
     FakeHost,
     ListRecorder,
+    NoReportListRecorder,
     Response,
     TimedListRecorder,
     TimedOnlyListRecorder,
@@ -467,6 +468,37 @@ async def test_a_function_that_returns_none_without_calls_makes_no_record() -> N
     recorder = await run(runs({"m": abstains()}), host)
 
     assert [(r.kind, r.path) for r in recorder.timed] == [("record", "")]
+
+
+@pytest.mark.anyio
+async def test_a_recorder_told_of_no_report_is_told_of_every_function_that_returns_none() -> (
+    None
+):
+    root = fetches_around(
+        "p1",
+        {"m": posts("m"), "n": abstains(), "r": reports_after_fetching("r")},
+        "p2",
+        decides=False,
+    )
+    told = NoReportListRecorder()
+    await run_with(root, FakeHost(responses=[Response(200, {}, b"")] * 4), told)
+    plain = await run(root, FakeHost(responses=[Response(200, {}, b"")] * 4))
+
+    no_report = [r for r in told.timed if r.kind == "no_report"]
+    # every function that returned None, with calls or without, and after
+    # the abstained record that carries its calls; never carrying calls
+    assert sorted(r.path for r in no_report) == ["", "m", "n"]
+    for record in no_report:
+        assert record.times is not None and record.times.fetches == ()
+        assert record.times.working_time >= 0.0
+    kinds = [(r.kind, r.path) for r in told.timed]
+    assert kinds.index(("abstained", "m")) < kinds.index(("no_report", "m"))
+    # and the other records are those a recorder without it is given, in an
+    # order the monitors running at once decide
+    assert sorted(
+        (r.kind, r.path, r.name) for r in told.timed if r.kind != "no_report"
+    ) == sorted((r.kind, r.path, r.name) for r in plain.timed)
+    assert sorted(carried(told)) == sorted(carried(plain))
 
 
 @pytest.mark.parametrize(
