@@ -153,6 +153,10 @@ class UiModelRole(BaseModel):
     model: str
 
 
+GenerateValue = bool | int | float | list[str] | dict[str, int | float] | None
+"""A setting for every judge model as the UI is sent it: a limit as a number, `adaptive_connections` as on or off, a number or its bounds by name, `extra_headers` as the names of the headers, and None where the value is withheld."""
+
+
 class UiGenerateSetting(BaseModel):
     """One of the settings for every judge model, `generate_config`."""
 
@@ -162,7 +166,7 @@ class UiGenerateSetting(BaseModel):
 
     key: str
 
-    value: JsonValue
+    value: GenerateValue
     """Its value; for `extra_headers` the names of the headers, never their values; None where it is withheld."""
 
     withheld: bool

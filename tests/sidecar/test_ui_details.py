@@ -1,16 +1,19 @@
 import io
 import json
+import math
 import platform
 import socket
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import inspect_ai
 import pytest
+from inspect_ai.model import ModelOutput
 
 import inspect_sentinel
-from inspect_sentinel._context import Context
+from inspect_sentinel._context import Context, EvalContext
 from inspect_sentinel._decorators import monitor
+from inspect_sentinel._host import HostNative, HostResponse, HumanAnswer
 from inspect_sentinel._report import Observation
 from inspect_sentinel._step import AfterToolCall, BeforeToolCall
 from inspect_sentinel._types import Monitor
@@ -99,6 +102,7 @@ def test_the_right_column_is_what_the_start_entry_records(
         "      model: mockllm/other\n"
         "      config: {timeout: 30}\n"
         "  generate_config:\n"
+        "    adaptive_connections: {max: 50}\n"
         "    max_retries: 3\n"
         "    timeout: 60\n"
         "    extra_headers: {x-every: every, x-team: team}\n"
@@ -170,11 +174,14 @@ def test_the_right_column_is_what_the_start_entry_records(
     assert {role["role"]: role["model"] for role in answered["model_roles"]} == (
         start["settings"]["model_roles"]
     )
-    assert answered["generate_config"] == [
+    [retries, timeout, adaptive, headers] = answered["generate_config"]
+    assert [retries, timeout, headers] == [
         {"key": "max_retries", "value": 3, "withheld": False},
         {"key": "timeout", "value": 60, "withheld": False},
         {"key": "extra_headers", "value": ["x-every", "x-team"], "withheld": False},
     ]
+    # its bounds, by name
+    assert (adaptive["key"], adaptive["value"]["max"]) == ("adaptive_connections", 50)
     assert answered["endpoints"] == [
         {
             "name": "classifier",
@@ -326,3 +333,85 @@ def test_a_setting_not_known_to_be_safe_is_sent_by_its_key_alone(
         {"key": "extra_body", "value": None, "withheld": True}
     ]
     assert "generate-body-marker" not in json.dumps(answered)
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "monitor=mockllm/model",
+        "monitor= mockllm/model ",
+        "monitor={model: mockllm/model}",
+        "monitor= {model: mockllm/model, timeout: 3}",
+        "monitor=",
+        "=mockllm/model",
+        "no-equals",
+    ],
+)
+def test_a_role_is_hidden_unless_the_server_reads_it_as_role_and_model(
+    role: str,
+) -> None:
+    try:
+        read: object = _serve._model_role(role)[1]
+    except ValueError:
+        read = None
+
+    hidden = shown_command_line("sentinel serve", ["--model-role", role])[2] == HIDDEN
+    assert hidden is not isinstance(read, str)
+
+
+class _ElsewhereHost:
+    # a host other than the server's own, whose roles, settings and endpoints
+    # aren't known
+    eval: EvalContext | None = None
+
+    async def generate(self, *args: Any, **kwargs: Any) -> ModelOutput:
+        raise AssertionError("not called")
+
+    async def input_budget(self, *args: Any, **kwargs: Any) -> int:
+        raise AssertionError("not called")
+
+    async def count_tokens(self, *args: Any, **kwargs: Any) -> int:
+        raise AssertionError("not called")
+
+    async def ask_human(self, *args: Any, **kwargs: Any) -> HumanAnswer:
+        raise AssertionError("not called")
+
+    async def fetch(self, *args: Any, **kwargs: Any) -> HostResponse:
+        raise AssertionError("not called")
+
+
+def test_another_host_has_no_roles_settings_or_endpoints_known() -> None:
+    handler = Handler(weather_rule(), host=cast(HostNative, _ElsewhereHost()))
+
+    answered = _get(apps(handler, port=8900, ui_port=8910)[-1].app).json()
+
+    assert (
+        answered["model_roles"],
+        answered["generate_config"],
+        answered["endpoints"],
+    ) == (None, None, [])
+
+
+@monitor
+def takes_anything(limit: float, held: object = None) -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation:
+        return Observation(suspicion=0.0)
+
+    return check
+
+
+def test_params_that_json_cant_hold_are_sent_as_the_start_entry_writes_them() -> None:
+    out = io.StringIO()
+    handler = Handler(
+        [takes_anything(limit=math.inf, held=object()), weather_rule()],
+        record_log=StdoutRecordLog(out),
+    )
+    assert handler.flush_record_log(5)
+    [start] = [json.loads(line) for line in out.getvalue().splitlines()]
+
+    answered = _get(apps(handler, port=8900, ui_port=8910)[-1].app).json()
+
+    [recorded, _] = start["sentinel_config"]
+    [odd, _] = answered["sentinel"]
+    assert odd["params"] == recorded["params"]
+    assert odd["params"]["limit"] is None
