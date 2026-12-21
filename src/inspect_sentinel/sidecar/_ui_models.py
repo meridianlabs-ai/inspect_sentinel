@@ -20,6 +20,26 @@ class UiStatus(BaseModel):
     notice: str | None = None
 
 
+class UiInFlight(BaseModel):
+    """The agent model calls in flight now, as the Overview page's in-flight strip counts them: counts only, naming no call, run or eval."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    judging: int
+    """Calls being judged, counted as `max_agent_calls` counts them: a call whose request or reply is being judged takes one place, shared by up to three tries of it at once. A call waiting for a person isn't counted. Replies are always judged, so this can pass `max_agent_calls` for a while."""
+
+    running: int
+    """Tries sent to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. Each try counts: a call its client sent three times counts three times here, though it takes one place in `judging`."""
+
+    human_review: int
+    """Calls whose judging waits for a person's answer."""
+
+    max_agent_calls: int
+    """How many calls are judged at once, which `judging` is measured against. Always a number, at least 1: the limit can't be turned off."""
+
+
 SettingValue = bool | int | float | str | list[str] | None
 """A setting's value as the UI is sent it: a file as its path, and a time with no limit as None."""
 
@@ -229,6 +249,7 @@ API_PREFIX = "/api"
 ROUTES: dict[str, type[BaseModel]] = {
     "/status": UiStatus,
     "/configuration": UiConfiguration,
+    "/in-flight": UiInFlight,
 }
 
 

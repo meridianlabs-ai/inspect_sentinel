@@ -46,6 +46,7 @@ from inspect_sentinel.sidecar._serve import (
     serve,
     serve_command,
 )
+from inspect_sentinel.sidecar._ui_api import read_in_flight
 from tests.sidecar._cli import exit_status, passed_on, serve_handler, serve_options
 from tests.sidecar._traffic import (
     holding,
@@ -75,6 +76,11 @@ class _Lines(logging.Handler):
         ("GET", "/api/status?x=1", 200, False),
         ("GET", "/api/status", 401, True),
         ("GET", "/api/status", 404, True),
+        ("GET", "/api/in-flight", 200, False),
+        ("GET", "/api/in-flight?x=1", 200, False),
+        ("GET", "/api/in-flight", 401, True),
+        ("POST", "/api/in-flight", 200, True),
+        ("GET", "/api/configuration", 200, True),
         ("POST", "/api/status", 200, True),
         ("GET", "/api/other", 200, True),
     ],
@@ -304,6 +310,13 @@ async def test_handler_is_built_from_the_arguments() -> None:
     assert answer == Refuse(
         503, "A sentinel rejected the call to get_weather: Tokyo is not allowed."
     )
+
+
+@pytest.mark.anyio
+async def test_the_ui_measures_calls_judged_against_the_max_agent_calls_given() -> None:
+    handler = serve_handler("--sentinel", "no_tokyo", "--max-agent-calls", "7")
+
+    assert read_in_flight(handler).max_agent_calls == 7
 
 
 @pytest.mark.anyio

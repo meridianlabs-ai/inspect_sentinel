@@ -38,6 +38,23 @@
           }
         }
       }
+    },
+    "/api/in-flight": {
+      "get": {
+        "operationId": "in-flight",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiInFlight"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -242,6 +259,36 @@
           "withheld"
         ],
         "title": "UiGenerateSetting",
+        "type": "object"
+      },
+      "UiInFlight": {
+        "additionalProperties": false,
+        "description": "The agent model calls in flight now, as the Overview page's in-flight strip counts them: counts only, naming no call, run or eval.",
+        "properties": {
+          "judging": {
+            "title": "Judging",
+            "type": "integer"
+          },
+          "running": {
+            "title": "Running",
+            "type": "integer"
+          },
+          "human_review": {
+            "title": "Human Review",
+            "type": "integer"
+          },
+          "max_agent_calls": {
+            "title": "Max Agent Calls",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "judging",
+          "running",
+          "human_review",
+          "max_agent_calls"
+        ],
+        "title": "UiInFlight",
         "type": "object"
       },
       "UiModelRole": {

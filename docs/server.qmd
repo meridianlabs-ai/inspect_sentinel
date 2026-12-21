@@ -336,6 +336,8 @@ curl -H "Authorization: Bearer $INSPECT_SENTINEL_UI_TOKEN" http://127.0.0.1:8910
 
 `/api/configuration` answers the same way with the settings the server runs with: each setting's value, whether it came from the configuration file, the command line or the default, and the default. It also holds what the record log's `start` entry records: the versions, the sentinel with each monitor's and protocol's params, each model role's model and the endpoints; with the settings in `generate_config` other than its headers' values, the record log's id, and the command line the server was started with. Files are given by their paths. The answer never holds a file's contents, a token, an environment variable's value, or a header's value, whether an endpoint's or one in `extra_headers`. On the command line, the value of `--model-role` in its mapping form, and of `--generate-config` when it isn't a file's path, is shown as `…`. An endpoint's URL is shown as written, as the record log writes it, so never write a key directly in a URL: put it in a header, or in the URL as `${NAME}`.
 
+`/api/in-flight` answers with how many agent model calls are in flight now: `judging`, those being judged, counted as `--max-agent-calls` counts them; `running`, each try sent to the provider whose reply hasn't finished coming back (a call its client sent three times counts three times); `human_review`, those waiting for a person; and `max_agent_calls`, the limit. Replies are always judged, so `judging` can pass the limit for a while. The answer holds only these counts.
+
 To change the token, restart the server with a new one. The cookie is made from the token, so everyone who was signed in has to sign in again with the new token.
 
 ### Reaching the Port {#health-ui-reaching}

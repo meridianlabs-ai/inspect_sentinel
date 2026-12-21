@@ -20,7 +20,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._handler import Handler
 from ._http import HEALTH_PATH, health_route
-from ._ui_api import api_routes, read_status
+from ._ui_api import api_routes, read_in_flight, read_status
 from ._ui_auth import (
     LOGIN_PATH,
     addressed_to_loopback,
@@ -220,6 +220,7 @@ def ui_app(
                     notice=notice,
                 ),
                 configuration,
+                lambda: read_in_flight(handler),
             ),
             Mount("/", app=files),
         ],

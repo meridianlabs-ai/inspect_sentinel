@@ -110,11 +110,12 @@ A single bordered row of three cells.
 
 | Cell | Shows | Server state it counts |
 |---|---|---|
-| Judging | A fill bar and "14 of 60" | Calls in state `judging`, against `max_agent_calls` |
-| Running | A count | Calls in state `awaiting_reply` |
-| Human review | A count | Calls in state `awaiting_review` |
+| Judging | A fill bar and "14 of 60" | Calls being judged, as `max_agent_calls` counts them, against `max_agent_calls` |
+| Running | A count | Tries sent to the provider whose reply hasn't finished coming back (`awaiting_reply`) |
+| Human review | A count | Calls whose judging waits for a person (`awaiting_review`) |
 
 - The Judging cell takes most of the width; its bar stretches to fill the cell and never wraps.
+- Judging can read more than the limit, such as "62 of 60": a reply is always judged, since the provider has already done the work, so replies can hold places past the limit for a while. The bar is then full; it never overflows the cell.
 - Running and Human review have no cap, so they are plain counts.
 - Each label has a tooltip giving the state name and a one-line meaning, as in the reference's `title` attributes.
 - The plain labels are deliberate. Do not show the state names as the labels.
@@ -213,6 +214,21 @@ A card with one table, one row per endpoint monitors may call with `Host.fetch`.
 If the server has no endpoints, omit the card.
 
 Model roles and Endpoints sit side by side, with Model roles taking most of the width, and stack on a narrow screen.
+
+### The in-flight route
+
+The in-flight strip reads `GET /api/in-flight`. Like the other routes, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`. Unlike `/api/configuration`, it is counted afresh on each request, since the page asks for it every few seconds; a `GET` that answers 200 is kept out of the access log, as `/api/status` is.
+
+The answer holds four numbers and nothing else: no call, session, sample, eval or agent is named.
+
+- `judging`: the calls being judged now, counted exactly as `max_agent_calls` counts them, so that the bar compares like with like. A call counts while its request or its reply is being judged, whether or not its client still waits. Up to three tries of one call sent at once (as an SDK retries) share one place; a client that sends the same call more often takes more. A call whose judging is waiting for a person doesn't count. Replies are judged past the limit, so this can be more than `max_agent_calls`.
+- `running`: each try sent to the provider whose reply hasn't finished coming back. Tries are not merged into calls: a call its client sent three times at once counts three times here, though it takes one place in `judging`. A streamed reply stays in `running` until its stream ends.
+- `human_review`: the calls whose judging is waiting for a person, whether at a question put to an eval or at a `human()` channel of the deployment's own.
+- `max_agent_calls`: the limit in force. It is always a number of at least 1; the server has no setting for no limit.
+
+**Where the counts come from.** From what the server already keeps to do its work, not from counters of their own that could drift: `judging` and `human_review` from the record of judgings in progress that the server checks each new request against `max_agent_calls` with, and `running` from each try it holds until its reply is handed over. So every call counts, whether or not an eval names it. The state names in the table above are those `request_result` reports to an eval, which exist only for calls an eval names; the counts are the same states for every call. A call approved by a person and waiting for the eval to send it again (`awaiting_resend`) is in none of the three.
+
+**Cost.** Reading the counts takes no lock and waits for nothing, so polling never holds up a call. The three are read together in one step, with nothing awaited, so they describe one moment. A try whose reply never comes, and that the proxy never reports as cut off, stays in `running` until the server drops it after the sample expiry. A try that outlives the sample expiry leaves `running` then, even if its reply arrives later.
 
 ## Configuration
 
@@ -393,7 +409,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 ### Overview
 
-- Calls in each in-flight state: `judging`, `awaiting_reply`, `awaiting_review`.
+- Calls in each in-flight state: `judging`, `awaiting_reply`, `awaiting_review` (see "The in-flight route").
 - The `max_agent_calls` limit.
 - For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number that ended `reject`; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
 - Totals of the same over the whole window.
