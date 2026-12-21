@@ -940,14 +940,12 @@ class Handler:
         """The questions a sentinel asked a person, held for Inspect evals to answer."""
         return self._reviews
 
-    async def in_flight(self) -> InFlight:
+    def in_flight(self) -> InFlight:
         """How many agent model calls are in flight now, whether or not an eval names them, counted from what the handler keeps to judge them. Cheap enough to ask often: nothing is waited for, and no call is held up meanwhile."""
-        # Read in one step: the state's count first, and then the handler's
-        # own, with nothing awaited in between.
-        held = await self._state.held_count()
+        # read in one step, with nothing awaited, so the counts are of one moment
         return InFlight(
             judging=self._judged_now.taken(),
-            awaiting_reply=held,
+            awaiting_reply=self._state.held_count(),
             awaiting_review=self._judged_now.waiting_for_person(),
             max_agent_calls=self._judged_now.limit,
         )

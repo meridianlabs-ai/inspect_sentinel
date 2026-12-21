@@ -859,8 +859,8 @@ class State(Protocol):
         """The request a reply will answer, still kept, or None if it isn't. Asking doesn't count as the request being named."""
         ...
 
-    async def held_count(self) -> int:
-        """How many requests are kept until their reply is handed over: those passed on to the provider whose reply hasn't come. Asking renews none of them."""
+    def held_count(self) -> int:
+        """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them. Synchronous, so that it can be read in one step with the handler's own counts."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -1054,7 +1054,7 @@ class MemoryState:
     async def peek_held(self, id: str) -> Held | None:
         return self._held.peek(id)
 
-    async def held_count(self) -> int:
+    def held_count(self) -> int:
         return self._held.count()
 
     async def pin(self, pinned: Pinned) -> None:

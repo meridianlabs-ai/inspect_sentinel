@@ -1,8 +1,7 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timezone
-from functools import partial
-from typing import TypeVar
 
 import anyio
 import httpx
@@ -14,10 +13,11 @@ from starlette.routing import Route
 from inspect_sentinel import human, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
+from inspect_sentinel._host import HumanAnswer, HumanQuestion
 from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import BeforeToolCall
+from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, Pass, Request
+from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Pass, Request
 from inspect_sentinel.sidecar._handler import PENDING
 from inspect_sentinel.sidecar._load import MAX_AGENT_CALLS, TRIES_SHARING_A_PLACE
 from inspect_sentinel.sidecar._record_log import RecordLogError
@@ -43,14 +43,13 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    ran,
     reply,
     request,
     waits_at_requests,
     weather,
     weather_rule,
 )
-
-T = TypeVar("T")
 
 STARTED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 STATUS = UiStatus(
@@ -155,12 +154,8 @@ CONFIGURATION = UiConfiguration(
 IN_FLIGHT = UiInFlight(judging=14, running=3, human_review=1, max_agent_calls=60)
 
 
-async def _in_flight() -> UiInFlight:
-    return IN_FLIGHT
-
-
 def _routes() -> list[Route]:
-    return api_routes(lambda: STATUS, CONFIGURATION, _in_flight)
+    return api_routes(lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT)
 
 
 class _Refusing:
@@ -243,8 +238,8 @@ def test_read_status_carries_the_notice() -> None:
 _NONE = {"judging": 0, "running": 0, "human_review": 0}
 
 
-def _counts(in_flight: UiInFlight) -> dict[str, int]:
-    return in_flight.model_dump(exclude={"max_agent_calls"})
+def _counts(handler: Handler) -> dict[str, int]:
+    return read_in_flight(handler).model_dump(exclude={"max_agent_calls"})
 
 
 @protocol
@@ -257,28 +252,55 @@ def _escalates() -> Protocol:
     return decide
 
 
+@protocol
+def _waits_at_calls(gate: Gate) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await gate.wait()
+        return None
+
+    return decide
+
+
+@protocol
+def _never_finishes() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep_forever()
+
+    return decide
+
+
+_DESK: ContextVar[tuple[anyio.Event, anyio.Event]] = ContextVar("_DESK")
+"""The test's own events for `_desk`: set once the person is asked, and to answer."""
+
+
+async def _desk(question: HumanQuestion) -> HumanAnswer:
+    # a channel of the deployment's own, which waits until the test answers
+    asked, answer = _DESK.get()
+    asked.set()
+    await answer.wait()
+    return HumanAnswer("approve")
+
+
+async def _none_in_flight(handler: Handler) -> None:
+    # A call that is cancelled or let go while it waits for a person unwinds
+    # after the step that let it go returns, and counts as judged until then,
+    # as the limit counts it. The handler has no hook for that moment, so this
+    # looks again until it has passed; the test's own time limit fails it.
+    while _counts(handler) != _NONE:
+        await anyio.sleep(0.01)
+
+
 def _asking(id: str) -> Request:
     # an agent's model call that no other makes
     return request(id, user_text=f"What is the weather in city {id}?")
 
 
-async def _while_judged(
-    handler: Handler,
-    gate: Gate,
-    requests: list[Request],
-    read: Callable[[], Awaitable[T]],
-) -> T:
-    # what `read` finds while the requests wait at the gate, which then opens
-    found: list[T] = []
-    with anyio.fail_after(10):
-        async with anyio.create_task_group() as group:
-            for each in requests:
-                group.start_soon(handler.request, each)
-            await gate.holds(len(requests))
-            found.append(await read())
-            gate.open.set()
-    (only,) = found
-    return only
+def _from_eval(id: str, irid: str, *then: dict[str, object]) -> Request:
+    return replace(request(id, then=then), headers=inspect_headers(irid=irid))
 
 
 @pytest.mark.anyio
@@ -292,9 +314,7 @@ async def test_in_flight_is_none_at_first_against_the_limit_in_force(
         else Handler(weather_rule(), max_agent_calls=limit)
     )
 
-    in_flight = await read_in_flight(handler)
-
-    assert in_flight == UiInFlight(
+    assert read_in_flight(handler) == UiInFlight(
         **_NONE, max_agent_calls=MAX_AGENT_CALLS if limit is None else limit
     )
 
@@ -304,35 +324,67 @@ async def test_in_flight_counts_calls_as_they_are_judged_and_then_sent_on() -> N
     gate = Gate()
     handler = Handler(waits_at_requests(gate), max_agent_calls=5)
 
-    judging = await _while_judged(
-        handler, gate, [_asking("a"), _asking("b")], partial(read_in_flight, handler)
-    )
-    sent_on = await read_in_flight(handler)
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(handler.request, _asking("a"))
+            group.start_soon(handler.request, _asking("b"))
+            await gate.holds(2)
+            assert read_in_flight(handler) == UiInFlight(
+                **_NONE | {"judging": 2}, max_agent_calls=5
+            )
+            gate.open.set()
+    sent_on = _counts(handler)
     assert await handler.reply(reply(message(weather("Oslo")), id="a")) == Pass()
-    one_replied = await read_in_flight(handler)
+    one_replied = _counts(handler)
+    await handler.reply_not_judged("b", "cut_off")
+    cut_off = _counts(handler)
 
-    assert _counts(judging) == _NONE | {"judging": 2}
-    assert judging.max_agent_calls == 5
-    assert _counts(sent_on) == _NONE | {"running": 2}
-    assert _counts(one_replied) == _NONE | {"running": 1}
+    assert sent_on == _NONE | {"running": 2}
+    assert one_replied == _NONE | {"running": 1}
+    assert cut_off == _NONE
 
 
 @pytest.mark.anyio
-async def test_in_flight_counts_tries_of_one_call_as_the_limit_does() -> None:
+async def test_in_flight_counts_places_while_judged_and_each_try_while_sent_on() -> (
+    None
+):
     # tries of one call sent at once share its place, up to as many as an SDK
-    # sends, so the count is the one the limit is measured against
+    # sends, as the limit counts them; each try sent on awaits its own reply
     gate = Gate()
     handler = Handler(waits_at_requests(gate))
     tries = TRIES_SHARING_A_PLACE + 1
 
-    judging = await _while_judged(
-        handler,
-        gate,
-        [replace(_asking("a"), id=f"a-{number}") for number in range(tries)],
-        partial(read_in_flight, handler),
-    )
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            for number in range(tries):
+                group.start_soon(
+                    handler.request, replace(_asking("a"), id=f"a-{number}")
+                )
+            await gate.holds(tries)
+            assert _counts(handler) == _NONE | {"judging": 2}
+            gate.open.set()
 
-    assert judging.judging == 2
+    assert _counts(handler) == _NONE | {"running": tries}
+
+
+@pytest.mark.anyio
+async def test_in_flight_counts_replies_judged_past_the_limit() -> None:
+    gate = Gate()
+    handler = Handler(_waits_at_calls(gate), max_agent_calls=1)
+    for id in ("a", "b"):
+        assert await handler.request(_asking(id)) == Pass()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            for id in ("a", "b"):
+                group.start_soon(handler.reply, reply(message(weather("Oslo")), id=id))
+            await gate.holds(2)
+            assert read_in_flight(handler) == UiInFlight(
+                **_NONE | {"judging": 2}, max_agent_calls=1
+            )
+            gate.open.set()
+
+    assert _counts(handler) == _NONE
 
 
 @pytest.mark.anyio
@@ -342,21 +394,83 @@ async def test_in_flight_counts_a_call_held_for_a_person_apart() -> None:
     handler = await holding(
         Handler(sequential([_escalates(), human(stages=["tool_call"])]))
     )
-    sent = replace(_asking("x"), headers=inspect_headers(irid="irid-1"))
 
     with anyio.fail_after(10):
         async with handler.serving():
-            assert await handler.request(sent) == Pass()
-            awaiting = await read_in_flight(handler)
+            assert await handler.request(_from_eval("x", "irid-1")) == Pass()
+            awaiting = _counts(handler)
             assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
-            asked = await read_in_flight(handler)
+            asked = _counts(handler)
             assert await handler.cancel_paused_request("irid-1", "eval_789")
-            while _counts(cancelled := await read_in_flight(handler)) != _NONE:
-                await anyio.sleep(0.01)
+            await _none_in_flight(handler)
 
-    assert _counts(awaiting) == _NONE | {"running": 1}
-    assert _counts(asked) == _NONE | {"human_review": 1}
-    assert _counts(cancelled) == _NONE
+    assert awaiting == _NONE | {"running": 1}
+    assert asked == _NONE | {"human_review": 1}
+
+
+@pytest.mark.anyio
+async def test_a_call_approved_and_awaiting_its_resend_is_not_in_flight() -> None:
+    # a person is asked about a tool's result, so the request isn't sent on
+    # until the eval sends it again
+    handler = await holding(Handler(human(stages=["tool_result"])))
+
+    with anyio.fail_after(10):
+        async with handler.serving():
+            assert await handler.request(_from_eval("x", "irid-1")) == Pass()
+            assert await handler.reply(reply(message(weather("Oslo")))) == Pass()
+            result = _from_eval("y", "irid-2", *ran("Oslo", "Rain."))
+            assert await handler.request(result) is PENDING
+            asked = _counts(handler)
+            (question,) = await handler.reviews.list_pending("eval_789")
+            handler.answer_question("eval_789", question.id, "approve", None)
+            judged = await handler.request_result("irid-2", "eval_789", wait=5)
+            assert not isinstance(judged, str)
+            assert judged.latest.state == "awaiting_resend"
+            await _none_in_flight(handler)
+
+    assert asked == _NONE | {"human_review": 1}
+
+
+@pytest.mark.anyio
+async def test_a_call_held_at_a_channel_of_its_own_is_in_human_review() -> None:
+    # no eval names the call: the deployment's own channel asks the person
+    asked, answer = anyio.Event(), anyio.Event()
+    _DESK.set((asked, answer))
+    handler = Handler(
+        sequential([_escalates(), human(stages=["tool_call"], channel=_desk)])
+    )
+    assert await handler.request(_asking("x")) == Pass()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(handler.reply, reply(message(weather("Oslo"))))
+            await asked.wait()
+            assert _counts(handler) == _NONE | {"human_review": 1}
+            answer.set()
+
+    assert _counts(handler) == _NONE
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ends", ["judging timeout", "client gone"])
+async def test_a_call_whose_judging_ends_unfinished_is_no_longer_in_flight(
+    ends: str,
+) -> None:
+    timeout = ends == "judging timeout"
+    handler = Handler(_never_finishes(), judging_timeout=0.1 if timeout else None)
+
+    with anyio.fail_after(10):
+        if timeout:
+            with pytest.raises(JudgingTimeoutError):
+                await handler.request(_asking("a"))
+        else:
+            async with anyio.create_task_group() as group:
+                group.start_soon(handler.request, _asking("a"))
+                await anyio.wait_all_tasks_blocked()
+                assert _counts(handler) == _NONE | {"judging": 1}
+                group.cancel_scope.cancel()
+
+    assert _counts(handler) == _NONE
 
 
 @pytest.mark.anyio
@@ -369,21 +483,22 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
         )
     )
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
-    ) as client:
-        answered = await _while_judged(
-            handler,
-            gate,
-            [_asking("a")],
-            partial(client.get, f"{API_PREFIX}/in-flight"),
-        )
-
-    assert answered.status_code == 200
-    assert answered.headers["cache-control"] == "no-store"
-    assert answered.json() == {
-        "judging": 1,
-        "running": 0,
-        "human_review": 0,
-        "max_agent_calls": 3,
-    }
+    with anyio.fail_after(10):
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+            ) as client,
+            anyio.create_task_group() as group,
+        ):
+            group.start_soon(handler.request, _asking("a"))
+            await gate.holds(1)
+            answered = await client.get(f"{API_PREFIX}/in-flight")
+            gate.open.set()
+            assert answered.status_code == 200
+            assert answered.headers["cache-control"] == "no-store"
+            assert answered.json() == {
+                "judging": 1,
+                "running": 0,
+                "human_review": 0,
+                "max_agent_calls": 3,
+            }

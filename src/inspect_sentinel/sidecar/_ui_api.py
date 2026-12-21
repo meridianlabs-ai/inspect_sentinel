@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import datetime
 
 from starlette.requests import Request
@@ -26,8 +26,8 @@ def read_status(
     )
 
 
-async def read_in_flight(handler: Handler) -> UiInFlight:
-    counted = await handler.in_flight()
+def read_in_flight(handler: Handler) -> UiInFlight:
+    counted = handler.in_flight()
     return UiInFlight(
         judging=counted.judging,
         running=counted.awaiting_reply,
@@ -39,7 +39,7 @@ async def read_in_flight(handler: Handler) -> UiInFlight:
 def api_routes(
     status: Callable[[], UiStatus],
     configuration: UiConfiguration,
-    in_flight: Callable[[], Awaitable[UiInFlight]],
+    in_flight: Callable[[], UiInFlight],
 ) -> list[Route]:
     async def get_status(request: Request) -> JSONResponse:
         return JSONResponse(
@@ -54,7 +54,7 @@ def api_routes(
 
     async def get_in_flight(request: Request) -> JSONResponse:
         return JSONResponse(
-            (await in_flight()).model_dump(mode="json"),
+            in_flight().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 

@@ -226,7 +226,7 @@ class InFlight:
     """The calls being judged, counted as `max_agent_calls` counts them: a call whose request or reply is being judged, whether or not its client still waits, takes one place, or more if it was sent more than `TRIES_SHARING_A_PLACE` times at once. A call whose judging waits for a person isn't counted. Replies are judged past the limit, so this can be more than `max_agent_calls` for a while."""
 
     awaiting_reply: int
-    """The calls passed on to the provider whose reply hasn't come back."""
+    """The tries passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. Each try counts, so a call its client sent three times counts three times here, though it takes one place in `judging`."""
 
     awaiting_review: int
     """The calls whose judging is waiting for a person: at a question put to an eval, or at a `human()` channel."""

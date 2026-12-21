@@ -316,7 +316,7 @@ async def test_handler_is_built_from_the_arguments() -> None:
 async def test_the_ui_measures_calls_judged_against_the_max_agent_calls_given() -> None:
     handler = serve_handler("--sentinel", "no_tokyo", "--max-agent-calls", "7")
 
-    assert (await read_in_flight(handler)).max_agent_calls == 7
+    assert read_in_flight(handler).max_agent_calls == 7
 
 
 @pytest.mark.anyio

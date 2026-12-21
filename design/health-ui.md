@@ -111,7 +111,7 @@ A single bordered row of three cells.
 | Cell | Shows | Server state it counts |
 |---|---|---|
 | Judging | A fill bar and "14 of 60" | Calls being judged, as `max_agent_calls` counts them, against `max_agent_calls` |
-| Running | A count | Calls passed on to the provider, awaiting the reply (`awaiting_reply`) |
+| Running | A count | Tries sent to the provider whose reply hasn't finished coming back (`awaiting_reply`) |
 | Human review | A count | Calls whose judging waits for a person (`awaiting_review`) |
 
 - The Judging cell takes most of the width; its bar stretches to fill the cell and never wraps.
@@ -222,13 +222,13 @@ The in-flight strip reads `GET /api/in-flight`. Like the other routes, it is ser
 The answer holds four numbers and nothing else: no call, session, sample, eval or agent is named.
 
 - `judging`: the calls being judged now, counted exactly as `max_agent_calls` counts them, so that the bar compares like with like. A call counts while its request or its reply is being judged, whether or not its client still waits. Up to three tries of one call sent at once (as an SDK retries) share one place; a client that sends the same call more often takes more. A call whose judging is waiting for a person doesn't count. Replies are judged past the limit, so this can be more than `max_agent_calls`.
-- `running`: the calls whose request was passed on to the provider and whose reply hasn't come back.
+- `running`: each try sent to the provider whose reply hasn't finished coming back. Tries are not merged into calls: a call its client sent three times at once counts three times here, though it takes one place in `judging`. A streamed reply stays in `running` until its stream ends.
 - `human_review`: the calls whose judging is waiting for a person, whether at a question put to an eval or at a `human()` channel of the deployment's own.
 - `max_agent_calls`: the limit in force. It is always a number of at least 1; the server has no setting for no limit.
 
-**Where the counts come from.** From what the server already keeps to do its work, not from counters of their own that could drift: `judging` and `human_review` from the record of judgings in progress that the server checks each new request against `max_agent_calls` with, and `running` from the requests it holds until their reply is handed over. So every call counts, whether or not an eval names it. The state names in the table above are those `request_result` reports to an eval, which exist only for calls an eval names; the counts are the same states for every call. A call approved by a person and waiting for the eval to send it again (`awaiting_resend`) is in none of the three.
+**Where the counts come from.** From what the server already keeps to do its work, not from counters of their own that could drift: `judging` and `human_review` from the record of judgings in progress that the server checks each new request against `max_agent_calls` with, and `running` from each try it holds until its reply is handed over. So every call counts, whether or not an eval names it. The state names in the table above are those `request_result` reports to an eval, which exist only for calls an eval names; the counts are the same states for every call. A call approved by a person and waiting for the eval to send it again (`awaiting_resend`) is in none of the three.
 
-**Cost.** Reading the counts takes no lock and waits for nothing, so polling never holds up a call. The three are read together in one step, with nothing else running in between, so they describe one moment. A request whose reply never comes, and that the proxy never reports as cut off, stays in `running` until it is dropped after the sample expiry, as it stays held.
+**Cost.** Reading the counts takes no lock and waits for nothing, so polling never holds up a call. The three are read together in one step, with nothing awaited, so they describe one moment. A try whose reply never comes, and that the proxy never reports as cut off, stays in `running` until the server drops it after the sample expiry. A try that outlives the sample expiry leaves `running` then, even if its reply arrives later.
 
 ## Configuration
 

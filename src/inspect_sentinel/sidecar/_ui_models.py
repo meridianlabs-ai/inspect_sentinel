@@ -31,7 +31,7 @@ class UiInFlight(BaseModel):
     """Calls being judged, counted as `max_agent_calls` counts them: a call whose request or reply is being judged takes one place, shared by up to three tries of it at once. A call waiting for a person isn't counted. Replies are always judged, so this can pass `max_agent_calls` for a while."""
 
     running: int
-    """Calls passed on to the provider whose reply hasn't come back."""
+    """Tries sent to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. Each try counts: a call its client sent three times counts three times here, though it takes one place in `judging`."""
 
     human_review: int
     """Calls whose judging waits for a person's answer."""
