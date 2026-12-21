@@ -15,6 +15,12 @@ from starlette.applications import Starlette
 from starlette.types import Message
 from uvicorn.config import LOGGING_CONFIG
 
+from inspect_sentinel._context import Context
+from inspect_sentinel._decorators import monitor
+from inspect_sentinel._protocols import observe_only
+from inspect_sentinel._report import Observation
+from inspect_sentinel._step import BeforeGenerate
+from inspect_sentinel._types import Monitor
 from inspect_sentinel.sidecar import Handler, Pass, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
@@ -71,7 +77,13 @@ CONFIGURATION = UiConfiguration(
     generate_config=None,
     endpoints=[],
 )
-API = ["/api/status", "/api/configuration", "/api/in-flight", "/api/calls"]
+API = [
+    "/api/status",
+    "/api/configuration",
+    "/api/in-flight",
+    "/api/calls",
+    "/api/monitors",
+]
 
 
 def _dist(root: Path) -> Path:
@@ -682,6 +694,7 @@ _PATHS = [
     ("GET", "/api/configuration"),
     ("GET", "/api/in-flight"),
     ("GET", "/api/calls"),
+    ("GET", "/api/monitors"),
     ("GET", "/assets/app-abc123.js"),
     ("GET", LOGIN_PATH),
     ("POST", "/api/status"),
@@ -1246,3 +1259,48 @@ async def test_the_ui_counts_the_calls_that_end_once_it_is_built(
 
     assert answered.status_code == 200
     assert (answered.json()["calls"], answered.json()["reject"]) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_the_ui_counts_the_monitors_that_run_once_it_is_built(
+    tmp_path: Path,
+) -> None:
+    # a server with no UI counts nothing, so a run before it isn't counted
+    handler = Handler(observe_only({"watch": _scores()}))
+
+    async def judged(id: str) -> None:
+        assert await handler.request(request(id, user_text=id)) == Pass()
+
+    await judged("before")
+    app = ui_app(
+        handler,
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+    await judged("after")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/monitors", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    (row,) = answered.json()["monitors"]
+    assert (row["path"], row["stage"], row["runs"], row["reported"]) == (
+        "watch",
+        "model_input",
+        1,
+        1,
+    )
+
+
+@monitor
+def _scores() -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation | None:
+        return Observation.score(0.4)
+
+    return check
