@@ -1,6 +1,8 @@
+import math
 import time
 from array import array
-from collections.abc import Callable
+from bisect import bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -26,6 +28,51 @@ ERRORS: Final = frozenset({"error", "judging_timeout", "busy"})
 """The reasons a call was not judged that are the sentinel's own failures, which the chart counts as errors. A call not judged for another reason, as the provider failed or the client went, is only a call."""
 
 
+JUDGING_EDGES: Final = tuple(
+    float(f"{mantissa}e{exponent}")
+    for exponent in range(-3, 3)
+    for mantissa in ("1", "1.6", "2.5", "4", "6.3")
+) + (1000.0,)
+"""Where the bins of judging time meet, in seconds: the R5 preferred numbers, five a decade, from a millisecond to 1000 seconds. Each is at most 1.6 times the one before."""
+
+JUDGING_BINS: Final = len(JUDGING_EDGES) + 1
+"""How many bins of judging time each span has, 32: under a millisecond, one between each two edges, and 1000 seconds or more."""
+
+
+def judging_bin(seconds: float) -> int:
+    """The bin a judging time falls in: the one whose lower edge it reaches and whose upper edge it doesn't. A time that isn't more than 0, as a negative one or NaN, falls in the first, and infinity in the last."""
+    return bisect_right(JUDGING_EDGES, seconds) if seconds > 0 else 0
+
+
+def percentile(histogram: Sequence[int], fraction: float) -> float | None:
+    """A percentile of the judging times counted in `histogram`, read from its bins, or None where it counts none.
+
+    Of `n` times, the percentile is the `k`th smallest, `k` being `fraction * n` rounded up. Its bin is known, but not where in it, so the rank `fraction * n` is placed in the bin by linear interpolation from the bin's lower edge to its upper, as though its times were spread evenly. The result is in the same bin as the true percentile, so within a factor of 1.6 of it; under a millisecond, within a millisecond of it. The last bin has no upper edge, and gives its lower, 1000 seconds, as a floor.
+
+    Args:
+        histogram: How many times fell in each bin, `JUDGING_BINS` of them.
+        fraction: The percentile as a fraction, more than 0 and at most 1: 0.95 for p95.
+    """
+    count = sum(histogram)
+    if count == 0:
+        return None
+    rank = fraction * count
+    nth = max(1, math.ceil(rank))
+    below = 0
+    for index, held in enumerate(histogram):
+        if below + held >= nth:
+            if index == JUDGING_BINS - 1:
+                return JUDGING_EDGES[-1]
+            lower = JUDGING_EDGES[index - 1] if index > 0 else 0.0
+            upper = JUDGING_EDGES[index]
+            return lower + (upper - lower) * (rank - below) / held
+        below += held
+    return None
+
+
+_NO_TIMES: Final = array("I", [0]) * JUDGING_BINS
+
+
 @dataclass(frozen=True)
 class Bucket:
     """The calls that ended in one span of time."""
@@ -38,13 +85,18 @@ class Bucket:
     reject: int
     errors: int
 
+    judging: tuple[int, ...]
+    """How many of the bucket's calls the sentinel judged in each bin of judging time, `JUDGING_BINS` of them."""
+
 
 class CallCounts:
     """How many agent model calls ended, and how, in each span of 15 seconds of the last 24 hours, for the health UI's Calls chart.
 
     A call is counted once, when it ends: in the span it ended in, with its outcome. It holds counts only, and never which call, session, sample or eval they were.
 
-    Its memory is fixed when it is made: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise.
+    For each call the sentinel judged, it also counts how long the judging took in one of `JUDGING_BINS` bins of time, so that a window's percentiles can be read from its spans' bins added up.
+
+    Its memory is fixed when it is made: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now, and one of `RING_LENGTH * JUDGING_BINS` 4-byte unsigned integers for the bins. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise: a bin of one span would need over four billion calls in 15 seconds to overflow.
 
     Spans are placed on the clock of the wall, as the chart labels them, but measured on a monotonic clock from the moment the recorder was made, so that a change to the wall clock while the server runs neither moves nor mixes them. A clock that goes back counts what ends meanwhile in the latest span.
     """
@@ -70,6 +122,7 @@ class CallCounts:
         self._terminate = array("q", [0]) * RING_LENGTH
         self._reject = array("q", [0]) * RING_LENGTH
         self._errors = array("q", [0]) * RING_LENGTH
+        self._judging = array("I", [0]) * (RING_LENGTH * JUDGING_BINS)
 
     @property
     def since(self) -> float:
@@ -87,15 +140,22 @@ class CallCounts:
                 self._terminate,
                 self._reject,
                 self._errors,
+                self._judging,
             )
         )
 
-    def ended(self, outcome: str | None, reason: str | None) -> None:
+    def ended(
+        self,
+        outcome: str | None,
+        reason: str | None,
+        judging_time: float | None = None,
+    ) -> None:
         """Count a call that ended now.
 
         Args:
             outcome: What a decided call came to: `proceed`, `reject` or `terminate`.
             reason: Why a call that wasn't decided was not judged.
+            judging_time: How long the sentinel spent judging the call, in seconds, for a call it judged; None for one whose judging time isn't counted.
         """
         span = self._now()
         slot = span % RING_LENGTH
@@ -106,6 +166,7 @@ class CallCounts:
             self._terminate[slot] = 0
             self._reject[slot] = 0
             self._errors[slot] = 0
+            self._judging[slot * JUDGING_BINS : (slot + 1) * JUDGING_BINS] = _NO_TIMES
         self._calls[slot] += 1
         if outcome == "terminate":
             self._terminate[slot] += 1
@@ -113,6 +174,8 @@ class CallCounts:
             self._reject[slot] += 1
         elif outcome is None and reason in ERRORS:
             self._errors[slot] += 1
+        if judging_time is not None:
+            self._judging[slot * JUDGING_BINS + judging_bin(judging_time)] += 1
 
     def window(self, window: Window) -> list[Bucket]:
         """The window's buckets, oldest first and with none missing: the last is the one now falls in, so far. A bucket before counting began holds zeros."""
@@ -123,6 +186,7 @@ class CallCounts:
         buckets: list[Bucket] = []
         for coarse in range(last - count + 1, last + 1):
             calls = terminate = reject = errors = 0
+            judging = [0] * JUDGING_BINS
             for index in range(coarse * per, min(coarse * per + per, now + 1)):
                 slot = index % RING_LENGTH
                 if self._spans[slot] == index:
@@ -130,8 +194,19 @@ class CallCounts:
                     terminate += self._terminate[slot]
                     reject += self._reject[slot]
                     errors += self._errors[slot]
+                    if self._calls[slot]:
+                        start = slot * JUDGING_BINS
+                        held = self._judging[start : start + JUDGING_BINS]
+                        judging = [a + b for a, b in zip(judging, held, strict=True)]
             buckets.append(
-                Bucket(float(coarse * span), calls, terminate, reject, errors)
+                Bucket(
+                    float(coarse * span),
+                    calls,
+                    terminate,
+                    reject,
+                    errors,
+                    tuple(judging),
+                )
             )
         return buckets
 
