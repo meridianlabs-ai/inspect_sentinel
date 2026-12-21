@@ -187,6 +187,22 @@ def judge_model_settings(
         raise ValueError(f"{where} doesn't fit: {ex}") from None
 
 
+def model_role_option(role: str) -> tuple[str, str, bool] | None:
+    """Split a `--model-role` as `sentinel serve` takes it: `ROLE=MODEL`, or `ROLE={model: MODEL, ...}` with the role's settings beside the model.
+
+    Args:
+        role: The option's value.
+
+    Returns:
+        The role, the model or the mapping as written, and whether it is the mapping, which can hold settings such as a header; None if it is neither form.
+    """
+    name, sep, model = role.partition("=")
+    model = model.strip()
+    if not sep or not name or not model:
+        return None
+    return name, model, model.startswith("{")
+
+
 class _Connections(NamedTuple):
     """A connection pool's two settings, as `GenerateConfig` names them, so that two pools set alike compare equal."""
 
@@ -262,6 +278,7 @@ class SidecarHost:
         everywhere = judge_model_settings(
             generate_config or GenerateConfig(), "generate_config"
         )
+        self._generate_config = everywhere
         self._settings = _call_settings(everywhere)
         self._connections = _Connections.of(everywhere) or _Connections(
             None, AdaptiveConcurrency(max=ADAPTIVE_CONNECTIONS)
@@ -295,6 +312,11 @@ class SidecarHost:
     def roles(self) -> dict[str, str]:
         """The model each role generates with."""
         return {name: str(role.model) for name, role in self._roles.items()}
+
+    @property
+    def generate_config(self) -> GenerateConfig:
+        """The operator's settings for every judge model, as given. A copy."""
+        return self._generate_config.model_copy(deep=True)
 
     @property
     def endpoints(self) -> dict[str, dict[str, Any]]:

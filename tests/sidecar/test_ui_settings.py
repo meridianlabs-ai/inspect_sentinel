@@ -497,12 +497,17 @@ def test_no_token_file_content_or_secret_is_ever_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CLASSIFIER_KEY", ENDPOINT_KEY)
+    monkeypatch.setenv("CLASSIFIER_PATH", "url-variable-marker")
     certs = _certificates(tmp_path / "certs")
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     (tasks / "weather.yaml").write_text(
         "tasks:\n"
         "  - task: a-task-in-a-file\n    samples: [{sample_id: 1, sample_input: Hi.}]\n"
+    )
+    generate = tmp_path / "generate.yaml"
+    generate.write_text(
+        "timeout: 61\nextra_headers: {x-every: generate-config-marker}\n"
     )
     config = tmp_path / "sentinel.yaml"
     config.write_text(
@@ -512,12 +517,11 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         "    monitor:\n"
         "      model: mockllm/model\n"
         "      config:\n"
+        "        timeout: 30\n"
         "        extra_headers: {x-role: role-config-marker}\n"
-        "  generate_config:\n"
-        "    extra_headers: {x-every: generate-config-marker}\n"
         "  endpoints:\n"
         "    classifier:\n"
-        "      url: https://endpoint-host-marker.internal/v1/score?query=endpoint-query-marker\n"
+        "      url: https://endpoint-host.internal/v1/${CLASSIFIER_PATH}?query=endpoint-query\n"
         "      headers:\n"
         '        authorization: "Bearer ${CLASSIFIER_KEY}"\n'
         "        x-literal: literal-header-marker\n"
@@ -534,12 +538,28 @@ def test_no_token_file_content_or_secret_is_ever_sent(
                 *("--sentinel", str(config)),
                 *("--eval-port", "8901"),
                 *("--ui-port", "8910"),
+                *("--generate-config", str(generate)),
+                "--model-role",
+                "cli={model: mockllm/model, extra_headers: {x-cli: cli-role-marker}}",
+                "--model-role=equals={model: mockllm/model, extra_headers: {x-cli: cli-equals-marker}}",
             ],
             standalone_mode=False,
         ),
     ).text
 
-    assert str(certs / SIDECAR_KEY) in answered
+    # what the record log's start entry writes, and paths, are shown
+    for shown in (
+        str(certs / SIDECAR_KEY),
+        str(generate),
+        "lets_settings_through",
+        "mockllm/model",
+        "https://endpoint-host.internal/v1/${CLASSIFIER_PATH}?query=endpoint-query",
+        "x-literal",
+        # the settings for every judge model that are limits, and header names
+        '"timeout","value":61',
+        "x-every",
+    ):
+        assert shown in answered
     pem = [
         line
         for file in (SIDECAR_CERT, SIDECAR_KEY)
@@ -550,14 +570,15 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         TOKEN,
         EVAL_TOKEN,
         ENDPOINT_KEY,
+        "url-variable-marker",
         "literal-header-marker",
-        "endpoint-host-marker",
-        "endpoint-query-marker",
         "role-config-marker",
+        "x-role",
         "generate-config-marker",
-        "mockllm",
+        "cli-role-marker",
+        "cli-equals-marker",
+        "x-cli",
         "a-task-in-a-file",
-        "lets_settings_through",
         *pem,
     ):
         assert secret not in answered

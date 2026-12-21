@@ -1,6 +1,5 @@
 import os
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
@@ -198,7 +197,6 @@ def ui_app(
     *,
     token: str | None,
     listen: Callable[[], str],
-    started: datetime,
     secure: bool,
     configuration: UiConfiguration,
     notice: Callable[[], str | None] | None = None,
@@ -213,8 +211,13 @@ def ui_app(
             health_route(notice, out_of_service),
             *sign_in,
             *api_routes(
+                # as the configuration has them, so that the two agree
                 lambda: read_status(
-                    handler, started=started, listen=listen(), notice=notice
+                    handler,
+                    started=configuration.process.started,
+                    host=configuration.process.host,
+                    listen=listen(),
+                    notice=notice,
                 ),
                 configuration,
             ),

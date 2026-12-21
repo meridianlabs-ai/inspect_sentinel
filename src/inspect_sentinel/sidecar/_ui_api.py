@@ -1,4 +1,3 @@
-import socket
 from collections.abc import Callable
 from datetime import datetime
 
@@ -14,13 +13,14 @@ def read_status(
     handler: Handler,
     *,
     started: datetime,
+    host: str,
     listen: str,
     notice: Callable[[], str | None] | None,
 ) -> UiStatus:
     return UiStatus(
         serving=not handler.record_log_failed,
         started=started,
-        host=socket.gethostname(),
+        host=host,
         listen=listen,
         notice=notice() if notice is not None else None,
     )

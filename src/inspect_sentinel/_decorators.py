@@ -55,6 +55,9 @@ STEP_TYPES_ATTR = "__sentinel_step_types__"
 # the stages an instance or any instance passed to its factory watches, so the
 # host can skip a stage nothing in the tree watches
 WATCHED_ATTR = "__sentinel_watched__"
+# the configured monitors and protocols passed to an instance's factory, by
+# the param they were passed as, for the health UI to show what each watches
+CHILDREN_ATTR = "__sentinel_children__"
 # the registered names declared `portable=False` in an instance's tree: its own,
 # those of instances passed to its factory, and those its factory built
 EVAL_ONLY_ATTR = "__sentinel_eval_only__"
@@ -452,6 +455,16 @@ def _register(
             accepted = step_types(cast(Sentinel, instance))
         setattr(instance, STEP_TYPES_ATTR, accepted)
         setattr(instance, WATCHED_ATTR, _watched(instance, plain_args, plain_kwargs))
+        given = dict(zip(positional, plain_args, strict=False)) | plain_kwargs
+        setattr(
+            instance,
+            CHILDREN_ATTR,
+            {
+                name: value
+                for name, value in given.items()
+                if next(_given([value]), None) is not None
+            },
+        )
         # an instance another factory configured keeps its own, carried over
         eval_only = eval_only_names([instance, plain_args, plain_kwargs]) | built
         setattr(instance, EVAL_ONLY_ATTR, eval_only)

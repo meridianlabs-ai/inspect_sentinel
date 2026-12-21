@@ -2,6 +2,7 @@ import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -11,6 +12,14 @@ from click.core import ParameterSource
 from ._handler import Handler
 from ._state import RUN_EXPIRY
 from ._tls import ServerTls
+from ._ui_details import (
+    read_endpoints,
+    read_generate_config,
+    read_model_roles,
+    read_process,
+    read_sentinel,
+    shown_command_line,
+)
 from ._ui_models import (
     SettingSource,
     SettingValue,
@@ -139,13 +148,19 @@ class StartedWith:
     defaults: Mapping[str, Any] = field(default_factory=dict[str, Any])
     """Each option's own default, by key; empty when the server was started from Python."""
 
+    command_line: Sequence[str] | None = None
+    """The command line as the health UI shows it, as `shown_command_line` gives it; None when the server was started from Python."""
 
-def command_line_settings(ctx: click.Context, sentinel: str) -> StartedWith:
-    """Where each setting of `sentinel serve` came from, and its default, as click recorded them.
+
+def command_line_settings(
+    ctx: click.Context, sentinel: str, arguments: Sequence[str]
+) -> StartedWith:
+    """Where each setting of `sentinel serve` came from, and its default, as click recorded them, and its command line.
 
     Args:
         ctx: The command's context, once its options are settled.
         sentinel: `--sentinel` as given: a configuration file, or a registered name.
+        arguments: The command's arguments as given.
     """
     options = {param.name: param for param in ctx.command.params}
     sources: dict[str, SettingSource | None] = {}
@@ -176,6 +191,7 @@ def command_line_settings(ctx: click.Context, sentinel: str) -> StartedWith:
         },
         sources=sources,
         defaults=defaults,
+        command_line=shown_command_line(ctx.command_path, arguments),
     )
 
 
@@ -184,14 +200,16 @@ def read_settings(
     served: Mapping[str, Any],
     tls: ServerTls | None,
     started_with: StartedWith | None,
+    started: datetime,
 ) -> UiConfiguration:
-    """The settings the server runs with, as the health UI shows them.
+    """The settings the server runs with, and the rest of what the Configuration page shows, as the health UI shows them.
 
     Args:
         handler: The handler the server runs.
         served: The settings the listeners are built with, by key.
         tls: The certificates the server serves with, or None.
         started_with: What the server was started with beyond those, or None.
+        started: When the server started.
     """
     given = started_with if started_with is not None else StartedWith()
     held = handler.settings
@@ -225,10 +243,18 @@ def read_settings(
         for name, keys in SETTING_GROUPS
     ]
     tasks: list[str] = held["tasks"]
+    # no more of the sentinel, its roles and its endpoints than the record
+    # log's start entry holds, whether or not one is written
+    start = handler.start_entry()
     return UiConfiguration(
         groups=groups,
         tasks_loaded=len(tasks) if values["tasks"] is not None or tasks else None,
         certificate_expires=tls.cert_expires if tls is not None else None,
+        process=read_process(handler, start, started, given.command_line),
+        sentinel=read_sentinel(handler, start),
+        model_roles=read_model_roles(start),
+        generate_config=read_generate_config(handler),
+        endpoints=read_endpoints(start),
     )
 
 
