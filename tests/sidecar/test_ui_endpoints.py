@@ -67,7 +67,14 @@ async def _raised(host: SidecarHost, endpoint: str, **kwargs: Any) -> tuple[Any,
     try:
         await _fetch(host, endpoint, **kwargs)
     except Exception as ex:
-        return (type(ex), str(ex), getattr(ex, "kind", None), ex.__cause__)
+        return (
+            type(ex),
+            str(ex),
+            getattr(ex, "kind", None),
+            getattr(ex, "attempts", None),
+            ex.__cause__,
+            ex.__context__,
+        )
     finally:
         await host.aclose()
     raise AssertionError("the fetch returned")
@@ -185,7 +192,9 @@ async def test_a_fetch_error_is_a_call_and_an_error_and_raises_unchanged(
     # the error's message names the URL as written; the answer doesn't
     assert MARKER in counted[1]
     assert MARKER not in read.model_dump_json()
-    assert _row(read, "classifier").p95 is not None
+    # a call refused before any request is sent adds no time
+    timed = _row(read, "classifier").p95 is not None
+    assert timed == (counted[3] > 0) == (kind != "method_not_allowed")
 
 
 @pytest.mark.anyio
@@ -316,10 +325,24 @@ def _fetches() -> Protocol:
         context: Context, step: BeforeGenerate, escalations: Escalations
     ) -> Decision | None:
         await context.host.fetch("classifier", json={"t": 1})
+        # refused before any request: a call and an error
         try:
             await context.host.fetch("classifier", method="DELETE")
         except FetchError:
             pass
+        # no row: written to the record log, counted nowhere
+        try:
+            await context.host.fetch("made-up")
+        except FetchError:
+            pass
+        # got wrong by the monitor: neither written nor counted
+        try:
+            await context.host.fetch("classifier", timeout=0)
+        except ValueError:
+            pass
+        # cancelled: a call, and not an error
+        with anyio.move_on_after(0.05):
+            await context.host.fetch("slow")
         return None
 
     return decide
@@ -361,14 +384,24 @@ def _steady(entry: Any) -> Any:
     return entry
 
 
+def _logged(fetched: list[dict[str, Any]], name: str) -> tuple[int, int]:
+    # the record log's fetches to `name`, and those that raised a `FetchError`
+    of = [f for f in fetched if f["endpoint"] == name]
+    failed = [f for f in of if f.get("error", "cancelled") != "cancelled"]
+    return (len(of), len(failed))
+
+
 @pytest.mark.anyio
 async def test_counting_endpoints_leaves_the_outcomes_and_the_record_log_in_order_but_for_its_clock(
-    http_server: Server,
+    http_server: Server, other_server: Server
 ) -> None:
+    other_server.answers = [Answer(delay=0.5)]
     runs: list[tuple[list[str], list[str]]] = []
     for counting in (False, True):
         lines = _Lines()
-        host = SidecarHost(endpoints={"classifier": http_server.url})
+        host = SidecarHost(
+            endpoints={"classifier": http_server.url, "slow": other_server.url}
+        )
         counts = _counting(host) if counting else None
         handler = Handler(_fetches(), record_log=lines, host=host)
         answers: list[str] = []
@@ -389,21 +422,17 @@ async def test_counting_endpoints_leaves_the_outcomes_and_the_record_log_in_orde
         entries = lines.entries(handler)
         runs.append((answers, [json.dumps(_steady(e)) for e in entries]))
         if counts is not None:
-            fetched = [
-                f
-                for e in entries
-                for f in e.get("fetches", [])
-                if f["endpoint"] == "classifier"
-            ]
-            # the route's calls and errors are the record log's fetches
+            fetched = [f for e in entries for f in e.get("fetches", [])]
+            # the route's calls and errors are the record log's fetches to a
+            # configured endpoint; a fetch naming an unknown endpoint has no row
+            read = _read(counts)
+            assert read.endpoints is not None
+            assert [r.name for r in read.endpoints] == ["classifier", "slow"]
             assert (
-                _tally(_read(counts), "classifier")
-                == (
-                    len(fetched),
-                    sum("error" in f for f in fetched),
-                )
-                == (6, 3)
+                _tally(read, "classifier") == _logged(fetched, "classifier") == (6, 3)
             )
+            assert _tally(read, "slow") == _logged(fetched, "slow") == (3, 0)
+            assert _logged(fetched, "made-up") == (3, 3)
 
     (without, logged_without), (counted, logged_counted) = runs
     assert counted == without
