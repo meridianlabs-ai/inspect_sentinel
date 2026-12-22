@@ -188,6 +188,25 @@ def test_a_call_is_in_the_bucket_it_ended_in(
     assert read.calls == read.reject == 1
 
 
+def test_a_call_that_ends_just_before_a_span_ends_is_in_that_span() -> None:
+    # seven seconds before a minute begins, counting begins; one call ends a
+    # tenth of a microsecond before the minute, and one as it begins
+    clock = _Clock()
+    minute = datetime(2027, 1, 15, 8, 0, tzinfo=timezone.utc).timestamp()
+    counts = CallCounts(clock=clock, wall=lambda: minute - 7.0)
+    clock.now += 6.9999999
+    counts.ended("reject", None)
+    clock.now = 1007.0
+    counts.ended("terminate", None)
+
+    read = read_calls(counts, "15m")
+
+    last, before = read.buckets[-1], read.buckets[-2]
+    assert last.start.timestamp() == minute
+    assert (before.calls, before.reject, before.terminate) == (1, 1, 0)
+    assert (last.calls, last.reject, last.terminate) == (1, 0, 1)
+
+
 def test_a_window_sums_its_buckets() -> None:
     clock = _Clock()
     counts = _counts(clock)
