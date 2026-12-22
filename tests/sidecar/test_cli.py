@@ -16,7 +16,7 @@ from inspect_sentinel.sidecar.certs import CA_FILE, ENVOY_CERT, ENVOY_KEY
 from inspect_sentinel.sidecar.certs._certs import envoy_certs_command
 from inspect_sentinel.sidecar.envoy import envoy_yaml
 from inspect_sentinel.sidecar.envoy._cli import envoy_config_command
-from tests.sidecar._cli import exit_status
+from tests.sidecar._cli import exit_status, serve_options
 
 
 @pytest.mark.parametrize(
@@ -338,3 +338,27 @@ def test_a_command_whose_own_module_is_missing_is_a_fault() -> None:
     assert failed.returncode == 1
     assert "ModuleNotFoundError" in failed.stderr
     assert "pip install" not in failed.stderr
+
+
+@pytest.mark.parametrize(
+    ("option", "key", "values", "default"),
+    [
+        ("--ui-port", "ui_port", (8910, 8911, 8912), None),
+        ("--ui-host", "ui_host", ("10.0.0.1", "10.0.0.2", "10.0.0.3"), "127.0.0.1"),
+    ],
+)
+def test_ui_options_are_read_from_the_command_line_and_the_file(
+    option: str, key: str, values: tuple[Any, Any, Any], default: Any, tmp_path: Path
+) -> None:
+    given, in_file, over_file = values
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(f"sentinel:\n  name: weather_rule\nserver:\n  {key}: {in_file}\n")
+
+    assert serve_options("--sentinel", "weather_rule", option, str(given))[key] == given
+    assert serve_options("--sentinel", str(config))[key] == in_file
+    # the command line wins over the file
+    assert (
+        serve_options("--sentinel", str(config), option, str(over_file))[key]
+        == over_file
+    )
+    assert serve_options("--sentinel", "weather_rule")[key] == default

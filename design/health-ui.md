@@ -6,7 +6,7 @@ This packet covers the UI only. It lists the data each page shows, but it does n
 
 ## What this is
 
-A read-only web UI served by the sentinel server (the sidecar) that lets an operator see what the server is doing and how it is configured. It is served on a port of its own, `--ui-port`, which no proxy forwards, and asks for a token. An agent can reach whatever the model proxy forwards, so the UI is never served under `/sentinel/` ([health-ui-plan.md](health-ui-plan.md), "Decided").
+A read-only web UI served by the sentinel server (the sidecar) that lets an operator see what the server is doing and how it is configured. It is served on a port of its own, `--ui-port`, which no proxy forwards. The port listens only on the server's own machine by default, where it needs no sign-in; a token in `INSPECT_SENTINEL_UI_TOKEN` turns sign-in on, and is required once the port listens beyond that machine. An agent can reach whatever the model proxy forwards, so the UI is never served under `/sentinel/` ([health-ui-plan.md](health-ui-plan.md), "Decided").
 
 The UI takes no actions. Nothing on these two pages changes the server.
 
@@ -110,11 +110,12 @@ A single bordered row of three cells.
 
 | Cell | Shows | Server state it counts |
 |---|---|---|
-| Judging | A fill bar and "14 of 60" | Calls in state `judging`, against `max_agent_calls` |
-| Running | A count | Calls in state `awaiting_reply` |
-| Human review | A count | Calls in state `awaiting_review` |
+| Judging | A fill bar and "14 of 60" | Calls being judged, as `max_agent_calls` counts them, against `max_agent_calls` |
+| Running | A count | Tries sent to the provider whose reply hasn't finished coming back (`awaiting_reply`) |
+| Human review | A count | Calls whose judging waits for a person (`awaiting_review`) |
 
 - The Judging cell takes most of the width; its bar stretches to fill the cell and never wraps.
+- Judging can read more than the limit, such as "62 of 60": a reply is always judged, since the provider has already done the work, so replies can hold places past the limit for a while. The bar is then full; it never overflows the cell.
 - Running and Human review have no cap, so they are plain counts.
 - Each label has a tooltip giving the state name and a one-line meaning, as in the reference's `title` attributes.
 - The plain labels are deliberate. Do not show the state names as the labels.
@@ -168,11 +169,11 @@ Inside the same card, under the chart, sharing its x-axis.
 
 ### 4. Monitors
 
-A card with one table, one row per monitor instance in the running sentinel.
+A card with one table, one row per monitor instance in the running sentinel and stage it watches. A monitor function watches one stage, so a monitor has one row, but for a `MonitorGroup` whose functions watch several, which has one for each (see "The monitors route").
 
 | Column | Shows |
 |---|---|
-| Monitor | The registry name, such as `security_rules/suspicion` |
+| Monitor | The instance name, and the registry name, such as `security_rules/suspicion`, where it differs; two instances of one name are told apart by their path |
 | Stage | The stage it watches: `model_input`, `model_output`, `tool_call` or `tool_result` |
 | Runs | Times it ran |
 | Failed | Times it raised. Non-zero values are red and bold. |
@@ -195,9 +196,9 @@ A card with one table, one row per judge model role.
 | Model | The model the role resolves to |
 | Calls | Judge calls made |
 | Input, Output | Tokens billed, abbreviated (41.2M, 88K) |
-| Connections | A bar and "9 / 10": connections in use against the limit |
+| Connections | A bar and "9 / 10": connections in use against the limit, or the calls in flight alone where the limit adapts; roles sharing one pool say so |
 
-Since the server started.
+Since the server started. See "The model roles route".
 
 ### 6. Endpoints
 
@@ -210,9 +211,142 @@ A card with one table, one row per endpoint monitors may call with `Host.fetch`.
 | Errors | Calls that failed |
 | p95 | 95th percentile call time |
 
-If the server has no endpoints, omit the card.
+If the server has no endpoints, omit the card. Since the server started. See "The endpoints route".
 
 Model roles and Endpoints sit side by side, with Model roles taking most of the width, and stack on a narrow screen.
+
+### The in-flight route
+
+The in-flight strip reads `GET /api/in-flight`. Like the other routes, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`. Unlike `/api/configuration`, it is counted afresh on each request, since the page asks for it every few seconds; a `GET` that answers 200 is kept out of the access log, as `/api/status` is.
+
+The answer holds four numbers and nothing else: no call, session, sample, eval or agent is named.
+
+- `judging`: the calls being judged now, counted exactly as `max_agent_calls` counts them, so that the bar compares like with like. A call counts while its request or its reply is being judged, whether or not its client still waits. Up to three tries of one call sent at once (as an SDK retries) share one place; a client that sends the same call more often takes more. A call whose judging is waiting for a person doesn't count. Replies are judged past the limit, so this can be more than `max_agent_calls`.
+- `running`: each try sent to the provider whose reply hasn't finished coming back. Tries are not merged into calls: a call its client sent three times at once counts three times here, though it takes one place in `judging`. A streamed reply stays in `running` until its stream ends.
+- `human_review`: the calls whose judging is waiting for a person, whether at a question put to an eval or at a `human()` channel of the deployment's own.
+- `max_agent_calls`: the limit in force. It is always a number of at least 1; the server has no setting for no limit.
+
+**Where the counts come from.** From what the server already keeps to do its work, not from counters of their own that could drift: `judging` and `human_review` from the record of judgings in progress that the server checks each new request against `max_agent_calls` with, and `running` from each try it holds until its reply is handed over. So every call counts, whether or not an eval names it. The state names in the table above are those `request_result` reports to an eval, which exist only for calls an eval names; the counts are the same states for every call. A call approved by a person and waiting for the eval to send it again (`awaiting_resend`) is in none of the three.
+
+**Cost.** Reading the counts takes no lock and waits for nothing, so polling never holds up a call. The three are read together in one step, with nothing awaited, so they describe one moment. A try whose reply never comes, and that the proxy never reports as cut off, stays in `running` until the server drops it after the sample expiry. A try that outlives the sample expiry leaves `running` then, even if its reply arrives later.
+
+### The calls route
+
+The Calls chart and its legend read `GET /api/calls?window=1h`. Like the in-flight route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. `window` is `15m`, `1h`, `6h` or `24h`; left out, it is `1h`. Any other value, an empty one included, or `window` given more than once, is refused with a 400 and `{"error": "..."}`, as the sign-in refusal is worded.
+
+**What is counted, and when.** A call is counted once, when it ends, in the bucket it ended in, and its outcome with it. So a call and its mark always fall in the same bucket, and a bucket's `terminate`, `reject` and `errors` are never more than its `calls`. A call still being judged, sent on, or waiting for a person isn't counted yet: the in-flight strip shows those. One a person takes an hour over is counted in the bucket of the hour it ended in.
+
+"Ends" is the moment the record log writes the call's `end` entry, whether or not the server writes a record log: each try of an eval's call, and each exchange of a call no eval names, once it has been settled and no judging of it still runs. So the counts are the record log's `end` entries, but for `discarded` ones, and the chart can be checked against the log. What this means for tries:
+
+- A call its client sends again is counted again, as each try has its own `end`: one refused as `busy` and then sent again and judged is two calls, one of them an error. The chart counts what the server was sent; a busy spell shows as more calls, not fewer.
+- A try that joins a call already paused for a person isn't another call: the paused call is one, however many times it is sent, and is counted when it ends.
+- A try left behind by another try of its call that was decided after it began, which then asks nobody since its call has ended, is `discarded` and isn't counted: the decided try is the call.
+- An Inspect retry has an `x-irid` of its own, so it is another call.
+- A reply that arrives for a request the server no longer keeps (it keeps one for `--sample-expiry` from when it was sent on) has an `end` of its own in the record log, and is a call. But for a try of a call a person was asked about, as one closed as expired while the provider took its time, it isn't another call: the paused call's own end counts it.
+
+Each call is sorted by what `request_result` and the record log already say of it, not by a rule of the chart's own: `terminate` and `reject` by the outcome; `errors` by a reason not judged of `error`, `judging_timeout` or `busy`. Every other outcome or reason is a call and nothing more. A call refused because a sentinel had already ended its run is decided `terminate`, as `request_result` reports it, so an agent that keeps calling after a terminate adds a `terminate` mark for each call.
+
+**Buckets.** Each window has its own bucket size, so the chart has 60 to 96 points whatever the window:
+
+| Window | Bucket | Buckets |
+|---|---|---|
+| `15m` | 15 seconds | 60 |
+| `1h` | 1 minute | 60 |
+| `6h` | 5 minutes | 72 |
+| `24h` | 15 minutes | 96 |
+
+This settles open question 4. The 15m window's buckets are 15 seconds rather than the minute drawn, since 15 points would make a poor line; the app scales a bucket's count by `60 / bucket_seconds` for the "/ min" axis, or labels the axis by the bucket. Buckets start on whole multiples of their size in UTC, such as 12:05:00 for 5 minutes, so the x-axis labels read cleanly. The buckets come oldest first, with none missing, and the last is the one now falls in, counted so far: it is partial, and the chart should not read its dip as a fall in traffic. So a window spans its buckets less what is yet to come of the last.
+
+**Shape.** `window`, `bucket_seconds`, `since`, the window's totals `calls`, `terminate`, `reject` and `errors` (the sum of its buckets', for the card's title and the legend buttons), its `judged`, `judging_p50` and `judging_p95` (see "Judging time" below), and `buckets`, each with its `start` in UTC, the same four counts, and its own `judged`, `judging_p50` and `judging_p95`.
+
+**Since the server started.** The counts are kept in memory from when the UI's listener is built, as the server starts, and are lost when it stops. `since` says when counting began. A bucket that ends before it holds zeros that mean nothing, and the one it falls in is counted only from it; the app should draw the time before `since` as no data, not as a line at zero.
+
+**Memory and cost.** The server keeps the counts in buckets of 15 seconds, 5,760 of them for 24 hours, in a ring: five fixed arrays of 5,760 eight-byte integers (the four counts, and which 15 seconds each slot holds now), 230,400 bytes, and the judging-time bins below, 62 four-byte counts for each slot, 1,428,480 bytes: 1,658,880 bytes in all, set aside when counting starts. A slot more than a day old is reused by the next call to land in it, so the memory never grows, however busy the server is. A window's buckets are added up from these when asked. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, so it cannot fail, hold up the call, or change how it ends; it is not wrapped in a handler of its own, as nothing in it can raise. A server with no `--ui-port` has no recorder and counts nothing.
+
+**Clocks.** Buckets are placed on the wall clock, as the chart labels them, but measured from the moment counting began on the monotonic clock, so a change to the wall clock while the server runs, as a time sync steps it, neither moves nor mixes them; the labels can drift from the wall clock by as much as it was stepped. The monotonic clock never goes back; were it to, a call would be counted in the latest bucket counted. The monotonic clock doesn't advance while the host is suspended, so after a resume the buckets' times lag the wall clock by the time it was suspended, until the server restarts.
+
+**Never kept.** Nothing names a call, session, sample, eval or agent: the recorder is told only how each call ended, and keeps only counts. It is not the record log and does not depend on it.
+
+**Judging time.** The judging-time strip (section 3) needs p50 and p95 per bucket, which can't be added up from percentiles, so for each 15-second slot the server keeps a fixed histogram of judging times, added up bin by bin into a window's buckets, and reads the percentiles from the sum. The window's own `judging_p50` and `judging_p95` are read from all its buckets' bins added up, not from the buckets' percentiles.
+
+- *The measure* is the `judging_time` the call's `end` entry has, which `request_result` reports: the time the sentinel spent judging the call's request and reply while its client waited, taken from where the `end` entry takes it and not timed again. It is not a monitor's working time (section 4), which is each monitor's own. For a call an eval follows that was answered "pending review", the person's time, and any judging after it, is not in it, so a person's time is never judging time there; the tries that joined such a call add the time they were judged for. A wait at a `human()` channel of the deployment's own is in it, as the client waits on the call meanwhile, as it is in the `end` entry.
+- *The calls that count* are those decided, with at least one step judged. A call not judged has none, whether it failed (`error`, `judging_timeout`, which the errors lane shows), was refused as `busy`, or was cut off. Nor has a call decided without any step of it judged, whatever its `end` says it took: one refused `terminate` because a sentinel had already ended its run, whose `end` has a judging time of 0, or one whose judging was stopped short of a step, as at a person's channel that its ended run never asks, whose `end` has the time it took until then. A call whose request was judged and which its run's end then decided `terminate` counts, with its request's judging time. A call paused for a person counts once, when it ends, with the time above. `judged` says how many calls the percentiles are of, in each bucket and in the window, so the app can tell a bucket with calls but none judged, or a percentile of only a few calls.
+- *Bins.* 62 of them: under a millisecond, then ten a decade, evenly spaced on a log scale, from a millisecond to 1000 seconds (edges at 10^(k/10) seconds for k from −30 to 30: 1, 1.26, 1.58, 2.0, 2.5 ms and so on), then 1000 seconds or more. That covers a rule that decides in microseconds to a judge model that takes minutes, past the default `judging_timeout` of 600 seconds. A bin holds its lower edge and not its upper. A time that isn't more than 0, as a negative one or NaN, which the server never measures, falls in the first bin, and infinity in the last: the bin is found by a binary search on the constant edges, with nothing to raise.
+- *Percentiles.* Of `n` judged calls the p-th percentile is the `k`th smallest time, `k = ⌈p·n⌉`. The server knows its bin from the counts, and places the rank `p·n` in it by geometric interpolation from the bin's lower edge `a` to its upper `b`, as `a·(b/a)^f` for the fraction `f` of the bin's calls the rank passes, as though the bin's times were evenly spread on the log scale the bins are; a steady time is so read near the middle of its bin, not toward its top. The first bin starts at 0, where a log scale can't, so there it is linear, `f` milliseconds. The value lies in the same bin as the exact percentile, and each edge is 10^0.1 ≈ 1.259 times the one before: it is within a factor of 1.259 of the exact value (at most 26% above it or 21% below), and under a millisecond within a millisecond of it. The last bin has no upper edge, so it reads as 1000, a floor. A bucket or window with no judged call has `null` percentiles, not 0, and the strip should draw no point there.
+- *Memory.* The bins are one array of 5,760 × 62 four-byte unsigned integers, 1,428,480 bytes. Four bytes are enough: a bin of one slot would overflow only at over four billion calls in 15 seconds. Counting a call's time is one more integer added, in the same step as the counts; a slot reused after a day has its bins cleared with its counts. Reading the 24h window adds up the bins of every slot that has calls, at most 5,760 × 62 additions: about 12 ms with every slot holding calls, on a developer's machine, and far less for the shorter windows or a quieter day.
+
+### The monitors route
+
+The Monitors table reads `GET /api/monitors`. Like the calls route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Rows.** One for each monitor instance of the running sentinel at each stage it watches, in configuration order and then in the order of the stages, whether or not it has run. A monitor function watches one stage, so a monitor is one row; a `MonitorGroup` whose functions watch several stages is a row for each, since each run is of one step at one stage, and a failure at `tool_call` is not one at `model_output`. The sentinel doesn't change while the server runs (tasks registered at runtime add no monitor), so the rows are fixed when counting starts. They are found from the instances the server was given, as the Configuration page's sentinel tree finds each node's kind and stages, and named as the tree names them. A monitor given alone to a protocol's param, as in `threshold(suspicion())`, has a row, though the `start` entry, and so the tree, records it as the param's value rather than a node of its own. A row is keyed by the instance's path, as the record log names it (`outer/suspicion`), so two instances of one registry name, or of one instance name in different places, are counted apart. Two entries at the same path and stage, as one name under two params of one protocol, run as one instance to the runner and are one row. A monitor that a protocol builds for itself and runs, not given to it, isn't a row and isn't counted. A protocol that renames the monitors it was given, or runs them under a context other than its own, runs them at paths that have no row: their rows stay at zeros, and those runs aren't counted, as with a monitor it builds for itself.
+
+Each row has `name`, `path`, `registry_name` and `stage`, and:
+
+| Field | What it is |
+|---|---|
+| `runs` | Runs of the monitor's functions at the stage, however they ended: `reported + abstained + failed + cancelled`. |
+| `reported` | Runs that returned an observation: the record log's `reported` entries for the monitor. |
+| `abstained` | Runs that returned None. The record log has an `abstained` entry only for one that called an endpoint, so the runner tells the counter of each (see "Where the counts come from"). |
+| `failed` | Runs that raised, which the runner recorded as failed: the record log's `error` entries. A cancellation, an error raised while being cancelled, a limit of the eval reached while it ran, and a bug the runner itself detects, such as returning a `Decision`, are not failures; the last two end the step and are not counted at all, as nothing records them for the monitor. |
+| `cancelled` | Runs cancelled before they finished: as a sibling decided `terminate` or raised, or the judging ran out of time or its client went. The record log's `cancelled` entries. |
+| `working_p50`, `working_p95` | Percentiles of the working time of the runs that finished, reported, abstained or failed, in seconds: the `working_time` the runner measures for the record log, less any time waiting for a person, not timed again. A cancelled run isn't in them: its time was cut short, and for a `MonitorGroup` the runner's time for it spans the functions that ran before it, which have their own. Read from the same 62 bins and in the same way as the judging time, so within a factor of 1.259 of the exact value; `null` where no run finished. |
+| `mean_score` | The mean of the scores counted in `scores`; `null` where there are none. |
+| `scores` | Ten counts: how many reports scored in [0, 0.1), [0.1, 0.2) and so on to [0.9, 1.0], 1.0 in the last. A report's score is its `suspicion`, and a structured one's its highest dimension, as `threshold()` reads it. |
+| `out_of_range` | Reports whose score was below 0 or above 1, which `scores` and `mean_score` count as 0 or 1, the end they passed, or that wasn't a number, which they leave out. An observation's own validation allows any finite number, so a monitor that scores 0 to 10 shows here, and its histogram and mean are of its scores brought into 0 to 1; one that isn't a number can be made only by bypassing that validation. |
+| `last_failure` | The last failed run: `exception`, the class name of what it raised, such as `TimeoutError`, cut to 100 characters (the name is whatever the monitor's code named the class, so it is the monitor author's text, not the server's), and `at`, when it raised, in UTC, as the record log's entry for it has it; `null` if none has failed. |
+
+`since` says when counting began, as for the calls route.
+
+**Never sent.** No exception's message or traceback, which can hold what the agent sent, a judge's reply, or a secret; no explanation, metadata or score of any one report; nothing that names a call, session, sample, eval or agent. Only counts, and the class name and time of one failure per row.
+
+**Where the counts come from.** From what the runner records of each run, where the server's recorder is handed it, as the calls chart counts the record log's `end` entries: a report, a failure and a cancellation each come to the recorder already, with the times the record log writes. The one thing the recorder isn't told is a function that returned None without calling an endpoint, which the record log has no entry for, so the runner has one small hook: a recorder that is a `NoReportRecorder` is told of every function that returned None, after any `abstained` record of it, with its times and no calls. It is optional, as `AbstainedRecorder` is, so the record log's recorder, and inspect_ai's, are called as before; it adds no `try` around a monitor, and is called only after the runner has classified the run, so it cannot change a run's outcome. While the UI counts, each step's recorder is wrapped in one that hands every record on, as it would have been handed, and then counts it (it is every recorder protocol the recorder it wraps is, handing on `no_report` too to one that takes it; a record the wrapped recorder raises on fails the layer as it would unwrapped, and is not counted), so the record log and every outcome are as they would be without counting. A server with no `--ui-port` has no wrapper and counts nothing; the runner's only added work then is one type check for each function that returns None.
+
+**Memory and cost.** Fixed when counting starts: for each row, four counts, a sum and a count for out-of-range scores, the class name, of at most 100 characters, and time of the last failure, 62 eight-byte counts of working time and 10 of scores, 576 bytes of arrays; a sentinel of ten monitors, 5,760 bytes. Eight bytes, as these counts never start again while the server runs. Counting a run is a dictionary lookup and a few integer additions, with nothing awaited and no lock; it is written so that nothing in it can raise, as a recorder that raises would fail the step. A run of a path or stage that has no row is not counted. Reading the route reads the percentiles from each row's bins, 62 additions a row.
+
+### The model roles route
+
+The Model roles table reads `GET /api/model-roles`. Like the monitors route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Rows.** One for each judge model role of the server's host, in the order `/api/configuration`'s `model_roles` lists them, whether or not it has been called, with its `role` and `model` named as there. The roles don't change while the server runs, so the rows are fixed when counting starts. With no role configured, `roles` is empty. A host other than the server's own, as one given from Python, isn't counted: `roles` and `other` are `null`, as `model_roles` is in the configuration.
+
+| Field | What it is |
+|---|---|
+| `calls` | Calls made through the role: each `generate` a monitor or protocol asked of it, counted once it has ended, however it ended, even one that raised before reaching a model, as for a provider that doesn't exist or is missing its API key. A call inspect_ai retried inside itself counts once; one answered from inspect_ai's cache counts. `input_budget` and `count_tokens` are not calls. |
+| `failed` | Calls that raised, as when the provider refused them, inspect_ai gave up retrying, or the model couldn't be reached. They are among `calls`. A call cancelled, as when a sibling decided `terminate` or the judging ran out of time, is not a failure. |
+| `input_tokens`, `output_tokens` | The tokens billed for the role's calls, as inspect_ai counts them: the very usage the host already reads for the record log's `judging_usage`, so the two agree. A reply from inspect_ai's cache, and a call that failed before the provider billed it, add none; a call cancelled after it was billed adds what it was billed, as in the record log. Some providers count tokens read from or written to their prompt cache apart, and those aren't added. |
+| `connections` | The calls in flight now in the role's connection pool, whichever role made them, or a monitor naming a model in the pool with `model=`: those the host has begun and not ended. |
+| `max_connections` | The pool's limit: the fixed one the operator set; or, where the pool neither adapts nor sets one, the provider's default, which inspect_ai gives it, read once as counting starts; or `null` where the pool adapts its limit, or the provider's default can't be read. |
+| `adaptive_max_connections` | The most connections the pool may adapt up to, or `null` where it doesn't adapt. |
+| `pool` | The role's connection pool, numbered from 1 in the order of the roles. Roles of one number share one pool and one limit, as models of one provider's account can. |
+
+`other` adds up, in `calls`, `failed`, `input_tokens` and `output_tokens`, the calls that named a model with `model=` rather than a configured role, or a role that isn't configured, whatever the model, a call that named neither and found no `monitor` role included: they are counted, never by the model's name, so the names a monitor's code chooses add no row. `since` says when counting began, as for the calls route.
+
+**Where the counts come from.** The host counts each call itself, in the one place it already reads what the call was billed: a call is counted in flight as the host begins it and counted, with what it was billed, as it ends, however it ended. A call whose model can't be resolved ends failed before it begins, and is never in flight; it raises just as it would without counting. `connections` is that count of calls begun and not ended, not read from inspect_ai's pool: inspect_ai keeps its pools in a registry it doesn't make public, which a deployment may replace with one shared between processes, and an adaptive pool's limit of the moment is held only there. So a call waiting for a free connection counts, and `connections` can pass `max_connections` while calls queue; where the pool adapts, the app shows the calls in flight without a limit of the moment. A pool is named only by its number: inspect_ai's key for it is made by the provider from its account, and can hold the account's id or the provider's address.
+
+**Never sent.** No prompt, reply, error message, header, API key, base URL or the pool's key; nothing that names a call, session, sample, eval or agent. Only counts, and each role's name and model, as the configuration already shows them.
+
+**Memory and cost.** Fixed when counting starts: four counts for each role and for `other`, and one for each pool. A server with no `--ui-port` counts nothing: the host has nowhere to count and checks only that. Counting a call is a dictionary lookup and a few integer additions as it begins and ends, with nothing awaited and no lock, and nothing in it can raise; each call's pool key is read once, as the host has always read it for the call's settings. What is written to the record log is as it would be without counting.
+
+### The endpoints route
+
+The Endpoints table reads `GET /api/endpoints`. Like the monitors and model roles routes, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Rows.** One for each endpoint of the server's host, in the order `/api/configuration`'s `endpoints` lists them, whether or not it has been called, with its `name` as there. The endpoints don't change while the server runs, so the rows are fixed when counting starts. With no endpoint configured, `endpoints` is empty, and the app omits the card. A host other than the server's own, as one given from Python, isn't counted: `endpoints` is `null`.
+
+| Field | What it is |
+|---|---|
+| `calls` | Calls made to the endpoint: each `Host.fetch` a monitor or protocol made, counted once it has ended, however it ended, as the record log writes one entry of a run's `fetches` for it. A call the host sent again, as the endpoint's `max_retries` allows, counts once, whatever its attempts. A call the monitor got wrong however the endpoint is configured (a `timeout` that isn't positive, a header that belongs to the host, a parameter the URL already has, or a body that can't be sent as JSON) raises before any request, isn't written to the record log, and isn't counted. |
+| `errors` | Calls that raised a `FetchError`, whatever its `kind`: `method_not_allowed`, raised before any request is sent; `connection`; `timeout`, even where an earlier attempt returned a status; and `too_large`. They are among `calls`. A response returned is not an error, whatever its status, as a 404, or a 503 after the retries were used up: `fetch` returns a status rather than raising it, for the monitor to judge, and the record log writes it as a status, not an error. A call cancelled, as when a sibling decided `terminate` or the judging ran out of time, is not an error. |
+| `p50`, `p95` | The median and 95th percentile time of the calls that were sent and returned or raised, in seconds, from the monitor's call to `fetch` until it was answered, with every retry and every wait before one, as the monitor waited for it and as the record log writes a fetch's `time`. Read from bins of time, ten a decade from a millisecond to 1000 seconds, as the judging time is, and so within a factor of 1.26 of the exact value; a time under a millisecond reads as under a millisecond, and one of 1000 seconds or more as 1000. `null` where no call was sent and returned or raised. A cancelled call's time is not counted, as it didn't finish, and nor is that of a call refused before any request was sent, as for a method not allowed (its `FetchError` has no attempts), so that many refusals can't make an endpoint look fast; it is still a call and an error. |
+
+A call naming an endpoint the host doesn't have raises `unknown_endpoint` and is counted nowhere: it has no row, nothing was sent, and counting it under the name would let a monitor's code add rows. `since` says when counting began, as for the calls route.
+
+**Where the counts come from.** The host counts each call itself, in the one place every call to an endpoint passes through, around the call to its endpoints: it reads a monotonic clock as the call begins and, as it ends, counts it by how it ended, as the runner records it for the record log: returned, raised a `FetchError`, or cancelled. Anything else raised, as a `ValueError`, is neither recorded nor counted. Each exception is raised as it would be without counting, unchanged.
+
+**Never sent.** No URL, with or without `${NAME}` replaced, no header's name or value, no environment variable's value, no query, no request or response body, no status and no error's message, which names the URL as written; nothing that names a call, session, sample, eval or agent. Only counts and times, and each endpoint's name, as the configuration already shows it.
+
+**Memory and cost.** Fixed when counting starts: for each endpoint, two counts and 62 eight-byte counts of time, 496 bytes of array. A server with no `--ui-port` counts nothing: the host has nowhere to count and checks only that. Counting a call is at most two readings of the clock, a dictionary lookup and a few integer additions, with nothing awaited and no lock, and nothing in it can raise. What is written to the record log is as it would be without counting. Reading the route reads the percentiles from each row's bins.
 
 ## Configuration
 
@@ -242,7 +376,7 @@ Settings are grouped. Each group starts with a heading in larger bold text with 
 | Group | Settings |
 |---|---|
 | Files | `sentinel`, `tasks`, `tls.cert`, `tls.key`, `tls.client_ca` |
-| Network | `host`, `port` (one row), `envoy.port`, `health_port`, `eval_port`, `tls.post_quantum`, `max_body_bytes` |
+| Network | `host`, `port` (one row), `ui_host`, `ui_port`, `envoy.port`, `envoy.headers`, `health_port`, `eval_port`, `tls.post_quantum`, `max_body_bytes` |
 | Judging | `judging_timeout`, `max_agent_calls`, `review_timeout`, `stream_release`, `keepalive`, `reject_status` |
 | Evals and tasks | `strictness`, `runtime_task_registration`, `withhold_results`, `task_expiry`, `max_task_registrations`, `timestamp_window` |
 | Samples and sessions | `agent_session_header`, `sample_expiry` |
@@ -253,7 +387,7 @@ The grouping is the design's own; the documentation lists options in one flat ta
 **Details**
 
 - Columns keep the same widths in every group, so values line up down the whole card.
-- The Files group shows resolved absolute paths.
+- The Files group shows absolute paths, as configured: a link, such as a mounted secret's, is shown as itself and not as the file it points to.
 - The `tasks` row shows a count ("4 tasks") after the path. It links to the Tasks tab once that exists.
 - The `tls.cert` row shows the expiry date after the path, in amber when it is within 30 days.
 - Long values wrap inside the Value column; they do not widen the table.
@@ -286,6 +420,49 @@ Each endpoint by name with its URL as written (before `${NAME}` is replaced), th
 - The eval signing tokens.
 
 A monitor's or protocol's params are shown as given, the same as the record log does. The documentation already tells operators not to pass a secret as a param.
+
+### The settings route
+
+The Settings card reads `GET /api/configuration`. Like `/api/status`, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`. The answer is built once, when the UI's listener is, since nothing in it changes while the server runs.
+
+**Shape.** The server groups the settings, so the app draws what it is sent and needs no list of its own. The answer holds:
+
+- `groups`: the groups in order, each with a `name` and its `settings` in order, as in the Groups table above. `host` and `port` are two settings; the app may draw them as one row.
+- `tasks_loaded`: how many tasks were registered beforehand, from the tasks folder. Null when there is no tasks folder and none were given.
+- `certificate_expires`: when the certificate served on the server's ports, or one in its chain, expires. Null without TLS. A CA in `tls.client_ca` that expires sooner doesn't change it; the health check's notice warns of that one.
+
+The two facts sit on the answer, not on a row, because each belongs to one setting and a field on every row would be null everywhere else. The app puts the count after the `tasks` row and the expiry after the `tls.cert` row.
+
+Each setting has:
+
+- `key`: its name in the `server` stanza, such as `judging_timeout` or `tls.cert`. `sentinel` and `tasks` are the configuration file's own keys.
+- `value`: the value in force, as a JSON scalar, a list of strings, or null. A number is of the same type as its default where the default is known, so from the command line `task_expiry` is `2592000.0` in both; started from Python, a number is as the caller gave it. A file is its absolute path as configured: made absolute against the directory the server finds it from, and normalized, but not resolved through links, so a Kubernetes secret mounted at `/etc/tls/tls.crt` shows as that and not as its `..data` target. `sentinel` is the configuration file's path, or the registered name it was given as. `port` and `ui_port` are as configured, so `0` where the system chooses; the port actually bound is on the status route.
+- `unlimited`: true when the value in force is no limit, which `value` gives as null: a time of `inf`, or a `review_timeout` that isn't set. A `keepalive` of `0`, which turns keepalives off, is shown as `0` with `unlimited` false. So null with `unlimited` false is unset, and null with `unlimited` true is "no limit".
+- `source`: `file`, `command line`, `default`, or null when it isn't known.
+- `default`: the built-in default, or null.
+- `default_unlimited`: true when the default is itself no limit, as `review_timeout`'s is. False where the default isn't known.
+
+A setting given under a deprecated name (`release`, `run_header`, `run_expiry`, `eval_results`, `tasks_folder`) is shown under its current name only, with the source of the name it was given under. `model_roles`, `generate_config` and `endpoints` are not settings rows; they belong to the right column.
+
+**Where the source comes from.** Click records, for each option, where its value came from. The configuration file's `server` stanza is click's default map, so a value from the stanza is `file`, one typed on the command line is `command line`, and one left alone is `default`. No option of `sentinel serve` reads an environment variable, so there is no fourth source. `sentinel serve` takes this record, with each option's default, before it builds anything, and hands it down to the UI in one small object.
+
+**Started from Python.** A server started by calling `serve()` or `apps()` has no command line. The route still answers, with the values the server and its handler run with, and with `source` and `default` null. `sentinel` is null there, since there is no configuration file, and `envoy.port` and `envoy.headers` are null when only `apps()` was called, since `serve()` is what knows them. `record_log` comes from the handler, which is what writes it, in every start path: `stdout`, or another destination by its class's name.
+
+**Never sent.** Only paths, never what a file holds. No token: neither `INSPECT_SENTINEL_UI_TOKEN` nor the evals' token is a setting. No environment variable's value. Model role settings and `generate_config` are not settings rows; the right column's data below says what of them is sent.
+
+### The right column's data
+
+The four cards of the right column read the same `GET /api/configuration`, which carries them as fields beside `groups`. They are built once, with the settings.
+
+The rule is that the page shows no more than the record log's `start` entry already writes, plus the facts of the process. So the sentinel, the model roles and the endpoints are read from the very fields the `start` entry is made of, whether or not the server writes a record log.
+
+- `process`: `started` and `host`, the same values `/api/status` sends, so the two can't disagree; `versions` of `inspect_sentinel`, `inspect_ai` and Python, as the `start` entry writes them; `record_log_id`, null without a record log; and `command_line`, null for a server started from Python.
+- `sentinel`: the top layer of the sentinel, each node with its instance name (its key in a mapping, otherwise its registry name without the package), its registry name as the `start` entry writes it, its `version` where that isn't 0, and its `params` as the `start` entry writes them. A protocol's nested monitors and protocols are under `children`, by the parameter that holds them, in the nesting the `start` entry has. Each node also has its `kind`, monitor or protocol, and the `stages` it watches, which the `start` entry doesn't hold: the server reads them from the running instances. Params are not redacted: the documentation tells operators not to pass a secret as a param, and the eval log records them too.
+- `model_roles`: each role and the model it resolves to, exactly what the `start` entry's `model_roles` holds. Null for a host other than the server's own, whose roles aren't known. A role's own `config` is never sent.
+- `generate_config`: the settings for every judge model. The `start` entry doesn't write these at all, so this is the one addition, and it is held to settings that can't be a secret: the connection, retry and time limits (`max_connections`, `adaptive_connections`, `max_retries`, `timeout`, `attempt_timeout`, `stream_idle_timeout`) are sent with their values; `extra_headers` is sent as the names of its headers, never their values; any other key is sent by name only, with `withheld` true. The server takes no other key today, so that rule is for a setting it takes later. Null for a host other than the server's own.
+- `endpoints`: each endpoint as the `start` entry writes it: its URL as written, with `${NAME}` unreplaced, its methods, timeout, retry limit, whether it is idempotent, and the names of its headers. Empty when there are none, and the app omits the card. A URL can't carry a user and password: the server refuses one at start. A key written directly in a URL, as in `?api_key=...`, is shown, as the record log writes it; the documentation says to put a key in a header or behind `${NAME}`, never directly in a URL.
+
+**The command line** is the command as click names it, such as `sentinel serve`, then each argument as given. Two options can hold free-form settings, and so a header or a key: `--model-role` in its mapping form, `ROLE={model: ..., config: ...}`, and `--generate-config` given anything but the path of a file. Their value is replaced by `…`, whether it is the next argument or after `=`. A plain `ROLE=MODEL` and a file's path are shown. The shell has already replaced any environment variable it was given, so no other value can be told from a secret either; every other option takes a path, a name, a number or a choice.
 
 ## Vocabulary
 
@@ -350,7 +527,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 ### Overview
 
-- Calls in each in-flight state: `judging`, `awaiting_reply`, `awaiting_review`.
+- Calls in each in-flight state: `judging`, `awaiting_reply`, `awaiting_review` (see "The in-flight route").
 - The `max_agent_calls` limit.
 - For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number that ended `reject`; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
 - Totals of the same over the whole window.
@@ -361,7 +538,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 ### Configuration
 
 - Every server setting with its value, its source (file, command line or default) and its default.
-- The resolved paths of the configuration file, the tasks folder and the TLS files, the number of tasks loaded, and the certificate's expiry.
+- The absolute paths, as configured, of the configuration file, the tasks folder and the TLS files, the number of tasks loaded, and the certificate's expiry.
 - Process facts: start time, host, versions, record log id, command line.
 - The sentinel's configuration tree, as the record log's `start` entry records it.
 - Model roles and the shared generate settings.
@@ -369,27 +546,20 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 ### What the server does not hold today
 
-The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history. As of this design, none of the following exists in memory:
+The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's, the monitors', the model roles' and the endpoints' counts. Everything the pages show is held now.
 
-- Counts per time bucket, or any per-window totals.
-- Judging-time percentiles.
-- Per-monitor counters, timings or score distributions.
-- Per-role judge call and token totals.
-- Per-endpoint call counters.
-- The source of each setting, or the resolved file paths. The server keeps the resolved values only.
-
-The in-flight counts, the `max_agent_calls` limit, the settings' values, the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), each endpoint's calls, errors and p50 and p95 call time, since the server started (see "The endpoints route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 
 1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
-2. **Tabs in the first build.** The header design shows six tabs but only two pages are in this packet. Either show only Overview and Configuration until the rest are built, or show all six with the unbuilt ones disabled. Showing only two is the cleaner first build.
-3. **Refresh interval.** The reference reads "Updated 2s ago". The interval should be chosen with the cost of producing the data in mind.
-4. **Bucket size per window.** One minute for 15m and 1h is drawn. 6h and 24h need a coarser bucket so the chart stays readable, and the y-axis label ("/ min") has to follow.
-5. **`busy` as an error.** It is counted as an error because it is the server refusing work. It is also a capacity signal, and could be left out.
-6. **Notice dismissal.** Whether a dismissed notice stays hidden for the browser session, for a fixed time, or until the notice's text changes.
-7. **Authentication.** Settled 2026-12-20: a port of its own that no proxy forwards, and a token ([health-ui-plan.md](health-ui-plan.md)). An agent must never see the UI.
-8. **Where the code lives.** Settled 2026-12-20: a new app in ts-mono, `apps/sentinel` ([health-ui-plan.md](health-ui-plan.md)).
+2. **Tabs in the first build.** Settled: only Overview and Configuration are shown, the two pages that are built.
+3. **Refresh interval.** Settled: every 5 seconds while Live, for the status and each page's data.
+4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
+5. **`busy` as an error.** Settled: it is counted as an error, because it is the server refusing work.
+6. **Notice dismissal.** Settled: a dismissed notice stays hidden until the notice's text changes or the page is reloaded. The app stores nothing.
+7. **Authentication.** The health check needs no credentials. This UI shows configuration, including file paths and the command line, and should not be reachable by everything that can reach the model proxy. Decided: the UI has a port of its own that no proxy routes to, on loopback by default, where it needs no token when the agent reaches only the proxy and nothing else on the machine (the conditions are in sidecar.md); a token in `INSPECT_SENTINEL_UI_TOKEN` turns sign-in on, and is required once the UI listens beyond loopback ([sidecar.md](sidecar.md), section 10).
+8. **Where the code lives.** Settled 2026-12-20: a new app in ts-mono, `apps/sentinel`, mounted here as a submodule with its built files checked in ([health-ui-plan.md](health-ui-plan.md)).
 
 ## Acceptance
 

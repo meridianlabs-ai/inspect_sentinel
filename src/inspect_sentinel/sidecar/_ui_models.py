@@ -1,0 +1,606 @@
+import json
+from pathlib import Path
+from typing import Any, Literal, get_args
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue
+from pydantic.json_schema import models_json_schema
+
+
+class StatusResponse(BaseModel):
+    """What the UI's header shows of the server."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    serving: bool
+    started: AwareDatetime
+    host: str
+    listen: str
+    notice: str | None = None
+
+
+class InFlightResponse(BaseModel):
+    """The agent model calls in flight now, as the Overview page's in-flight strip counts them: counts only, naming no call, run or eval."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    judging: int
+    """Calls being judged, counted as `max_agent_calls` counts them: a call whose request or reply is being judged takes one place, shared by up to three tries of it at once. A call waiting for a person isn't counted. Replies are always judged, so this can pass `max_agent_calls` for a while."""
+
+    running: int
+    """Tries sent to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. Each try counts: a call its client sent three times counts three times here, though it takes one place in `judging`."""
+
+    human_review: int
+    """Calls whose judging waits for a person's answer."""
+
+    max_agent_calls: int
+    """How many calls are judged at once, which `judging` is measured against. Always a number, at least 1: the limit can't be turned off."""
+
+
+Window = Literal["15m", "1h", "6h", "24h"]
+"""A span of time the Calls chart can show, ending now."""
+
+DEFAULT_WINDOW: Window = "1h"
+"""The window the calls route answers for when it isn't given one."""
+
+
+class CallsBucket(BaseModel):
+    """The calls that ended in one bucket of time."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    start: AwareDatetime
+    """When the bucket starts, in UTC. It ends where the next starts, or, for the last, `bucket_seconds` after it starts."""
+
+    calls: int
+    """Calls that ended in the bucket, however they ended."""
+
+    terminate: int
+    """Calls that ended with the outcome `terminate`."""
+
+    reject: int
+    """Calls that ended with the outcome `reject`."""
+
+    errors: int
+    """Calls the sentinel failed to judge for its own reasons: not judged with the reason `error`, `judging_timeout` or `busy`."""
+
+    judged: int
+    """Calls whose judging time is counted: those that ended decided, with at least one step of them judged. The percentiles are of these calls alone."""
+
+    judging_p50: float | None
+    """The median judging time of the bucket's judged calls, in seconds, read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value. None where the bucket has no judged call."""
+
+    judging_p95: float | None
+    """The 95th percentile judging time of the bucket's judged calls, in seconds, as `judging_p50` is read. None where the bucket has no judged call."""
+
+
+class CallsResponse(BaseModel):
+    """The agent model calls that ended in each bucket of a window ending now, as the Overview page's Calls chart draws them: counts only, naming no call, run or eval. A call is counted once, in the bucket it ended in."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    window: Window
+    """The window the buckets cover."""
+
+    bucket_seconds: int
+    """How long each bucket is, in seconds: 15 for `15m`, 60 for `1h`, 300 for `6h` and 900 for `24h`."""
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI. Nothing before it is known, so a bucket that ends before it holds zeros that mean nothing, and the bucket it falls in is counted only from it."""
+
+    calls: int
+    """Calls in the whole window: the sum of the buckets'."""
+
+    terminate: int
+    """Calls in the whole window that ended with the outcome `terminate`."""
+
+    reject: int
+    """Calls in the whole window that ended with the outcome `reject`."""
+
+    errors: int
+    """Calls in the whole window the sentinel failed to judge for its own reasons."""
+
+    judged: int
+    """Calls in the whole window whose judging time is counted: the sum of the buckets'."""
+
+    judging_p50: float | None
+    """The median judging time of the whole window's judged calls, in seconds: read from the buckets' bins of time added up, not from their percentiles. None where the window has no judged call."""
+
+    judging_p95: float | None
+    """The 95th percentile judging time of the whole window's judged calls, in seconds, as `judging_p50` is read. None where the window has no judged call."""
+
+    buckets: list[CallsBucket]
+    """The buckets, oldest first and none missing, the last being the one now falls in, counted so far."""
+
+
+class ErrorResponse(BaseModel):
+    """Why a request to the API was refused."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    error: str
+
+
+SettingValue = bool | int | float | str | list[str] | None
+"""A setting's value as the UI is sent it: a file as its path, and a time with no limit as None."""
+
+SettingSource = Literal["file", "command line", "default"]
+"""Where a setting's value came from: the configuration file's `server` stanza, the command line, or the option's own default."""
+
+
+class SettingInfo(BaseModel):
+    """One setting of the server, as the Configuration page lists it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    key: str
+    """Its name in the configuration file's `server` stanza, such as `judging_timeout` or `tls.cert`; `sentinel` and `tasks` are the file's own keys."""
+
+    value: SettingValue
+    """The value in force, or None where it is unset or has no limit."""
+
+    unlimited: bool
+    """Whether the value in force is no limit, such as a timeout of `inf`, which `value` gives as None."""
+
+    source: SettingSource | None
+    """Where the value came from, or None where that isn't known, as for a server started from Python."""
+
+    default: SettingValue
+    """The option's own default, or None where it has none, has no limit, or isn't known."""
+
+    default_unlimited: bool
+    """Whether the default is no limit, as `review_timeout`'s is, which `default` gives as None. False where the default isn't known."""
+
+
+class SettingGroup(BaseModel):
+    """Settings the Configuration page shows together, under a heading."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    settings: list[SettingInfo]
+
+
+class VersionsInfo(BaseModel):
+    """The versions the server runs, as the record log's `start` entry writes them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    inspect_sentinel: str
+    inspect_ai: str
+    python: str
+
+
+class ProcessInfo(BaseModel):
+    """The server's process, as the Configuration page's Process card shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    started: AwareDatetime
+    """When the server started, as `/api/status` gives it."""
+
+    host: str
+    """The machine's host name, as `/api/status` gives it."""
+
+    versions: VersionsInfo
+
+    record_log_id: str | None
+    """The id every entry of the record log names, or None without a record log."""
+
+    command_line: list[str] | None
+    """The command as click names it, such as `sentinel serve`, then each argument as given, with the value of an option that can hold free-form settings as `…`; None for a server started from Python."""
+
+
+StageName = Literal["model_input", "model_output", "tool_call", "tool_result"]
+"""A stage of an agent's step that a monitor or protocol may watch."""
+
+
+class SentinelNodeInfo(BaseModel):
+    """A monitor or protocol of the running sentinel, as the record log's `start` entry records it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    """Its instance name: its key in a mapping, otherwise its registry name without the package."""
+
+    registry_name: str
+    """Its registry name, as the `start` entry writes it: an `inspect_sentinel` one without the package."""
+
+    kind: Literal["monitor", "protocol"] | None
+    """Whether it is a monitor or a protocol, or None where that isn't known."""
+
+    stages: list[StageName] | None
+    """The stages it, or anything nested in it, watches, or None where they aren't known."""
+
+    version: int | None
+    """Its factory's version, or None where that is 0."""
+
+    params: dict[str, JsonValue]
+    """Its params as the `start` entry writes them, but for those holding nested monitors or protocols."""
+
+    children: list["SentinelChildrenInfo"]
+    """The monitors and protocols nested in it, by the param that holds them."""
+
+
+class SentinelChildrenInfo(BaseModel):
+    """The monitors and protocols one param of a monitor or protocol holds."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    param: str
+    nodes: list[SentinelNodeInfo]
+
+
+class ModelRoleInfo(BaseModel):
+    """A judge model role and the model it resolves to."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    role: str
+    model: str
+
+
+GenerateValue = bool | int | float | list[str] | dict[str, int | float] | None
+"""A setting for every judge model as the UI is sent it: a limit as a number, `adaptive_connections` as on or off, a number or its bounds by name, `extra_headers` as the names of the headers, and None where the value is withheld."""
+
+
+class GenerateSettingInfo(BaseModel):
+    """One of the settings for every judge model, `generate_config`."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    key: str
+
+    value: GenerateValue
+    """Its value; for `extra_headers` the names of the headers, never their values; None where it is withheld."""
+
+    withheld: bool
+    """Whether its value isn't sent, as it may be a secret: only the key is."""
+
+
+class EndpointInfo(BaseModel):
+    """An endpoint monitors may call with `Host.fetch`, as the record log's `start` entry records it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+
+    url: str
+    """The URL as written, before `${NAME}` is replaced."""
+
+    methods: list[str]
+    timeout: float
+    max_retries: int
+    idempotent: bool
+
+    headers: list[str]
+    """The names of the headers it sends, never their values."""
+
+
+class ConfigurationResponse(BaseModel):
+    """The settings the server runs with, which don't change while it runs."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    groups: list[SettingGroup]
+    """Every setting, each in one group, in the order they are shown."""
+
+    tasks_loaded: int | None
+    """How many tasks were registered beforehand, which the `tasks` row counts, or None where there is no tasks folder and none were given."""
+
+    certificate_expires: AwareDatetime | None
+    """When the certificate in `tls.cert`, or one in its chain, expires, or None without TLS."""
+
+    process: ProcessInfo
+
+    sentinel: list[SentinelNodeInfo]
+    """The sentinel's top layer: one node, or each of a list or mapping of them, in order."""
+
+    model_roles: list[ModelRoleInfo] | None
+    """Each judge model role, or None for a host other than the server's own, whose roles aren't known."""
+
+    generate_config: list[GenerateSettingInfo] | None
+    """The settings for every judge model that were given, in order, or None for a host other than the server's own."""
+
+    endpoints: list[EndpointInfo]
+    """The endpoints, in order; empty where there are none."""
+
+
+class MonitorFailureInfo(BaseModel):
+    """The last run of a monitor that raised."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    exception: str
+    """The class name of the exception it raised, such as `TimeoutError`, and never its message or traceback, which can hold what the agent sent or a secret. The name is whatever the monitor's code named the class, cut to 100 characters."""
+
+    at: AwareDatetime
+    """When it raised, in UTC, as the record log's entry for it says."""
+
+
+class MonitorInfo(BaseModel):
+    """One monitor instance of the running sentinel at one stage it watches: a row of the Overview page's Monitors table, counted since the server began counting. Each run of the monitor's functions at the stage is counted once, as the runner classified it, so `runs` is `reported + abstained + failed + cancelled`."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    """Its instance name, as the sentinel tree of `/configuration` names it."""
+
+    path: str
+    """Its instance path, as the record log names it: its name under those of the protocols above it, so two instances of one name in different places are told apart."""
+
+    registry_name: str
+    """Its registry name, as the sentinel tree of `/configuration` writes it."""
+
+    stage: StageName
+    """The stage counted. A monitor that watches several stages has a row for each."""
+
+    runs: int
+    """Times one of its functions ran at the stage and ended, however it ended: the sum of `reported`, `abstained`, `failed` and `cancelled`."""
+
+    reported: int
+    """Runs that returned an observation."""
+
+    abstained: int
+    """Runs that returned no report."""
+
+    failed: int
+    """Runs that raised, which the runner recorded as failed. A cancellation, or a limit of the eval reached while it ran, is not a failure."""
+
+    cancelled: int
+    """Runs cancelled before they finished: as a sibling decided `terminate` or raised, or the judging ran out of time or its client went."""
+
+    working_p50: float | None
+    """The median working time of the runs that finished, reported, abstained or failed, in seconds, less any time waiting for a person, read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value. None where no run finished."""
+
+    working_p95: float | None
+    """The 95th percentile working time of the runs that finished, in seconds, as `working_p50` is read. None where no run finished."""
+
+    mean_score: float | None
+    """The mean of the scores counted in `scores`, each brought into 0 to 1 first. None where it counted none."""
+
+    scores: list[int]
+    """How many of its reports scored in each tenth from 0 to 1: [0, 0.1), [0.1, 0.2) and so on to [0.9, 1.0], ten of them. A structured score counts as its highest dimension, as `threshold()` reads it. A score below 0 is counted in the first and above 1 in the last."""
+
+    out_of_range: int
+    """Reports whose score was outside 0 to 1, which `scores` and `mean_score` count as 0 or 1, or was not a number, which they leave out."""
+
+    last_failure: MonitorFailureInfo | None
+    """The last run that raised, or None where none has."""
+
+
+class MonitorsResponse(BaseModel):
+    """How each monitor of the running sentinel has fared since the server began counting, as the Overview page's Monitors table shows it: counts only, naming no call, run or eval, and holding no explanation, exception message or score of any one call."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI."""
+
+    monitors: list[MonitorInfo]
+    """Each monitor instance at each stage it watches, in the order of the sentinel tree of `/configuration` and of the stages, whether or not it has run."""
+
+
+class ModelUse(BaseModel):
+    """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    calls: int
+    """Calls that ended, however they ended."""
+
+    failed: int
+    """Calls that raised an error."""
+
+    input_tokens: int
+    """Input tokens billed."""
+
+    output_tokens: int
+    """Output tokens billed."""
+
+
+class ModelRoleUse(BaseModel):
+    """One judge model role: a row of the Overview page's Model roles table, counted since the server began counting."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    role: str
+    """The role's name, such as `monitor`, as `/configuration` names it."""
+
+    model: str
+    """The model the role resolves to, as `/configuration` names it."""
+
+    calls: int
+    """Calls made through the role, a monitor's `generate` each, counted once each has ended, however it ended, even one that raised before reaching the model. A call inspect_ai retried counts once, and one answered from inspect_ai's cache counts too."""
+
+    failed: int
+    """Calls that raised an error, as when the provider refused them, inspect_ai gave up retrying, or the model couldn't be reached at all, as for a missing API key. They are among `calls`. A call cancelled, as when its judging ran out of time, is not a failure."""
+
+    input_tokens: int
+    """Input tokens billed for the role's calls, as inspect_ai counts them and the record log writes the judging's usage: a reply from inspect_ai's cache adds none. Some providers count tokens read from or written to their prompt cache apart, and those aren't added here."""
+
+    output_tokens: int
+    """Output tokens billed for the role's calls, counted as `input_tokens` is."""
+
+    connections: int
+    """Calls in flight now in the role's connection pool, whichever role made them, or a monitor naming a model in the pool with `model=`: the calls the host has begun and not ended, waiting for a connection or holding one. Counted by the host, not read from inspect_ai's pool, so it can pass `max_connections` while calls wait for one. Roles of one `pool` show the same number."""
+
+    max_connections: int | None
+    """The pool's limit on connections at once, the same for every role of one `pool`: the one the operator set, or, where the pool neither adapts nor sets one, the provider's default, which inspect_ai gives it, read for the pool's first role. None where the pool adapts its limit, up to `adaptive_max_connections`, or where the provider's default couldn't be read. The operator's value is sent as written, even 0 or less."""
+
+    adaptive_max_connections: int | None
+    """The most connections at once the pool may adapt up to, or None where it doesn't adapt. The limit it has adapted to now isn't sent."""
+
+    pool: int
+    """The role's connection pool, numbered from 1 in the order of the roles. Roles of one number share one pool, and one limit, as models of one provider's account can: the pool's own name isn't sent, as it can hold the account or the provider's address."""
+
+
+class ModelRolesResponse(BaseModel):
+    """What each judge model role has called since the server began counting, as the Overview page's Model roles table shows it: counts only, naming no call, run or eval, and holding no prompt, reply or error message."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI."""
+
+    roles: list[ModelRoleUse] | None
+    """Each judge model role, in the order of `/configuration`'s `model_roles`, whether or not it has been called; empty where none is configured, and None for a host other than the server's own, whose calls aren't counted."""
+
+    other: ModelUse | None
+    """The calls that named a model with `model=` rather than through a configured role, or None for a host other than the server's own."""
+
+
+class EndpointUse(BaseModel):
+    """One endpoint monitors may call with `Host.fetch`: a row of the Overview page's Endpoints table, counted since the server began counting."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    """The endpoint's name, as `/configuration` names it."""
+
+    calls: int
+    """Calls made to the endpoint, a monitor's or protocol's `Host.fetch` each, counted once each has ended, however it ended, as the record log writes one entry of a run's `fetches` for each. A call the host sent again, as its endpoint's retries allow, counts once. A call the monitor got wrong however the endpoint is configured, as with a `timeout` that isn't positive, raises `ValueError` before any request, isn't written to the record log, and isn't counted."""
+
+    errors: int
+    """Calls that raised a `FetchError`: the endpoint doesn't allow the method, so no request was sent; the request couldn't be sent or its connection broke; the time limit passed; or the response was too large. They are among `calls`. A response returned, whatever its status, as a 404 or a 503 after the retries were used up, is not an error: the monitor is handed it to judge. A call cancelled, as when a sibling decided `terminate` or the judging ran out of time, is not an error."""
+
+    p50: float | None
+    """The median time of the calls that were sent and returned or raised, in seconds, from when the monitor called `fetch` until it was answered, with every retry and wait between: read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value; a time under a millisecond reads as under a millisecond, and one of 1000 seconds or more as 1000. A cancelled call's time isn't counted, nor that of a call refused before any request was sent, as for a method the endpoint doesn't allow. None where no call was sent and returned or raised."""
+
+    p95: float | None
+    """The 95th percentile time of the calls that were sent and returned or raised, in seconds, as `p50` is read. None where no call was sent and returned or raised."""
+
+
+class EndpointsResponse(BaseModel):
+    """What each endpoint of the server's host has been called since the server began counting, as the Overview page's Endpoints table shows it: counts and times only, naming no call, run or eval, and holding no URL, header, query, body, status or error message."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI."""
+
+    endpoints: list[EndpointUse] | None
+    """Each endpoint, in the order of `/configuration`'s `endpoints`, whether or not it has been called; empty where none is configured, and None for a host other than the server's own, whose calls aren't counted. A call naming an endpoint that isn't configured is in no row."""
+
+
+API_PREFIX = "/api"
+ROUTES: dict[str, type[BaseModel]] = {
+    "/status": StatusResponse,
+    "/configuration": ConfigurationResponse,
+    "/in-flight": InFlightResponse,
+    "/calls": CallsResponse,
+    "/monitors": MonitorsResponse,
+    "/model-roles": ModelRolesResponse,
+    "/endpoints": EndpointsResponse,
+}
+
+QUERIES: dict[str, list[dict[str, Any]]] = {
+    "/calls": [
+        {
+            "name": "window",
+            "in": "query",
+            "required": False,
+            "description": "The window, ending now. Anything else, or the window given more than once, is refused with a 400.",
+            "schema": {
+                "type": "string",
+                "enum": list(get_args(Window)),
+                "default": DEFAULT_WINDOW,
+            },
+        }
+    ],
+}
+"""The query parameters a route takes, for the routes that take any."""
+
+
+def openapi() -> dict[str, Any]:
+    """The OpenAPI 3.1 document of the health UI's API, with one `get` for each of `ROUTES`."""
+    _, definitions = models_json_schema(
+        [(model, "serialization") for model in [*ROUTES.values(), ErrorResponse]],
+        ref_template="#/components/schemas/{model}",
+    )
+    return {
+        "openapi": "3.1.0",
+        "info": {"title": "Sentinel UI API", "version": "1.0.0"},
+        "paths": {
+            API_PREFIX + path: {"get": _operation(path, model)}
+            for path, model in ROUTES.items()
+        },
+        "components": {"schemas": definitions.get("$defs", {})},
+    }
+
+
+def _operation(path: str, model: type[BaseModel]) -> dict[str, Any]:
+    responses: dict[str, Any] = {"200": _response("Success", model)}
+    operation: dict[str, Any] = {"operationId": path.removeprefix("/")}
+    if path in QUERIES:
+        operation["parameters"] = QUERIES[path]
+        responses["400"] = _response(
+            "A query parameter is not one taken", ErrorResponse
+        )
+    operation["responses"] = responses
+    return operation
+
+
+def _response(description: str, model: type[BaseModel]) -> dict[str, Any]:
+    return {
+        "description": description,
+        "content": {
+            "application/json": {
+                "schema": {"$ref": f"#/components/schemas/{model.__name__}"}
+            }
+        },
+    }
+
+
+OPENAPI_FILE = Path(__file__).parent.parent / "_view" / "openapi.json"
+"""Where `openapi()` is kept, for the UI's client to be generated and tested against without running this package."""
+
+
+if __name__ == "__main__":
+    # rewrites the OpenAPI file; run after changing a model above
+    OPENAPI_FILE.write_text(json.dumps(openapi(), indent=2) + "\n")

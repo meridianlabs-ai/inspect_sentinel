@@ -8,7 +8,8 @@ import os
 import ssl
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, cast
 
@@ -26,10 +27,11 @@ from .._config import parse_config_file
 from .._decorators import eval_only_names
 from .._endpoints import SentinelEndpoint
 from ..config import sentinel_from_config
+from . import _ui
 from ._eval_endpoint import TOKEN_VARIABLE, eval_routes
 from ._exchange import MAX_BODY_BYTES
 from ._handler import Handler
-from ._host import SidecarHost, judge_model_settings
+from ._host import SidecarHost, judge_model_settings, model_role_option
 from ._http import HEALTH_PATH, health_route
 from ._load import JUDGING_TIMEOUT, MAX_AGENT_CALLS
 from ._proxy_endpoint import proxy_app
@@ -39,6 +41,10 @@ from ._reply_stream import KEEPALIVE_SECONDS
 from ._sign import TIMESTAMP_WINDOW
 from ._state import RUN_EXPIRY, MemoryState
 from ._tls import ServerTls, read_tls
+from ._ui import ui_app
+from ._ui_auth import MIN_TOKEN_LENGTH, UI_TOKEN_VARIABLE, is_loopback
+from ._ui_models import API_PREFIX, ConfigurationResponse
+from ._ui_settings import StartedWith, command_line_settings, read_settings
 
 
 def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
@@ -48,6 +54,7 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     # the `sentinel` of a file that holds more than a sentinel.
     if ctx.resilient_parsing:
         return config
+    ctx.meta[_SENTINEL] = config
     sentinel, settings, tasks_folder = read_configuration(config)
     base = Path(config).resolve().parent
     defaults: dict[str, Any] = {}
@@ -61,11 +68,21 @@ def _configuration(ctx: click.Context, _: click.Parameter, config: str) -> Any:
     return sentinel
 
 
-# where `_configuration` leaves the stanza's endpoints for the command
+# where `_configuration` leaves the stanza's endpoints for the command, and
+# `--sentinel` as given, which the option's value is not
 _ENDPOINTS = "inspect_sentinel.endpoints"
+_SENTINEL = "inspect_sentinel.sentinel"
+_ARGUMENTS = "inspect_sentinel.arguments"
 
 
-@click.command("serve", context_settings={"show_default": True})
+class _ServeCommand(click.Command):
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        # as given, before click takes them apart, for the health UI to show
+        ctx.meta[_ARGUMENTS] = list(args)
+        return super().parse_args(ctx, args)
+
+
+@click.command("serve", cls=_ServeCommand, context_settings={"show_default": True})
 @click.option(
     "--sentinel",
     required=True,
@@ -130,6 +147,18 @@ _ENDPOINTS = "inspect_sentinel.endpoints"
     default=None,
     metavar="PORT",
     help="Answer health checks on a port of their own as well, over plain HTTP.",
+)
+@click.option(
+    "--ui-port",
+    type=int,
+    default=None,
+    metavar="PORT",
+    help="Serve the health UI on a port of its own.",
+)
+@click.option(
+    "--ui-host",
+    default="127.0.0.1",
+    help=f"The address the health UI listens on. Beyond this machine, it needs a token in {UI_TOKEN_VARIABLE}.",
 )
 @click.option(
     "--envoy-port",
@@ -287,6 +316,8 @@ def serve_command(
     tasks_folder: str | None,
     eval_port: int | None,
     health_port: int | None,
+    ui_port: int | None,
+    ui_host: str,
     envoy_port: int | None,
     envoy_header: tuple[str, ...],
     tls_cert: str | None,
@@ -362,6 +393,8 @@ def serve_command(
         if withhold_results is None:
             withhold_results = not eval_results
     eval_results = not withhold_results
+    # where each option's value came from, as click recorded it
+    started_with = command_line_settings(ctx, ctx.meta[_SENTINEL], ctx.meta[_ARGUMENTS])
     # before the sentinel, and any code of its, is loaded
     entries = reserve_standard_output() if record_log == "stdout" else None
     handler = handler_from_options(
@@ -395,6 +428,8 @@ def serve_command(
         port=port,
         eval_port=eval_port,
         health_port=health_port,
+        ui_port=ui_port,
+        ui_host=ui_host,
         envoy_port=envoy_port,
         envoy_header=envoy_header,
         tls_cert=tls_cert,
@@ -404,6 +439,7 @@ def serve_command(
         max_body_bytes=max_body_bytes,
         eval_results=eval_results,
         record_log=record_log,
+        started_with=started_with,
     )
 
 
@@ -464,6 +500,8 @@ class ServerSettings(BaseModel):
     port: int | None = None
     eval_port: int | None = None
     health_port: int | None = None
+    ui_port: int | None = None
+    ui_host: str | None = None
     envoy: EnvoySettings | None = None
     tls: TlsSettings | None = None
     reject_status: int | None = None
@@ -718,13 +756,13 @@ def handler_from_options(
 def _model_role(role: str) -> tuple[str, str | ModelConfig]:
     # `ROLE=MODEL`, or `ROLE={model: MODEL, ...}` with the role's settings
     # beside the model, in YAML or JSON, as `inspect eval --model-role` takes it
-    name, sep, model = role.partition("=")
-    model = model.strip()
-    if not sep or not name or not model:
+    split = model_role_option(role)
+    if split is None:
         raise ValueError(
             f"--model-role takes ROLE=MODEL or ROLE={{model: MODEL, ...}}, not {role!r}."
         )
-    if not model.startswith("{"):
+    name, model, mapping = split
+    if not mapping:
         return name, model
     try:
         given = yaml.safe_load(model)
@@ -751,6 +789,9 @@ class Listener:
     app: Starlette
     port: int
 
+    host: str | None = None
+    """The address it listens on, or None for the sidecar's own: the health UI has one of its own."""
+
     tls: bool = True
     """Whether it is served over TLS, when the sidecar has a certificate. The health port is plain whatever the others are."""
 
@@ -764,23 +805,33 @@ def apps(
     port: int = 8900,
     eval_port: int | None = None,
     health_port: int | None = None,
+    ui_port: int | None = None,
+    host: str = "127.0.0.1",
+    ui_host: str = "127.0.0.1",
     max_body_bytes: int = MAX_BODY_BYTES,
     eval_results: bool = True,
     tls: ServerTls | None = None,
+    bound_port: Callable[[], int | None] | None = None,
+    started_with: StartedWith | None = None,
 ) -> list[Listener]:
-    """The apps to serve, each on its port: the endpoints for proxies and for evals together, or each on a port of its own, and the health port if it has one.
+    """The apps to serve, each on its port: the endpoints for proxies and for evals together, or each on a port of its own, and the health port and the health UI's if they have one.
 
     Args:
         handler: The handler a proxy's requests and replies are put to.
         port: The port the endpoint for proxies is served on.
         eval_port: A port of its own for the endpoint for evals, or None for `port`.
         health_port: A port of its own for health checks as well, or None.
+        ui_port: A port of its own for the health UI and its API, or None for no UI. Nothing else serves them.
+        host: The address the sidecar listens on, which the health UI shows.
+        ui_host: The address the health UI listens on, whatever `host` is. Beyond loopback, the UI needs a token.
         max_body_bytes: The largest request or reply the proxy may hand over.
         eval_results: Whether an eval is sent explanations, metadata and records.
         tls: The certificates the sidecar serves with, whose expiry a health check reports as it nears, or None.
+        bound_port: The port the endpoint for proxies is bound to, or None until it is, which the health UI shows in place of `port`: with port 0 the system chooses it. None for `port` itself.
+        started_with: What the health UI shows of the settings beyond those these apps are given: where each came from, and the values of those only the caller knows. None shows only the values known here, with no source or default.
 
     Raises:
-        ValueError: If the endpoint for evals has a port of its own, and no token is set for it.
+        ValueError: If the endpoint for evals has a port of its own, and no token is set for it; or the health UI has a port that another has, has an empty `ui_host`, listens beyond loopback with no token set for it, has a token that is too short, or has no built app.
     """
     notice = tls.notice if tls is not None else None
     proxy = proxy_app(handler, max_body_bytes=max_body_bytes, health_notice=notice)
@@ -788,6 +839,31 @@ def apps(
     def out_of_service() -> bool:
         return handler.record_log_failed
 
+    def configuration(started: datetime) -> ConfigurationResponse:
+        served = {
+            "host": host,
+            "port": port,
+            "ui_host": ui_host,
+            "ui_port": ui_port,
+            "health_port": health_port,
+            "eval_port": eval_port,
+            "max_body_bytes": max_body_bytes,
+        }
+        return read_settings(handler, served, tls, started_with, started)
+
+    ui = _ui_listener(
+        handler,
+        ui_port,
+        {"--port": port, "--eval-port": eval_port, "--health-port": health_port},
+        configuration=configuration,
+        host=host,
+        port=port,
+        bound_port=bound_port,
+        ui_host=ui_host,
+        secure=tls is not None,
+        notice=notice,
+        out_of_service=out_of_service,
+    )
     health = (
         [
             Listener(
@@ -814,6 +890,7 @@ def apps(
                 client_certificate=True,
             ),
             *health,
+            *ui,
         ]
     token = os.environ.get(TOKEN_VARIABLE, "")
     if not token:
@@ -834,6 +911,71 @@ def apps(
             eval_port,
         ),
         *health,
+        *ui,
+    ]
+
+
+def _ui_listener(
+    handler: Handler,
+    ui_port: int | None,
+    others: Mapping[str, int | None],
+    *,
+    configuration: Callable[[datetime], ConfigurationResponse],
+    host: str,
+    port: int,
+    bound_port: Callable[[], int | None] | None,
+    ui_host: str,
+    secure: bool,
+    notice: Callable[[], str | None] | None,
+    out_of_service: Callable[[], bool],
+) -> list[Listener]:
+    # the health UI's listener, if it has a port: its mistakes in options are
+    # reported before the environment's, and it is the only one that serves it
+    if ui_port is None:
+        return []
+    for option, other in others.items():
+        # port 0 is the system's choice of a free port, so no two clash
+        if other == ui_port and ui_port != 0:
+            raise ValueError(f"--ui-port and {option} are both {ui_port}.")
+    if not ui_host:
+        raise ValueError(
+            "--ui-host is empty: give the address the health UI listens on."
+        )
+    # an empty token is no token: on loopback no one signs in, and beyond it
+    # one must
+    token = os.environ.get(UI_TOKEN_VARIABLE) or None
+    if token is None and not is_loopback(ui_host):
+        raise ValueError(
+            f"The health UI listens beyond this machine (--ui-host {ui_host}), and needs a token in {UI_TOKEN_VARIABLE}."
+        )
+    if token is not None and len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(
+            f"The health UI's token in {UI_TOKEN_VARIABLE} must be at least {MIN_TOKEN_LENGTH} characters."
+        )
+
+    def listen() -> str:
+        # the address proxies call, which the operator points them at: with
+        # port 0 the system chose the port, known once the endpoint is bound
+        bound = bound_port() if bound_port is not None else None
+        at = bound if bound is not None else port
+        return f"[{host}]:{at}" if ":" in host else f"{host}:{at}"
+
+    return [
+        Listener(
+            ui_app(
+                handler,
+                token=token,
+                listen=listen,
+                secure=secure,
+                configuration=configuration(datetime.now(timezone.utc)),
+                notice=notice,
+                out_of_service=out_of_service,
+                # looked up as it is now, not as it was when this module was imported
+                dist=_ui.DIST,
+            ),
+            ui_port,
+            host=ui_host,
+        )
     ]
 
 
@@ -844,6 +986,8 @@ def serve(
     port: int = 8900,
     eval_port: int | None = None,
     health_port: int | None = None,
+    ui_port: int | None = None,
+    ui_host: str = "127.0.0.1",
     envoy_port: int | None = None,
     envoy_header: Sequence[str] = (),
     tls_cert: str | None = None,
@@ -853,8 +997,9 @@ def serve(
     max_body_bytes: int = MAX_BODY_BYTES,
     eval_results: bool = True,
     record_log: Literal["stdout"] | None = None,
+    started_with: StartedWith | None = None,
 ) -> None:
-    """Serve the endpoints for proxies and for evals, the Envoy shim if it has a port, and the health port if it has one.
+    """Serve the endpoints for proxies and for evals, the Envoy shim if it has a port, and the health port and the health UI's if they have one.
 
     Args:
         handler: The handler a proxy's requests and replies are put to.
@@ -862,6 +1007,8 @@ def serve(
         port: The port the endpoint for proxies is served on.
         eval_port: A port of its own for the endpoint for evals, or None for `port`.
         health_port: A port of its own for health checks as well, or None.
+        ui_port: A port of its own for the health UI and its API, or None for no UI. Nothing else serves them.
+        ui_host: The address the health UI listens on, whatever `host` is. Beyond loopback, the UI needs a token.
         envoy_port: The port the Envoy shim is served on, or None for no shim.
         envoy_header: The request headers the Envoy shim shows the sentinel, besides Inspect's own.
         tls_cert: The certificate to serve TLS with, or None for plain HTTP.
@@ -871,9 +1018,10 @@ def serve(
         max_body_bytes: The largest request or reply the proxy may hand over.
         eval_results: Whether an eval is sent explanations, metadata and records.
         record_log: Where the record log is written, or None for none.
+        started_with: What the health UI shows of the settings beyond these: where each came from, and the values of those only the caller knows. None shows only the values known here, with no source or default.
 
     Raises:
-        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
+        ValueError: If the Envoy shim has a port, and the `envoy` extra isn't installed; the endpoint for evals has a port of its own, and no token is set for it; the health UI has a port that another has (the Envoy shim's included), has an empty `ui_host`, listens beyond loopback with no token set for it, has a token that is too short, or has no built app; or the TLS options are incomplete, name files that don't hold a certificate, its key and CAs, or ask for what this Python or the shim can't enforce.
     """
     _quiet_health_checks()
     log_config = _logging_on_stderr() if record_log == "stdout" else LOGGING_CONFIG
@@ -881,18 +1029,29 @@ def serve(
         # built here, so that a sidecar that can't serve still writes the
         # entries it made, its record log's start among them
         tls = read_tls(tls_cert, tls_key, tls_client_ca, tls_post_quantum)
-        servers = [
-            uvicorn.Server(_config(listener, host, tls, log_config))
-            for listener in apps(
-                handler,
-                port=port,
-                eval_port=eval_port,
-                health_port=health_port,
-                max_body_bytes=max_body_bytes,
-                eval_results=eval_results,
-                tls=tls,
-            )
-        ]
+        if ui_port is not None and ui_port != 0 and ui_port == envoy_port:
+            raise ValueError(f"--ui-port and --envoy-port are both {ui_port}.")
+        given = started_with if started_with is not None else StartedWith()
+        # known here, and not to the listeners
+        known = {
+            "envoy.port": envoy_port,
+            "envoy.headers": list(envoy_header),
+            "tls.post_quantum": tls_post_quantum,
+        }
+        servers = _servers(
+            handler,
+            host,
+            tls,
+            log_config,
+            port=port,
+            eval_port=eval_port,
+            health_port=health_port,
+            ui_port=ui_port,
+            ui_host=ui_host,
+            max_body_bytes=max_body_bytes,
+            eval_results=eval_results,
+            started_with=replace(given, values={**known, **given.values}),
+        )
         shim = _envoy_shim(
             handler,
             tls,
@@ -962,12 +1121,59 @@ class _Unavailable(io.TextIOBase):
         raise OSError("Standard output wasn't open when the sentinel server started.")
 
 
+def _servers(
+    handler: Handler,
+    host: str,
+    tls: ServerTls | None,
+    log_config: dict[str, Any],
+    *,
+    port: int,
+    eval_port: int | None = None,
+    health_port: int | None = None,
+    ui_port: int | None = None,
+    ui_host: str = "127.0.0.1",
+    max_body_bytes: int = MAX_BODY_BYTES,
+    eval_results: bool = True,
+    started_with: StartedWith | None = None,
+) -> list[uvicorn.Server]:
+    servers: list[uvicorn.Server] = []
+
+    def bound_port() -> int | None:
+        # the first server is the endpoint for proxies; it has sockets once it
+        # has started, and none again once it has stopped
+        for bound in servers[0].servers if servers and servers[0].started else []:
+            for listening in bound.sockets:
+                found: int = listening.getsockname()[1]
+                return found
+        return None
+
+    servers.extend(
+        uvicorn.Server(_config(listener, host, tls, log_config))
+        for listener in apps(
+            handler,
+            port=port,
+            eval_port=eval_port,
+            health_port=health_port,
+            ui_port=ui_port,
+            host=host,
+            ui_host=ui_host,
+            max_body_bytes=max_body_bytes,
+            eval_results=eval_results,
+            tls=tls,
+            bound_port=bound_port,
+            started_with=started_with,
+        )
+    )
+    return servers
+
+
 def _config(
     listener: Listener,
     host: str,
     tls: ServerTls | None,
     log_config: dict[str, Any],
 ) -> uvicorn.Config:
+    host = listener.host if listener.host is not None else host
     if tls is None or not listener.tls:
         return uvicorn.Config(
             listener.app, host=host, port=listener.port, log_config=log_config
@@ -1122,7 +1328,24 @@ class _HealthCheckFilter(logging.Filter):
         args = record.args
         if not isinstance(args, tuple) or len(args) != 5:
             return True
-        return str(args[2]).partition("?")[0] != HEALTH_PATH
+        path = str(args[2]).partition("?")[0]
+        # and an open tab of the health UI asks for its status, and the
+        # Overview page for the calls in flight, the calls chart, the
+        # monitors, the model roles and the endpoints, as often
+        polled = args[1] == "GET" and path in _UI_POLLED and args[4] == 200
+        return path != HEALTH_PATH and not polled
+
+
+_UI_POLLED = frozenset(
+    {
+        API_PREFIX + "/status",
+        API_PREFIX + "/in-flight",
+        API_PREFIX + "/calls",
+        API_PREFIX + "/monitors",
+        API_PREFIX + "/model-roles",
+        API_PREFIX + "/endpoints",
+    }
+)
 
 
 def _quiet_health_checks() -> None:

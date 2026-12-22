@@ -1,0 +1,259 @@
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import get_args
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from ._handler import Handler
+from ._ui_calls import WINDOWS, CallCounts, percentile
+from ._ui_endpoints import EndpointCounts
+from ._ui_models import (
+    API_PREFIX,
+    DEFAULT_WINDOW,
+    CallsBucket,
+    CallsResponse,
+    ConfigurationResponse,
+    EndpointsResponse,
+    EndpointUse,
+    ErrorResponse,
+    InFlightResponse,
+    ModelRolesResponse,
+    ModelRoleUse,
+    ModelUse,
+    MonitorFailureInfo,
+    MonitorInfo,
+    MonitorsResponse,
+    StatusResponse,
+    Window,
+)
+from ._ui_monitors import MonitorCounts
+from ._ui_roles import RoleCounts, Used
+
+
+def read_status(
+    handler: Handler,
+    *,
+    started: datetime,
+    host: str,
+    listen: str,
+    notice: Callable[[], str | None] | None,
+) -> StatusResponse:
+    return StatusResponse(
+        serving=not handler.record_log_failed,
+        started=started,
+        host=host,
+        listen=listen,
+        notice=notice() if notice is not None else None,
+    )
+
+
+def read_in_flight(handler: Handler) -> InFlightResponse:
+    counted = handler.in_flight()
+    return InFlightResponse(
+        judging=counted.judging,
+        running=counted.awaiting_reply,
+        human_review=counted.awaiting_review,
+        max_agent_calls=counted.max_agent_calls,
+    )
+
+
+def read_calls(counts: CallCounts, window: Window) -> CallsResponse:
+    _, span = WINDOWS[window]
+    counted = counts.window(window)
+    buckets = [
+        CallsBucket(
+            start=datetime.fromtimestamp(bucket.start, timezone.utc),
+            calls=bucket.calls,
+            terminate=bucket.terminate,
+            reject=bucket.reject,
+            errors=bucket.errors,
+            judged=sum(bucket.judging),
+            judging_p50=percentile(bucket.judging, 0.5),
+            judging_p95=percentile(bucket.judging, 0.95),
+        )
+        for bucket in counted
+    ]
+    # the window's percentiles are read from its bins added up: percentiles
+    # don't add up
+    judging = [sum(bins) for bins in zip(*(b.judging for b in counted), strict=True)]
+    return CallsResponse(
+        window=window,
+        bucket_seconds=span,
+        since=datetime.fromtimestamp(counts.since, timezone.utc),
+        calls=sum(bucket.calls for bucket in buckets),
+        terminate=sum(bucket.terminate for bucket in buckets),
+        reject=sum(bucket.reject for bucket in buckets),
+        errors=sum(bucket.errors for bucket in buckets),
+        judged=sum(judging),
+        judging_p50=percentile(judging, 0.5),
+        judging_p95=percentile(judging, 0.95),
+        buckets=buckets,
+    )
+
+
+def read_monitors(counts: MonitorCounts) -> MonitorsResponse:
+    monitors: list[MonitorInfo] = []
+    for counted in counts.read():
+        scored = sum(counted.scores)
+        failure = counted.last_failure
+        monitors.append(
+            MonitorInfo(
+                name=counted.row.name,
+                path=counted.row.path,
+                registry_name=counted.row.registry_name,
+                stage=counted.row.stage,
+                runs=counted.reported
+                + counted.abstained
+                + counted.failed
+                + counted.cancelled,
+                reported=counted.reported,
+                abstained=counted.abstained,
+                failed=counted.failed,
+                cancelled=counted.cancelled,
+                working_p50=percentile(counted.working, 0.5),
+                working_p95=percentile(counted.working, 0.95),
+                mean_score=counted.score_sum / scored if scored else None,
+                scores=list(counted.scores),
+                out_of_range=counted.out_of_range,
+                last_failure=MonitorFailureInfo(exception=failure[0], at=failure[1])
+                if failure is not None
+                else None,
+            )
+        )
+    return MonitorsResponse(
+        since=datetime.fromtimestamp(counts.since, timezone.utc), monitors=monitors
+    )
+
+
+def read_model_roles(counts: RoleCounts | None, since: datetime) -> ModelRolesResponse:
+    if counts is None:
+        # a host other than the server's own, whose calls aren't counted
+        return ModelRolesResponse(since=since, roles=None, other=None)
+    roles = [
+        ModelRoleUse(
+            role=counted.row.role,
+            model=counted.row.model,
+            calls=counted.used.calls,
+            failed=counted.used.failed,
+            input_tokens=counted.used.input_tokens,
+            output_tokens=counted.used.output_tokens,
+            connections=counted.connections,
+            max_connections=counted.row.max_connections,
+            adaptive_max_connections=counted.row.adaptive_max_connections,
+            pool=counted.row.pool,
+        )
+        for counted in counts.read()
+    ]
+    return ModelRolesResponse(
+        since=datetime.fromtimestamp(counts.since, timezone.utc),
+        roles=roles,
+        other=_model_use(counts.other()),
+    )
+
+
+def _model_use(used: Used) -> ModelUse:
+    return ModelUse(
+        calls=used.calls,
+        failed=used.failed,
+        input_tokens=used.input_tokens,
+        output_tokens=used.output_tokens,
+    )
+
+
+def read_endpoint_calls(
+    counts: EndpointCounts | None, since: datetime
+) -> EndpointsResponse:
+    if counts is None:
+        # a host other than the server's own, whose calls aren't counted
+        return EndpointsResponse(since=since, endpoints=None)
+    return EndpointsResponse(
+        since=datetime.fromtimestamp(counts.since, timezone.utc),
+        endpoints=[
+            EndpointUse(
+                name=counted.name,
+                calls=counted.calls,
+                errors=counted.errors,
+                p50=percentile(counted.times, 0.5),
+                p95=percentile(counted.times, 0.95),
+            )
+            for counted in counts.read()
+        ],
+    )
+
+
+_WINDOWS: dict[str, Window] = {window: window for window in get_args(Window)}
+_BAD_WINDOW = ErrorResponse(
+    error=f"The window must be given once, as one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
+)
+
+
+def api_routes(
+    status: Callable[[], StatusResponse],
+    configuration: ConfigurationResponse,
+    in_flight: Callable[[], InFlightResponse],
+    calls: Callable[[Window], CallsResponse],
+    monitors: Callable[[], MonitorsResponse],
+    model_roles: Callable[[], ModelRolesResponse],
+    endpoints: Callable[[], EndpointsResponse],
+) -> list[Route]:
+    async def get_status(request: Request) -> JSONResponse:
+        return JSONResponse(
+            status().model_dump(mode="json"), headers={"cache-control": "no-store"}
+        )
+
+    async def get_configuration(request: Request) -> JSONResponse:
+        return JSONResponse(
+            configuration.model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
+    async def get_in_flight(request: Request) -> JSONResponse:
+        return JSONResponse(
+            in_flight().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
+    async def get_calls(request: Request) -> JSONResponse:
+        given = request.query_params.getlist("window") or [DEFAULT_WINDOW]
+        # given twice is refused rather than one of them taken
+        window = _WINDOWS.get(given[0]) if len(given) == 1 else None
+        if window is None:
+            return JSONResponse(
+                _BAD_WINDOW.model_dump(mode="json"),
+                status_code=400,
+                headers={"cache-control": "no-store"},
+            )
+        return JSONResponse(
+            calls(window).model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
+    async def get_monitors(request: Request) -> JSONResponse:
+        return JSONResponse(
+            monitors().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
+    async def get_model_roles(request: Request) -> JSONResponse:
+        return JSONResponse(
+            model_roles().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
+    async def get_endpoints(request: Request) -> JSONResponse:
+        return JSONResponse(
+            endpoints().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
+    return [
+        Route(f"{API_PREFIX}/status", get_status, methods=["GET"]),
+        Route(f"{API_PREFIX}/configuration", get_configuration, methods=["GET"]),
+        Route(f"{API_PREFIX}/in-flight", get_in_flight, methods=["GET"]),
+        Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
+        Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
+        Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
+        Route(f"{API_PREFIX}/endpoints", get_endpoints, methods=["GET"]),
+    ]

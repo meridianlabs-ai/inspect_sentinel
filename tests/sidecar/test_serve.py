@@ -46,6 +46,7 @@ from inspect_sentinel.sidecar._serve import (
     serve,
     serve_command,
 )
+from inspect_sentinel.sidecar._ui_api import read_in_flight
 from tests.sidecar._cli import exit_status, passed_on, serve_handler, serve_options
 from tests.sidecar._traffic import (
     holding,
@@ -66,6 +67,56 @@ class _Lines(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.lines.append(record.getMessage())
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status", "logged"),
+    [
+        ("GET", "/api/status", 200, False),
+        ("GET", "/api/status?x=1", 200, False),
+        ("GET", "/api/status", 401, True),
+        ("GET", "/api/status", 404, True),
+        ("GET", "/api/in-flight", 200, False),
+        ("GET", "/api/in-flight?x=1", 200, False),
+        ("GET", "/api/in-flight", 401, True),
+        ("POST", "/api/in-flight", 200, True),
+        ("GET", "/api/calls", 200, False),
+        ("GET", "/api/calls?window=24h", 200, False),
+        ("GET", "/api/calls?window=2h", 400, True),
+        ("GET", "/api/calls", 401, True),
+        ("GET", "/api/monitors", 200, False),
+        ("GET", "/api/monitors?x=1", 200, False),
+        ("GET", "/api/monitors", 401, True),
+        ("POST", "/api/monitors", 200, True),
+        ("GET", "/api/model-roles", 200, False),
+        ("GET", "/api/model-roles?x=1", 200, False),
+        ("GET", "/api/model-roles", 401, True),
+        ("POST", "/api/model-roles", 200, True),
+        ("GET", "/api/endpoints", 200, False),
+        ("GET", "/api/endpoints?x=1", 200, False),
+        ("GET", "/api/endpoints", 401, True),
+        ("POST", "/api/endpoints", 200, True),
+        ("GET", "/api/configuration", 200, True),
+        ("POST", "/api/status", 200, True),
+        ("GET", "/api/other", 200, True),
+    ],
+)
+def test_the_health_uis_polling_stays_out_of_the_access_log(
+    method: str, path: str, status: int, logged: bool
+) -> None:
+    # as uvicorn's access record holds them: client, method, path, HTTP
+    # version, status; an open tab asks for the status every few seconds
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5000", method, path, "1.1", status),
+        None,
+    )
+
+    assert _HealthCheckFilter().filter(record) is logged
 
 
 def test_health_checks_stay_out_of_the_access_log() -> None:
@@ -203,6 +254,8 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
     (["--port", "9000"], "port", 9000),
     (["--eval-port", "9001"], "eval_port", 9001),
     (["--health-port", "9002"], "health_port", 9002),
+    (["--ui-port", "9004"], "ui_port", 9004),
+    (["--ui-host", "0.0.0.0"], "ui_host", "0.0.0.0"),
     (["--envoy-port", "9003"], "envoy_port", 9003),
     (
         ["--envoy-header", "x-team", "--envoy-header", "x-project"],
@@ -245,8 +298,13 @@ def test_each_option_reaches_the_keyword_it_is_passed_on_as(
 
     assert keyword in plain.building or keyword in plain.serving
     for before, after in zip(plain, passed, strict=True):
-        # only its own keyword changes, wherever it is passed on
-        changed = {name: after[name] for name in after if after[name] != before[name]}
+        # only its own keyword changes, wherever it is passed on, besides the
+        # record of where every option came from, which the UI shows
+        changed = {
+            name: after[name]
+            for name in after
+            if after[name] != before[name] and name != "started_with"
+        }
         assert changed == ({keyword: value} if keyword in before else {})
 
 
@@ -268,6 +326,13 @@ async def test_handler_is_built_from_the_arguments() -> None:
     assert answer == Refuse(
         503, "A sentinel rejected the call to get_weather: Tokyo is not allowed."
     )
+
+
+@pytest.mark.anyio
+async def test_the_ui_measures_calls_judged_against_the_max_agent_calls_given() -> None:
+    handler = serve_handler("--sentinel", "no_tokyo", "--max-agent-calls", "7")
+
+    assert read_in_flight(handler).max_agent_calls == 7
 
 
 @pytest.mark.anyio

@@ -497,6 +497,31 @@ def test_the_start_entry_holds_the_endpoints_and_no_header_value(
     assert "the-key-itself" not in out.getvalue()
 
 
+def test_the_start_entry_holds_what_the_handler_says_it_does(
+    http_server: Server,
+) -> None:
+    # the health UI reads `start_entry()`, so it shows no more than the log
+    out = io.StringIO()
+    handler = _logged(
+        scores_turns(),
+        weather_rule(),
+        out=out,
+        host=SidecarHost(
+            {"monitor": "mockllm/monitor"},
+            endpoints={"classifier": http_server.url},
+        ),
+    )
+
+    assert handler.flush_record_log(5)
+    [start] = [json.loads(line) for line in out.getvalue().splitlines()]
+
+    assert {
+        name: value
+        for name, value in start.items()
+        if name not in ("version", "type", "sequence", "time", "record_log", "sentinel")
+    } == handler.start_entry()
+
+
 @pytest.mark.anyio
 async def test_a_monitors_record_holds_its_fetches(http_server: Server) -> None:
     out = io.StringIO()
