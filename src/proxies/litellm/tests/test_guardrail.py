@@ -6423,6 +6423,13 @@ _GEMINI_PASSTHROUGH_TURNS = [
     # LiteLLM resolves `..` and joins a doubled `/` before forwarding
     "/gemini/v1beta/files/../models/gemini-test:generateContent",
     "/gemini/v1beta/models//gemini-test:generateContent",
+    # The Vertex AI routes leave the path to httpx, which takes the empty
+    # segment of a doubled `/` as the one a `..` removes
+    "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gemini-test:generateContent//..",
+    "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gemini-test:generateContent//%2E%2E",
+    "/vertex-ai/v1/projects/p/locations/l/endpoints/openapi/chat/completions//%2E%2E",
+    # a trailing `/`, which a `.` resolved by httpx leaves
+    "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gemini-test:generateContent/./",
     # a `%3F` or `%23` the caller sent, which LiteLLM's route cuts the path at
     "/gemini/v1beta/models/gemini-test:generateContent?alt=sse",
     "/gemini/v1beta/models/gemini-test:generateContent#x",
@@ -6594,4 +6601,64 @@ def test_litellm_refuses_a_gemini_turn_on_its_passthrough_route_and_forwards_the
     assert "passthrough" in turn.json()["error"]["message"]
     assert (counted.status_code, counted.json()) == (200, {"totalTokens": 5})
     assert reached == ["/v1beta/models/gemini-test:countTokens"]
+    assert calls == []
+
+
+def test_litellm_refuses_a_gemini_turn_on_its_vertex_ai_route_however_the_path_resolves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Through LiteLLM's own proxy app: its Vertex AI route builds the URL it
+    # forwards to with httpx, which reads a doubled `/` before a `..` as
+    # Python's `posixpath` does not. LiteLLM sends the call to Google's
+    # regional host; here it goes to a stand-in for it.
+    proxy: Any = importlib.import_module("litellm.proxy.proxy_server")
+    routes: Any = importlib.import_module(
+        "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints"
+    )
+    litellm: Any = importlib.import_module("litellm")
+    reached: list[str] = []
+    calls: list[Any] = []
+
+    async def google(http: HttpRequest) -> JSONResponse:
+        reached.append(http.url.path)
+        return JSONResponse({"totalTokens": 5})
+
+    async def send(path: str) -> Any:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy.app), base_url="http://litellm"
+        ) as client:
+            return await client.post(
+                path,
+                json=_GEMINI_ASKED,
+                headers={"x-irid": "an-irid", "authorization": "Bearer a-token"},
+                timeout=30,
+            )
+
+    stand_in = Starlette(routes=[Route("/{rest:path}", google, methods=["POST"])])
+    model = "/vertex_ai/v1/projects/p/locations/us-central1/publishers/google/models/gemini-test"
+    with _serving(_scripted(calls)) as url, _serving(stand_in) as google_url:
+
+        def regional(location: str | None) -> str:
+            return f"{google_url}/"
+
+        monkeypatch.setattr(routes, "get_vertex_base_url", regional)
+        guardrail = _make(monkeypatch, url, pass_unjudged="pass_through_endpoint")
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+        refused = [
+            asyncio.run(send(path)).status_code
+            for path in (
+                f"{model}:generateContent//%2E%2E",
+                f"{model}:streamGenerateContent//%2E%2E?alt=sse",
+                f"{model}:generateContent//..",
+                "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/openapi/chat/completions//%2E%2E",
+            )
+        ]
+        counted = asyncio.run(send(f"{model}:countTokens"))
+        asyncio.run(guardrail.aclose())
+
+    assert refused == [400, 400, 400, 400]
+    assert (counted.status_code, counted.json()) == (200, {"totalTokens": 5})
+    assert reached == [
+        "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-test:countTokens"
+    ]
     assert calls == []

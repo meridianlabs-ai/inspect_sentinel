@@ -406,19 +406,25 @@ def _gateway_runs(tools: object) -> bool:
 def _refuse_gemini_passthrough_generation(route: object) -> None:
     # `route` is the path LiteLLM was called on, which LiteLLM sets on the
     # caller's key. A passthrough route forwards the rest of the path as
-    # LiteLLM's route reads it: the path of it as a URL, with `..` and `.`
-    # resolved and a doubled `/` joined. A path that asks for no model's reply
-    # is not refused here: it is a passthrough call like any other, refused
-    # unless `pass_unjudged` names its call type.
+    # LiteLLM's route reads it, and the routes read it differently: the
+    # Gemini route resolves `..` and `.` after joining a doubled `/`
+    # (`posixpath.normpath`), while the Vertex AI routes leave it to httpx
+    # (`URL.copy_with`), which takes the empty segment of a doubled `/` as
+    # the one a `..` removes. So the path is refused when either reading
+    # asks for a reply, with or without a trailing `/`. A path that asks for
+    # no model's reply is not refused here: it is a passthrough call like any
+    # other, refused unless `pass_unjudged` names its call type.
     if not isinstance(route, str):
         return
     for prefix in _GEMINI_PASSTHROUGH_ROUTES:
         if not route.startswith(prefix):
             continue
-        forwarded = posixpath.normpath(
-            "/" + httpx.URL(route[len(prefix) :]).path.lstrip("/")
+        path = "/" + httpx.URL(route[len(prefix) :]).path.lstrip("/")
+        readings = (
+            posixpath.normpath(path),
+            httpx.URL("https://forwarded").copy_with(path=path).path,
         )
-        if _GEMINI_GENERATION.search(forwarded):
+        if any(_GEMINI_GENERATION.search(reading.rstrip("/")) for reading in readings):
             # Refused whatever `unreachable_fallback` says, since nothing
             # could judge the reply.
             raise HTTPException(400, _GEMINI_PASSTHROUGH_REFUSED)
