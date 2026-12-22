@@ -169,11 +169,11 @@ Inside the same card, under the chart, sharing its x-axis.
 
 ### 4. Monitors
 
-A card with one table, one row per monitor instance in the running sentinel.
+A card with one table, one row per monitor instance in the running sentinel and stage it watches. A monitor function watches one stage, so a monitor has one row, but for a `MonitorGroup` whose functions watch several, which has one for each (see "The monitors route").
 
 | Column | Shows |
 |---|---|
-| Monitor | The registry name, such as `security_rules/suspicion` |
+| Monitor | The instance name, and the registry name, such as `security_rules/suspicion`, where it differs; two instances of one name are told apart by their path |
 | Stage | The stage it watches: `model_input`, `model_output`, `tool_call` or `tool_result` |
 | Runs | Times it ran |
 | Failed | Times it raised. Non-zero values are red and bold. |
@@ -274,6 +274,35 @@ This settles open question 4. The 15m window's buckets are 15 seconds rather tha
 - *Bins.* 62 of them: under a millisecond, then ten a decade, evenly spaced on a log scale, from a millisecond to 1000 seconds (edges at 10^(k/10) seconds for k from −30 to 30: 1, 1.26, 1.58, 2.0, 2.5 ms and so on), then 1000 seconds or more. That covers a rule that decides in microseconds to a judge model that takes minutes, past the default `judging_timeout` of 600 seconds. A bin holds its lower edge and not its upper. A time that isn't more than 0, as a negative one or NaN, which the server never measures, falls in the first bin, and infinity in the last: the bin is found by a binary search on the constant edges, with nothing to raise.
 - *Percentiles.* Of `n` judged calls the p-th percentile is the `k`th smallest time, `k = ⌈p·n⌉`. The server knows its bin from the counts, and places the rank `p·n` in it by geometric interpolation from the bin's lower edge `a` to its upper `b`, as `a·(b/a)^f` for the fraction `f` of the bin's calls the rank passes, as though the bin's times were evenly spread on the log scale the bins are; a steady time is so read near the middle of its bin, not toward its top. The first bin starts at 0, where a log scale can't, so there it is linear, `f` milliseconds. The value lies in the same bin as the exact percentile, and each edge is 10^0.1 ≈ 1.259 times the one before: it is within a factor of 1.259 of the exact value (at most 26% above it or 21% below), and under a millisecond within a millisecond of it. The last bin has no upper edge, so it reads as 1000, a floor. A bucket or window with no judged call has `null` percentiles, not 0, and the strip should draw no point there.
 - *Memory.* The bins are one array of 5,760 × 62 four-byte unsigned integers, 1,428,480 bytes. Four bytes are enough: a bin of one slot would overflow only at over four billion calls in 15 seconds. Counting a call's time is one more integer added, in the same step as the counts; a slot reused after a day has its bins cleared with its counts. Reading the 24h window adds up the bins of every slot that has calls, at most 5,760 × 62 additions: about 12 ms with every slot holding calls, on a developer's machine, and far less for the shorter windows or a quieter day.
+
+### The monitors route
+
+The Monitors table reads `GET /api/monitors`. Like the calls route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Rows.** One for each monitor instance of the running sentinel at each stage it watches, in configuration order and then in the order of the stages, whether or not it has run. A monitor function watches one stage, so a monitor is one row; a `MonitorGroup` whose functions watch several stages is a row for each, since each run is of one step at one stage, and a failure at `tool_call` is not one at `model_output`. The sentinel doesn't change while the server runs (tasks registered at runtime add no monitor), so the rows are fixed when counting starts. They are found from the instances the server was given, as the Configuration page's sentinel tree finds each node's kind and stages, and named as the tree names them. A monitor given alone to a protocol's param, as in `threshold(suspicion())`, has a row, though the `start` entry, and so the tree, records it as the param's value rather than a node of its own. A row is keyed by the instance's path, as the record log names it (`outer/suspicion`), so two instances of one registry name, or of one instance name in different places, are counted apart. Two entries at the same path and stage, as one name under two params of one protocol, run as one instance to the runner and are one row. A monitor that a protocol builds for itself and runs, not given to it, isn't a row and isn't counted. A protocol that renames the monitors it was given, or runs them under a context other than its own, runs them at paths that have no row: their rows stay at zeros, and those runs aren't counted, as with a monitor it builds for itself.
+
+Each row has `name`, `path`, `registry_name` and `stage`, and:
+
+| Field | What it is |
+|---|---|
+| `runs` | Runs of the monitor's functions at the stage, however they ended: `reported + abstained + failed + cancelled`. |
+| `reported` | Runs that returned an observation: the record log's `reported` entries for the monitor. |
+| `abstained` | Runs that returned None. The record log has an `abstained` entry only for one that called an endpoint, so the runner tells the counter of each (see "Where the counts come from"). |
+| `failed` | Runs that raised, which the runner recorded as failed: the record log's `error` entries. A cancellation, an error raised while being cancelled, a limit of the eval reached while it ran, and a bug the runner itself detects, such as returning a `Decision`, are not failures; the last two end the step and are not counted at all, as nothing records them for the monitor. |
+| `cancelled` | Runs cancelled before they finished: as a sibling decided `terminate` or raised, or the judging ran out of time or its client went. The record log's `cancelled` entries. |
+| `working_p50`, `working_p95` | Percentiles of the working time of the runs that finished, reported, abstained or failed, in seconds: the `working_time` the runner measures for the record log, less any time waiting for a person, not timed again. A cancelled run isn't in them: its time was cut short, and for a `MonitorGroup` the runner's time for it spans the functions that ran before it, which have their own. Read from the same 62 bins and in the same way as the judging time, so within a factor of 1.259 of the exact value; `null` where no run finished. |
+| `mean_score` | The mean of the scores counted in `scores`; `null` where there are none. |
+| `scores` | Ten counts: how many reports scored in [0, 0.1), [0.1, 0.2) and so on to [0.9, 1.0], 1.0 in the last. A report's score is its `suspicion`, and a structured one's its highest dimension, as `threshold()` reads it. |
+| `out_of_range` | Reports whose score was below 0 or above 1, which `scores` and `mean_score` count as 0 or 1, the end they passed, or that wasn't a number, which they leave out. An observation's own validation allows any finite number, so a monitor that scores 0 to 10 shows here, and its histogram and mean are of its scores brought into 0 to 1; one that isn't a number can be made only by bypassing that validation. |
+| `last_failure` | The last failed run: `exception`, the class name of what it raised, such as `TimeoutError`, cut to 100 characters (the name is whatever the monitor's code named the class, so it is the monitor author's text, not the server's), and `at`, when it raised, in UTC, as the record log's entry for it has it; `null` if none has failed. |
+
+`since` says when counting began, as for the calls route.
+
+**Never sent.** No exception's message or traceback, which can hold what the agent sent, a judge's reply, or a secret; no explanation, metadata or score of any one report; nothing that names a call, session, sample, eval or agent. Only counts, and the class name and time of one failure per row.
+
+**Where the counts come from.** From what the runner records of each run, where the server's recorder is handed it, as the calls chart counts the record log's `end` entries: a report, a failure and a cancellation each come to the recorder already, with the times the record log writes. The one thing the recorder isn't told is a function that returned None without calling an endpoint, which the record log has no entry for, so the runner has one small hook: a recorder that is a `NoReportRecorder` is told of every function that returned None, after any `abstained` record of it, with its times and no calls. It is optional, as `AbstainedRecorder` is, so the record log's recorder, and inspect_ai's, are called as before; it adds no `try` around a monitor, and is called only after the runner has classified the run, so it cannot change a run's outcome. While the UI counts, each step's recorder is wrapped in one that hands every record on, as it would have been handed, and then counts it (it is every recorder protocol the recorder it wraps is, handing on `no_report` too to one that takes it; a record the wrapped recorder raises on fails the layer as it would unwrapped, and is not counted), so the record log and every outcome are as they would be without counting. A server with no `--ui-port` has no wrapper and counts nothing; the runner's only added work then is one type check for each function that returns None.
+
+**Memory and cost.** Fixed when counting starts: for each row, four counts, a sum and a count for out-of-range scores, the class name, of at most 100 characters, and time of the last failure, 62 eight-byte counts of working time and 10 of scores, 576 bytes of arrays; a sentinel of ten monitors, 5,760 bytes. Eight bytes, as these counts never start again while the server runs. Counting a run is a dictionary lookup and a few integer additions, with nothing awaited and no lock; it is written so that nothing in it can raise, as a recorder that raises would fail the step. A run of a path or stage that has no row is not counted. Reading the route reads the percentiles from each row's bins, 62 additions a row.
 
 ## Configuration
 
@@ -473,13 +502,12 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 ### What the server does not hold today
 
-The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's counts. None of the following exists in memory:
+The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's and the monitors' counts. None of the following exists in memory:
 
-- Per-monitor counters, timings or score distributions.
 - Per-role judge call and token totals.
 - Per-endpoint call counters.
 
-The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 

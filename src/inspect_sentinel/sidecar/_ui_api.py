@@ -16,9 +16,13 @@ from ._ui_models import (
     UiConfiguration,
     UiError,
     UiInFlight,
+    UiMonitor,
+    UiMonitorFailure,
+    UiMonitors,
     UiStatus,
     Window,
 )
+from ._ui_monitors import MonitorCounts
 
 
 def read_status(
@@ -82,6 +86,40 @@ def read_calls(counts: CallCounts, window: Window) -> UiCalls:
     )
 
 
+def read_monitors(counts: MonitorCounts) -> UiMonitors:
+    monitors: list[UiMonitor] = []
+    for counted in counts.read():
+        scored = sum(counted.scores)
+        failure = counted.last_failure
+        monitors.append(
+            UiMonitor(
+                name=counted.row.name,
+                path=counted.row.path,
+                registry_name=counted.row.registry_name,
+                stage=counted.row.stage,
+                runs=counted.reported
+                + counted.abstained
+                + counted.failed
+                + counted.cancelled,
+                reported=counted.reported,
+                abstained=counted.abstained,
+                failed=counted.failed,
+                cancelled=counted.cancelled,
+                working_p50=percentile(counted.working, 0.5),
+                working_p95=percentile(counted.working, 0.95),
+                mean_score=counted.score_sum / scored if scored else None,
+                scores=list(counted.scores),
+                out_of_range=counted.out_of_range,
+                last_failure=UiMonitorFailure(exception=failure[0], at=failure[1])
+                if failure is not None
+                else None,
+            )
+        )
+    return UiMonitors(
+        since=datetime.fromtimestamp(counts.since, timezone.utc), monitors=monitors
+    )
+
+
 _WINDOWS: dict[str, Window] = {window: window for window in get_args(Window)}
 _BAD_WINDOW = UiError(
     error=f"The window must be given once, as one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
@@ -93,6 +131,7 @@ def api_routes(
     configuration: UiConfiguration,
     in_flight: Callable[[], UiInFlight],
     calls: Callable[[Window], UiCalls],
+    monitors: Callable[[], UiMonitors],
 ) -> list[Route]:
     async def get_status(request: Request) -> JSONResponse:
         return JSONResponse(
@@ -126,9 +165,16 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_monitors(request: Request) -> JSONResponse:
+        return JSONResponse(
+            monitors().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     return [
         Route(f"{API_PREFIX}/status", get_status, methods=["GET"]),
         Route(f"{API_PREFIX}/configuration", get_configuration, methods=["GET"]),
         Route(f"{API_PREFIX}/in-flight", get_in_flight, methods=["GET"]),
         Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
+        Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
     ]

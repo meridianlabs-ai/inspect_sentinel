@@ -20,7 +20,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._handler import Handler
 from ._http import HEALTH_PATH, health_route
-from ._ui_api import api_routes, read_calls, read_in_flight, read_status
+from ._ui_api import (
+    api_routes,
+    read_calls,
+    read_in_flight,
+    read_monitors,
+    read_status,
+)
 from ._ui_auth import (
     LOGIN_PATH,
     addressed_to_loopback,
@@ -29,7 +35,9 @@ from ._ui_auth import (
     signed_in,
 )
 from ._ui_calls import CallCounts
+from ._ui_details import monitor_rows
 from ._ui_models import API_PREFIX, UiConfiguration
+from ._ui_monitors import MonitorCounts
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
 
@@ -211,6 +219,9 @@ def ui_app(
     # counts nothing
     counts = CallCounts()
     handler.count_calls(counts)
+    # each monitor instance of the sentinel tree the configuration shows
+    monitors = MonitorCounts(monitor_rows(handler))
+    handler.count_monitors(monitors)
     return Starlette(
         routes=[
             health_route(notice, out_of_service),
@@ -227,6 +238,7 @@ def ui_app(
                 configuration,
                 lambda: read_in_flight(handler),
                 lambda window: read_calls(counts, window),
+                lambda: read_monitors(monitors),
             ),
             Mount("/", app=files),
         ],

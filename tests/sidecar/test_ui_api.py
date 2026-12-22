@@ -10,13 +10,13 @@ from pydantic import BaseModel
 from starlette.applications import Starlette
 from starlette.routing import Route
 
-from inspect_sentinel import human, sequential
+from inspect_sentinel import human, observe_only, sequential
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import protocol
+from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._host import HumanAnswer, HumanQuestion
-from inspect_sentinel._report import Decision, Escalations
+from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
-from inspect_sentinel._types import Protocol
+from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Pass, Request
 from inspect_sentinel.sidecar._handler import PENDING
 from inspect_sentinel.sidecar._load import MAX_AGENT_CALLS, TRIES_SHARING_A_PLACE
@@ -25,9 +25,11 @@ from inspect_sentinel.sidecar._ui_api import (
     api_routes,
     read_calls,
     read_in_flight,
+    read_monitors,
     read_status,
 )
 from inspect_sentinel.sidecar._ui_calls import CallCounts
+from inspect_sentinel.sidecar._ui_details import monitor_rows
 from inspect_sentinel.sidecar._ui_models import (
     API_PREFIX,
     ROUTES,
@@ -39,6 +41,9 @@ from inspect_sentinel.sidecar._ui_models import (
     UiGenerateSetting,
     UiInFlight,
     UiModelRole,
+    UiMonitor,
+    UiMonitorFailure,
+    UiMonitors,
     UiProcess,
     UiSentinelChildren,
     UiSentinelNode,
@@ -48,6 +53,7 @@ from inspect_sentinel.sidecar._ui_models import (
     UiVersions,
     Window,
 )
+from inspect_sentinel.sidecar._ui_monitors import MonitorCounts
 from tests.sidecar._traffic import (
     Gate,
     holding,
@@ -196,6 +202,47 @@ CALLS = UiCalls(
         ),
     ],
 )
+MONITORS = UiMonitors(
+    since=STARTED,
+    monitors=[
+        UiMonitor(
+            name="suspicion",
+            path="suspicion",
+            registry_name="security_rules/suspicion",
+            stage="tool_call",
+            runs=9,
+            reported=5,
+            abstained=2,
+            failed=1,
+            cancelled=1,
+            working_p50=0.4,
+            working_p95=1.9,
+            mean_score=0.32,
+            scores=[1, 1, 0, 2, 0, 0, 0, 0, 0, 1],
+            out_of_range=0,
+            last_failure=UiMonitorFailure(
+                exception="TimeoutError", at=STARTED + timedelta(minutes=3)
+            ),
+        ),
+        UiMonitor(
+            name="suspicion",
+            path="other/suspicion",
+            registry_name="security_rules/suspicion",
+            stage="tool_call",
+            runs=0,
+            reported=0,
+            abstained=0,
+            failed=0,
+            cancelled=0,
+            working_p50=None,
+            working_p95=None,
+            mean_score=None,
+            scores=[0] * 10,
+            out_of_range=0,
+            last_failure=None,
+        ),
+    ],
+)
 
 
 def _routes() -> list[Route]:
@@ -204,6 +251,7 @@ def _routes() -> list[Route]:
         CONFIGURATION,
         lambda: IN_FLIGHT,
         lambda window: CALLS.model_copy(update={"window": window}),
+        lambda: MONITORS,
     )
 
 
@@ -232,6 +280,7 @@ def _handler(*, failed: bool) -> Handler:
         ("/configuration", CONFIGURATION),
         ("/in-flight", IN_FLIGHT),
         ("/calls", CALLS),
+        ("/monitors", MONITORS),
     ],
 )
 async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) -> None:
@@ -533,6 +582,7 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             CONFIGURATION,
             lambda: read_in_flight(handler),
             lambda window: CALLS,
+            lambda: MONITORS,
         )
     )
 
@@ -583,7 +633,9 @@ async def test_the_calls_route_answers_for_the_window_asked(
         return CALLS.model_copy(update={"window": window})
 
     app = Starlette(
-        routes=api_routes(lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls)
+        routes=api_routes(
+            lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls, lambda: MONITORS
+        )
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
@@ -617,7 +669,9 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
         return CALLS
 
     app = Starlette(
-        routes=api_routes(lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls)
+        routes=api_routes(
+            lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls, lambda: MONITORS
+        )
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
@@ -645,6 +699,7 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             CONFIGURATION,
             lambda: IN_FLIGHT,
             lambda window: read_calls(counts, window),
+            lambda: MONITORS,
         )
     )
     for id, city in [("a", "Oslo"), ("b", "Tokyo")]:
@@ -719,3 +774,69 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             "judged": 1,
         },
     ]
+
+
+# --- the monitors table ---
+
+
+@monitor
+def _breaks() -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation | None:
+        raise ValueError("the request said: a secret")
+
+    return check
+
+
+@pytest.mark.anyio
+async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
+    handler = Handler(observe_only({"breaks": _breaks()}))
+    counts = MonitorCounts(monitor_rows(handler), wall=lambda: STARTED.timestamp())
+    handler.count_monitors(counts)
+    app = Starlette(
+        routes=api_routes(
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: IN_FLIGHT,
+            lambda window: CALLS,
+            lambda: read_monitors(counts),
+        )
+    )
+
+    assert await handler.request(_asking("a")) == Pass()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}/monitors")
+
+    assert answered.status_code == 200
+    assert answered.headers["cache-control"] == "no-store"
+    body = answered.json()
+    assert set(body) == {"since", "monitors"}
+    assert body["since"] == "2026-01-02T03:04:05Z"
+    (row,) = body["monitors"]
+    assert set(row) == {
+        "name",
+        "path",
+        "registry_name",
+        "stage",
+        "runs",
+        "reported",
+        "abstained",
+        "failed",
+        "cancelled",
+        "working_p50",
+        "working_p95",
+        "mean_score",
+        "scores",
+        "out_of_range",
+        "last_failure",
+    }
+    assert (row["name"], row["path"], row["stage"], row["failed"]) == (
+        "breaks",
+        "breaks",
+        "model_input",
+        1,
+    )
+    assert set(row["last_failure"]) == {"exception", "at"}
+    assert row["last_failure"]["exception"] == "ValueError"
+    assert "secret" not in answered.text

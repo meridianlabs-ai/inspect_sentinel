@@ -28,25 +28,25 @@ ERRORS: Final = frozenset({"error", "judging_timeout", "busy"})
 """The reasons a call was not judged that are the sentinel's own failures, which the chart counts as errors. A call not judged for another reason, as the provider failed or the client went, is only a call."""
 
 
-JUDGING_EDGES: Final = tuple(10.0 ** (tenth / 10) for tenth in range(-30, 31))
-"""Where the bins of judging time meet, in seconds: ten a decade, evenly spaced on a log scale, from a millisecond to 1000 seconds. Each is 10 ** 0.1, about 1.259, times the one before."""
+TIME_EDGES: Final = tuple(10.0 ** (tenth / 10) for tenth in range(-30, 31))
+"""Where the bins of time meet, in seconds, for judging time and a monitor's working time alike: ten a decade, evenly spaced on a log scale, from a millisecond to 1000 seconds. Each is 10 ** 0.1, about 1.259, times the one before."""
 
-JUDGING_BINS: Final = len(JUDGING_EDGES) + 1
-"""How many bins of judging time each span has, 62: under a millisecond, one between each two edges, and 1000 seconds or more."""
+TIME_BINS: Final = len(TIME_EDGES) + 1
+"""How many bins of time a histogram of judging or working time has, 62: under a millisecond, one between each two edges, and 1000 seconds or more."""
 
 
-def judging_bin(seconds: float) -> int:
-    """The bin a judging time falls in: the one whose lower edge it reaches and whose upper edge it doesn't. A time that isn't more than 0, as a negative one or NaN, falls in the first, and infinity in the last."""
-    return bisect_right(JUDGING_EDGES, seconds) if seconds > 0 else 0
+def time_bin(seconds: float) -> int:
+    """The bin a time falls in: the one whose lower edge it reaches and whose upper edge it doesn't. A time that isn't more than 0, as a negative one or NaN, falls in the first, and infinity in the last."""
+    return bisect_right(TIME_EDGES, seconds) if seconds > 0 else 0
 
 
 def percentile(histogram: Sequence[int], fraction: float) -> float | None:
-    """A percentile of the judging times counted in `histogram`, read from its bins, or None where it counts none.
+    """A percentile of the times counted in `histogram`, read from its bins, or None where it counts none.
 
     Of `n` times, the percentile is the `k`th smallest, `k` being `fraction * n` rounded up. Its bin is known, but not where in it, so the rank `fraction * n` is placed in the bin by geometric interpolation from the bin's lower edge to its upper, as though its times were spread evenly on the log scale the bins are; in the first bin, which starts at 0, by linear interpolation. The result is in the same bin as the true percentile, so within a factor of 10 ** 0.1, about 1.259, of it; under a millisecond, within a millisecond of it. The last bin has no upper edge, and gives its lower, 1000 seconds, as a floor.
 
     Args:
-        histogram: How many times fell in each bin, `JUDGING_BINS` of them.
+        histogram: How many times fell in each bin, `TIME_BINS` of them.
         fraction: The percentile as a fraction, more than 0 and at most 1: 0.95 for p95.
     """
     count = sum(histogram)
@@ -57,19 +57,19 @@ def percentile(histogram: Sequence[int], fraction: float) -> float | None:
     below = 0
     for index, held in enumerate(histogram):
         if below + held >= nth:
-            if index == JUDGING_BINS - 1:
-                return JUDGING_EDGES[-1]
-            upper = JUDGING_EDGES[index]
+            if index == TIME_BINS - 1:
+                return TIME_EDGES[-1]
+            upper = TIME_EDGES[index]
             into = (rank - below) / held
             if index == 0:
                 return upper * into
-            lower = JUDGING_EDGES[index - 1]
+            lower = TIME_EDGES[index - 1]
             return lower * (upper / lower) ** into
         below += held
     return None
 
 
-_NO_TIMES: Final = array("I", [0]) * JUDGING_BINS
+_NO_TIMES: Final = array("I", [0]) * TIME_BINS
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ class Bucket:
     errors: int
 
     judging: tuple[int, ...]
-    """How many of the bucket's calls the sentinel judged in each bin of judging time, `JUDGING_BINS` of them."""
+    """How many of the bucket's calls the sentinel judged in each bin of judging time, `TIME_BINS` of them."""
 
 
 class CallCounts:
@@ -93,9 +93,9 @@ class CallCounts:
 
     A call is counted once, when it ends: in the span it ended in, with its outcome. It holds counts only, and never which call, session, sample or eval they were.
 
-    For each call the sentinel judged, it also counts how long the judging took in one of `JUDGING_BINS` bins of time, so that a window's percentiles can be read from its spans' bins added up.
+    For each call the sentinel judged, it also counts how long the judging took in one of `TIME_BINS` bins of time, so that a window's percentiles can be read from its spans' bins added up.
 
-    Its memory is fixed when it is made: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now, and one of `RING_LENGTH * JUDGING_BINS` 4-byte unsigned integers for the bins. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise: a bin of one span would need over four billion calls in 15 seconds to overflow.
+    Its memory is fixed when it is made: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now, and one of `RING_LENGTH * TIME_BINS` 4-byte unsigned integers for the bins. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise: a bin of one span would need over four billion calls in 15 seconds to overflow.
 
     Spans are placed on the clock of the wall, as the chart labels them, but measured on a monotonic clock from the moment the recorder was made, so that a change to the wall clock while the server runs neither moves nor mixes them. A clock that goes back counts what ends meanwhile in the latest span.
     """
@@ -130,7 +130,7 @@ class CallCounts:
         self._terminate = array("q", [0]) * RING_LENGTH
         self._reject = array("q", [0]) * RING_LENGTH
         self._errors = array("q", [0]) * RING_LENGTH
-        self._judging = array("I", [0]) * (RING_LENGTH * JUDGING_BINS)
+        self._judging = array("I", [0]) * (RING_LENGTH * TIME_BINS)
 
     @property
     def since(self) -> float:
@@ -174,7 +174,7 @@ class CallCounts:
             self._terminate[slot] = 0
             self._reject[slot] = 0
             self._errors[slot] = 0
-            self._judging[slot * JUDGING_BINS : (slot + 1) * JUDGING_BINS] = _NO_TIMES
+            self._judging[slot * TIME_BINS : (slot + 1) * TIME_BINS] = _NO_TIMES
         self._calls[slot] += 1
         if outcome == "terminate":
             self._terminate[slot] += 1
@@ -183,7 +183,7 @@ class CallCounts:
         elif outcome is None and reason in ERRORS:
             self._errors[slot] += 1
         if judging_time is not None:
-            self._judging[slot * JUDGING_BINS + judging_bin(judging_time)] += 1
+            self._judging[slot * TIME_BINS + time_bin(judging_time)] += 1
 
     def window(self, window: Window) -> list[Bucket]:
         """The window's buckets, oldest first and with none missing: the last is the one now falls in, so far. A bucket before counting began holds zeros."""
@@ -194,7 +194,7 @@ class CallCounts:
         buckets: list[Bucket] = []
         for coarse in range(last - count + 1, last + 1):
             calls = terminate = reject = errors = 0
-            judging = [0] * JUDGING_BINS
+            judging = [0] * TIME_BINS
             for index in range(coarse * per, min(coarse * per + per, now + 1)):
                 slot = index % RING_LENGTH
                 if self._spans[slot] == index:
@@ -203,8 +203,8 @@ class CallCounts:
                     reject += self._reject[slot]
                     errors += self._errors[slot]
                     if self._calls[slot]:
-                        start = slot * JUDGING_BINS
-                        held = self._judging[start : start + JUDGING_BINS]
+                        start = slot * TIME_BINS
+                        held = self._judging[start : start + TIME_BINS]
                         judging = [a + b for a, b in zip(judging, held, strict=True)]
             buckets.append(
                 Bucket(

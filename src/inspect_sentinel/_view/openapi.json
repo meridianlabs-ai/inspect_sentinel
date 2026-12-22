@@ -100,6 +100,23 @@
           }
         }
       }
+    },
+    "/api/monitors": {
+      "get": {
+        "operationId": "monitors",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiMonitors"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -523,6 +540,172 @@
           "model"
         ],
         "title": "UiModelRole",
+        "type": "object"
+      },
+      "UiMonitor": {
+        "additionalProperties": false,
+        "description": "One monitor instance of the running sentinel at one stage it watches: a row of the Overview page's Monitors table, counted since the server began counting. Each run of the monitor's functions at the stage is counted once, as the runner classified it, so `runs` is `reported + abstained + failed + cancelled`.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "registry_name": {
+            "title": "Registry Name",
+            "type": "string"
+          },
+          "stage": {
+            "enum": [
+              "model_input",
+              "model_output",
+              "tool_call",
+              "tool_result"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "runs": {
+            "title": "Runs",
+            "type": "integer"
+          },
+          "reported": {
+            "title": "Reported",
+            "type": "integer"
+          },
+          "abstained": {
+            "title": "Abstained",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "cancelled": {
+            "title": "Cancelled",
+            "type": "integer"
+          },
+          "working_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Working P50"
+          },
+          "working_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Working P95"
+          },
+          "mean_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mean Score"
+          },
+          "scores": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Scores",
+            "type": "array"
+          },
+          "out_of_range": {
+            "title": "Out Of Range",
+            "type": "integer"
+          },
+          "last_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UiMonitorFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "registry_name",
+          "stage",
+          "runs",
+          "reported",
+          "abstained",
+          "failed",
+          "cancelled",
+          "working_p50",
+          "working_p95",
+          "mean_score",
+          "scores",
+          "out_of_range",
+          "last_failure"
+        ],
+        "title": "UiMonitor",
+        "type": "object"
+      },
+      "UiMonitorFailure": {
+        "additionalProperties": false,
+        "description": "The last run of a monitor that raised.",
+        "properties": {
+          "exception": {
+            "title": "Exception",
+            "type": "string"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exception",
+          "at"
+        ],
+        "title": "UiMonitorFailure",
+        "type": "object"
+      },
+      "UiMonitors": {
+        "additionalProperties": false,
+        "description": "How each monitor of the running sentinel has fared since the server began counting, as the Overview page's Monitors table shows it: counts only, naming no call, run or eval, and holding no explanation, exception message or score of any one call.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/UiMonitor"
+            },
+            "title": "Monitors",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "monitors"
+        ],
+        "title": "UiMonitors",
         "type": "object"
       },
       "UiProcess": {
