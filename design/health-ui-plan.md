@@ -26,7 +26,7 @@ These were the plan's own calls. All were built as proposed.
 - **Routes.** On its port, the app is served at `/` and its API under `/api/`. The port answers the plain-text `GET /health` too, as every port does.
 - **Names.** The options are `--ui-port` and `--ui-host` (`ui_port` and `ui_host` in the `server` stanza) and the variable is `INSPECT_SENTINEL_UI_TOKEN`.
 - **Tabs.** The header shows only the tabs that are built: Overview and Configuration.
-- **The built app is kept in Git LFS**, as Scout's is.
+- **The built app was kept in Git LFS**, as Scout's is. It no longer is; see "Where the build departed from the plan".
 - **Configuration was the first page**, then Overview, section by section from top to bottom.
 
 The open questions of health-ui.md that were left to the pages (refresh interval, bucket sizes, `busy` as an error, notice dismissal) are closed there.
@@ -108,6 +108,7 @@ Three changes followed the steps: ts-mono #1048 committed the generated types as
 ## Where the build departed from the plan
 
 - **The token is optional on the server's own machine.** The plan had the server refuse to start with `--ui-port` and no token. As built, the port listens on `127.0.0.1` by default and needs no token there; the token is required only when `--ui-host` is beyond the machine. The conditions under which this keeps an agent out are in [sidecar.md](sidecar.md), section 10.
+- **The built app is checked in as ordinary files, not in Git LFS.** It was built in LFS and moved out afterwards, because an install from a git commit got LFS's placeholder files instead of the app, and the server could not serve them.
 - **The schema is an OpenAPI file**, not a JSON Schema file like `eval_endpoint.schema.json`, so that the app's types are generated with the tool Scout uses.
 - **The task-by-task plan for stages 1 and 2** was a working document, `health-ui-stages-1-2.md`, and was removed when stage 2 merged. It is in this repository's history.
 

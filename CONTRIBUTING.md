@@ -91,9 +91,9 @@ The shim's gRPC code in `src/inspect_sentinel/sidecar/envoy/_proto` is generated
 
 ## The health UI's frontend
 
-The health UI (`--ui-port`, described under "The Health UI" in `docs/server.qmd`) is a web app, `apps/sentinel` in [ts-mono](https://github.com/meridianlabs-ai/ts-mono). ts-mono is mounted here as a git submodule at `src/inspect_sentinel/_view/ts-mono`, and the built app is checked in at `src/inspect_sentinel/_view/dist`, in Git LFS.
+The health UI (`--ui-port`, described under "The Health UI" in `docs/server.qmd`) is a web app, `apps/sentinel` in [ts-mono](https://github.com/meridianlabs-ai/ts-mono). ts-mono is mounted here as a git submodule at `src/inspect_sentinel/_view/ts-mono`, and the built app is checked in at `src/inspect_sentinel/_view/dist`, as ordinary files.
 
-**Python-only work** needs neither Node nor the submodule. It does need Git LFS, so that the built app in your checkout is the real files rather than LFS pointers, which the server can't serve. [Install Git LFS](https://git-lfs.com/) and run `git lfs install` before you clone. In a checkout made without it, run `git lfs install` and then `git lfs pull`.
+**Python-only work** needs neither Node nor the submodule: the built app comes with every checkout.
 
 **Frontend work** needs the submodule and its dependencies:
 

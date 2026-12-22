@@ -68,9 +68,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          # No Git LFS: the built health UI (src/inspect_sentinel/_view/dist)
-          # is left as pointers, which no test needs. py-build checks that the
-          # wheel holds the real build.
       - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
@@ -185,8 +182,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # the built health UI (src/inspect_sentinel/_view/dist) is in Git LFS
-          lfs: true
       # The build toolchain that publish.yaml uses, pinned with hashes. To
       # update the file, see publish.yaml. No Actions cache, so that the
       # locked install below, which uses the same setup, matches.
@@ -225,8 +220,8 @@ jobs:
         # checkout root.
         run: |
           .venv/bin/python -I -c "import inspect_sentinel, inspect_scout; print('Package imported successfully')"
-      # The wheel must hold the built health UI, not the LFS pointers a
-      # checkout without LFS leaves, and none of the frontend's source.
+      # The wheel must hold the built health UI, and none of the frontend's
+      # source.
       - name: Verify the wheel holds the built health UI
         env:
           WHEEL: ${{ steps.build.outputs.wheel }}
@@ -240,7 +235,7 @@ jobs:
                   sys.exit(f"::error::{index} is not in the wheel")
               first = wheel.read(index).split(b"\n", 1)[0].strip()
           if first.lower() != b"<!doctype html>":
-              sys.exit(f"::error::{index} is not the built app (first line {first[:80]!r}); is Git LFS checked out?")
+              sys.exit(f"::error::{index} is not the built app (first line {first[:80]!r})")
           source = [name for name in names if "ts-mono" in name]
           if source:
               sys.exit(f"::error::the wheel holds ts-mono: {source[:5]}")
@@ -307,9 +302,6 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-          # No Git LFS download: the built health UI
-          # (src/inspect_sentinel/_view/dist) is left as pointers, which the
-          # dist check below compares through Git LFS's clean filter.
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -353,8 +345,7 @@ jobs:
         run: pnpm turbo run build --filter=sentinel --force
 
       # The build copies apps/sentinel/dist into _view/dist only when it finds
-      # this repository, and says nothing when it does not. Unless the copy
-      # is whole, files left as LFS pointers would compare equal below.
+      # this repository, and says nothing when it does not.
       - name: Check the build was copied into dist
         working-directory: src/inspect_sentinel/_view/ts-mono
         run: |
@@ -364,17 +355,9 @@ jobs:
             exit 1
           fi
 
-      # Git compares each built file with the checked-in pointer through Git
-      # LFS's clean filter, which hashes the file into a pointer and needs no
-      # LFS objects. Configured here rather than assumed from the runner's
-      # image: without it every built file would differ from its pointer.
-      - name: Configure Git LFS's clean filter
-        run: git lfs install --local --skip-smudge
-
       # --intent-to-add so that a file the build adds shows in the diff too.
       - name: Check dist is up-to-date
         run: |
-          # reproducing this by hand, trust `git diff`, not `git status`: LFS pointers and real files differ in size
           git add --intent-to-add src/inspect_sentinel/_view/dist
           if ! git diff --exit-code src/inspect_sentinel/_view/dist
           then
