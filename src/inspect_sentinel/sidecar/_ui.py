@@ -46,7 +46,6 @@ from ._ui_roles import RoleCounts
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
 
-_LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
 _POLICY_FILE = "content-security-policy.json"
 _FRAME_ANCESTORS_NONE = "frame-ancestors 'none'"
 _HEADERS = {
@@ -69,13 +68,7 @@ def built_app(dist: Path = DIST) -> Path:
     index = dist / "index.html"
     if not index.is_file():
         raise ValueError(
-            f"{dist} has no built UI: there is no index.html in it. Run `git lfs pull` to fetch it, or build the health UI's frontend into it."
-        )
-    with index.open("rb") as file:
-        start = file.read(len(_LFS_POINTER))
-    if start == _LFS_POINTER:
-        raise ValueError(
-            f"{index} is a Git LFS pointer: run `git lfs pull` to fetch the built UI."
+            f"{dist} has no built UI: there is no index.html in it. Build the health UI's frontend into it."
         )
     return dist
 

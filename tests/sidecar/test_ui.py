@@ -54,11 +54,6 @@ STARTED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 INDEX = "<!DOCTYPE html><html><head><title>Sentinel UI</title></head></html>\n"
 ASSET = "console.log('app');\n"
 SECRET = "secret beside the dist"
-LFS_POINTER = (
-    "version https://git-lfs.github.com/spec/v1\n"
-    "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n"
-    "size 12345\n"
-)
 DIRECTIVES = {
     "default-src": ["'none'"],
     "script-src": ["'self'", "'sha256-abc='"],
@@ -833,21 +828,10 @@ async def test_no_answer_is_handed_to_another_site(
     assert answer_headers["cross-origin-resource-policy"] == "same-origin"
 
 
-def test_a_dist_that_was_never_fetched_is_refused(tmp_path: Path) -> None:
-    dist = _dist(tmp_path)
-    (dist / "index.html").write_text(LFS_POINTER)
-
-    with pytest.raises(ValueError, match="git lfs pull"):
-        built_app(dist)
-    with pytest.raises(ValueError, match="git lfs pull"):
-        _app(dist)
-
-
 def test_a_missing_dist_is_refused(tmp_path: Path) -> None:
     for refuse in (built_app, _app):
-        with pytest.raises(ValueError, match="no built UI") as refused:
+        with pytest.raises(ValueError, match="no built UI"):
             refuse(tmp_path / "dist")
-        assert "git lfs pull" in str(refused.value)
 
 
 def test_a_dist_without_index_is_refused(tmp_path: Path) -> None:
@@ -892,7 +876,6 @@ def test_a_dist_without_a_policy_is_refused(tmp_path: Path) -> None:
                 "directives": {"script-src": ["'none'"], "Script-Src": ["*"]},
             }
         ),
-        LFS_POINTER,
     ],
 )
 def test_a_malformed_policy_is_refused(tmp_path: Path, policy: str) -> None:

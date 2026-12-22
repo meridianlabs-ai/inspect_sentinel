@@ -1,3 +1,48 @@
-version https://git-lfs.github.com/spec/v1
-oid sha256:ac3b0356aa66bae432a22ed1d3f33cd0acdd9585a30ac41bf212d9773213c18e
-size 766
+{
+  "version": 1,
+  "directives": {
+    "default-src": [
+      "'none'"
+    ],
+    "script-src": [
+      "'self'",
+      "'sha256-3isBcscJzfDRXtTSk9wlrUDDVPdz1nMvu1eI/3HgT3I='",
+      "'sha256-hTEVLGs7U/evjCQ3XH4NKheOkIqC/G7OvOjQBCIXFrw='",
+      "'wasm-unsafe-eval'"
+    ],
+    "worker-src": [
+      "'self'"
+    ],
+    "style-src-elem": [
+      "'self'"
+    ],
+    "style-src-attr": [
+      "'unsafe-inline'"
+    ],
+    "img-src": [
+      "'self'",
+      "data:"
+    ],
+    "media-src": [
+      "data:"
+    ],
+    "font-src": [
+      "'self'"
+    ],
+    "connect-src": [
+      "'self'"
+    ],
+    "object-src": [
+      "'none'"
+    ],
+    "frame-src": [
+      "'none'"
+    ],
+    "base-uri": [
+      "'none'"
+    ],
+    "form-action": [
+      "'none'"
+    ]
+  }
+}

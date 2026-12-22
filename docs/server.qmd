@@ -376,7 +376,7 @@ A mistake in setting up the UI stops the server as it starts. The last line of t
 | `--ui-host is empty: give the address the health UI listens on.` | Leave `--ui-host` out for `127.0.0.1`, or give an address. |
 | `The health UI listens beyond this machine (--ui-host 0.0.0.0), and needs a token in INSPECT_SENTINEL_UI_TOKEN.` | Set the variable to a token of at least 16 characters, as in [Signing In](#health-ui-sign-in), or leave `--ui-host` at `127.0.0.1`. |
 | `The health UI's token in INSPECT_SENTINEL_UI_TOKEN must be at least 16 characters.` | Make a longer token, as in [Signing In](#health-ui-sign-in). |
-| `… has no built UI: there is no index.html in it.` or `… is a Git LFS pointer` | The server was installed from a checkout of the repository without its built UI. Install [Git LFS](https://git-lfs.com/), then run `git lfs install` and `git lfs pull` in the checkout. A package installed with `pip` includes the built UI. |
+| `… has no built UI: there is no index.html in it.` | The server's installation is missing its built UI. A package installed with `pip`, from PyPI or from a commit of the repository, includes it; reinstall the package. |
 
 ## Glossary {#glossary}
 
