@@ -15,7 +15,7 @@ from starlette.applications import Starlette
 from starlette.types import Message
 from uvicorn.config import LOGGING_CONFIG
 
-from inspect_sentinel.sidecar import Handler, _serve, _ui
+from inspect_sentinel.sidecar import Handler, Pass, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
 from inspect_sentinel.sidecar._ui import built_app, ui_app
@@ -31,7 +31,7 @@ from inspect_sentinel.sidecar._ui_models import (
     UiStatus,
     UiVersions,
 )
-from tests.sidecar._traffic import weather_rule
+from tests.sidecar._traffic import message, reply, request, weather, weather_rule
 
 TOKEN = "a-long-enough-token-for-the-health-ui"
 STARTED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -71,7 +71,7 @@ CONFIGURATION = UiConfiguration(
     generate_config=None,
     endpoints=[],
 )
-API = ["/api/status", "/api/configuration", "/api/in-flight"]
+API = ["/api/status", "/api/configuration", "/api/in-flight", "/api/calls"]
 
 
 def _dist(root: Path) -> Path:
@@ -681,6 +681,7 @@ _PATHS = [
     ("GET", "/api/status"),
     ("GET", "/api/configuration"),
     ("GET", "/api/in-flight"),
+    ("GET", "/api/calls"),
     ("GET", "/assets/app-abc123.js"),
     ("GET", LOGIN_PATH),
     ("POST", "/api/status"),
@@ -1213,3 +1214,35 @@ def test_port_zero_for_the_ui_and_another_is_not_a_clash(served_ui: Path) -> Non
     listeners = apps(Handler(weather_rule()), port=0, ui_port=0)
 
     assert [listener.port for listener in listeners] == [0, 0]
+
+
+@pytest.mark.anyio
+async def test_the_ui_counts_the_calls_that_end_once_it_is_built(
+    tmp_path: Path,
+) -> None:
+    # a server with no UI counts nothing, so a call before it isn't counted
+    handler = Handler(weather_rule())
+
+    async def rejected(id: str) -> None:
+        assert await handler.request(request(id, user_text=id)) == Pass()
+        await handler.reply(reply(message(weather("Tokyo")), id=id))
+
+    await rejected("before")
+    app = ui_app(
+        handler,
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+    await rejected("after")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/calls", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    assert (answered.json()["calls"], answered.json()["reject"]) == (1, 1)

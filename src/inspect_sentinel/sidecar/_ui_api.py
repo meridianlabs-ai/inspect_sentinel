@@ -1,12 +1,24 @@
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import get_args
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ._handler import Handler
-from ._ui_models import API_PREFIX, UiConfiguration, UiInFlight, UiStatus
+from ._ui_calls import WINDOWS, CallCounts
+from ._ui_models import (
+    API_PREFIX,
+    DEFAULT_WINDOW,
+    UiCalls,
+    UiCallsBucket,
+    UiConfiguration,
+    UiError,
+    UiInFlight,
+    UiStatus,
+    Window,
+)
 
 
 def read_status(
@@ -36,10 +48,41 @@ def read_in_flight(handler: Handler) -> UiInFlight:
     )
 
 
+def read_calls(counts: CallCounts, window: Window) -> UiCalls:
+    _, span = WINDOWS[window]
+    buckets = [
+        UiCallsBucket(
+            start=datetime.fromtimestamp(bucket.start, timezone.utc),
+            calls=bucket.calls,
+            terminate=bucket.terminate,
+            reject=bucket.reject,
+            errors=bucket.errors,
+        )
+        for bucket in counts.window(window)
+    ]
+    return UiCalls(
+        window=window,
+        bucket_seconds=span,
+        since=datetime.fromtimestamp(counts.since, timezone.utc),
+        calls=sum(bucket.calls for bucket in buckets),
+        terminate=sum(bucket.terminate for bucket in buckets),
+        reject=sum(bucket.reject for bucket in buckets),
+        errors=sum(bucket.errors for bucket in buckets),
+        buckets=buckets,
+    )
+
+
+_WINDOWS: dict[str, Window] = {window: window for window in get_args(Window)}
+_BAD_WINDOW = UiError(
+    error=f"The window must be given once, as one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
+)
+
+
 def api_routes(
     status: Callable[[], UiStatus],
     configuration: UiConfiguration,
     in_flight: Callable[[], UiInFlight],
+    calls: Callable[[Window], UiCalls],
 ) -> list[Route]:
     async def get_status(request: Request) -> JSONResponse:
         return JSONResponse(
@@ -58,8 +101,24 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_calls(request: Request) -> JSONResponse:
+        given = request.query_params.getlist("window") or [DEFAULT_WINDOW]
+        # given twice is refused rather than one of them taken
+        window = _WINDOWS.get(given[0]) if len(given) == 1 else None
+        if window is None:
+            return JSONResponse(
+                _BAD_WINDOW.model_dump(mode="json"),
+                status_code=400,
+                headers={"cache-control": "no-store"},
+            )
+        return JSONResponse(
+            calls(window).model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     return [
         Route(f"{API_PREFIX}/status", get_status, methods=["GET"]),
         Route(f"{API_PREFIX}/configuration", get_configuration, methods=["GET"]),
         Route(f"{API_PREFIX}/in-flight", get_in_flight, methods=["GET"]),
+        Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
     ]

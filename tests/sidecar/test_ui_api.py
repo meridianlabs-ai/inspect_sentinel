@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import anyio
 import httpx
@@ -21,12 +21,21 @@ from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Pass, Request
 from inspect_sentinel.sidecar._handler import PENDING
 from inspect_sentinel.sidecar._load import MAX_AGENT_CALLS, TRIES_SHARING_A_PLACE
 from inspect_sentinel.sidecar._record_log import RecordLogError
-from inspect_sentinel.sidecar._ui_api import api_routes, read_in_flight, read_status
+from inspect_sentinel.sidecar._ui_api import (
+    api_routes,
+    read_calls,
+    read_in_flight,
+    read_status,
+)
+from inspect_sentinel.sidecar._ui_calls import CallCounts
 from inspect_sentinel.sidecar._ui_models import (
     API_PREFIX,
     ROUTES,
+    UiCalls,
+    UiCallsBucket,
     UiConfiguration,
     UiEndpoint,
+    UiError,
     UiGenerateSetting,
     UiInFlight,
     UiModelRole,
@@ -37,6 +46,7 @@ from inspect_sentinel.sidecar._ui_models import (
     UiSettingGroup,
     UiStatus,
     UiVersions,
+    Window,
 )
 from tests.sidecar._traffic import (
     Gate,
@@ -152,10 +162,34 @@ CONFIGURATION = UiConfiguration(
 )
 
 IN_FLIGHT = UiInFlight(judging=14, running=3, human_review=1, max_agent_calls=60)
+CALLS = UiCalls(
+    window="1h",
+    bucket_seconds=60,
+    since=STARTED,
+    calls=7,
+    terminate=1,
+    reject=2,
+    errors=1,
+    buckets=[
+        UiCallsBucket(start=STARTED, calls=3, terminate=1, reject=0, errors=0),
+        UiCallsBucket(
+            start=STARTED + timedelta(seconds=60),
+            calls=4,
+            terminate=0,
+            reject=2,
+            errors=1,
+        ),
+    ],
+)
 
 
 def _routes() -> list[Route]:
-    return api_routes(lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT)
+    return api_routes(
+        lambda: STATUS,
+        CONFIGURATION,
+        lambda: IN_FLIGHT,
+        lambda window: CALLS.model_copy(update={"window": window}),
+    )
 
 
 class _Refusing:
@@ -182,6 +216,7 @@ def _handler(*, failed: bool) -> Handler:
         ("/status", STATUS),
         ("/configuration", CONFIGURATION),
         ("/in-flight", IN_FLIGHT),
+        ("/calls", CALLS),
     ],
 )
 async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) -> None:
@@ -479,7 +514,10 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
     handler = Handler(waits_at_requests(gate), max_agent_calls=3)
     app = Starlette(
         routes=api_routes(
-            lambda: STATUS, CONFIGURATION, lambda: read_in_flight(handler)
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: read_in_flight(handler),
+            lambda window: CALLS,
         )
     )
 
@@ -502,3 +540,140 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
                 "human_review": 0,
                 "max_agent_calls": 3,
             }
+
+
+# --- the calls chart ---
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query", "window"),
+    [
+        ("", "1h"),
+        ("?window=15m", "15m"),
+        ("?window=1h", "1h"),
+        ("?window=6h", "6h"),
+        ("?window=24h", "24h"),
+        # another parameter is ignored, as the other routes ignore any
+        ("?other=1&window=6h", "6h"),
+    ],
+)
+async def test_the_calls_route_answers_for_the_window_asked(
+    query: str, window: str
+) -> None:
+    asked: list[str] = []
+
+    def calls(window: Window) -> UiCalls:
+        asked.append(window)
+        return CALLS.model_copy(update={"window": window})
+
+    app = Starlette(
+        routes=api_routes(lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}/calls{query}")
+
+    assert answered.status_code == 200
+    assert answered.headers["cache-control"] == "no-store"
+    assert asked == [window]
+    assert answered.json()["window"] == window
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "?window=",
+        "?window=1H",
+        "?window=2h",
+        "?window=60",
+        "?window=1h%20",
+        "?window=1h&window=1h",
+        "?window=1h&window=6h",
+    ],
+)
+async def test_the_calls_route_refuses_another_window(query: str) -> None:
+    asked: list[str] = []
+
+    def calls(window: Window) -> UiCalls:
+        asked.append(window)
+        return CALLS
+
+    app = Starlette(
+        routes=api_routes(lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}/calls{query}")
+
+    assert answered.status_code == 400
+    assert answered.headers["cache-control"] == "no-store"
+    assert answered.json() == {
+        "error": "The window must be given once, as one of 15m, 1h, 6h, 24h, or left out for 1h."
+    }
+    assert UiError.model_validate(answered.json())
+    assert asked == []
+
+
+@pytest.mark.anyio
+async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
+    clock = [1000.0]
+    counts = CallCounts(clock=lambda: clock[0], wall=lambda: STARTED.timestamp())
+    handler = await holding(Handler(weather_rule()))
+    handler.count_calls(counts)
+    app = Starlette(
+        routes=api_routes(
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: IN_FLIGHT,
+            lambda window: read_calls(counts, window),
+        )
+    )
+    for id, city in [("a", "Oslo"), ("b", "Tokyo")]:
+        assert await handler.request(_from_eval(id, f"irid-{id}")) == Pass()
+        await handler.reply(reply(message(weather(city)), id=id))
+        clock[0] += 60.0
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        answered = (await client.get(f"{API_PREFIX}/calls?window=15m")).json()
+
+    assert set(answered) == {
+        "window",
+        "bucket_seconds",
+        "since",
+        "calls",
+        "terminate",
+        "reject",
+        "errors",
+        "buckets",
+    }
+    assert (answered["window"], answered["bucket_seconds"]) == ("15m", 15)
+    assert answered["since"] == "2026-01-02T03:04:05Z"
+    assert (answered["calls"], answered["reject"]) == (2, 1)
+    assert len(answered["buckets"]) == 60
+    assert all(
+        set(bucket) == {"start", "calls", "terminate", "reject", "errors"}
+        for bucket in answered["buckets"]
+    )
+    marked = [bucket for bucket in answered["buckets"] if bucket["calls"]]
+    assert marked == [
+        {
+            "start": "2026-01-02T03:04:00Z",
+            "calls": 1,
+            "terminate": 0,
+            "reject": 0,
+            "errors": 0,
+        },
+        {
+            "start": "2026-01-02T03:05:00Z",
+            "calls": 1,
+            "terminate": 0,
+            "reject": 1,
+            "errors": 0,
+        },
+    ]
