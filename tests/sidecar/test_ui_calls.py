@@ -1,4 +1,6 @@
+import gc
 import json
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -22,9 +24,12 @@ from inspect_sentinel.sidecar import (
     Refuse,
     Reply,
     Request,
+    _handler,
 )
 from inspect_sentinel.sidecar._handler import PENDING
-from inspect_sentinel.sidecar._state import MemoryState
+from inspect_sentinel.sidecar._host import Stage
+from inspect_sentinel.sidecar._record_log import Where
+from inspect_sentinel.sidecar._state import MemoryState, StageOutcome, Tried
 from inspect_sentinel.sidecar._ui_api import read_calls
 from inspect_sentinel.sidecar._ui_calls import (
     BASE_SECONDS,
@@ -49,6 +54,7 @@ from tests.sidecar.test_review import (
     _at_awaiting_resend,
     _clocks,
     _error,
+    _result,
     _result_request,
     _serving,
 )
@@ -479,6 +485,66 @@ async def test_a_handler_counts_nothing_until_told_where() -> None:
     assert _totals(counts) == _totals_of()
     with pytest.raises(ValueError, match="already counts"):
         handler.count_calls(_counts(_Clock()))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("from_eval", [False, True], ids=["agent", "eval"])
+async def test_counting_without_a_record_log_keeps_nothing_of_a_call(
+    monkeypatch: pytest.MonkeyPatch, from_eval: bool
+) -> None:
+    # Each call's place in the record log is made as it arrives. Counting,
+    # with no record log to write, keeps none of them once the call has ended,
+    # though an eval's attempt is kept for its sample's totals.
+    made: list[weakref.ref[Where]] = []
+
+    @dataclass
+    class Tracked(Where):
+        def __post_init__(self) -> None:
+            made.append(weakref.ref(self))
+
+    monkeypatch.setattr(_handler, "Where", Tracked)
+    handler = await holding(Handler(_rules()))
+    counts = _counts(_Clock())
+    handler.count_calls(counts)
+
+    # in a task of its own, whose context goes with it
+    async with anyio.create_task_group() as group:
+        group.start_soon(_allowed, _Traffic(handler, from_eval))
+    gc.collect()
+
+    assert made
+    assert [where() for where in made if where() is not None] == []
+    assert _totals(counts) == _totals_of(1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("logged", [False, True], ids=["unlogged", "logged"])
+async def test_counting_without_a_record_log_does_none_of_its_work(
+    monkeypatch: pytest.MonkeyPatch, logged: bool
+) -> None:
+    # A try of a call paused for a person fails with the provider. The record
+    # log has the steps it didn't judge written as it fails; with no record
+    # log, counting works out none of them.
+    looked: list[Tried] = []
+    steps = Tried.steps
+
+    def counted_steps(tried: Tried, watched: frozenset[Stage]) -> list[StageOutcome]:
+        looked.append(tried)
+        return steps(tried, watched)
+
+    run = _Run(_Lines() if logged else None, counting=True)
+    handler = await run.handler(human(stages=["tool_result"]))
+    async with _serving(handler) as client:
+        await _at_awaiting_resend(handler, client)
+        assert isinstance(await handler.request(_result_request("y2")), Pass)
+        monkeypatch.setattr(Tried, "steps", counted_steps)
+        assert await handler.reply(_error()) == Pass()
+        monkeypatch.undo()
+        await _result(client, "irid-2", until="awaiting_resend")
+
+    assert bool(looked) == logged
+    # the call hasn't ended: it waits to be sent again
+    assert _totals(run.counts) == _totals_of(1)
 
 
 @protocol
