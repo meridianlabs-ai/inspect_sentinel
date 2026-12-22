@@ -290,7 +290,7 @@ class Attempt:
     on_settled: Callable[[Attempt], None] | None = field(
         default=None, repr=False, compare=False
     )
-    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
+    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended, and counts the call for the health UI. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
 
     end_logged: bool = field(default=False, repr=False, compare=False)
     """Whether the record log has the attempt's `end` entry, which it has once."""
