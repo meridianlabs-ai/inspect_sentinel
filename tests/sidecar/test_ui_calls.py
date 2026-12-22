@@ -428,34 +428,69 @@ async def test_a_call_through_the_handler_counts_as_it_ended(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("ends", "counted"),
-    [
-        ("judging timeout", _totals_of(1, errors=1)),
-        # cut off: not the sentinel's failure
-        ("client gone", _totals_of(1)),
-    ],
-)
-async def test_a_call_whose_judging_ends_unfinished_counts_as_it_ended(
-    ends: str, counted: dict[str, int]
-) -> None:
-    timeout = ends == "judging timeout"
-    handler = Handler(_never_finishes(), judging_timeout=0.05 if timeout else None)
+async def test_a_call_whose_judging_times_out_counts_as_an_error() -> None:
+    handler = Handler(_never_finishes(), judging_timeout=0.05)
     counts = _counts(_Clock())
     handler.count_calls(counts)
 
-    with anyio.fail_after(10):
-        if timeout:
-            with pytest.raises(JudgingTimeoutError):
-                await handler.request(_asking("a"))
+    with anyio.fail_after(10), pytest.raises(JudgingTimeoutError):
+        await handler.request(_asking("a"))
+
+    assert _totals(counts) == _totals_of(1, errors=1)
+
+
+@protocol
+def _never_finishes_a_turn() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep_forever()
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["request", "reply"])
+@pytest.mark.parametrize("from_eval", [False, True], ids=["agent", "eval"])
+async def test_a_call_whose_client_goes_while_it_is_judged_counts_once(
+    stage: str, from_eval: bool
+) -> None:
+    # A serving handler judges an eval's call in a task of its own, which
+    # outlives the exchange; a call no eval names is judged in the exchange.
+    # Either way the client going counts the call once, cut off, once its
+    # judging has unwound.
+    sentinel = _never_finishes() if stage == "request" else _never_finishes_a_turn()
+    handler = await holding(Handler(sentinel))
+    counts = _counts(_Clock())
+    handler.count_calls(counts)
+    traffic = _Traffic(handler, from_eval)
+
+    async def judged() -> None:
+        # the stage whose judging never finishes
+        if stage == "request":
+            await traffic.asks()
         else:
+            await handler.reply(reply(message(weather("Oslo")), id="a"))
+
+    with anyio.fail_after(10):
+        async with handler.serving():
+            if stage == "reply":
+                await traffic.asks()
             async with anyio.create_task_group() as group:
-                group.start_soon(handler.request, _asking("a"))
+                group.start_soon(judged)
+                while handler.in_flight().judging == 0:
+                    await anyio.sleep(0.01)
                 await anyio.wait_all_tasks_blocked()
+                # not counted while it is judged
                 assert _totals(counts) == _totals_of()
                 group.cancel_scope.cancel()
+            while _totals(counts)["calls"] == 0:
+                await anyio.sleep(0.01)
+            await _unwound(handler)
+            await anyio.wait_all_tasks_blocked()
 
-    assert _totals(counts) == counted
+    # cut off: a call, and not the sentinel's failure
+    assert _totals(counts) == _totals_of(1)
 
 
 @pytest.mark.anyio
