@@ -2,6 +2,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import pairwise
 from typing import Any, cast, get_args
 
@@ -13,9 +14,17 @@ from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
-from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Pass, Refuse, Request
+from inspect_sentinel._types import Protocol, Sentinels
+from inspect_sentinel.sidecar import (
+    Handler,
+    JudgingTimeoutError,
+    Pass,
+    Refuse,
+    Reply,
+    Request,
+)
 from inspect_sentinel.sidecar._handler import PENDING
+from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._ui_api import read_calls
 from inspect_sentinel.sidecar._ui_calls import (
     BASE_SECONDS,
@@ -24,6 +33,7 @@ from inspect_sentinel.sidecar._ui_calls import (
     CallCounts,
 )
 from inspect_sentinel.sidecar._ui_models import Window
+from inspect_sentinel.sidecar._wire import UnreadableError
 from tests.sidecar._traffic import (
     Gate,
     holding,
@@ -34,6 +44,13 @@ from tests.sidecar._traffic import (
     waits_at_requests,
     weather,
     weather_rule,
+)
+from tests.sidecar.test_review import (
+    _at_awaiting_resend,
+    _clocks,
+    _error,
+    _result_request,
+    _serving,
 )
 
 # a quarter past ten, 7 seconds into a 15-second span
@@ -485,8 +502,13 @@ class _Run:
     counting: bool
     counts: CallCounts = field(default_factory=lambda: _counts(_Clock()))
     handlers: list[Handler] = field(default_factory=list[Handler])
+    seen: list[dict[str, int]] = field(default_factory=list[dict[str, int]])
+    """The counts as a scenario saw them along the way."""
 
-    async def handler(self, sentinel: Protocol, **settings: Any) -> Handler:
+    def note(self) -> None:
+        self.seen.append(_totals(self.counts))
+
+    async def handler(self, sentinel: Sentinels, **settings: Any) -> Handler:
         handler = await holding(Handler(sentinel, record_log=self.lines, **settings))
         if self.counting:
             handler.count_calls(self.counts)
@@ -601,6 +623,57 @@ async def _busy_then_sent_again(run: _Run, from_eval: bool) -> None:
         await handler.reply(reply(message(weather("Oslo")), id=id))
 
 
+async def _expired_then_answered(run: _Run, late: Reply) -> None:
+    # A person approved a tool result, the eval sent its call again, and the
+    # provider took longer than the sample expiry: the sweep closes the call
+    # as expired, and then the provider's answer arrives, for a request the
+    # handler no longer keeps.
+    with pytest.MonkeyPatch.context() as patch:
+        now = _clocks(patch)
+        handler = await run.handler(
+            human(stages=["tool_result"]), state=MemoryState(expiry=10)
+        )
+        async with _serving(handler) as client:
+            await _at_awaiting_resend(handler, client)
+            assert isinstance(await handler.request(_result_request("y2")), Pass)
+            run.note()
+            now[0] += 10
+            assert handler.sweep() == (1, 0)
+            run.note()
+            if late.status == 200:
+                with pytest.raises(UnreadableError, match="no longer keeps"):
+                    await handler.reply(late)
+            else:
+                # a provider's error is passed on unjudged
+                assert await handler.reply(late) == Pass()
+
+
+_LATE: dict[str, Reply] = {
+    "reply": reply(
+        message({"type": "text", "text": "It rains."}, stop_reason="end_turn"),
+        id="y2",
+    ),
+    "provider error": _error(),
+}
+"""What arrives for a call after it was closed as expired."""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late", list(_LATE))
+@pytest.mark.parametrize("logged", [False, True], ids=["unlogged", "logged"])
+async def test_a_call_closed_as_expired_counts_once_however_late_its_answer(
+    late: str, logged: bool
+) -> None:
+    run = _Run(_Lines() if logged else None, counting=True)
+
+    await _expired_then_answered(run, _LATE[late])
+
+    # the call before it, then the expired call, and nothing for the answer
+    # that came too late
+    assert run.seen == [_totals_of(1), _totals_of(2)]
+    assert _totals(run.counts) == _totals_of(2)
+
+
 def _simple(scenario: Scenario, from_eval: bool) -> Callable[[_Run], Awaitable[None]]:
     async def run(run: _Run) -> None:
         await scenario(_Traffic(await run.handler(_rules()), from_eval))
@@ -650,6 +723,10 @@ _SCENARIOS: dict[str, Callable[[_Run], Awaitable[None]]] = {
     },
     "busy then sent again (agent)": lambda run: _busy_then_sent_again(run, False),
     "busy then sent again (eval)": lambda run: _busy_then_sent_again(run, True),
+    **{
+        f"expired, then a late {late}": partial(_expired_then_answered, late=answer)
+        for late, answer in _LATE.items()
+    },
     **{name: scenario for name, (scenario, _) in _TRIES.items()},
 }
 
@@ -698,8 +775,9 @@ async def test_counting_calls_leaves_the_record_log_as_it_was(name: str) -> None
 
     without, counting = ([_steady(e) for e in run.entries()] for run in runs)
     assert counting == without
-    # and the calls counted are those the record log has end
+    # and the calls counted are those the record log has end, each once: an
+    # answer that arrives after its call was closed has an end of its own
     ends = [e for e in runs[1].entries() if e["type"] == "end"]
-    assert _totals(runs[1].counts)["calls"] == sum(
-        1 for e in ends if e["state"] != "discarded"
+    assert _totals(runs[1].counts)["calls"] == len(
+        {e["exchange"] for e in ends if e["state"] != "discarded"}
     )

@@ -956,7 +956,7 @@ class Handler:
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
 
-        A call is counted where the record log writes its `end` entry, whether or not the handler writes one: each try of an eval's call, and each exchange of a call no eval names, once it has ended, but for a try that joined a call already paused for a person, which the call's own end counts.
+        A call is counted where the record log writes its `end` entry, whether or not the handler writes one: each try of an eval's call, and each exchange of a call no eval names, once it has ended, but for a try that joined a call already paused for a person, which the call's own end counts, and for a reply to a request the handler no longer keeps, as one whose call was closed as expired before it came, which was counted as it closed.
 
         Args:
             counts: Where to count them.
@@ -1226,6 +1226,13 @@ class Handler:
             if held is not None
             else Tried(standing=Standing(request_passed=True))
         )
+        # How an exchange no eval follows ended. A reply to a request the
+        # handler doesn't keep has an end of its own in the record log, but is
+        # no call of its own in the health UI's counts: a call closed before
+        # its reply came, as one that expired is, was counted as it closed.
+        close = partial(
+            self._close_unnamed, where, tried, reply=read, call=held is not None
+        )
         ended = False
         # The reply is judged in what its try has left. A reply to a request the
         # handler doesn't keep is never judged, and is timed only so that it is counted.
@@ -1273,9 +1280,7 @@ class Handler:
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    self._close_unnamed(
-                        where, tried, reply=read, unjudged=_not_judged(ex)
-                    )
+                    close(unjudged=_not_judged(ex))
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its reply was judged (see below). It
@@ -1305,21 +1310,16 @@ class Handler:
             if attempt is None or held is None:
                 ended = True
                 if not succeeded(reply.status):
-                    self._close_unnamed(
-                        where, tried, reply=read, unjudged="provider_error"
-                    )
+                    close(unjudged="provider_error")
                 elif not isinstance(answer, Refuse):
-                    self._close_unnamed(where, tried, reply=read, outcome="proceed")
+                    close(outcome="proceed")
                 elif held is None or held.exchange.ended:
-                    self._close_unnamed(
-                        where,
-                        tried,
-                        reply=read,
+                    close(
                         outcome="terminate",
                         unjudged="terminated",
                     )
                 else:
-                    self._close_unnamed(where, tried, reply=read, outcome="reject")
+                    close(outcome="reject")
                 return answer
             if attempt.settled.is_set():
                 # The model call was closed while its reply was judged, for example
@@ -1360,13 +1360,10 @@ class Handler:
             except anyio.get_cancelled_exc_class():
                 if not ended:
                     # its caller went away
-                    self._close_unnamed(where, tried, reply=read, unjudged="cut_off")
+                    close(unjudged="cut_off")
                 raise
             if not ended:
-                self._close_unnamed(
-                    where,
-                    tried,
-                    reply=read,
+                close(
                     outcome="terminate",
                     unjudged="terminated",
                 )
@@ -3881,13 +3878,14 @@ class Handler:
         outcome: str | None = None,
         unjudged: str | None = None,
         reply: Exchange | None = None,
+        call: bool = True,
     ) -> None:
         # An exchange no eval follows has come to an end: the steps it didn't
         # judge, worked out as an eval's attempt's are so that the two read
         # alike, and how it ended, with what its judging took and what its
-        # `reply`, where one was read, was billed. It is a call, counted for
-        # the health UI as it ends.
-        if self._calls is not None:
+        # `reply`, where one was read, was billed. Where it is a `call`, it is
+        # counted for the health UI as it ends.
+        if call and self._calls is not None:
             self._calls.ended(outcome, unjudged if outcome is None else None)
         if self._entries is None:
             return
