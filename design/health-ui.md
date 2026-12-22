@@ -211,7 +211,7 @@ A card with one table, one row per endpoint monitors may call with `Host.fetch`.
 | Errors | Calls that failed |
 | p95 | 95th percentile call time |
 
-If the server has no endpoints, omit the card.
+If the server has no endpoints, omit the card. Since the server started. See "The endpoints route".
 
 Model roles and Endpoints sit side by side, with Model roles taking most of the width, and stack on a narrow screen.
 
@@ -327,6 +327,26 @@ The Model roles table reads `GET /api/model-roles`. Like the monitors route, it 
 **Never sent.** No prompt, reply, error message, header, API key, base URL or the pool's key; nothing that names a call, session, sample, eval or agent. Only counts, and each role's name and model, as the configuration already shows them.
 
 **Memory and cost.** Fixed when counting starts: four counts for each role and for `other`, and one for each pool. A server with no `--ui-port` counts nothing: the host has nowhere to count and checks only that. Counting a call is a dictionary lookup and a few integer additions as it begins and ends, with nothing awaited and no lock, and nothing in it can raise; each call's pool key is read once, as the host has always read it for the call's settings. What is written to the record log is as it would be without counting.
+
+### The endpoints route
+
+The Endpoints table reads `GET /api/endpoints`. Like the monitors and model roles routes, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Rows.** One for each endpoint of the server's host, in the order `/api/configuration`'s `endpoints` lists them, whether or not it has been called, with its `name` as there. The endpoints don't change while the server runs, so the rows are fixed when counting starts. With no endpoint configured, `endpoints` is empty, and the app omits the card. A host other than the server's own, as one given from Python, isn't counted: `endpoints` is `null`.
+
+| Field | What it is |
+|---|---|
+| `calls` | Calls made to the endpoint: each `Host.fetch` a monitor or protocol made, counted once it has ended, however it ended, as the record log writes one entry of a run's `fetches` for it. A call the host sent again, as the endpoint's `max_retries` allows, counts once, whatever its attempts. A call the monitor got wrong however the endpoint is configured (a `timeout` that isn't positive, a header that belongs to the host, a parameter the URL already has, or a body that can't be sent as JSON) raises before any request, isn't written to the record log, and isn't counted. |
+| `errors` | Calls that raised a `FetchError`, whatever its `kind`: `method_not_allowed`, raised before any request is sent; `connection`; `timeout`, even where an earlier attempt returned a status; and `too_large`. They are among `calls`. A response returned is not an error, whatever its status, as a 404, or a 503 after the retries were used up: `fetch` returns a status rather than raising it, for the monitor to judge, and the record log writes it as a status, not an error. A call cancelled, as when a sibling decided `terminate` or the judging ran out of time, is not an error. |
+| `p50`, `p95` | The median and 95th percentile time of the calls that were sent and returned or raised, in seconds, from the monitor's call to `fetch` until it was answered, with every retry and every wait before one, as the monitor waited for it and as the record log writes a fetch's `time`. Read from bins of time, ten a decade from a millisecond to 1000 seconds, as the judging time is, and so within a factor of 1.26 of the exact value; a time under a millisecond reads as under a millisecond, and one of 1000 seconds or more as 1000. `null` where no call was sent and returned or raised. A cancelled call's time is not counted, as it didn't finish, and nor is that of a call refused before any request was sent, as for a method not allowed (its `FetchError` has no attempts), so that many refusals can't make an endpoint look fast; it is still a call and an error. |
+
+A call naming an endpoint the host doesn't have raises `unknown_endpoint` and is counted nowhere: it has no row, nothing was sent, and counting it under the name would let a monitor's code add rows. `since` says when counting began, as for the calls route.
+
+**Where the counts come from.** The host counts each call itself, in the one place every call to an endpoint passes through, around the call to its endpoints: it reads a monotonic clock as the call begins and, as it ends, counts it by how it ended, as the runner records it for the record log: returned, raised a `FetchError`, or cancelled. Anything else raised, as a `ValueError`, is neither recorded nor counted. Each exception is raised as it would be without counting, unchanged.
+
+**Never sent.** No URL, with or without `${NAME}` replaced, no header's name or value, no environment variable's value, no query, no request or response body, no status and no error's message, which names the URL as written; nothing that names a call, session, sample, eval or agent. Only counts and times, and each endpoint's name, as the configuration already shows it.
+
+**Memory and cost.** Fixed when counting starts: for each endpoint, two counts and 62 eight-byte counts of time, 496 bytes of array. A server with no `--ui-port` counts nothing: the host has nowhere to count and checks only that. Counting a call is at most two readings of the clock, a dictionary lookup and a few integer additions, with nothing awaited and no lock, and nothing in it can raise. What is written to the record log is as it would be without counting. Reading the route reads the percentiles from each row's bins.
 
 ## Configuration
 
@@ -526,11 +546,9 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 ### What the server does not hold today
 
-The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's, the monitors' and the model roles' counts. None of the following exists in memory:
+The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's, the monitors', the model roles' and the endpoints' counts. Everything the pages show is held now.
 
-- Per-endpoint call counters.
-
-The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), each endpoint's calls, errors and p50 and p95 call time, since the server started (see "The endpoints route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 

@@ -37,6 +37,8 @@ from inspect_sentinel.sidecar._ui_models import (
     UiCallsBucket,
     UiConfiguration,
     UiEndpoint,
+    UiEndpoints,
+    UiEndpointUse,
     UiError,
     UiGenerateSetting,
     UiInFlight,
@@ -278,6 +280,14 @@ MODEL_ROLES = UiModelRoles(
     other=UiModelUse(calls=2, failed=0, input_tokens=120, output_tokens=4),
 )
 
+ENDPOINTS = UiEndpoints(
+    since=STARTED,
+    endpoints=[
+        UiEndpointUse(name="classifier", calls=812, errors=4, p50=0.21, p95=0.94),
+        UiEndpointUse(name="scorer", calls=0, errors=0, p50=None, p95=None),
+    ],
+)
+
 
 def _routes() -> list[Route]:
     return api_routes(
@@ -287,6 +297,7 @@ def _routes() -> list[Route]:
         lambda window: CALLS.model_copy(update={"window": window}),
         lambda: MONITORS,
         lambda: MODEL_ROLES,
+        lambda: ENDPOINTS,
     )
 
 
@@ -317,6 +328,7 @@ def _handler(*, failed: bool) -> Handler:
         ("/calls", CALLS),
         ("/monitors", MONITORS),
         ("/model-roles", MODEL_ROLES),
+        ("/endpoints", ENDPOINTS),
     ],
 )
 async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) -> None:
@@ -620,6 +632,7 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             lambda window: CALLS,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
         )
     )
 
@@ -677,6 +690,7 @@ async def test_the_calls_route_answers_for_the_window_asked(
             calls,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
         )
     )
     async with httpx.AsyncClient(
@@ -718,6 +732,7 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
             calls,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
         )
     )
     async with httpx.AsyncClient(
@@ -748,6 +763,7 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             lambda window: read_calls(counts, window),
             lambda: MONITORS,
             lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
         )
     )
     for id, city in [("a", "Oslo"), ("b", "Tokyo")]:
@@ -848,6 +864,7 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
             lambda window: CALLS,
             lambda: read_monitors(counts),
             lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
         )
     )
 

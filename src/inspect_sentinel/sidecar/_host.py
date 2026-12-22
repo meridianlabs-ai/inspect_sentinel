@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, TypeAlias
 
+import anyio
 from inspect_ai.model import (
     ChatMessage,
     GenerateConfig,
@@ -22,7 +23,7 @@ from pydantic import ValidationError
 
 from .._context import Context, EvalContext
 from .._endpoints import Endpoints, HostEndpoints
-from .._host import HostNative, HostResponse, HumanAnswer
+from .._host import FetchError, HostNative, HostResponse, HumanAnswer
 from .._report import Decision, Escalations, Failed, Report, Reported
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall, Step
 from .._times import Fetched, FunctionTimes
@@ -33,6 +34,7 @@ from ._inspect_ai import (
     connection_pool_key,
     get_model_input_budget,
 )
+from ._ui_endpoints import EndpointCounts
 from ._ui_roles import RoleCounts, RoleRow
 
 logger = logging.getLogger(__name__)
@@ -300,6 +302,8 @@ class SidecarHost:
         self._pool_numbers: dict[str, int] = {}
         # where each judge model call is counted, once the health UI asks
         self._role_counts: RoleCounts | None = None
+        # where each call to an endpoint is counted, once the health UI asks
+        self._endpoint_counts: EndpointCounts | None = None
         for name, role in (roles or {}).items():
             given = ModelConfig(model=role) if isinstance(role, str) else role
             own = judge_model_settings(given.config, f"The model role {name!r}")
@@ -360,6 +364,19 @@ class SidecarHost:
         if self._role_counts is not None:
             raise ValueError("The host already counts its judge model calls.")
         self._role_counts = counts
+
+    def count_endpoints(self, counts: EndpointCounts) -> None:
+        """Count each call to an endpoint in `counts`, from now on, for the health UI: its endpoint, how it ended and how long it took. Called once, as the UI is built; a host with no UI counts nothing.
+
+        Args:
+            counts: Where to count them, made with the names of `endpoints`.
+
+        Raises:
+            ValueError: If the host already counts its calls to endpoints.
+        """
+        if self._endpoint_counts is not None:
+            raise ValueError("The host already counts its calls to endpoints.")
+        self._endpoint_counts = counts
 
     @property
     def generate_config(self) -> GenerateConfig:
@@ -573,14 +590,39 @@ class SidecarHost:
             headers: Added to the request; where a name clashes with one the operator set, the operator's wins.
             timeout: A time limit for this call, in seconds, which can shorten the endpoint's limit and cannot extend it.
         """
-        return await self._endpoints.fetch(
-            endpoint,
-            method=method,
-            json=json,
-            params=params,
-            headers=headers,
-            timeout=timeout,
-        )
+        counts = self._endpoint_counts
+        if counts is None:
+            return await self._endpoints.fetch(
+                endpoint,
+                method=method,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+        # counted as the record log writes a call to a configured endpoint:
+        # one that returned or raised a `FetchError`, or was cancelled; one
+        # the monitor got wrong, which raises `ValueError` before any request,
+        # isn't written or counted, and a fetch naming an unknown endpoint has
+        # no row. One that raised before any request was sent isn't timed
+        began = counts.began()
+        try:
+            response = await self._endpoints.fetch(
+                endpoint,
+                method=method,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+        except FetchError as ex:
+            counts.ended(endpoint, began, "failed" if ex.attempts > 0 else "refused")
+            raise
+        except anyio.get_cancelled_exc_class():
+            counts.ended(endpoint, began, "cancelled")
+            raise
+        counts.ended(endpoint, began, "returned")
+        return response
 
     async def aclose(self) -> None:
         """Close the pool of connections to the endpoints, if a call made one. A later call makes another."""
