@@ -41,6 +41,9 @@ from inspect_sentinel.sidecar._ui_models import (
     UiGenerateSetting,
     UiInFlight,
     UiModelRole,
+    UiModelRoles,
+    UiModelRoleUse,
+    UiModelUse,
     UiMonitor,
     UiMonitorFailure,
     UiMonitors,
@@ -244,6 +247,37 @@ MONITORS = UiMonitors(
     ],
 )
 
+MODEL_ROLES = UiModelRoles(
+    since=STARTED,
+    roles=[
+        UiModelRoleUse(
+            role="monitor",
+            model="anthropic/claude-haiku-4-5",
+            calls=1204,
+            failed=3,
+            input_tokens=41_200_000,
+            output_tokens=88_000,
+            connections=9,
+            max_connections=10,
+            adaptive_max_connections=None,
+            pool=1,
+        ),
+        UiModelRoleUse(
+            role="reviewer",
+            model="anthropic/claude-sonnet-4-5",
+            calls=0,
+            failed=0,
+            input_tokens=0,
+            output_tokens=0,
+            connections=9,
+            max_connections=10,
+            adaptive_max_connections=None,
+            pool=1,
+        ),
+    ],
+    other=UiModelUse(calls=2, failed=0, input_tokens=120, output_tokens=4),
+)
+
 
 def _routes() -> list[Route]:
     return api_routes(
@@ -252,6 +286,7 @@ def _routes() -> list[Route]:
         lambda: IN_FLIGHT,
         lambda window: CALLS.model_copy(update={"window": window}),
         lambda: MONITORS,
+        lambda: MODEL_ROLES,
     )
 
 
@@ -281,6 +316,7 @@ def _handler(*, failed: bool) -> Handler:
         ("/in-flight", IN_FLIGHT),
         ("/calls", CALLS),
         ("/monitors", MONITORS),
+        ("/model-roles", MODEL_ROLES),
     ],
 )
 async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) -> None:
@@ -583,6 +619,7 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             lambda: read_in_flight(handler),
             lambda window: CALLS,
             lambda: MONITORS,
+            lambda: MODEL_ROLES,
         )
     )
 
@@ -634,7 +671,12 @@ async def test_the_calls_route_answers_for_the_window_asked(
 
     app = Starlette(
         routes=api_routes(
-            lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls, lambda: MONITORS
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: IN_FLIGHT,
+            calls,
+            lambda: MONITORS,
+            lambda: MODEL_ROLES,
         )
     )
     async with httpx.AsyncClient(
@@ -670,7 +712,12 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
 
     app = Starlette(
         routes=api_routes(
-            lambda: STATUS, CONFIGURATION, lambda: IN_FLIGHT, calls, lambda: MONITORS
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: IN_FLIGHT,
+            calls,
+            lambda: MONITORS,
+            lambda: MODEL_ROLES,
         )
     )
     async with httpx.AsyncClient(
@@ -700,6 +747,7 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             lambda: IN_FLIGHT,
             lambda window: read_calls(counts, window),
             lambda: MONITORS,
+            lambda: MODEL_ROLES,
         )
     )
     for id, city in [("a", "Oslo"), ("b", "Tokyo")]:
@@ -799,6 +847,7 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
             lambda: IN_FLIGHT,
             lambda window: CALLS,
             lambda: read_monitors(counts),
+            lambda: MODEL_ROLES,
         )
     )
 

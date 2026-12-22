@@ -33,6 +33,7 @@ from ._inspect_ai import (
     connection_pool_key,
     get_model_input_budget,
 )
+from ._ui_roles import RoleCounts, RoleRow
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +248,12 @@ class _Role:
     settings: GenerateConfig
     """The operator's settings for each call the role makes."""
 
+    pool: int
+    """The number of its model's connection pool, from 1 in the order of the roles."""
+
+    connections: _Connections
+    """Its pool's settings."""
+
 
 class SidecarHost:
     """What a sentinel in a sidecar may do to the outside world: the sidecar's `HostNative`.
@@ -289,6 +296,10 @@ class SidecarHost:
         self._pools: dict[str, tuple[_Connections, str | None]] = {}
         # the monitors already warned that their connection settings are dropped
         self._warned: set[str | None] = set()
+        # the number of each role's pool, by inspect_ai's key for it, from 1
+        self._pool_numbers: dict[str, int] = {}
+        # where each judge model call is counted, once the health UI asks
+        self._role_counts: RoleCounts | None = None
         for name, role in (roles or {}).items():
             given = ModelConfig(model=role) if isinstance(role, str) else role
             own = judge_model_settings(given.config, f"The model role {name!r}")
@@ -305,13 +316,50 @@ class SidecarHost:
                 raise ValueError(
                     f"The model roles {pool[1]!r} and {name!r} share a connection pool, as their provider has it, and set its connections differently. A pool has one setting: give both roles the same adaptive_connections or max_connections, or set it once in generate_config."
                 )
-            self._roles[name] = _Role(model, _call_settings(own))
+            number = self._pool_numbers.setdefault(key, len(self._pool_numbers) + 1)
+            self._roles[name] = _Role(model, _call_settings(own), number, connections)
         self._endpoints = HostEndpoints(endpoints)
 
     @property
     def roles(self) -> dict[str, str]:
         """The model each role generates with."""
         return {name: str(role.model) for name, role in self._roles.items()}
+
+    def role_rows(self) -> list[RoleRow]:
+        """Each role as a row of the health UI's Model roles table, in the order the roles were given: its model, as `roles` names it, and its connection pool's number and limits. A pool has one limit, read here once, from its first role: a pool that neither adapts nor sets a limit has the provider's default for that role's model. Never the pool's key, which can hold a provider's account or address."""
+        # each pool's limit, from the first of its roles, so that every role
+        # of one pool has the same
+        limits: dict[int, int | None] = {}
+        for role in self._roles.values():
+            if role.pool not in limits:
+                limits[role.pool] = _limit(role.model, role.connections)
+        return [
+            RoleRow(
+                role=name,
+                model=str(role.model),
+                pool=role.pool,
+                max_connections=limits[role.pool],
+                adaptive_max_connections=role.connections.adaptive_connections.max
+                if isinstance(
+                    role.connections.adaptive_connections, AdaptiveConcurrency
+                )
+                else None,
+            )
+            for name, role in self._roles.items()
+        ]
+
+    def count_roles(self, counts: RoleCounts) -> None:
+        """Count each judge model call in `counts`, from now on, for the health UI: its role, whether it raised, what it was billed, and that it is in flight in its pool meanwhile. Called once, as the UI is built; a host with no UI counts nothing.
+
+        Args:
+            counts: Where to count them, made with `role_rows()`.
+
+        Raises:
+            ValueError: If the host already counts its calls.
+        """
+        if self._role_counts is not None:
+            raise ValueError("The host already counts its judge model calls.")
+        self._role_counts = counts
 
     @property
     def generate_config(self) -> GenerateConfig:
@@ -350,11 +398,26 @@ class SidecarHost:
             tool_choice: Which of `tools` the model may or must call.
             config: Generation configuration.
         """
-        resolved, settings = self._resolve(model, role)
+        counts = self._role_counts
+        asked = _asked(model, role)
+        # the role a call is counted under: None for one that names no
+        # configured role, counted in `other`
+        counted = asked if asked is not None and asked in self._roles else None
+        try:
+            resolved, settings = self._resolve(model, role)
+        except Exception:
+            # a call that can't reach a model, as one naming a role that isn't
+            # configured, a provider that doesn't exist, or one missing its
+            # API key, ended failed before it began
+            if counts is not None:
+                counts.ended(counted, None, None, failed=True)
+            raise
         noted = _models_used.get()
-        used = ModelUsed(_asked(model, role), str(resolved))
+        used = ModelUsed(asked, str(resolved))
         if noted is not None and used not in noted.called:
             noted.called.append(used)
+        pool: int | None = None
+        failed = False
         # What inspect_ai counts as billed, so a reply from its cache counts
         # nothing. `billing()` fills in `billed.usage` as its block is left,
         # so it is read in this outer `finally`, not one inside the `with`,
@@ -362,16 +425,30 @@ class SidecarHost:
         # call billed before it was cancelled was still billed.
         billed = Billed()
         try:
+            # read once, for the call's pool and for where it is in flight; a
+            # provider whose key raises fails the call, as it always has
+            key = connection_pool_key(resolved)
+            if counts is not None:
+                pool = self._pool_numbers.get(key)
+                counts.began(pool)
             with billing(resolved) as billed:
                 return await resolved.generate(
                     input,
                     tools=tools or [],
                     tool_choice=tool_choice,
-                    config=self._call_config(resolved, settings, config),
+                    config=self._call_config(resolved, settings, config, key),
                 )
+        except Exception:
+            failed = True
+            raise
         finally:
-            if noted is not None and billed.usage is not None:
-                add_usage(noted.billed, used, billed.usage)
+            try:
+                if noted is not None and billed.usage is not None:
+                    add_usage(noted.billed, used, billed.usage)
+            finally:
+                # whatever adding the usage did, the call has ended
+                if counts is not None:
+                    counts.ended(counted, pool, billed.usage, failed=failed)
 
     async def input_budget(
         self,
@@ -419,7 +496,11 @@ class SidecarHost:
         return get_model(model), self._settings
 
     def _call_config(
-        self, model: Model, settings: GenerateConfig, config: GenerateConfig | None
+        self,
+        model: Model,
+        settings: GenerateConfig,
+        config: GenerateConfig | None,
+        key: str | None = None,
     ) -> GenerateConfig:
         # The config a call to a judge model goes to inspect_ai with: the
         # monitor's own over the operator's, and the connection settings of
@@ -442,7 +523,8 @@ class SidecarHost:
             )
         # a model first named at runtime has the settings for every judge model
         pool, _ = self._pools.setdefault(
-            connection_pool_key(model), (self._connections, None)
+            key if key is not None else connection_pool_key(model),
+            (self._connections, None),
         )
         return settings.merge(own).merge(pool.config())
 
@@ -503,6 +585,22 @@ class SidecarHost:
     async def aclose(self) -> None:
         """Close the pool of connections to the endpoints, if a call made one. A later call makes another."""
         await self._endpoints.aclose()
+
+
+def _limit(model: Model, connections: _Connections) -> int | None:
+    # a pool's fixed limit: its own, or, where it neither adapts nor sets one,
+    # the provider's default, which inspect_ai gives it; None where it adapts,
+    # or where the provider's default can't be read
+    if connections.max_connections is not None:
+        return connections.max_connections
+    if connections.adaptive_connections is not False:
+        return None
+    try:
+        # a provider's own override may return what it likes
+        default = model.api.max_connections()
+        return default if default > 0 else None
+    except Exception:
+        return None
 
 
 def _asked(model: str | None, role: str | None) -> str | None:

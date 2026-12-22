@@ -416,6 +416,81 @@ class UiMonitors(BaseModel):
     """Each monitor instance at each stage it watches, in the order of the sentinel tree of `/configuration` and of the stages, whether or not it has run."""
 
 
+class UiModelUse(BaseModel):
+    """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    calls: int
+    """Calls that ended, however they ended."""
+
+    failed: int
+    """Calls that raised an error."""
+
+    input_tokens: int
+    """Input tokens billed."""
+
+    output_tokens: int
+    """Output tokens billed."""
+
+
+class UiModelRoleUse(BaseModel):
+    """One judge model role: a row of the Overview page's Model roles table, counted since the server began counting."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    role: str
+    """The role's name, such as `monitor`, as `/configuration` names it."""
+
+    model: str
+    """The model the role resolves to, as `/configuration` names it."""
+
+    calls: int
+    """Calls made through the role, a monitor's `generate` each, counted once each has ended, however it ended, even one that raised before reaching the model. A call inspect_ai retried counts once, and one answered from inspect_ai's cache counts too."""
+
+    failed: int
+    """Calls that raised an error, as when the provider refused them, inspect_ai gave up retrying, or the model couldn't be reached at all, as for a missing API key. They are among `calls`. A call cancelled, as when its judging ran out of time, is not a failure."""
+
+    input_tokens: int
+    """Input tokens billed for the role's calls, as inspect_ai counts them and the record log writes the judging's usage: a reply from inspect_ai's cache adds none. Some providers count tokens read from or written to their prompt cache apart, and those aren't added here."""
+
+    output_tokens: int
+    """Output tokens billed for the role's calls, counted as `input_tokens` is."""
+
+    connections: int
+    """Calls in flight now in the role's connection pool, whichever role made them, or a monitor naming a model in the pool with `model=`: the calls the host has begun and not ended, waiting for a connection or holding one. Counted by the host, not read from inspect_ai's pool, so it can pass `max_connections` while calls wait for one. Roles of one `pool` show the same number."""
+
+    max_connections: int | None
+    """The pool's limit on connections at once, the same for every role of one `pool`: the one the operator set, or, where the pool neither adapts nor sets one, the provider's default, which inspect_ai gives it, read for the pool's first role. None where the pool adapts its limit, up to `adaptive_max_connections`, or where the provider's default couldn't be read. The operator's value is sent as written, even 0 or less."""
+
+    adaptive_max_connections: int | None
+    """The most connections at once the pool may adapt up to, or None where it doesn't adapt. The limit it has adapted to now isn't sent."""
+
+    pool: int
+    """The role's connection pool, numbered from 1 in the order of the roles. Roles of one number share one pool, and one limit, as models of one provider's account can: the pool's own name isn't sent, as it can hold the account or the provider's address."""
+
+
+class UiModelRoles(BaseModel):
+    """What each judge model role has called since the server began counting, as the Overview page's Model roles table shows it: counts only, naming no call, run or eval, and holding no prompt, reply or error message."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI."""
+
+    roles: list[UiModelRoleUse] | None
+    """Each judge model role, in the order of `/configuration`'s `model_roles`, whether or not it has been called; empty where none is configured, and None for a host other than the server's own, whose calls aren't counted."""
+
+    other: UiModelUse | None
+    """The calls that named a model with `model=` rather than through a configured role, or None for a host other than the server's own."""
+
+
 API_PREFIX = "/api"
 ROUTES: dict[str, type[BaseModel]] = {
     "/status": UiStatus,
@@ -423,6 +498,7 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/in-flight": UiInFlight,
     "/calls": UiCalls,
     "/monitors": UiMonitors,
+    "/model-roles": UiModelRoles,
 }
 
 QUERIES: dict[str, list[dict[str, Any]]] = {

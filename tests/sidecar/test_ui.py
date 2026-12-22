@@ -21,7 +21,7 @@ from inspect_sentinel._protocols import observe_only
 from inspect_sentinel._report import Observation
 from inspect_sentinel._step import BeforeGenerate
 from inspect_sentinel._types import Monitor
-from inspect_sentinel.sidecar import Handler, Pass, _serve, _ui
+from inspect_sentinel.sidecar import Handler, Pass, SidecarHost, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
 from inspect_sentinel.sidecar._ui import built_app, ui_app
@@ -37,7 +37,15 @@ from inspect_sentinel.sidecar._ui_models import (
     UiStatus,
     UiVersions,
 )
-from tests.sidecar._traffic import message, reply, request, weather, weather_rule
+from tests._fakes import FakeHost
+from tests.sidecar._traffic import (
+    asks_judge,
+    message,
+    reply,
+    request,
+    weather,
+    weather_rule,
+)
 
 TOKEN = "a-long-enough-token-for-the-health-ui"
 STARTED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -83,6 +91,7 @@ API = [
     "/api/in-flight",
     "/api/calls",
     "/api/monitors",
+    "/api/model-roles",
 ]
 
 
@@ -695,6 +704,7 @@ _PATHS = [
     ("GET", "/api/in-flight"),
     ("GET", "/api/calls"),
     ("GET", "/api/monitors"),
+    ("GET", "/api/model-roles"),
     ("GET", "/assets/app-abc123.js"),
     ("GET", LOGIN_PATH),
     ("POST", "/api/status"),
@@ -1304,3 +1314,73 @@ def _scores() -> Monitor:
         return Observation.score(0.4)
 
     return check
+
+
+@pytest.mark.anyio
+# inspect_ai calls a model on trio only once it is set up to, as an eval does;
+# the sidecar serves on asyncio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_the_ui_counts_the_judge_model_calls_made_once_it_is_built(
+    tmp_path: Path,
+) -> None:
+    # a server with no UI counts nothing, so a call before it isn't counted
+    handler = Handler(asks_judge(), host=SidecarHost({"monitor": "mockllm/model"}))
+
+    async def judged(id: str) -> None:
+        assert await handler.request(request(id, user_text=id)) == Pass()
+
+    await judged("before")
+    app = ui_app(
+        handler,
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+    await judged("after")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/model-roles", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    assert answered.headers["cache-control"] == "no-store"
+    (row,) = answered.json()["roles"]
+    assert (row["role"], row["model"], row["calls"], row["pool"]) == (
+        "monitor",
+        "mockllm/model",
+        1,
+        1,
+    )
+    assert row["input_tokens"] > 0
+    assert answered.json()["other"]["calls"] == 0
+
+
+@pytest.mark.anyio
+async def test_the_ui_counts_no_judge_model_call_of_another_host(
+    tmp_path: Path,
+) -> None:
+    app = ui_app(
+        Handler(weather_rule(), host=FakeHost()),
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/model-roles", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    assert answered.json() == {
+        "since": "2026-01-02T03:04:05Z",
+        "roles": None,
+        "other": None,
+    }
