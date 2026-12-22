@@ -114,6 +114,15 @@ class CallCounts:
         """
         self._clock = clock
         self._since = wall()
+        # The span the wall clock was in as counting began, and how far into it,
+        # kept apart from the seconds since then until a span is worked out: the
+        # sum, in seconds since the epoch, would round away a tenth of a
+        # microsecond, and with it a call that ended just before a span's end.
+        # So a call is placed exactly to within the float precision of the
+        # monotonic clock's reading.
+        whole = math.floor(self._since)
+        self._first, into = divmod(whole, BASE_SECONDS)
+        self._into = into + (self._since - whole)
         self._anchor = clock()
         self._latest = self._index(self._anchor)
         self._spans = array("q", [-1]) * RING_LENGTH
@@ -211,7 +220,9 @@ class CallCounts:
 
     def _index(self, reading: float) -> int:
         # the span the wall clock was in at this reading of the monotonic one
-        return int((self._since + reading - self._anchor) // BASE_SECONDS)
+        return self._first + int(
+            (self._into + (reading - self._anchor)) // BASE_SECONDS
+        )
 
     def _now(self) -> int:
         # never before the latest span counted, should the clock go back
