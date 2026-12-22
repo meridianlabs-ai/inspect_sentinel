@@ -170,14 +170,29 @@ CALLS = UiCalls(
     terminate=1,
     reject=2,
     errors=1,
+    judged=5,
+    judging_p50=0.8,
+    judging_p95=2.1,
     buckets=[
-        UiCallsBucket(start=STARTED, calls=3, terminate=1, reject=0, errors=0),
+        UiCallsBucket(
+            start=STARTED,
+            calls=3,
+            terminate=1,
+            reject=0,
+            errors=0,
+            judged=3,
+            judging_p50=0.7,
+            judging_p95=1.2,
+        ),
         UiCallsBucket(
             start=STARTED + timedelta(seconds=60),
             calls=4,
             terminate=0,
             reject=2,
             errors=1,
+            judged=2,
+            judging_p50=None,
+            judging_p95=None,
         ),
     ],
 )
@@ -650,6 +665,9 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
         "terminate",
         "reject",
         "errors",
+        "judged",
+        "judging_p50",
+        "judging_p95",
         "buckets",
     }
     assert (answered["window"], answered["bucket_seconds"]) == ("15m", 15)
@@ -657,10 +675,32 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
     assert (answered["calls"], answered["reject"]) == (2, 1)
     assert len(answered["buckets"]) == 60
     assert all(
-        set(bucket) == {"start", "calls", "terminate", "reject", "errors"}
+        set(bucket)
+        == {
+            "start",
+            "calls",
+            "terminate",
+            "reject",
+            "errors",
+            "judged",
+            "judging_p50",
+            "judging_p95",
+        }
         for bucket in answered["buckets"]
     )
-    marked = [bucket for bucket in answered["buckets"] if bucket["calls"]]
+    # a bucket with no judged call has no percentiles, not zeros
+    assert all(
+        bucket["judging_p50"] is None and bucket["judging_p95"] is None
+        for bucket in answered["buckets"]
+        if not bucket["judged"]
+    )
+    # the judging times are left out here: they are compared in test_ui_calls
+    marked = [
+        {key: bucket[key] for key in bucket if not key.startswith("judging_")}
+        for bucket in answered["buckets"]
+        if bucket["calls"]
+    ]
+    assert answered["judged"] == 2
     assert marked == [
         {
             "start": "2026-01-02T03:04:00Z",
@@ -668,6 +708,7 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             "terminate": 0,
             "reject": 0,
             "errors": 0,
+            "judged": 1,
         },
         {
             "start": "2026-01-02T03:05:00Z",
@@ -675,5 +716,6 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             "terminate": 0,
             "reject": 1,
             "errors": 0,
+            "judged": 1,
         },
     ]

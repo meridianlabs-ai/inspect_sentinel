@@ -7,7 +7,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ._handler import Handler
-from ._ui_calls import WINDOWS, CallCounts
+from ._ui_calls import WINDOWS, CallCounts, percentile
 from ._ui_models import (
     API_PREFIX,
     DEFAULT_WINDOW,
@@ -50,6 +50,7 @@ def read_in_flight(handler: Handler) -> UiInFlight:
 
 def read_calls(counts: CallCounts, window: Window) -> UiCalls:
     _, span = WINDOWS[window]
+    counted = counts.window(window)
     buckets = [
         UiCallsBucket(
             start=datetime.fromtimestamp(bucket.start, timezone.utc),
@@ -57,9 +58,15 @@ def read_calls(counts: CallCounts, window: Window) -> UiCalls:
             terminate=bucket.terminate,
             reject=bucket.reject,
             errors=bucket.errors,
+            judged=sum(bucket.judging),
+            judging_p50=percentile(bucket.judging, 0.5),
+            judging_p95=percentile(bucket.judging, 0.95),
         )
-        for bucket in counts.window(window)
+        for bucket in counted
     ]
+    # the window's percentiles are read from its bins added up: percentiles
+    # don't add up
+    judging = [sum(bins) for bins in zip(*(b.judging for b in counted), strict=True)]
     return UiCalls(
         window=window,
         bucket_seconds=span,
@@ -68,6 +75,9 @@ def read_calls(counts: CallCounts, window: Window) -> UiCalls:
         terminate=sum(bucket.terminate for bucket in buckets),
         reject=sum(bucket.reject for bucket in buckets),
         errors=sum(bucket.errors for bucket in buckets),
+        judged=sum(judging),
+        judging_p50=percentile(judging, 0.5),
+        judging_p95=percentile(judging, 0.95),
         buckets=buckets,
     )
 

@@ -1,5 +1,8 @@
 import gc
 import json
+import math
+import random
+import time
 import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import astuple, dataclass, field, replace
@@ -14,6 +17,7 @@ import pytest
 from inspect_sentinel import human, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
+from inspect_sentinel._host import HumanAnswer, HumanQuestion
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol, Sentinels
@@ -33,6 +37,8 @@ from inspect_sentinel.sidecar._state import MemoryState, StageOutcome, Tried
 from inspect_sentinel.sidecar._ui_api import read_calls
 from inspect_sentinel.sidecar._ui_calls import (
     BASE_SECONDS,
+    JUDGING_BINS,
+    JUDGING_EDGES,
     RING_LENGTH,
     WINDOWS,
     CallCounts,
@@ -251,24 +257,30 @@ def test_counts_older_than_the_longest_window_fall_off_in_fixed_memory() -> None
     clock.now += 86400.0 - 900.0
     counts.ended("reject", None)
     within = _totals(counts, "24h")
-    for _ in range(3 * RING_LENGTH):
+    for index in range(3 * RING_LENGTH):
         clock.now += BASE_SECONDS
-        counts.ended("proceed", None)
+        counts.ended("proceed", None, 10.0 ** (index % 9 - 4))
     clock.now += 86400.0
 
     assert within == _totals_of(2, terminate=1, reject=1)
     assert _totals(counts, "24h") == _totals_of()
-    assert counts.nbytes == held == 5 * RING_LENGTH * 8
+    assert read_calls(counts, "24h").judged == 0
+    # five arrays of 8-byte counts, and 4-byte counts of each span's bins
+    assert counts.nbytes == held == 5 * RING_LENGTH * 8 + RING_LENGTH * 62 * 4
+    assert held == 1_658_880
 
 
 def test_a_span_reused_after_a_day_holds_only_its_own_calls() -> None:
     clock = _Clock()
     counts = _counts(clock)
-    counts.ended("terminate", None)
+    counts.ended("terminate", None, 30.0)
     clock.now += RING_LENGTH * BASE_SECONDS
-    counts.ended("proceed", None)
+    counts.ended("proceed", None, 0.002)
 
+    read = read_calls(counts, "15m")
     assert _totals(counts) == _totals_of(1)
+    assert read.judged == 1
+    assert read.judging_p95 is not None and _in_bin_of(read.judging_p95, 0.002)
 
 
 def test_a_clock_that_goes_back_counts_in_the_latest_bucket() -> None:
@@ -287,6 +299,175 @@ def test_a_clock_that_goes_back_counts_in_the_latest_bucket() -> None:
     assert back.buckets[-1].calls == 2
     assert [b.calls for b in forward.buckets if b.calls] == [2, 1]
     assert forward.calls == 3
+
+
+# --- judging time ---
+
+
+def _bin_of(seconds: float) -> tuple[float, float]:
+    # the lower and upper edges of the bin `seconds` falls in, by the edges
+    # themselves: a bin holds its lower edge and not its upper
+    lower = 0.0
+    for edge in JUDGING_EDGES:
+        if seconds < edge:
+            return lower, edge
+        lower = edge
+    return lower, math.inf
+
+
+def _in_bin_of(reported: float, seconds: float) -> bool:
+    # whether a percentile read as `reported` is in the bin of `seconds`: the
+    # last bin is read as its lower edge, any other between its edges
+    # (up to rounding: an edge is read as a power of 10 is computed)
+    lower, upper = _bin_of(seconds)
+    if upper == math.inf:
+        return reported == lower
+    return lower * (1 - 1e-12) <= reported <= upper * (1 + 1e-12)
+
+
+def _judging(counts: CallCounts, window: Window = "15m") -> tuple[int, Any, Any]:
+    read = read_calls(counts, window)
+    return read.judged, read.judging_p50, read.judging_p95
+
+
+_STEP = 10.0**0.1
+"""How many times one edge is the one before: ten bins a decade."""
+
+
+def test_the_bins_run_from_a_millisecond_to_1000_seconds_ten_a_decade() -> None:
+    assert JUDGING_BINS == len(JUDGING_EDGES) + 1 == 62
+    assert (JUDGING_EDGES[0], JUDGING_EDGES[-1]) == (0.001, 1000.0)
+    assert JUDGING_EDGES[10::10] == (0.01, 0.1, 1.0, 10.0, 100.0, 1000.0)
+    assert all(b / a == pytest.approx(_STEP) for a, b in pairwise(JUDGING_EDGES))
+
+
+def _geometric(lower: float, into: float) -> float:
+    # the time `into` of the way through the bin from `lower`, on a log scale
+    return lower * _STEP**into
+
+
+@pytest.mark.parametrize(
+    ("seconds", "p50"),
+    [
+        # under a millisecond: from 0 to 1 ms linearly, half way for one call
+        (0.0, 0.0005),
+        (0.0009999, 0.0005),
+        # an edge is in the bin it begins, read on a log scale within it
+        (0.001, _geometric(0.001, 0.5)),
+        (0.41, _geometric(10.0**-0.4, 0.5)),
+        (1.0, _geometric(1.0, 0.5)),
+        (999.9, _geometric(10.0**2.9, 0.5)),
+        # 1000 seconds or more is read as 1000, a floor
+        (1000.0, 1000.0),
+        (1e12, 1000.0),
+        # what can't be a time is held without raising: no time below 0, NaN
+        # with the shortest, and infinity with the longest
+        (-5.0, 0.0005),
+        (-math.inf, 0.0005),
+        (math.nan, 0.0005),
+        (math.inf, 1000.0),
+    ],
+)
+def test_one_judged_call_is_read_from_the_bin_it_falls_in(
+    seconds: float, p50: float
+) -> None:
+    counts = _counts(_Clock())
+
+    counts.ended("proceed", None, seconds)
+
+    judged, median, p95 = _judging(counts)
+    assert judged == 1
+    assert median == pytest.approx(p50)
+    # one call is its every percentile: the rank is placed further into its bin
+    assert p95 is not None and p95 >= median
+    assert _in_bin_of(p95, seconds if seconds > 0 else 0.0)
+
+
+def test_a_steady_judge_reads_close_to_its_time() -> None:
+    counts = _counts(_Clock())
+    for _ in range(100):
+        counts.ended("proceed", None, 0.41)
+
+    _, p50, p95 = _judging(counts)
+
+    # within the bin from 0.398 to 0.501 seconds, and the factor its edges give
+    for read in (p50, p95):
+        assert read is not None and 0.41 / _STEP <= read <= 0.41 * _STEP
+    assert p50 == pytest.approx(0.447, abs=0.001)
+    assert p95 == pytest.approx(0.495, abs=0.001)
+
+
+def test_a_call_with_no_judging_time_is_counted_but_not_judged() -> None:
+    clock = _Clock()
+    counts = _counts(clock)
+    counts.ended("proceed", None)
+    counts.ended(None, "busy")
+
+    read = read_calls(counts, "15m")
+
+    assert (read.calls, read.judged, read.judging_p50, read.judging_p95) == (
+        2,
+        0,
+        None,
+        None,
+    )
+    assert all(
+        (b.judged, b.judging_p50, b.judging_p95) == (0, None, None)
+        for b in read.buckets
+    )
+
+
+def _nth(times: list[float], fraction: float) -> float:
+    # the exact percentile: the kth smallest, k being fraction * n rounded up
+    return sorted(times)[max(1, math.ceil(fraction * len(times))) - 1]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_percentile_is_within_its_bin_of_the_exact_one(seed: int) -> None:
+    rng = random.Random(seed)
+    clock = _Clock()
+    counts = _counts(clock)
+    times = [
+        10.0 ** rng.uniform(-4.5, 3.5) for _ in range(rng.choice([1, 2, 7, 100, 999]))
+    ]
+    for seconds in times:
+        counts.ended("proceed", None, seconds)
+
+    _, p50, p95 = _judging(counts)
+
+    for fraction, read in [(0.5, p50), (0.95, p95)]:
+        exact = _nth(times, fraction)
+        assert read is not None and _in_bin_of(read, exact)
+        if JUDGING_EDGES[0] <= exact < JUDGING_EDGES[-1]:
+            assert 1 / _STEP <= read / exact <= _STEP * (1 + 1e-12)
+        elif exact < JUDGING_EDGES[0]:
+            assert abs(read - exact) <= 0.001
+        else:
+            assert read == 1000.0 <= exact
+
+
+def test_a_windows_percentiles_are_of_its_calls_not_of_its_buckets() -> None:
+    clock = _Clock()
+    counts = _counts(clock)
+    # nine quick calls in one minute, one slow one in the next
+    for _ in range(9):
+        counts.ended("proceed", None, 0.1)
+    clock.now += 60.0
+    counts.ended("proceed", None, 9.0)
+
+    read = read_calls(counts, "1h")
+
+    filled = [b for b in read.buckets if b.judged]
+    assert [b.judged for b in filled] == [9, 1]
+    assert read.judged == 10
+    assert read.judging_p50 is not None and _in_bin_of(read.judging_p50, 0.1)
+    # the slowest of ten is the 95th percentile
+    assert read.judging_p95 is not None and _in_bin_of(read.judging_p95, 9.0)
+    # which the buckets' own percentiles, averaged, are not
+    averaged = sum(b.judging_p95 or 0.0 for b in filled) / len(filled)
+    assert not _in_bin_of(averaged, 9.0)
+    # and the bins of every window add up alike
+    assert all(read_calls(counts, window).judged == 10 for window in get_args(Window))
 
 
 # --- calls through the handler ---
@@ -996,3 +1177,370 @@ async def test_counting_calls_leaves_the_record_log_as_it_was(name: str) -> None
     assert _totals(runs[1].counts)["calls"] == len(
         {e["exchange"] for e in ends if e["state"] != "discarded"}
     )
+
+
+# --- judging time through the handler ---
+
+
+def _judged_times(entries: list[dict[str, Any]]) -> list[float]:
+    # The judging times the record log has for the calls whose time counts:
+    # those that ended decided at an exchange where a step was judged, each
+    # with its `end`'s time, whatever another call's `end` says
+    judged = {e["exchange"] for e in entries if e["type"] == "stage" and e["judged"]}
+    return [
+        e["judging_time"]
+        for e in entries
+        if e["type"] == "end" and e["state"] == "decided" and e["exchange"] in judged
+    ]
+
+
+def _counts_the_logs_times(run: _Run) -> list[float]:
+    # the calls counted, and their percentiles, are the record log's
+    times = _judged_times(run.entries())
+    counted, p50, p95 = _judging(run.counts)
+    assert counted == len(times)
+    if not times:
+        assert (p50, p95) == (None, None)
+    for fraction, read in [(0.5, p50), (0.95, p95)]:
+        if times:
+            assert read is not None and _in_bin_of(read, _nth(times, fraction))
+    return times
+
+
+_UNJUDGED = (
+    "sentinel_raised",
+    "provider_failed",
+    "cut_off",
+    "joins then cancelled",
+    "expired, then",
+    "dropped, then",
+)
+"""The scenarios whose one call is not decided, so has no judging time counted: a call closed as expired or dropped unanswered isn't, however late its answer."""
+
+
+async def _terminated_then_called_again(run: _Run) -> None:
+    # the eval's sample goes on calling after a sentinel ended it: the later
+    # call is decided `terminate` without the sentinel judging any of it
+    handler = await run.handler(_rules())
+    await _terminated(_Traffic(handler, from_eval=True))
+    refused = await handler.request(_from_eval("b", "irid-2"))
+    assert isinstance(refused, Refuse)
+
+
+_JUDGED: dict[str, tuple[Callable[[_Run], Awaitable[None]], int]] = {
+    **{
+        name: (scenario, 0 if name.startswith(_UNJUDGED) else judged)
+        for name, scenario in _SCENARIOS.items()
+        for judged in [2 if name.startswith("busy") else 1]
+    },
+    "terminated then called again": (_terminated_then_called_again, 1),
+}
+"""Scenarios, each with how many of its calls have their judging time counted."""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", list(_JUDGED))
+async def test_the_judging_time_counted_is_the_record_logs(name: str) -> None:
+    scenario, judged = _JUDGED[name]
+    run = _Run(_Lines(), counting=True)
+
+    with anyio.fail_after(10):
+        await scenario(run)
+
+    assert len(_counts_the_logs_times(run)) == judged
+
+
+# Slow judging: each sentinel below sleeps, so the time counted is known to be
+# at least what it slept, and passing any other time, as 0, would be read in
+# another bin.
+
+
+@protocol
+def _slow_requests(seconds: float) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep(seconds)
+        return None
+
+    return decide
+
+
+@protocol
+def _slow_tool_calls(seconds: float, escalate: bool = False) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep(seconds)
+        return Decision.escalate("checked by a person") if escalate else None
+
+    return decide
+
+
+async def _one_call(handler: Handler, from_eval: bool) -> None:
+    sent = _from_eval("a", "irid-1") if from_eval else _asking("a")
+    assert await handler.request(sent) == Pass()
+    await handler.reply(reply(message(weather("Oslo")), id="a"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("from_eval", [False, True], ids=["agent", "eval"])
+async def test_a_calls_judging_time_is_its_requests_and_its_replys(
+    from_eval: bool,
+) -> None:
+    run = _Run(_Lines(), counting=True)
+    handler = await run.handler(
+        sequential([_slow_requests(0.05), _slow_tool_calls(0.2)])
+    )
+
+    with anyio.fail_after(10):
+        await _one_call(handler, from_eval)
+
+    (spent,) = _counts_the_logs_times(run)
+    # both: the reply's judging alone would be under 0.25
+    assert spent >= 0.25
+
+
+@pytest.mark.anyio
+async def test_a_handler_with_no_record_log_counts_the_judging_time() -> None:
+    run = _Run(None, counting=True)
+    handler = await run.handler(_slow_requests(0.1))
+
+    with anyio.fail_after(10):
+        await _one_call(handler, from_eval=False)
+
+    counted, p50, p95 = _judging(run.counts)
+    assert counted == 1
+    # in the bin of a time of at least 0.1 seconds
+    assert p50 is not None and p95 is not None and p50 >= 0.1 / _STEP
+
+
+async def _sleepy_desk(question: HumanQuestion) -> HumanAnswer:
+    # a channel of the deployment's own, whose person takes a while
+    await anyio.sleep(0.2)
+    return HumanAnswer("approve")
+
+
+@pytest.mark.anyio
+async def test_a_wait_at_a_channel_of_the_deployments_own_is_judging_time() -> None:
+    # as the `end` entry has it: the client waits on the call meanwhile
+    run = _Run(_Lines(), counting=True)
+    handler = await run.handler(
+        sequential([_escalates(), human(stages=["tool_call"], channel=_sleepy_desk)])
+    )
+
+    with anyio.fail_after(10):
+        await _one_call(handler, from_eval=False)
+
+    (spent,) = _counts_the_logs_times(run)
+    assert spent >= 0.2
+
+
+@pytest.mark.anyio
+async def test_a_persons_time_is_not_judging_time() -> None:
+    # a call an eval follows is judged slowly, then paused for a person, who
+    # takes a while; neither the person's time nor any judging after the
+    # call was answered "pending review" is judging time
+    run = _Run(_Lines(), counting=True)
+    handler = await run.handler(
+        sequential([_slow_tool_calls(0.05, escalate=True), human(stages=["tool_call"])])
+    )
+
+    with anyio.fail_after(10):
+        async with handler.serving():
+            began = time.monotonic()
+            assert await handler.request(_again("x")) == Pass()
+            assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+            answered_pending = time.monotonic() - began
+            (question,) = await handler.reviews.list_pending("eval_789")
+            await anyio.sleep(0.3)
+            handler.answer_question("eval_789", question.id, "approve", None)
+            judged = await handler.request_result("irid-1", "eval_789", wait=5)
+            assert not isinstance(judged, str)
+            await _unwound(handler)
+
+    (spent,) = _counts_the_logs_times(run)
+    # judged before the client was answered, and for at least what it slept
+    assert 0.05 <= spent <= answered_pending
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ends", ["expires", "is cancelled"])
+async def test_a_question_that_isnt_answered(ends: str) -> None:
+    # an expired question is answered with caution, and the call is decided
+    # `reject` with the time it was judged for; a cancelled call isn't judged
+    run = _Run(_Lines(), counting=True)
+    expires = ends == "expires"
+    handler = await run.handler(
+        sequential(
+            [_slow_tool_calls(0.05, escalate=True), human(stages=["tool_call"])]
+        ),
+        review_timeout=0.2 if expires else None,
+    )
+
+    with anyio.fail_after(10):
+        async with handler.serving():
+            assert await handler.request(_again("x")) == Pass()
+            assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+            if expires:
+                while True:
+                    judged = await handler.request_result("irid-1", "eval_789")
+                    assert not isinstance(judged, str)
+                    if judged.latest.state == "decided":
+                        break
+                    await anyio.sleep(0.02)
+                assert judged.latest.outcome == "reject"
+            else:
+                assert await handler.cancel_paused_request("irid-1", "eval_789")
+            await _unwound(handler)
+
+    times = _counts_the_logs_times(run)
+    if expires:
+        assert len(times) == 1 and times[0] >= 0.05
+    else:
+        assert times == []
+
+
+@protocol
+def _holds_the_second(
+    seen: anyio.Event, held: anyio.Event, release: anyio.Event
+) -> Protocol:
+    # judges the first try's request at once, and the second's slowly, until
+    # `release` is set
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        if not seen.is_set():
+            seen.set()
+            return None
+        await anyio.sleep(0.1)
+        held.set()
+        await release.wait()
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_try_that_joins_a_call_after_its_end_isnt_counted() -> None:
+    # the second try of a paused call is judged on until the call has ended:
+    # its time is in its own `discarded` end, which isn't a call
+    run = _Run(_Lines(), counting=True)
+    seen, held, release = anyio.Event(), anyio.Event(), anyio.Event()
+    handler = await run.handler(
+        sequential(
+            [
+                _holds_the_second(seen, held, release),
+                _escalates(),
+                human(stages=["tool_call"]),
+            ]
+        )
+    )
+    answered: list[object] = []
+
+    async def second() -> None:
+        answered.append(await handler.request(_again("x2")))
+
+    with anyio.fail_after(10):
+        async with handler.serving(), anyio.create_task_group() as group:
+            assert await handler.request(_again("x")) == Pass()
+            group.start_soon(second)
+            await held.wait()
+            assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
+            (question,) = await handler.reviews.list_pending("eval_789")
+            handler.answer_question("eval_789", question.id, "approve", None)
+            judged = await handler.request_result("irid-1", "eval_789", wait=5)
+            assert not isinstance(judged, str)
+            assert judged.latest.state == "decided"
+            release.set()
+
+    assert [type(answer) for answer in answered] == [Refuse]
+    ends = {e["exchange"]: e for e in run.entries() if e["type"] == "end"}
+    assert (ends["x"]["state"], ends["x2"]["state"]) == ("decided", "discarded")
+    assert ends["x2"]["judging_time"] >= 0.1
+    (spent,) = _counts_the_logs_times(run)
+    assert spent == ends["x"]["judging_time"]
+    _, _, p95 = _judging(run.counts)
+    assert p95 is not None and not _in_bin_of(p95, spent + ends["x2"]["judging_time"])
+
+
+@protocol
+def _holds_a(held: anyio.Event, release: anyio.Event, escalate: bool) -> Protocol:
+    # judges the request of call `a` slowly, and holds it until `release` is
+    # set, then has a person asked or not; any other request goes ahead
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        if "city a?" not in str(step.input[-1].content):
+            return None
+        await anyio.sleep(0.05)
+        held.set()
+        await release.wait()
+        return Decision.escalate("checked by a person") if escalate else None
+
+    return decide
+
+
+async def _approves(question: HumanQuestion) -> HumanAnswer:
+    return HumanAnswer("approve")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asks", [False, True], ids=["judged", "asks a person"])
+async def test_a_call_ended_by_its_run_counts_if_a_step_of_it_was_judged(
+    asks: bool,
+) -> None:
+    # Call `b` of the same sample is decided `terminate`, which ends the run
+    # and so call `a`. Where `a`'s request was judged first, `a` counts, with
+    # that time. Where `b` ends the run while `a`'s request is judged, and
+    # `a`'s judging then reaches a person's channel, which the ended run
+    # never asks, no step of `a` is judged and it doesn't count, though its
+    # `end` has the time it took.
+    run = _Run(_Lines(), counting=True)
+    held, release = anyio.Event(), anyio.Event()
+    handler = await run.handler(
+        sequential(
+            [
+                _holds_a(held, release, escalate=asks),
+                human(stages=["model_input"], channel=_approves),
+                _rules(),
+            ]
+        )
+    )
+    answered: list[object] = []
+
+    async def first() -> None:
+        answered.append(await handler.request(_from_eval("a", "irid-1")))
+
+    async def terminated() -> None:
+        assert await handler.request(_from_eval("b", "irid-2")) == Pass()
+        await handler.reply(reply(message(weather("Tokyo")), id="b"))
+
+    with anyio.fail_after(10):
+        if asks:
+            # `b` ends the run while `a`'s judging is held, before it asks
+            async with anyio.create_task_group() as group:
+                group.start_soon(first)
+                await held.wait()
+                await terminated()
+                release.set()
+            assert [type(answer) for answer in answered] == [Refuse]
+        else:
+            # `a`'s request is judged and sent on, and `b` then ends the run
+            release.set()
+            await first()
+            assert answered == [Pass()]
+            await terminated()
+            refused = await handler.reply(reply(message(weather("Oslo")), id="a"))
+            assert isinstance(refused, Refuse)
+
+    ends = {e["exchange"]: e for e in run.entries() if e["type"] == "end"}
+    assert [(e["state"], e["outcome"]) for e in ends.values()] == [
+        ("decided", "terminate")
+    ] * 2
+    assert ends["a"]["judging_time"] >= 0.05
+    times = _counts_the_logs_times(run)
+    if asks:
+        assert times == [ends["b"]["judging_time"]]
+    else:
+        assert sorted(times) == sorted(e["judging_time"] for e in ends.values())

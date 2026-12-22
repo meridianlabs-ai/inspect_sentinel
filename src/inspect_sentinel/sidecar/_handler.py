@@ -3895,7 +3895,11 @@ class Handler:
         # `reply`, where one was read, was billed. Where it is a `call`, it is
         # counted for the health UI as it ends.
         if call and self._calls is not None:
-            self._calls.ended(outcome, unjudged if outcome is None else None)
+            self._calls.ended(
+                outcome,
+                unjudged if outcome is None else None,
+                _judged_for(outcome, tried, tried.judging_time),
+            )
         if self._entries is None:
             return
         # A request refused as busy reached no stage, as an eval's attempt
@@ -3935,7 +3939,11 @@ class Handler:
             return
         attempt.end_logged = True
         if self._calls is not None:
-            self._calls.ended(attempt.outcome, attempt.reason)
+            self._calls.ended(
+                attempt.outcome,
+                attempt.reason,
+                _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
+            )
         where = attempt.where
         if self._entries is None or where is None:
             return
@@ -4235,6 +4243,18 @@ def _run_over(held: Held, run: Run) -> bool:
     return run.refusal is not None or (
         held.named and held.sample_attempt != run.attempt
     )
+
+
+def _judged_for(outcome: str | None, tried: Tried, judging_time: float) -> float | None:
+    # The judging time a call that ended counts in the health UI's judging
+    # time, the one its `end` entry has: only for a call decided, with at
+    # least one step of it judged. One not judged, as refused busy or failed,
+    # has none, and nor has one decided without any step of it judged, as a
+    # call refused because its run had already ended, whatever its `end` says
+    # it took.
+    if outcome is None or not any(stage.judged for stage in tried.stages):
+        return None
+    return judging_time
 
 
 def _note_sample_ended(attempt: Attempt | None, refusal: Refuse) -> None:
