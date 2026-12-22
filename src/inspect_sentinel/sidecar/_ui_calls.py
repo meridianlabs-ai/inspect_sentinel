@@ -68,6 +68,8 @@ class CallCounts:
         # kept apart from the seconds since then until a span is worked out: the
         # sum, in seconds since the epoch, would round away a tenth of a
         # microsecond, and with it a call that ended just before a span's end.
+        # So a call is placed exactly to within the float precision of the
+        # monotonic clock's reading.
         whole = math.floor(self._since)
         self._first, into = divmod(whole, BASE_SECONDS)
         self._into = into + (self._since - whole)
