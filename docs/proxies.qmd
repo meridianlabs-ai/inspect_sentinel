@@ -89,7 +89,7 @@ export ANTHROPIC_BASE_URL=http://localhost:8080
 export OPENAI_BASE_URL=http://localhost:8080/v1
 ```
 
-A Gemini agent that uses google-genai takes Envoy's address as the `base_url` of its client's `http_options`, for the Gemini API and for Vertex AI alike.
+A Gemini agent that uses google-genai takes Envoy's address as the `base_url` of its client's `http_options`, for the Gemini API and for Vertex AI alike. A Vertex AI client must also be given its project and location as arguments, as in `genai.Client(vertexai=True, project=..., location=..., http_options=...)`, or an API key. If it takes them from `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` instead, google-genai sends every request to the bare `base_url`, and Envoy answers with a 404. Inspect's Google provider takes them from the environment unless you run it with `-M project=... -M location=...`.
 
 The server judges a Gemini stream only as server-sent events, which is what google-genai asks for (`streamGenerateContent?alt=sse`). A `streamGenerateContent` request without `alt=sse` is refused with a 400 before it reaches Gemini, whatever the sentinel would decide. Without `alt=sse` Gemini answers with a JSON array, which the server doesn't read. A client that reads the array, such as one of Google's generated REST clients, can call `generateContent` instead.
 
@@ -234,11 +234,11 @@ The server may refuse a call, fail to judge it in time, or be unreachable. This 
 | Any agent, behind LiteLLM | The refusal's status, as LiteLLM's error | 504 if the client's timeout ran out. If `--judging-timeout` ran out, 503, or the call goes through if `unreachable_fallback` is `fail_open` | 503, or the call goes through if `unreachable_fallback` is `fail_open` |
 | An Inspect eval | Acts on the decision, just as it does for a sentinel in the task. Retries a refusal from a busy server as it would a rate limit | Fails the sample, or uses a reply the proxy let through and records why it was not judged | Under `required`, fails the sample. Under `auto`, keeps the model call's result and records the decision as unavailable |
 
-A refused call gets status 400, or the status you set with `--reject-status` when the sentinel rejected every tool call in the reply. A [busy](timeouts-concurrency.qmd#how-many-calls-at-once) server answers 429, which clients retry.
+A refused call gets status 400, or the status you set with `--reject-status` when the reply was refused because the sentinel rejected a tool call in it. If the sentinel rejects any tool call, the server refuses the whole reply when every call was rejected or it can't make all the edits the sentinel decided. On Gemini's own API, `generateContent` and `streamGenerateContent`, it can't take any call out ([Gemini Agents](server.qmd#gemini)). The third reply refused in a row ends the session and gets status 400, whatever `--reject-status` says. A [busy](timeouts-concurrency.qmd#how-many-calls-at-once) server answers 429, which clients retry.
 
 When the server can't judge a call, Envoy answers with an error status. LiteLLM answers with a 503, or lets the call through if `unreachable_fallback` is `fail_open`.
 
-Rejecting one tool call doesn't refuse the whole model call: the server takes that tool call out of the reply, and the model is told the reason on the next request.
+Rejecting one tool call doesn't refuse the whole model call, as long as the server can edit the reply: it takes that tool call out, and the model is told the reason on the next request. Where the server can't make every edit the sentinel decided, it refuses the whole model call instead. On Gemini's own API it always refuses the whole model call. A Gemini model called through LiteLLM's `/chat/completions` or `/v1/messages` is handled as any other model there.
 
 Under `--stream-release early`, part of a reply may already have gone out to the caller. Because the HTTP status has already been sent, the caller learns of a refusal in a different way:
 
@@ -257,7 +257,7 @@ With `--stream-release early`, the server passes the text and reasoning that com
 -   **Text that has gone out can't be recalled.** If the sentinel ends the session, the server fails the turn, but the client already has the turn's opening text. Use `whole` if the sentinel's decisions must be able to withhold that text too.
 -   **A refusal after text has gone out is an error event** in the stream, not a status ([What the Caller Sees](#what-the-caller-sees)).
 -   **The server sends the client keepalives** after each `--keepalive` seconds of silence, so that nothing between the client and the server closes the quiet connection. Provider SDKs ignore the keepalives.
--   **Only a stream the request asked for is released early.** A stream that answers a request without `stream: true` is held back whole and sent no keepalives, and is then refused as a reply the server can't read.
+-   **Only a stream the request asked for is released early.** A request asks for a stream with `stream: true`, or for Gemini by calling `streamGenerateContent`. A stream that answers any other request is held back whole and sent no keepalives, and is then refused as a reply the server can't read.
 -   **Inspect evals and `record_log_fallback: fail_closed` both require `whole`.**
 
 ::: {.callout-note appearance="simple"}
