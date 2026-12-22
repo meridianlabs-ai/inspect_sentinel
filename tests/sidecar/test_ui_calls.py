@@ -585,10 +585,15 @@ class _Run:
 
     lines: _Lines | None
     counting: bool
-    counts: CallCounts = field(default_factory=lambda: _counts(_Clock()))
+    clock: _Clock = field(default_factory=_Clock)
+    """The clock the counts are kept on, which a scenario moves by hand."""
+    counts: CallCounts = field(init=False)
     handlers: list[Handler] = field(default_factory=list[Handler])
     seen: list[dict[str, int]] = field(default_factory=list[dict[str, int]])
     """The counts as a scenario saw them along the way."""
+
+    def __post_init__(self) -> None:
+        self.counts = _counts(self.clock)
 
     def note(self) -> None:
         self.seen.append(_totals(self.counts))
@@ -636,9 +641,11 @@ def _again(id: str) -> Request:
     return replace(_from_eval("x", "irid-1"), id=id)
 
 
-async def _joins_then_approved(run: _Run) -> None:
-    # two tries reach the provider, the first's reply has a person asked,
-    # and the second's joins the paused call, which a person then approves
+async def _joins_then_rejected(run: _Run) -> None:
+    # Two tries reach the provider, the first's reply has a person asked,
+    # and the second's joins the paused call, which a person then rejects a
+    # minute later. The second try ends as it joins, decided `proceed`, and
+    # adds nothing: the call is the first, rejected, in the minute after.
     handler = await run.handler(sequential([_escalates(), human(stages=["tool_call"])]))
     async with handler.serving():
         assert await handler.request(_again("x")) == Pass()
@@ -646,8 +653,9 @@ async def _joins_then_approved(run: _Run) -> None:
         assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
         text = message({"type": "text", "text": "Sunny."}, stop_reason="end_turn")
         assert await handler.reply(reply(text, id="x2")) is PENDING
+        run.clock.now += 60.0
         (question,) = await handler.reviews.list_pending("eval_789")
-        handler.answer_question("eval_789", question.id, "approve", None)
+        handler.answer_question("eval_789", question.id, "reject", None)
         judged = await handler.request_result("irid-1", "eval_789", wait=5)
         assert not isinstance(judged, str)
         assert judged.latest.state == "decided"
@@ -655,11 +663,19 @@ async def _joins_then_approved(run: _Run) -> None:
 
 
 async def _left_behind(run: _Run) -> None:
-    # the first try is judged on while a second try of the call is judged,
-    # sent on and decided; the first then asks nobody, as its call has ended
+    # The first try is judged on while a second try of the call is judged
+    # and sent on, and its lookup of Paris rejected. A minute later the
+    # first asks nobody, as its call has ended, and adds nothing: the call is
+    # the second, rejected.
     asked, release = anyio.Event(), anyio.Event()
     handler = await run.handler(
-        sequential([_holds_the_first(asked, release), human(stages=["model_input"])])
+        sequential(
+            [
+                _holds_the_first(asked, release),
+                _rules(),
+                human(stages=["model_input"]),
+            ]
+        )
     )
     answered: list[object] = []
 
@@ -670,10 +686,11 @@ async def _left_behind(run: _Run) -> None:
         group.start_soon(first)
         await asked.wait()
         assert await handler.request(_again("x2")) == Pass()
-        await handler.reply(reply(message(weather("Oslo")), id="x2"))
+        await handler.reply(reply(message(weather("Paris")), id="x2"))
         judged = await handler.request_result("irid-1", "eval_789", wait=5)
         assert not isinstance(judged, str)
-        assert judged.latest.state == "decided"
+        assert (judged.latest.state, judged.latest.outcome) == ("decided", "reject")
+        run.clock.now += 60.0
         release.set()
     assert [type(answer) for answer in answered] == [Refuse]
 
@@ -766,12 +783,46 @@ def _simple(scenario: Scenario, from_eval: bool) -> Callable[[_Run], Awaitable[N
     return run
 
 
-_TRIES: dict[str, tuple[Callable[[_Run], Awaitable[None]], list[str]]] = {
-    "joins then approved": (_joins_then_approved, ["discarded", "decided"]),
-    "left behind": (_left_behind, ["decided", "discarded"]),
-    "joins then cancelled": (_joins_then_cancelled, ["not_judged"]),
+def _a_minute(
+    before: dict[str, int], after: dict[str, int] | None = None
+) -> list[dict[str, int]]:
+    # the last five buckets of 15 seconds: one a minute ago, and the one now
+    # is in
+    return [before, _totals_of(), _totals_of(), _totals_of(), after or _totals_of()]
+
+
+_TRIES: dict[
+    str, tuple[Callable[[_Run], Awaitable[None]], list[str], list[dict[str, int]]]
+] = {
+    "joins then rejected": (
+        _joins_then_rejected,
+        ["discarded", "decided"],
+        _a_minute(_totals_of(), _totals_of(1, reject=1)),
+    ),
+    "left behind": (
+        _left_behind,
+        ["decided", "discarded"],
+        _a_minute(_totals_of(1, reject=1)),
+    ),
+    "joins then cancelled": (
+        _joins_then_cancelled,
+        ["not_judged"],
+        _a_minute(_totals_of(), _totals_of(1)),
+    ),
 }
-"""Scenarios with a try that joins another's call, each with the states of its `end` entries in order: the call is counted once."""
+"""Scenarios with a try that joins another's call, each with the states of its `end` entries in order, and the last five buckets of 15 seconds as they are counted: the call is counted once, when and as the try that is the call ended, and never as the try that joined it."""
+
+
+def _last_buckets(counts: CallCounts) -> list[dict[str, int]]:
+    return [
+        {
+            "calls": bucket.calls,
+            "terminate": bucket.terminate,
+            "reject": bucket.reject,
+            "errors": bucket.errors,
+        }
+        for bucket in read_calls(counts, "15m").buckets[-5:]
+    ]
 
 
 @pytest.mark.anyio
@@ -780,13 +831,14 @@ _TRIES: dict[str, tuple[Callable[[_Run], Awaitable[None]], list[str]]] = {
 async def test_a_try_that_joins_another_of_its_call_is_not_another_call(
     name: str, logged: bool
 ) -> None:
-    scenario, ends = _TRIES[name]
+    scenario, ends, buckets = _TRIES[name]
     run = _Run(_Lines() if logged else None, counting=True)
 
     with anyio.fail_after(10):
         await scenario(run)
 
-    assert _totals(run.counts)["calls"] == 1
+    assert _last_buckets(run.counts) == buckets
+    assert _totals(run.counts) == next(b for b in buckets if b["calls"])
     if logged:
         assert [e["state"] for e in run.entries() if e["type"] == "end"] == ends
 
@@ -812,7 +864,7 @@ _SCENARIOS: dict[str, Callable[[_Run], Awaitable[None]]] = {
         f"expired, then a late {late}": partial(_expired_then_answered, late=answer)
         for late, answer in _LATE.items()
     },
-    **{name: scenario for name, (scenario, _) in _TRIES.items()},
+    **{name: scenario for name, (scenario, _, _) in _TRIES.items()},
 }
 
 # what differs from one run to the next whatever the handler does: times,
