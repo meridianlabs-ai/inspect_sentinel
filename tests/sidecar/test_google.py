@@ -264,6 +264,57 @@ async def test_a_reply_call_with_no_id_is_never_read() -> None:
         )
 
 
+_CODE = {"executableCode": {"language": "PYTHON", "code": "print(6 * 7)"}}
+_RAN = {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "42"}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    ("parts", "read"),
+    [
+        ((_CODE, _RAN, {"text": "It is 42."}), True),
+        ((_RAN, {"text": "It is 42."}), False),
+        ((_CODE, {"text": "Running it."}, _RAN), False),
+    ],
+    ids=["after its code", "alone", "apart from its code"],
+)
+async def test_the_result_of_code_gemini_ran_is_read_only_after_the_code(
+    parts: tuple[dict[str, Any], ...], read: bool, stream: bool
+) -> None:
+    # inspect_ai's reader takes a result from the part right after the code
+    # and leaves out any other, which the client would still be sent
+    body = _body(*parts, stream=stream)
+    content_type = STREAM if stream else JSON
+    format = _STREAMED if stream else _WHOLE
+    if not read:
+        with pytest.raises(UnreadableError, match="doesn't follow the code"):
+            await read_reply("google", content_type, body, format)
+        return
+    reply = await read_reply("google", content_type, body, format)
+    used = [part for part in reply.message.content if isinstance(part, ContentToolUse)]
+    assert [(part.arguments, part.result) for part in used] == [("print(6 * 7)", "42")]
+
+
+@pytest.mark.anyio
+async def test_a_streamed_call_on_a_candidate_with_a_null_index_is_read() -> None:
+    # protobuf's JSON reads a null as the default, the first candidate, as
+    # google-genai shows it to the client
+    first = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [_call("Paris", "gemini_1")]},
+                "index": None,
+            }
+        ]
+    }
+    body = f"data: {json.dumps(first)}\r\n\r\n".encode() + _streamed({"text": ""})
+
+    reply = await read_reply("google", STREAM, body, _STREAMED)
+
+    assert [call.id for call in reply.message.tool_calls or []] == ["gemini_1"]
+
+
 @pytest.mark.anyio
 async def test_a_call_is_judged_with_the_arguments_it_runs_with() -> None:
     # inspect_ai's reader drops `safety_decision` from any call's arguments,
@@ -559,6 +610,33 @@ def test_a_request_with_a_response_schema_of_each_kind_is_unreadable() -> None:
     body = json.dumps({"contents": [_ASKED], "generationConfig": settings})
 
     with pytest.raises(UnreadableError, match="both"):
+        offered("google", body.encode(), _WHOLE)
+
+
+_SCHEMA = {"type": "object", "properties": {"role": {"type": "string"}}}
+
+
+@pytest.mark.parametrize(
+    ("format", "read"),
+    [
+        ({"text": {"mimeType": "TEXT_PLAIN"}}, True),
+        ([{"text": {"mimeType": "text/plain"}}, {"audio": {"mimeType": "MP3"}}], True),
+        ({"text": {"mimeType": "APPLICATION_JSON", "schema": _SCHEMA}}, False),
+        ([{"text": {"mimeType": "application/json", "schema": _SCHEMA}}], False),
+    ],
+    ids=["plain text", "list", "schema", "schema in a list"],
+)
+def test_a_response_format_is_read_unless_it_holds_a_schema(
+    format: object, read: bool
+) -> None:
+    # Gemini takes a response schema under `responseFormat` too
+    settings = {"responseFormat": format}
+    body = json.dumps({"contents": [_ASKED], "generationConfig": settings})
+
+    if read:
+        offered("google", body.encode(), _WHOLE)
+        return
+    with pytest.raises(UnreadableError, match="responseFormat"):
         offered("google", body.encode(), _WHOLE)
 
 
@@ -872,37 +950,152 @@ async def test_a_changed_call_goes_out_with_its_new_arguments(stream: bool) -> N
     ] == [{"location": "Paris"}, {"location": "Oslo"}]
 
 
+# a function the client declared under the name of Inspect's computer tool,
+# which inspect_ai's provider writes as one of Gemini's computer-use actions
+_COMPUTER = [
+    {
+        "functionDeclarations": [
+            {
+                "name": "computer",
+                "description": "Look up the weather on a computer.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"location": {"type": "STRING"}},
+                },
+            }
+        ]
+    }
+]
+
+
+def _computer(location: str, **more: Any) -> dict[str, Any]:
+    return {
+        "functionCall": {"name": "computer", "args": {"location": location}},
+        **more,
+    }
+
+
+# a turn of signed calls to `computer`, with text between them, as Gemini 3
+# signs a step's first call
+_COMPUTER_TURN = (
+    _computer("Paris", thoughtSignature=_SIGNATURE),
+    {"text": "And now Tokyo."},
+    _computer("Tokyo", thoughtSignature=_SIGNATURE),
+)
+
+
 @pytest.mark.anyio
-async def test_a_response_that_names_no_call_the_request_holds_is_left_unmatched() -> (
-    None
-):
-    # as google-genai's automatic function calling once wrote one: no id
+@pytest.mark.parametrize("action", ["reject", "modify"])
+async def test_a_function_named_computer_goes_back_under_its_own_name(
+    action: str,
+) -> None:
+    handler = Handler(weather_rule(action, "Tokyo"))
+    await handler.request(_request(id="a", tools=_COMPUTER))
+
+    answer = await handler.reply(_reply(_body(*_COMPUTER_TURN, stream=False), id="a"))
+
+    if action == "modify":
+        assert isinstance(answer, Replace)
+        parts = _parts(answer.body, stream=False)
+        calls = [part["functionCall"] for part in parts if "functionCall" in part]
+        assert [(call["name"], call["args"]) for call in calls] == [
+            ("computer", {"location": "Paris"}),
+            ("computer", {"location": "Oslo"}),
+        ]
+        # the client sends the turn back as it ran it, and the model is sent
+        # its own turn
+        ran = {
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": call["id"],
+                        "name": "computer",
+                        "response": {"output": "Sunny."},
+                    }
+                }
+                for call in calls
+            ],
+        }
+        again = await handler.request(
+            _request({"role": "model", "parts": parts}, ran, id="b", tools=_COMPUTER)
+        )
+        assert isinstance(again, Replace)
+        assert _contents(again.body)[1] == {
+            "role": "model",
+            "parts": list(_COMPUTER_TURN),
+        }
+        return
+    assert isinstance(answer, Refuse)
+    again = await handler.request(_request(id="b", tools=_COMPUTER))
+    assert isinstance(again, Replace)
+    turn, results = _contents(again.body)[1:]
+    # each call in its place, with its signature
+    assert turn == {"role": "model", "parts": list(_COMPUTER_TURN)}
+    assert [part["functionResponse"]["name"] for part in results["parts"]] == [
+        "computer",
+        "computer",
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_turn_with_a_call_and_audio_is_unreadable() -> None:
+    # inspect_ai writes audio back only by uploading it, which a turn written
+    # back with a call taken out can't do
+    audio = {"inlineData": {"mimeType": "audio/wav", "data": "aGk="}}
+    turn = {"role": "model", "parts": [audio, _call("Paris", "gemini_1")]}
+    with pytest.raises(UnreadableError, match="media other than an image"):
+        await read_request(
+            "google", json.dumps({"contents": [_ASKED, turn]}).encode(), _WHOLE
+        )
+    # without a call, the turn is never written back, and is read
+    alone = {"role": "model", "parts": [audio]}
+    await read_request(
+        "google", json.dumps({"contents": [_ASKED, alone]}).encode(), _WHOLE
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("matched", [False, True], ids=["alone", "after an end"])
+async def test_a_response_that_names_no_call_the_request_holds_is_left_unmatched(
+    matched: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # as google-genai's automatic function calling once wrote one, and an
+    # agent that builds its responses with `Part.from_function_response`
+    # does: no id
+    unmatched = [
+        {"functionResponse": {"name": "get_weather", "response": {"output": "storm"}}},
+        {
+            "functionResponse": {
+                "id": "gemini_2",
+                "name": "get_weather",
+                "response": {"output": "storm"},
+            }
+        },
+    ]
+    # a result of the call's own, which ends the session
+    ends = {
+        "functionResponse": {
+            "id": "gemini_1",
+            "name": "get_weather",
+            "response": {"output": "storm"},
+        }
+    }
     answer = await Handler(storm_rule()).request(
         _request(
             {"role": "model", "parts": [_call("Paris", "gemini_1")]},
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "name": "get_weather",
-                            "response": {"output": "storm"},
-                        }
-                    },
-                    {
-                        "functionResponse": {
-                            "id": "gemini_2",
-                            "name": "get_weather",
-                            "response": {"output": "storm"},
-                        }
-                    },
-                ],
-            },
+            {"role": "user", "parts": [ends, *unmatched] if matched else unmatched},
         )
     )
 
-    # neither is any call's result, so neither is judged as one
-    assert answer == Pass()
+    # neither is any call's result, so neither is judged as one, and the
+    # log says so, whatever the results judged decide
+    assert (answer == Pass()) != matched
+    assert any(
+        "2 Gemini function response(s) that name no call before them"
+        in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @protocol
@@ -1089,6 +1282,98 @@ def test_the_tools_a_request_offers_are_read() -> None:
             }
         },
     ) == ["get_time"]
+    # it limits the functions alone, and Gemini still searches
+    for mode in ("ANY", "VALIDATED"):
+        assert _offered(
+            declared,
+            {"googleSearch": {}},
+            toolConfig={
+                "functionCallingConfig": {
+                    "mode": mode,
+                    "allowedFunctionNames": ["get_time"],
+                }
+            },
+        ) == ["get_time", "web_search"]
+    # whatever a function is called: the bridge names Google Search
+    # `web_search` too
+    named = {"functionDeclarations": [{"name": "get_time"}, {"name": "web_search"}]}
+    assert _offered(
+        named,
+        {"googleSearch": {}},
+        toolConfig={
+            "functionCallingConfig": {
+                "mode": "VALIDATED",
+                "allowedFunctionNames": ["get_time"],
+            }
+        },
+    ) == ["get_time", "web_search"]
+
+
+def test_what_a_function_says_it_returns_is_read() -> None:
+    # Gemini shows the model a declaration's `response` and
+    # `responseJsonSchema`; google-genai writes `response` on Vertex AI for a
+    # function with a return type
+    declared = {
+        "functionDeclarations": [
+            {"name": "get_time", "response": {"type": "STRING"}},
+            {
+                "name": "get_date",
+                "responseJsonSchema": {
+                    "type": "string",
+                    "description": "Today's date, to be read aloud.",
+                },
+            },
+            {"name": "get_city"},
+        ]
+    }
+    body = json.dumps({"contents": [_ASKED], "tools": [declared]})
+
+    read = offered("google", body.encode(), _WHOLE)
+
+    assert [(tool.name, tool.options) for tool in read.tools] == [
+        ("get_time", {"response": {"type": "string"}}),
+        (
+            "get_date",
+            {
+                "responseJsonSchema": {
+                    "type": "string",
+                    "description": "Today's date, to be read aloud.",
+                }
+            },
+        ),
+        ("get_city", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("allowed", "choice"),
+    [
+        (["get_time"], ["get_time"]),
+        (["get_time", "get_date"], ["get_time", "get_date"]),
+    ],
+    ids=["one", "two"],
+)
+def test_a_validated_mode_offers_the_functions_it_allows_unforced(
+    allowed: list[str], choice: list[str]
+) -> None:
+    # In `VALIDATED` mode the model calls one of the functions allowed, or
+    # answers in text
+    declared = {
+        "functionDeclarations": [
+            *_TOOLS[0]["functionDeclarations"],
+            {"name": "get_time"},
+            {"name": "get_date"},
+        ]
+    }
+    config = {
+        "functionCallingConfig": {"mode": "VALIDATED", "allowedFunctionNames": allowed}
+    }
+    body = json.dumps({"contents": [_ASKED], "tools": [declared], "toolConfig": config})
+
+    read = offered("google", body.encode(), _WHOLE)
+
+    assert [tool.name for tool in read.tools] == choice
+    assert read.tool_choice == "auto"
 
 
 @pytest.mark.parametrize(
@@ -1128,6 +1413,22 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
             {"role": "model", "parts": list(_searched(toolName="search"))},
             {"role": "model", "parts": list(_searched(tool_name="search"))},
             {"role": "user", "parts": list(_searched())},
+            # the result of code Gemini ran, read only right after the code
+            {
+                "role": "model",
+                "parts": [
+                    {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "a"}},
+                    {"text": "b"},
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {"executableCode": {"language": "PYTHON", "code": "print(1)"}},
+                    {"text": "a"},
+                    {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "1"}},
+                ],
+            },
             # a field under both of its names, of which Gemini would read one
             {
                 "role": "user",
@@ -1160,6 +1461,8 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
         "server call with an unread field",
         "server call with an unread field, as the API defines it",
         "server tool in a user's content",
+        "code result alone",
+        "code result apart from its code",
         "a field under both names",
         "a call under both names",
     ],
@@ -1470,13 +1773,28 @@ def _sent(outputs: Sequence[Any]) -> bytes:
     )
 
 
+def _on_vertex(body: bytes) -> bytes:
+    # a stream as Vertex AI writes it, each chunk with the time of the reply
+    chunks = [
+        json.loads(event[len(b"data: ") :])
+        for event in body.split(b"\r\n\r\n")
+        if event
+    ]
+    return b"".join(
+        f"data: {json.dumps(chunk | {'createTime': '2026-12-22T10:00:00.123Z'})}\r\n\r\n".encode()
+        for chunk in chunks
+    )
+
+
 @pytest.mark.anyio
-async def test_text_goes_out_as_it_arrives_and_a_call_under_its_issued_id() -> None:
+@pytest.mark.parametrize("vertex", [False, True], ids=["gemini api", "vertex ai"])
+async def test_text_goes_out_as_it_arrives_and_a_call_under_its_issued_id(
+    vertex: bool,
+) -> None:
     handler = Handler(noting_calls([]), release="early")
     await handler.request(_request(stream=True))
-    reply = _reply(
-        _streamed({"text": "Let me "}, {"text": "check."}, _call("Paris")), stream=True
-    )
+    body = _streamed({"text": "Let me "}, {"text": "check."}, _call("Paris"))
+    reply = _reply(_on_vertex(body) if vertex else body, stream=True)
 
     outputs = await _released(handler, reply)
 

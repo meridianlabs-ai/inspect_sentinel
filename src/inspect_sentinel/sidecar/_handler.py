@@ -3037,6 +3037,8 @@ class Handler:
     ) -> Refuse | None:
         if AfterToolCall not in self._watched:
             return None
+        if held.format in GEMINI_FORMATS:
+            _warn_unmatched(held.run, client)
         made: dict[str, tuple[ChatMessageAssistant, ToolCall, str]] = {}
         for entry in client:
             if isinstance(entry, ChatMessageAssistant):
@@ -3047,9 +3049,11 @@ class Handler:
             found = made.get(entry.tool_call_id or "")
             if found is None and held.format in GEMINI_FORMATS:
                 # A Gemini client can send a response with no id, or one that
-                # names no call the request holds, as google-genai's automatic
-                # function calling once did. It is left unmatched, and judged
-                # as no call's result.
+                # names no call the request holds: google-genai's automatic
+                # function calling once did, and an agent that writes its
+                # responses with `Part.from_function_response` does unless it
+                # copies the call's id onto them. It is left unmatched, and
+                # judged as no call's result.
                 continue
             if found is None:
                 raise UnreadableError(
@@ -4683,3 +4687,22 @@ _ARGUMENTS_HIDDEN = ToolCallContent(
     format="text",
     content="Its arguments are hidden here. A decision acted on this call, and the eval holds it without them. The model is sent them.",
 )
+
+
+def _warn_unmatched(run: str, client: Sequence[ChatMessage]) -> None:
+    # Logs the Gemini function responses that name no call before them, which
+    # no AfterToolCall step is shown, before any result is judged
+    made: set[str] = set()
+    unmatched: list[str] = []
+    for entry in client:
+        if isinstance(entry, ChatMessageAssistant):
+            made.update(call.id for call in entry.tool_calls or [])
+        elif isinstance(entry, ChatMessageTool) and entry.tool_call_id not in made:
+            unmatched.append(entry.function or "")
+    if unmatched:
+        logger.warning(
+            "A request of the run %r holds %d Gemini function response(s) that name no call before them (%s), so no AfterToolCall step is shown them. A client must copy each call's id onto its response.",
+            run,
+            len(unmatched),
+            ", ".join(sorted(set(unmatched))),
+        )

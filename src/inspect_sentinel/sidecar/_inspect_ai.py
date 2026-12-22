@@ -7,16 +7,18 @@ from __future__ import annotations
 
 import functools
 import importlib
+import secrets
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from inspect_ai._util.content import Content
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageTool,
     GenerateConfig,
     Model,
     ModelUsage,
@@ -377,12 +379,39 @@ def google_offered(
             [declaration], cast(Any, _EVERY_PROVIDER), cast(Any, _EVERY_PROVIDER)
         )
 
-    tools = _readable("google", _either(request, "tools", "tools"), read)
-    chosen = _google_tool_config(_either(request, "toolConfig", "tool_config"))
-    allowed = chosen.allowed_names
+    declared: object = _either(request, "tools", "tools")
+    if declared is not None and not isinstance(declared, list):
+        raise UnreadableError("The request's tools are not a list.")
+    # Each tool read on its own, so that a function is told from a tool
+    # Gemini runs itself whatever their names: the bridge names Google
+    # Search `web_search`, which a function may be called too.
+    tools: list[ToolInfo] = []
+    functions: list[bool] = []
+    for group in cast("list[object]", declared or []):
+        alone: list[object] = [group]
+        read_ = _readable("google", alone, read)
+        is_function = isinstance(group, dict) and "functionDeclarations" in group
+        tools += _with_responses(read_, alone) if is_function else read_
+        functions += [is_function] * len(read_)
+    tool_config: object = _either(request, "toolConfig", "tool_config")
+    chosen = _google_tool_config(tool_config)
+    allowed, choice = chosen.allowed_names, chosen.tool_choice
+    validated = _validated_names(tool_config)
+    if validated is not None:
+        # Gemini takes `allowedFunctionNames` in `VALIDATED` mode too, where
+        # the model calls one of those functions or answers in text. The
+        # bridge reads it there as in `AUTO` mode, with one name a forced
+        # call of it, and more no restriction.
+        allowed, choice = validated, "auto"
     _require_allowed_functions_declared(allowed, cast(Any, tools))
     if allowed is not None:
-        tools = [tool for tool in tools if tool.name in allowed]
+        # The list limits the function declarations alone: a tool Gemini
+        # runs itself, such as Google Search, is still offered.
+        tools = [
+            tool
+            for tool, function in zip(tools, functions, strict=True)
+            if tool.name in allowed or not function
+        ]
     # The bridge's reader lowers every `type` it finds in a response schema,
     # the one in a value the schema gives as a default among them. So the
     # schema is kept from it, and parsed as it was prepared, with its types
@@ -391,6 +420,13 @@ def google_offered(
     schemas: dict[str, Any] = {}
     if isinstance(settings, dict):
         given = cast("dict[str, Any]", settings)
+        if _format_schema(given.get("responseFormat")):
+            # Gemini takes a response schema here too, under
+            # `responseFormat.text.schema`, which the bridge doesn't read. The
+            # rest of a response format says how the output is delivered.
+            raise UnreadableError(
+                "The request gives a schema in `responseFormat`, which can't be read."
+            )
         schemas = {
             name: given[name]
             for name in _RESPONSE_SCHEMAS
@@ -420,7 +456,79 @@ def google_offered(
                 else frozenset(),
             ),
         )
-    return tools, chosen.tool_choice, config
+    return tools, choice, config
+
+
+def _format_schema(given: object) -> bool:
+    # whether a Gemini `responseFormat` holds a schema, or can't be read: the
+    # Gemini API gives one format, and google-genai a list of them
+    if given is None:
+        return False
+    for entry in cast("list[object]", given if isinstance(given, list) else [given]):
+        if not isinstance(entry, dict):
+            return True
+        text: object = cast("dict[str, Any]", entry).get("text")
+        if text is None:
+            continue
+        if not isinstance(text, dict):
+            return True
+        if cast("dict[str, Any]", text).get("schema") is not None:
+            return True
+    return False
+
+
+def _declarations(declared: object) -> list[dict[str, Any]]:
+    # each function declaration of a Gemini request's tools
+    found: list[dict[str, Any]] = []
+    for tool in cast("list[object]", declared if isinstance(declared, list) else []):
+        functions: object = (
+            cast("dict[str, Any]", tool).get("functionDeclarations")
+            if isinstance(tool, dict)
+            else None
+        )
+        for function in cast(
+            "list[object]", functions if isinstance(functions, list) else []
+        ):
+            if isinstance(function, dict):
+                found.append(cast("dict[str, Any]", function))
+    return found
+
+
+def _with_responses(tools: list[ToolInfo], declared: object) -> list[ToolInfo]:
+    # A function declaration can describe what the function returns, in
+    # `response` or `responseJsonSchema`, which Gemini shows the model and
+    # the bridge's reader leaves out. google-genai writes `response` for every
+    # function with a return type it is given on Vertex AI. So it is kept in
+    # the tool's options, under the field's name, where a step reads it.
+    responses: dict[str, dict[str, Any]] = {}
+    for given in _declarations(declared):
+        held = {
+            field: given[field]
+            for field in ("response", "responseJsonSchema")
+            if given.get(field) is not None
+        }
+        if held and isinstance(given.get("name"), str):
+            responses[given["name"]] = held
+    return [
+        tool.model_copy(update={"options": {**(tool.options or {}), **held}})
+        if (held := responses.get(tool.name))
+        else tool
+        for tool in tools
+    ]
+
+
+def _validated_names(tool_config: object) -> list[str] | None:
+    # the functions a `VALIDATED` mode allows, where it names any
+    if not isinstance(tool_config, dict):
+        return None
+    calling: object = cast("dict[str, Any]", tool_config).get("functionCallingConfig")
+    if not isinstance(calling, dict):
+        return None
+    given = cast("dict[str, Any]", calling)
+    names: object = given.get("allowedFunctionNames")
+    if given.get("mode") != "VALIDATED" or not isinstance(names, list) or not names:
+        return None
+    return [str(name) for name in cast("list[object]", names)]
 
 
 # a Gemini request's fields for a response schema, and whether each is of
@@ -444,13 +552,74 @@ async def gemini_contents(messages: Sequence[ChatMessage]) -> list[dict[str, Any
         as_chat_messages,
     )
 
+    # The provider writes a call to a function named `computer`, and its
+    # result, as one of Gemini's computer-use actions, since that is the name
+    # of Inspect's own computer tool. A function the client declared under
+    # that name is written under a name of this writing's own, then given its
+    # own name back.
+    stand_in = f"computer_{secrets.token_hex(12)}"
     # The provider's client is used only to upload a file the content names,
-    # which a model's turn and a tool's rejection never hold.
-    written = await as_chat_messages(cast(Any, None), list(messages))
-    return [
+    # which a model's turn and a tool's rejection never hold: a model's turn
+    # that holds media other than an image, with a call, is unreadable.
+    written = await as_chat_messages(
+        cast(Any, None), [_renamed(message, stand_in) for message in messages]
+    )
+    contents = [
         content.model_dump(mode="json", by_alias=True, exclude_none=True)
         for content in written
     ]
+    for content in contents:
+        for part in content.get("parts", []):
+            for kind in ("functionCall", "functionResponse"):
+                held = part.get(kind)
+                if held is not None and held.get("name") == stand_in:
+                    held["name"] = "computer"
+    return contents
+
+
+def _renamed(message: ChatMessage, stand_in: str) -> ChatMessage:
+    # the message, with a call to a function named `computer`, the reasoning
+    # anchor that holds its place and signature, or its result, under the
+    # stand-in name. The provider writes a call in its anchor's place, with
+    # its signature, only where the anchor names the call's function.
+    from inspect_ai._util.content import ContentReasoning
+    from inspect_ai.model._providers._google_reasoning import (  # pyright: ignore[reportMissingTypeStubs]
+        GEMINI_FUNCTION_KEY,
+    )
+
+    if isinstance(message, ChatMessageAssistant) and message.tool_calls:
+        content = message.content
+        if isinstance(content, list):
+            content = [
+                item.model_copy(
+                    update={
+                        "internal": {
+                            **cast("dict[str, Any]", item.internal),
+                            GEMINI_FUNCTION_KEY: stand_in,
+                        }
+                    }
+                )
+                if isinstance(item, ContentReasoning)
+                and isinstance(item.internal, dict)
+                and cast("dict[str, Any]", item.internal).get(GEMINI_FUNCTION_KEY)
+                == "computer"
+                else item
+                for item in content
+            ]
+        return message.model_copy(
+            update={
+                "content": content,
+                "tool_calls": [
+                    replace(call, function=stand_in)
+                    if call.function == "computer"
+                    else call
+                    for call in message.tool_calls
+                ],
+            }
+        )
+    if isinstance(message, ChatMessageTool) and message.function == "computer":
+        return message.model_copy(update={"function": stand_in})
+    return message
 
 
 async def gemini_stream(chunks: Sequence[Any]) -> tuple[Any, bool]:

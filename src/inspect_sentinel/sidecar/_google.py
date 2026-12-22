@@ -194,6 +194,17 @@ async def _output(response: Any) -> ModelOutput:
         content = candidate.content
         parts = cast("list[Any]", (content.parts if content else None) or [])
         _check_server_tools(parts)
+        if any(part.function_call for part in parts) and any(
+            part.inline_data is not None
+            and not (part.inline_data.mime_type or "").startswith("image/")
+            for part in parts
+        ):
+            # inspect_ai writes such media back only by uploading it, which a
+            # turn the sidecar writes back, with a call taken out or changed,
+            # can't do. No Gemini model that writes audio calls functions.
+            raise UnreadableError(
+                "The body holds a model's turn with a function call and media other than an image, which can't be written back."
+            )
         for part in parts:
             call = part.function_call
             if call is None or not call.id:
@@ -221,13 +232,21 @@ def _check_server_tools(parts: list[Any]) -> None:
     # inspect_ai's reader reads them: a call of a search, with the first
     # response after it that has its id, as a server's tool use in the turn's
     # content. It leaves out a call of any other tool, and a response no call
-    # takes, so a turn with either is unreadable. Checked on the turn whole,
-    # as a stream sends a call and its response in chunks of their own.
+    # takes, so a turn with either is unreadable. It reads the result of code
+    # Gemini ran only from the part right after the code, and leaves out any
+    # other. Checked on the turn whole, as a stream sends a call and its
+    # response in chunks of their own.
     from google.genai.types import ToolType
 
     read = {ToolType(tool) for tool in _SERVER_TOOLS}
     awaited: set[str | None] = set()
-    for part in parts:
+    for index, part in enumerate(parts):
+        if part.code_execution_result is not None and (
+            index == 0 or parts[index - 1].executable_code is None
+        ):
+            raise UnreadableError(
+                "The body holds the result of code Gemini ran that doesn't follow the code, which can't be read."
+            )
         call, response = part.tool_call, part.tool_response
         if call is not None:
             if call.tool_type not in read:
@@ -373,17 +392,22 @@ def _response(reply: dict[str, Any]) -> Any:
     # Built as google-genai builds a reply it receives, from a copy, with each
     # call that gives no arguments taking none, as the API means, and a
     # candidate that gives no index the first, as protobuf's JSON leaves out
-    # a field at its default. google-genai leaves out a field it doesn't
-    # know, rather than raising.
+    # a field at its default and reads a null as the default. inspect_ai's
+    # reader skips a candidate whose index is None, which google-genai shows
+    # the client. google-genai leaves out a field it doesn't know, rather
+    # than raising.
     from google.genai.types import GenerateContentResponse
 
     copied = json.loads(json.dumps(reply))
     for candidate in cast("list[dict[str, Any]]", copied.get("candidates") or []):
-        candidate.setdefault("index", 0)
+        if candidate.get("index") is None:
+            candidate["index"] = 0
         for part in _parts(candidate.get("content")):
             call = part.get("functionCall")
             if isinstance(call, dict):
-                cast("dict[str, Any]", call).setdefault("args", {})
+                given = cast("dict[str, Any]", call)
+                if given.get("args") is None:
+                    given["args"] = {}
     try:
         return GenerateContentResponse._from_response(  # pyright: ignore[reportPrivateUsage]
             response=copied, kwargs={}

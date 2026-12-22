@@ -235,7 +235,9 @@ class GeminiTurn:
 
     # what a chunk, its candidate and the candidate's parts can hold for the
     # chunk to go out as it arrives
-    _CHUNK = frozenset({"candidates", "usageMetadata", "modelVersion", "responseId"})
+    _CHUNK = frozenset(
+        {"candidates", "usageMetadata", "modelVersion", "responseId", "createTime"}
+    )
     _CANDIDATE = frozenset({"content", "index"})
     _PART = frozenset({"text", "thought", "thoughtSignature"})
 
