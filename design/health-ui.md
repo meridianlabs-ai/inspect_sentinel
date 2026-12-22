@@ -6,7 +6,7 @@ This packet covers the UI only. It lists the data each page shows, but it does n
 
 ## What this is
 
-A read-only web UI served by the sentinel server (the sidecar) that lets an operator see what the server is doing and how it is configured. It is reached through the model proxy, under the `/sentinel/` prefix the proxy already forwards to the server. The working route is `/sentinel/health`; the final name is an open question below.
+A read-only web UI served by the sentinel server (the sidecar) that lets an operator see what the server is doing and how it is configured. It is served on a port of its own, `--ui-port`, which no proxy forwards. The port listens only on the server's own machine by default, where it needs no sign-in; a token in `INSPECT_SENTINEL_UI_TOKEN` turns sign-in on, and is required once the port listens beyond that machine. An agent can reach whatever the model proxy forwards, so the UI is never served under `/sentinel/` ([health-ui-plan.md](health-ui-plan.md), "Decided").
 
 The UI takes no actions. Nothing on these two pages changes the server.
 
@@ -552,14 +552,14 @@ The in-flight counts, the `max_agent_calls` limit, the calls, terminates, reject
 
 ## Open questions
 
-1. **Route.** `/sentinel/health` or `/sentinel/admin`. `GET /health` is already the plain-text health check on every port, so the UI's route must not collide with it.
-2. **Tabs in the first build.** The header design shows six tabs but only two pages are in this packet. Either show only Overview and Configuration until the rest are built, or show all six with the unbuilt ones disabled. Showing only two is the cleaner first build.
-3. **Refresh interval.** The reference reads "Updated 2s ago". The interval should be chosen with the cost of producing the data in mind.
+1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
+2. **Tabs in the first build.** Settled: only Overview and Configuration are shown, the two pages that are built.
+3. **Refresh interval.** Settled: every 5 seconds while Live, for the status and each page's data.
 4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
-5. **`busy` as an error.** It is counted as an error because it is the server refusing work. It is also a capacity signal, and could be left out.
-6. **Notice dismissal.** Whether a dismissed notice stays hidden for the browser session, for a fixed time, or until the notice's text changes.
+5. **`busy` as an error.** Settled: it is counted as an error, because it is the server refusing work.
+6. **Notice dismissal.** Settled: a dismissed notice stays hidden until the notice's text changes or the page is reloaded. The app stores nothing.
 7. **Authentication.** The health check needs no credentials. This UI shows configuration, including file paths and the command line, and should not be reachable by everything that can reach the model proxy. Decided: the UI has a port of its own that no proxy routes to, on loopback by default, where it needs no token when the agent reaches only the proxy and nothing else on the machine (the conditions are in sidecar.md); a token in `INSPECT_SENTINEL_UI_TOKEN` turns sign-in on, and is required once the UI listens beyond loopback ([sidecar.md](sidecar.md), section 10).
-8. **Where the code lives.** A new app in ts-mono alongside `apps/inspect` and `apps/scout`, or a package in this repository that depends on ts-mono's packages.
+8. **Where the code lives.** Settled 2026-12-20: a new app in ts-mono, `apps/sentinel`, mounted here as a submodule with its built files checked in ([health-ui-plan.md](health-ui-plan.md)).
 
 ## Acceptance
 
