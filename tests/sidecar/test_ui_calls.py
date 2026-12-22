@@ -811,6 +811,42 @@ async def test_a_call_closed_as_expired_counts_once_however_late_its_answer(
     assert _totals(run.counts) == _totals_of(2)
 
 
+async def _dropped_then_answered(run: _Run, late: Reply, from_eval: bool) -> None:
+    # A call no person was asked about is sent on, and the provider takes
+    # longer than the sample expiry: the handler drops the request unanswered,
+    # with nothing counted, and then the provider's answer arrives.
+    with pytest.MonkeyPatch.context() as patch:
+        now = _clocks(patch)
+        handler = await run.handler(_rules(), state=MemoryState(expiry=10))
+        async with handler.serving():
+            await _Traffic(handler, from_eval).asks()
+            now[0] += 11
+            assert handler.in_flight().awaiting_reply == 0
+            run.note()
+            answer = replace(late, id="a")
+            if late.status == 200:
+                with pytest.raises(UnreadableError, match="no longer keeps"):
+                    await handler.reply(answer)
+            else:
+                assert await handler.reply(answer) == Pass()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late", list(_LATE))
+@pytest.mark.parametrize("from_eval", [False, True], ids=["agent", "eval"])
+@pytest.mark.parametrize("logged", [False, True], ids=["unlogged", "logged"])
+async def test_a_call_dropped_unanswered_counts_once_when_its_answer_comes(
+    late: str, from_eval: bool, logged: bool
+) -> None:
+    run = _Run(_Lines() if logged else None, counting=True)
+
+    await _dropped_then_answered(run, _LATE[late], from_eval)
+
+    # nothing while the provider takes its time, then the call
+    assert run.seen == [_totals_of()]
+    assert _totals(run.counts) == _totals_of(1)
+
+
 def _simple(scenario: Scenario, from_eval: bool) -> Callable[[_Run], Awaitable[None]]:
     async def run(run: _Run) -> None:
         await scenario(_Traffic(await run.handler(_rules()), from_eval))
@@ -898,6 +934,13 @@ _SCENARIOS: dict[str, Callable[[_Run], Awaitable[None]]] = {
     **{
         f"expired, then a late {late}": partial(_expired_then_answered, late=answer)
         for late, answer in _LATE.items()
+    },
+    **{
+        f"dropped, then a late {late} ({'eval' if from_eval else 'agent'})": partial(
+            _dropped_then_answered, late=answer, from_eval=from_eval
+        )
+        for late, answer in _LATE.items()
+        for from_eval in (False, True)
     },
     **{name: scenario for name, (scenario, _, _) in _TRIES.items()},
 }

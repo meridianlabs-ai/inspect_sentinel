@@ -242,7 +242,7 @@ The Calls chart and its legend read `GET /api/calls?window=1h`. Like the in-flig
 - A try that joins a call already paused for a person isn't another call: the paused call is one, however many times it is sent, and is counted when it ends.
 - A try left behind by another try of its call that was decided after it began, which then asks nobody since its call has ended, is `discarded` and isn't counted: the decided try is the call.
 - An Inspect retry has an `x-irid` of its own, so it is another call.
-- A reply that arrives for a request the server no longer keeps, as one whose call was closed as expired while the provider took its time, has an `end` of its own in the record log, but isn't another call: the call was counted as it was closed.
+- A reply that arrives for a request the server no longer keeps (it keeps one for `--sample-expiry` from when it was sent on) has an `end` of its own in the record log, and is a call. But for a try of a call a person was asked about, as one closed as expired while the provider took its time, it isn't another call: the paused call's own end counts it.
 
 Each call is sorted by what `request_result` and the record log already say of it, not by a rule of the chart's own: `terminate` and `reject` by the outcome; `errors` by a reason not judged of `error`, `judging_timeout` or `busy`. Every other outcome or reason is a call and nothing more. A call refused because a sentinel had already ended its run is decided `terminate`, as `request_result` reports it, so an agent that keeps calling after a terminate adds a `terminate` mark for each call.
 

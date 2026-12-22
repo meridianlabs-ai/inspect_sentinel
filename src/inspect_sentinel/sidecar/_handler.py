@@ -956,7 +956,7 @@ class Handler:
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
 
-        A call is counted where the record log writes its `end` entry, whether or not the handler writes one: each try of an eval's call, and each exchange of a call no eval names, once it has ended, but for a try that joined a call already paused for a person, which the call's own end counts, and for a reply to a request the handler no longer keeps, as one whose call was closed as expired before it came, which was counted as it closed.
+        A call is counted where the record log writes its `end` entry, whether or not the handler writes one: each try of an eval's call, and each exchange of a call no eval names, once it has ended, but for a try that joined a call already paused for a person, which the call's own end counts, and for a reply that arrives for a try of a call a person was asked about once the handler no longer keeps its request, as after the call was closed as expired, which the call's own end counts.
 
         Args:
             counts: Where to count them.
@@ -1230,12 +1230,12 @@ class Handler:
             else Tried(standing=Standing(request_passed=True))
         )
         # How an exchange no eval follows ended. A reply to a request the
-        # handler doesn't keep has an end of its own in the record log, but is
-        # no call of its own in the health UI's counts: a call closed before
-        # its reply came, as one that expired is, was counted as it closed.
-        close = partial(
-            self._close_unnamed, where, tried, reply=read, call=held is not None
-        )
+        # handler no longer keeps has an end of its own in the record log. It
+        # is a call of its own in the health UI's counts, as the request was
+        # dropped unanswered, but for a try of a call a person was asked about,
+        # which the call's own end counts, as it counts one closed as expired.
+        call = held is not None or reply.id not in self._operations_with_provider
+        close = partial(self._close_unnamed, where, tried, reply=read, call=call)
         ended = False
         # The reply is judged in what its try has left. A reply to a request the
         # handler doesn't keep is never judged, and is timed only so that it is counted.
@@ -1696,9 +1696,10 @@ class Handler:
         for exchange, (with_error, _) in list(self._errors_arriving.items()):
             if with_error is operation:
                 del self._errors_arriving[exchange]
-        for exchange, with_provider in list(self._operations_with_provider.items()):
-            if with_provider is operation:
-                del self._operations_with_provider[exchange]
+        # Its tries passed on to the provider stay known as its own until it is
+        # forgotten, so that a reply to one that arrives once the request is no
+        # longer kept is not counted as a call of its own: the call's end
+        # counts it.
         if self._group is not None:
             self._group.start_soon(self._state.unpin, operation.pinned)
 
@@ -1706,6 +1707,9 @@ class Handler:
         operation = self._operations.pop(key, None)
         if operation is not None:
             self._by_attempt.pop(id(operation.attempt), None)
+            for exchange, tried in list(self._operations_with_provider.items()):
+                if tried is operation:
+                    del self._operations_with_provider[exchange]
 
     async def _sweeping(self) -> None:
         # runs for as long as the handler serves
