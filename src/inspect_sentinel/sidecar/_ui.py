@@ -40,7 +40,7 @@ from ._ui_auth import (
 from ._ui_calls import CallCounts
 from ._ui_details import monitor_rows
 from ._ui_endpoints import EndpointCounts
-from ._ui_models import API_PREFIX, UiConfiguration
+from ._ui_models import API_PREFIX, ConfigurationResponse
 from ._ui_monitors import MonitorCounts
 from ._ui_roles import RoleCounts
 
@@ -212,7 +212,7 @@ def ui_app(
     token: str | None,
     listen: Callable[[], str],
     secure: bool,
-    configuration: UiConfiguration,
+    configuration: ConfigurationResponse,
     notice: Callable[[], str | None] | None = None,
     out_of_service: Callable[[], bool] | None = None,
     dist: Path = DIST,

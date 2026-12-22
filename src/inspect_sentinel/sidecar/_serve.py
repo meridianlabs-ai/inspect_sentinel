@@ -43,7 +43,7 @@ from ._state import RUN_EXPIRY, MemoryState
 from ._tls import ServerTls, read_tls
 from ._ui import ui_app
 from ._ui_auth import MIN_TOKEN_LENGTH, UI_TOKEN_VARIABLE, is_loopback
-from ._ui_models import API_PREFIX, UiConfiguration
+from ._ui_models import API_PREFIX, ConfigurationResponse
 from ._ui_settings import StartedWith, command_line_settings, read_settings
 
 
@@ -839,7 +839,7 @@ def apps(
     def out_of_service() -> bool:
         return handler.record_log_failed
 
-    def configuration(started: datetime) -> UiConfiguration:
+    def configuration(started: datetime) -> ConfigurationResponse:
         served = {
             "host": host,
             "port": port,
@@ -920,7 +920,7 @@ def _ui_listener(
     ui_port: int | None,
     others: Mapping[str, int | None],
     *,
-    configuration: Callable[[datetime], UiConfiguration],
+    configuration: Callable[[datetime], ConfigurationResponse],
     host: str,
     port: int,
     bound_port: Callable[[], int | None] | None,

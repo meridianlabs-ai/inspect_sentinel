@@ -14,7 +14,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiStatus"
+                  "$ref": "#/components/schemas/StatusResponse"
                 }
               }
             }
@@ -31,7 +31,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiConfiguration"
+                  "$ref": "#/components/schemas/ConfigurationResponse"
                 }
               }
             }
@@ -48,7 +48,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiInFlight"
+                  "$ref": "#/components/schemas/InFlightResponse"
                 }
               }
             }
@@ -83,7 +83,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiCalls"
+                  "$ref": "#/components/schemas/CallsResponse"
                 }
               }
             }
@@ -93,7 +93,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -110,7 +110,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiMonitors"
+                  "$ref": "#/components/schemas/MonitorsResponse"
                 }
               }
             }
@@ -127,7 +127,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiModelRoles"
+                  "$ref": "#/components/schemas/ModelRolesResponse"
                 }
               }
             }
@@ -144,7 +144,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiEndpoints"
+                  "$ref": "#/components/schemas/EndpointsResponse"
                 }
               }
             }
@@ -155,8 +155,72 @@
   },
   "components": {
     "schemas": {
-      "JsonValue": {},
-      "UiCalls": {
+      "CallsBucket": {
+        "additionalProperties": false,
+        "description": "The calls that ended in one bucket of time.",
+        "properties": {
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "terminate": {
+            "title": "Terminate",
+            "type": "integer"
+          },
+          "reject": {
+            "title": "Reject",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "judged": {
+            "title": "Judged",
+            "type": "integer"
+          },
+          "judging_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P50"
+          },
+          "judging_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P95"
+          }
+        },
+        "required": [
+          "start",
+          "calls",
+          "terminate",
+          "reject",
+          "errors",
+          "judged",
+          "judging_p50",
+          "judging_p95"
+        ],
+        "title": "CallsBucket",
+        "type": "object"
+      },
+      "CallsResponse": {
         "additionalProperties": false,
         "description": "The agent model calls that ended in each bucket of a window ending now, as the Overview page's Calls chart draws them: counts only, naming no call, run or eval. A call is counted once, in the bucket it ended in.",
         "properties": {
@@ -223,7 +287,7 @@
           },
           "buckets": {
             "items": {
-              "$ref": "#/components/schemas/UiCallsBucket"
+              "$ref": "#/components/schemas/CallsBucket"
             },
             "title": "Buckets",
             "type": "array"
@@ -242,81 +306,16 @@
           "judging_p95",
           "buckets"
         ],
-        "title": "UiCalls",
+        "title": "CallsResponse",
         "type": "object"
       },
-      "UiCallsBucket": {
-        "additionalProperties": false,
-        "description": "The calls that ended in one bucket of time.",
-        "properties": {
-          "start": {
-            "format": "date-time",
-            "title": "Start",
-            "type": "string"
-          },
-          "calls": {
-            "title": "Calls",
-            "type": "integer"
-          },
-          "terminate": {
-            "title": "Terminate",
-            "type": "integer"
-          },
-          "reject": {
-            "title": "Reject",
-            "type": "integer"
-          },
-          "errors": {
-            "title": "Errors",
-            "type": "integer"
-          },
-          "judged": {
-            "title": "Judged",
-            "type": "integer"
-          },
-          "judging_p50": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Judging P50"
-          },
-          "judging_p95": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Judging P95"
-          }
-        },
-        "required": [
-          "start",
-          "calls",
-          "terminate",
-          "reject",
-          "errors",
-          "judged",
-          "judging_p50",
-          "judging_p95"
-        ],
-        "title": "UiCallsBucket",
-        "type": "object"
-      },
-      "UiConfiguration": {
+      "ConfigurationResponse": {
         "additionalProperties": false,
         "description": "The settings the server runs with, which don't change while it runs.",
         "properties": {
           "groups": {
             "items": {
-              "$ref": "#/components/schemas/UiSettingGroup"
+              "$ref": "#/components/schemas/SettingGroup"
             },
             "title": "Groups",
             "type": "array"
@@ -345,11 +344,11 @@
             "title": "Certificate Expires"
           },
           "process": {
-            "$ref": "#/components/schemas/UiProcess"
+            "$ref": "#/components/schemas/ProcessInfo"
           },
           "sentinel": {
             "items": {
-              "$ref": "#/components/schemas/UiSentinelNode"
+              "$ref": "#/components/schemas/SentinelNodeInfo"
             },
             "title": "Sentinel",
             "type": "array"
@@ -358,7 +357,7 @@
             "anyOf": [
               {
                 "items": {
-                  "$ref": "#/components/schemas/UiModelRole"
+                  "$ref": "#/components/schemas/ModelRoleInfo"
                 },
                 "type": "array"
               },
@@ -372,7 +371,7 @@
             "anyOf": [
               {
                 "items": {
-                  "$ref": "#/components/schemas/UiGenerateSetting"
+                  "$ref": "#/components/schemas/GenerateSettingInfo"
                 },
                 "type": "array"
               },
@@ -384,7 +383,7 @@
           },
           "endpoints": {
             "items": {
-              "$ref": "#/components/schemas/UiEndpoint"
+              "$ref": "#/components/schemas/EndpointInfo"
             },
             "title": "Endpoints",
             "type": "array"
@@ -400,10 +399,10 @@
           "generate_config",
           "endpoints"
         ],
-        "title": "UiConfiguration",
+        "title": "ConfigurationResponse",
         "type": "object"
       },
-      "UiEndpoint": {
+      "EndpointInfo": {
         "additionalProperties": false,
         "description": "An endpoint monitors may call with `Host.fetch`, as the record log's `start` entry records it.",
         "properties": {
@@ -451,10 +450,10 @@
           "idempotent",
           "headers"
         ],
-        "title": "UiEndpoint",
+        "title": "EndpointInfo",
         "type": "object"
       },
-      "UiEndpointUse": {
+      "EndpointUse": {
         "additionalProperties": false,
         "description": "One endpoint monitors may call with `Host.fetch`: a row of the Overview page's Endpoints table, counted since the server began counting.",
         "properties": {
@@ -500,10 +499,10 @@
           "p50",
           "p95"
         ],
-        "title": "UiEndpointUse",
+        "title": "EndpointUse",
         "type": "object"
       },
-      "UiEndpoints": {
+      "EndpointsResponse": {
         "additionalProperties": false,
         "description": "What each endpoint of the server's host has been called since the server began counting, as the Overview page's Endpoints table shows it: counts and times only, naming no call, run or eval, and holding no URL, header, query, body, status or error message.",
         "properties": {
@@ -516,7 +515,7 @@
             "anyOf": [
               {
                 "items": {
-                  "$ref": "#/components/schemas/UiEndpointUse"
+                  "$ref": "#/components/schemas/EndpointUse"
                 },
                 "type": "array"
               },
@@ -531,10 +530,10 @@
           "since",
           "endpoints"
         ],
-        "title": "UiEndpoints",
+        "title": "EndpointsResponse",
         "type": "object"
       },
-      "UiError": {
+      "ErrorResponse": {
         "additionalProperties": false,
         "description": "Why a request to the API was refused.",
         "properties": {
@@ -546,10 +545,10 @@
         "required": [
           "error"
         ],
-        "title": "UiError",
+        "title": "ErrorResponse",
         "type": "object"
       },
-      "UiGenerateSetting": {
+      "GenerateSettingInfo": {
         "additionalProperties": false,
         "description": "One of the settings for every judge model, `generate_config`.",
         "properties": {
@@ -603,10 +602,10 @@
           "value",
           "withheld"
         ],
-        "title": "UiGenerateSetting",
+        "title": "GenerateSettingInfo",
         "type": "object"
       },
-      "UiInFlight": {
+      "InFlightResponse": {
         "additionalProperties": false,
         "description": "The agent model calls in flight now, as the Overview page's in-flight strip counts them: counts only, naming no call, run or eval.",
         "properties": {
@@ -633,10 +632,11 @@
           "human_review",
           "max_agent_calls"
         ],
-        "title": "UiInFlight",
+        "title": "InFlightResponse",
         "type": "object"
       },
-      "UiModelRole": {
+      "JsonValue": {},
+      "ModelRoleInfo": {
         "additionalProperties": false,
         "description": "A judge model role and the model it resolves to.",
         "properties": {
@@ -653,10 +653,10 @@
           "role",
           "model"
         ],
-        "title": "UiModelRole",
+        "title": "ModelRoleInfo",
         "type": "object"
       },
-      "UiModelRoleUse": {
+      "ModelRoleUse": {
         "additionalProperties": false,
         "description": "One judge model role: a row of the Overview page's Model roles table, counted since the server began counting.",
         "properties": {
@@ -727,10 +727,10 @@
           "adaptive_max_connections",
           "pool"
         ],
-        "title": "UiModelRoleUse",
+        "title": "ModelRoleUse",
         "type": "object"
       },
-      "UiModelRoles": {
+      "ModelRolesResponse": {
         "additionalProperties": false,
         "description": "What each judge model role has called since the server began counting, as the Overview page's Model roles table shows it: counts only, naming no call, run or eval, and holding no prompt, reply or error message.",
         "properties": {
@@ -743,7 +743,7 @@
             "anyOf": [
               {
                 "items": {
-                  "$ref": "#/components/schemas/UiModelRoleUse"
+                  "$ref": "#/components/schemas/ModelRoleUse"
                 },
                 "type": "array"
               },
@@ -756,7 +756,7 @@
           "other": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/UiModelUse"
+                "$ref": "#/components/schemas/ModelUse"
               },
               {
                 "type": "null"
@@ -769,10 +769,10 @@
           "roles",
           "other"
         ],
-        "title": "UiModelRoles",
+        "title": "ModelRolesResponse",
         "type": "object"
       },
-      "UiModelUse": {
+      "ModelUse": {
         "additionalProperties": false,
         "description": "The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows.",
         "properties": {
@@ -799,10 +799,31 @@
           "input_tokens",
           "output_tokens"
         ],
-        "title": "UiModelUse",
+        "title": "ModelUse",
         "type": "object"
       },
-      "UiMonitor": {
+      "MonitorFailureInfo": {
+        "additionalProperties": false,
+        "description": "The last run of a monitor that raised.",
+        "properties": {
+          "exception": {
+            "title": "Exception",
+            "type": "string"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exception",
+          "at"
+        ],
+        "title": "MonitorFailureInfo",
+        "type": "object"
+      },
+      "MonitorInfo": {
         "additionalProperties": false,
         "description": "One monitor instance of the running sentinel at one stage it watches: a row of the Overview page's Monitors table, counted since the server began counting. Each run of the monitor's functions at the stage is counted once, as the runner classified it, so `runs` is `reported + abstained + failed + cancelled`.",
         "properties": {
@@ -895,7 +916,7 @@
           "last_failure": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/UiMonitorFailure"
+                "$ref": "#/components/schemas/MonitorFailureInfo"
               },
               {
                 "type": "null"
@@ -920,31 +941,10 @@
           "out_of_range",
           "last_failure"
         ],
-        "title": "UiMonitor",
+        "title": "MonitorInfo",
         "type": "object"
       },
-      "UiMonitorFailure": {
-        "additionalProperties": false,
-        "description": "The last run of a monitor that raised.",
-        "properties": {
-          "exception": {
-            "title": "Exception",
-            "type": "string"
-          },
-          "at": {
-            "format": "date-time",
-            "title": "At",
-            "type": "string"
-          }
-        },
-        "required": [
-          "exception",
-          "at"
-        ],
-        "title": "UiMonitorFailure",
-        "type": "object"
-      },
-      "UiMonitors": {
+      "MonitorsResponse": {
         "additionalProperties": false,
         "description": "How each monitor of the running sentinel has fared since the server began counting, as the Overview page's Monitors table shows it: counts only, naming no call, run or eval, and holding no explanation, exception message or score of any one call.",
         "properties": {
@@ -955,7 +955,7 @@
           },
           "monitors": {
             "items": {
-              "$ref": "#/components/schemas/UiMonitor"
+              "$ref": "#/components/schemas/MonitorInfo"
             },
             "title": "Monitors",
             "type": "array"
@@ -965,10 +965,10 @@
           "since",
           "monitors"
         ],
-        "title": "UiMonitors",
+        "title": "MonitorsResponse",
         "type": "object"
       },
-      "UiProcess": {
+      "ProcessInfo": {
         "additionalProperties": false,
         "description": "The server's process, as the Configuration page's Process card shows it.",
         "properties": {
@@ -982,7 +982,7 @@
             "type": "string"
           },
           "versions": {
-            "$ref": "#/components/schemas/UiVersions"
+            "$ref": "#/components/schemas/VersionsInfo"
           },
           "record_log_id": {
             "anyOf": [
@@ -1017,10 +1017,10 @@
           "record_log_id",
           "command_line"
         ],
-        "title": "UiProcess",
+        "title": "ProcessInfo",
         "type": "object"
       },
-      "UiSentinelChildren": {
+      "SentinelChildrenInfo": {
         "additionalProperties": false,
         "description": "The monitors and protocols one param of a monitor or protocol holds.",
         "properties": {
@@ -1030,7 +1030,7 @@
           },
           "nodes": {
             "items": {
-              "$ref": "#/components/schemas/UiSentinelNode"
+              "$ref": "#/components/schemas/SentinelNodeInfo"
             },
             "title": "Nodes",
             "type": "array"
@@ -1040,10 +1040,10 @@
           "param",
           "nodes"
         ],
-        "title": "UiSentinelChildren",
+        "title": "SentinelChildrenInfo",
         "type": "object"
       },
-      "UiSentinelNode": {
+      "SentinelNodeInfo": {
         "additionalProperties": false,
         "description": "A monitor or protocol of the running sentinel, as the record log's `start` entry records it.",
         "properties": {
@@ -1110,7 +1110,7 @@
           },
           "children": {
             "items": {
-              "$ref": "#/components/schemas/UiSentinelChildren"
+              "$ref": "#/components/schemas/SentinelChildrenInfo"
             },
             "title": "Children",
             "type": "array"
@@ -1125,10 +1125,33 @@
           "params",
           "children"
         ],
-        "title": "UiSentinelNode",
+        "title": "SentinelNodeInfo",
         "type": "object"
       },
-      "UiSetting": {
+      "SettingGroup": {
+        "additionalProperties": false,
+        "description": "Settings the Configuration page shows together, under a heading.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "settings": {
+            "items": {
+              "$ref": "#/components/schemas/SettingInfo"
+            },
+            "title": "Settings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "settings"
+        ],
+        "title": "SettingGroup",
+        "type": "object"
+      },
+      "SettingInfo": {
         "additionalProperties": false,
         "description": "One setting of the server, as the Configuration page lists it.",
         "properties": {
@@ -1221,33 +1244,10 @@
           "default",
           "default_unlimited"
         ],
-        "title": "UiSetting",
+        "title": "SettingInfo",
         "type": "object"
       },
-      "UiSettingGroup": {
-        "additionalProperties": false,
-        "description": "Settings the Configuration page shows together, under a heading.",
-        "properties": {
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "settings": {
-            "items": {
-              "$ref": "#/components/schemas/UiSetting"
-            },
-            "title": "Settings",
-            "type": "array"
-          }
-        },
-        "required": [
-          "name",
-          "settings"
-        ],
-        "title": "UiSettingGroup",
-        "type": "object"
-      },
-      "UiStatus": {
+      "StatusResponse": {
         "additionalProperties": false,
         "description": "What the UI's header shows of the server.",
         "properties": {
@@ -1288,10 +1288,10 @@
           "listen",
           "notice"
         ],
-        "title": "UiStatus",
+        "title": "StatusResponse",
         "type": "object"
       },
-      "UiVersions": {
+      "VersionsInfo": {
         "additionalProperties": false,
         "description": "The versions the server runs, as the record log's `start` entry writes them.",
         "properties": {
@@ -1313,7 +1313,7 @@
           "inspect_ai",
           "python"
         ],
-        "title": "UiVersions",
+        "title": "VersionsInfo",
         "type": "object"
       }
     }

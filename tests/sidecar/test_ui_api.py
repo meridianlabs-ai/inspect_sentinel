@@ -33,29 +33,29 @@ from inspect_sentinel.sidecar._ui_details import monitor_rows
 from inspect_sentinel.sidecar._ui_models import (
     API_PREFIX,
     ROUTES,
-    UiCalls,
-    UiCallsBucket,
-    UiConfiguration,
-    UiEndpoint,
-    UiEndpoints,
-    UiEndpointUse,
-    UiError,
-    UiGenerateSetting,
-    UiInFlight,
-    UiModelRole,
-    UiModelRoles,
-    UiModelRoleUse,
-    UiModelUse,
-    UiMonitor,
-    UiMonitorFailure,
-    UiMonitors,
-    UiProcess,
-    UiSentinelChildren,
-    UiSentinelNode,
-    UiSetting,
-    UiSettingGroup,
-    UiStatus,
-    UiVersions,
+    CallsBucket,
+    CallsResponse,
+    ConfigurationResponse,
+    EndpointInfo,
+    EndpointsResponse,
+    EndpointUse,
+    ErrorResponse,
+    GenerateSettingInfo,
+    InFlightResponse,
+    ModelRoleInfo,
+    ModelRolesResponse,
+    ModelRoleUse,
+    ModelUse,
+    MonitorFailureInfo,
+    MonitorInfo,
+    MonitorsResponse,
+    ProcessInfo,
+    SentinelChildrenInfo,
+    SentinelNodeInfo,
+    SettingGroup,
+    SettingInfo,
+    StatusResponse,
+    VersionsInfo,
     Window,
 )
 from inspect_sentinel.sidecar._ui_monitors import MonitorCounts
@@ -73,19 +73,19 @@ from tests.sidecar._traffic import (
 )
 
 STARTED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-STATUS = UiStatus(
+STATUS = StatusResponse(
     serving=True,
     started=STARTED,
     host="sidecar-host",
     listen="127.0.0.1:8080",
     notice="A notice.",
 )
-CONFIGURATION = UiConfiguration(
+CONFIGURATION = ConfigurationResponse(
     groups=[
-        UiSettingGroup(
+        SettingGroup(
             name="Judging",
             settings=[
-                UiSetting(
+                SettingInfo(
                     key="judging_timeout",
                     value=30.0,
                     unlimited=False,
@@ -93,7 +93,7 @@ CONFIGURATION = UiConfiguration(
                     default=600.0,
                     default_unlimited=False,
                 ),
-                UiSetting(
+                SettingInfo(
                     key="review_timeout",
                     value=None,
                     unlimited=True,
@@ -103,10 +103,10 @@ CONFIGURATION = UiConfiguration(
                 ),
             ],
         ),
-        UiSettingGroup(
+        SettingGroup(
             name="Network",
             settings=[
-                UiSetting(
+                SettingInfo(
                     key="envoy.headers",
                     value=["x-team"],
                     unlimited=False,
@@ -119,17 +119,17 @@ CONFIGURATION = UiConfiguration(
     ],
     tasks_loaded=4,
     certificate_expires=STARTED,
-    process=UiProcess(
+    process=ProcessInfo(
         started=STARTED,
         host="sidecar-host",
-        versions=UiVersions(
+        versions=VersionsInfo(
             inspect_sentinel="1.0.0", inspect_ai="0.3.1", python="3.13.1"
         ),
         record_log_id="0123abcd",
         command_line=["sentinel serve", "--sentinel", "sentinel.yaml"],
     ),
     sentinel=[
-        UiSentinelNode(
+        SentinelNodeInfo(
             name="threshold",
             registry_name="threshold",
             kind="protocol",
@@ -137,10 +137,10 @@ CONFIGURATION = UiConfiguration(
             version=None,
             params={"reject_at": 0.8},
             children=[
-                UiSentinelChildren(
+                SentinelChildrenInfo(
                     param="monitors",
                     nodes=[
-                        UiSentinelNode(
+                        SentinelNodeInfo(
                             name="suspicion",
                             registry_name="security_rules/suspicion",
                             kind="monitor",
@@ -154,13 +154,13 @@ CONFIGURATION = UiConfiguration(
             ],
         )
     ],
-    model_roles=[UiModelRole(role="monitor", model="mockllm/model")],
+    model_roles=[ModelRoleInfo(role="monitor", model="mockllm/model")],
     generate_config=[
-        UiGenerateSetting(key="timeout", value=60, withheld=False),
-        UiGenerateSetting(key="extra_headers", value=["x-team"], withheld=False),
+        GenerateSettingInfo(key="timeout", value=60, withheld=False),
+        GenerateSettingInfo(key="extra_headers", value=["x-team"], withheld=False),
     ],
     endpoints=[
-        UiEndpoint(
+        EndpointInfo(
             name="policy",
             url="https://policy.internal/${ENV}",
             methods=["GET"],
@@ -172,8 +172,8 @@ CONFIGURATION = UiConfiguration(
     ],
 )
 
-IN_FLIGHT = UiInFlight(judging=14, running=3, human_review=1, max_agent_calls=60)
-CALLS = UiCalls(
+IN_FLIGHT = InFlightResponse(judging=14, running=3, human_review=1, max_agent_calls=60)
+CALLS = CallsResponse(
     window="1h",
     bucket_seconds=60,
     since=STARTED,
@@ -185,7 +185,7 @@ CALLS = UiCalls(
     judging_p50=0.8,
     judging_p95=2.1,
     buckets=[
-        UiCallsBucket(
+        CallsBucket(
             start=STARTED,
             calls=3,
             terminate=1,
@@ -195,7 +195,7 @@ CALLS = UiCalls(
             judging_p50=0.7,
             judging_p95=1.2,
         ),
-        UiCallsBucket(
+        CallsBucket(
             start=STARTED + timedelta(seconds=60),
             calls=4,
             terminate=0,
@@ -207,10 +207,10 @@ CALLS = UiCalls(
         ),
     ],
 )
-MONITORS = UiMonitors(
+MONITORS = MonitorsResponse(
     since=STARTED,
     monitors=[
-        UiMonitor(
+        MonitorInfo(
             name="suspicion",
             path="suspicion",
             registry_name="security_rules/suspicion",
@@ -225,11 +225,11 @@ MONITORS = UiMonitors(
             mean_score=0.32,
             scores=[1, 1, 0, 2, 0, 0, 0, 0, 0, 1],
             out_of_range=0,
-            last_failure=UiMonitorFailure(
+            last_failure=MonitorFailureInfo(
                 exception="TimeoutError", at=STARTED + timedelta(minutes=3)
             ),
         ),
-        UiMonitor(
+        MonitorInfo(
             name="suspicion",
             path="other/suspicion",
             registry_name="security_rules/suspicion",
@@ -249,10 +249,10 @@ MONITORS = UiMonitors(
     ],
 )
 
-MODEL_ROLES = UiModelRoles(
+MODEL_ROLES = ModelRolesResponse(
     since=STARTED,
     roles=[
-        UiModelRoleUse(
+        ModelRoleUse(
             role="monitor",
             model="anthropic/claude-haiku-4-5",
             calls=1204,
@@ -264,7 +264,7 @@ MODEL_ROLES = UiModelRoles(
             adaptive_max_connections=None,
             pool=1,
         ),
-        UiModelRoleUse(
+        ModelRoleUse(
             role="reviewer",
             model="anthropic/claude-sonnet-4-5",
             calls=0,
@@ -277,14 +277,14 @@ MODEL_ROLES = UiModelRoles(
             pool=1,
         ),
     ],
-    other=UiModelUse(calls=2, failed=0, input_tokens=120, output_tokens=4),
+    other=ModelUse(calls=2, failed=0, input_tokens=120, output_tokens=4),
 )
 
-ENDPOINTS = UiEndpoints(
+ENDPOINTS = EndpointsResponse(
     since=STARTED,
     endpoints=[
-        UiEndpointUse(name="classifier", calls=812, errors=4, p50=0.21, p95=0.94),
-        UiEndpointUse(name="scorer", calls=0, errors=0, p50=None, p95=None),
+        EndpointUse(name="classifier", calls=812, errors=4, p50=0.21, p95=0.94),
+        EndpointUse(name="scorer", calls=0, errors=0, p50=None, p95=None),
     ],
 )
 
@@ -367,7 +367,7 @@ def test_read_status_says_whether_the_server_is_serving(failed: bool) -> None:
 
 
 def test_read_status_carries_the_notice() -> None:
-    def status(notice: Callable[[], str | None] | None) -> UiStatus:
+    def status(notice: Callable[[], str | None] | None) -> StatusResponse:
         return read_status(
             _handler(failed=False),
             started=STARTED,
@@ -461,7 +461,7 @@ async def test_in_flight_is_none_at_first_against_the_limit_in_force(
         else Handler(weather_rule(), max_agent_calls=limit)
     )
 
-    assert read_in_flight(handler) == UiInFlight(
+    assert read_in_flight(handler) == InFlightResponse(
         **_NONE, max_agent_calls=MAX_AGENT_CALLS if limit is None else limit
     )
 
@@ -476,7 +476,7 @@ async def test_in_flight_counts_calls_as_they_are_judged_and_then_sent_on() -> N
             group.start_soon(handler.request, _asking("a"))
             group.start_soon(handler.request, _asking("b"))
             await gate.holds(2)
-            assert read_in_flight(handler) == UiInFlight(
+            assert read_in_flight(handler) == InFlightResponse(
                 **_NONE | {"judging": 2}, max_agent_calls=5
             )
             gate.open.set()
@@ -526,7 +526,7 @@ async def test_in_flight_counts_replies_judged_past_the_limit() -> None:
             for id in ("a", "b"):
                 group.start_soon(handler.reply, reply(message(weather("Oslo")), id=id))
             await gate.holds(2)
-            assert read_in_flight(handler) == UiInFlight(
+            assert read_in_flight(handler) == InFlightResponse(
                 **_NONE | {"judging": 2}, max_agent_calls=1
             )
             gate.open.set()
@@ -678,7 +678,7 @@ async def test_the_calls_route_answers_for_the_window_asked(
 ) -> None:
     asked: list[str] = []
 
-    def calls(window: Window) -> UiCalls:
+    def calls(window: Window) -> CallsResponse:
         asked.append(window)
         return CALLS.model_copy(update={"window": window})
 
@@ -720,7 +720,7 @@ async def test_the_calls_route_answers_for_the_window_asked(
 async def test_the_calls_route_refuses_another_window(query: str) -> None:
     asked: list[str] = []
 
-    def calls(window: Window) -> UiCalls:
+    def calls(window: Window) -> CallsResponse:
         asked.append(window)
         return CALLS
 
@@ -745,7 +745,7 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
     assert answered.json() == {
         "error": "The window must be given once, as one of 15m, 1h, 6h, 24h, or left out for 1h."
     }
-    assert UiError.model_validate(answered.json())
+    assert ErrorResponse.model_validate(answered.json())
     assert asked == []
 
 

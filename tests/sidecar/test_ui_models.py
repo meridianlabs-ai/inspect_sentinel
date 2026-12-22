@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from inspect_sentinel.sidecar._ui_models import (
     OPENAPI_FILE,
-    UiStatus,
+    StatusResponse,
     openapi,
 )
 
@@ -27,8 +27,8 @@ def test_the_openapi_file_is_current() -> None:
 def test_the_status_takes_only_a_time_with_a_zone(
     started: datetime, accepted: bool
 ) -> None:
-    def status() -> UiStatus:
-        return UiStatus(
+    def status() -> StatusResponse:
+        return StatusResponse(
             serving=True, started=started, host="h", listen="127.0.0.1:8900"
         )
 

@@ -21,11 +21,11 @@ from ._ui_details import (
     shown_command_line,
 )
 from ._ui_models import (
+    ConfigurationResponse,
+    SettingGroup,
+    SettingInfo,
     SettingSource,
     SettingValue,
-    UiConfiguration,
-    UiSetting,
-    UiSettingGroup,
 )
 
 SETTING_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -201,7 +201,7 @@ def read_settings(
     tls: ServerTls | None,
     started_with: StartedWith | None,
     started: datetime,
-) -> UiConfiguration:
+) -> ConfigurationResponse:
     """The settings the server runs with, and the rest of what the Configuration page shows, as the health UI shows them.
 
     Args:
@@ -236,7 +236,7 @@ def read_settings(
             # secret's, is shown as itself rather than what it points to
             values[key] = os.path.abspath(values[key])
     groups = [
-        UiSettingGroup(
+        SettingGroup(
             name=name,
             settings=[_setting(key, values[key], given) for key in keys],
         )
@@ -246,7 +246,7 @@ def read_settings(
     # no more of the sentinel, its roles and its endpoints than the record
     # log's start entry holds, whether or not one is written
     start = handler.start_entry()
-    return UiConfiguration(
+    return ConfigurationResponse(
         groups=groups,
         tasks_loaded=len(tasks) if values["tasks"] is not None or tasks else None,
         certificate_expires=tls.cert_expires if tls is not None else None,
@@ -258,7 +258,7 @@ def read_settings(
     )
 
 
-def _setting(key: str, value: Any, given: StartedWith) -> UiSetting:
+def _setting(key: str, value: Any, given: StartedWith) -> SettingInfo:
     default = given.defaults.get(key)
     if (
         isinstance(default, float)
@@ -266,7 +266,7 @@ def _setting(key: str, value: Any, given: StartedWith) -> UiSetting:
         and not isinstance(value, bool)
     ):
         value = float(value)
-    return UiSetting(
+    return SettingInfo(
         key=key,
         value=_shown(value),
         unlimited=_unlimited(key, value),

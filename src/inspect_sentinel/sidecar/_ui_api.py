@@ -12,20 +12,20 @@ from ._ui_endpoints import EndpointCounts
 from ._ui_models import (
     API_PREFIX,
     DEFAULT_WINDOW,
-    UiCalls,
-    UiCallsBucket,
-    UiConfiguration,
-    UiEndpoints,
-    UiEndpointUse,
-    UiError,
-    UiInFlight,
-    UiModelRoles,
-    UiModelRoleUse,
-    UiModelUse,
-    UiMonitor,
-    UiMonitorFailure,
-    UiMonitors,
-    UiStatus,
+    CallsBucket,
+    CallsResponse,
+    ConfigurationResponse,
+    EndpointsResponse,
+    EndpointUse,
+    ErrorResponse,
+    InFlightResponse,
+    ModelRolesResponse,
+    ModelRoleUse,
+    ModelUse,
+    MonitorFailureInfo,
+    MonitorInfo,
+    MonitorsResponse,
+    StatusResponse,
     Window,
 )
 from ._ui_monitors import MonitorCounts
@@ -39,8 +39,8 @@ def read_status(
     host: str,
     listen: str,
     notice: Callable[[], str | None] | None,
-) -> UiStatus:
-    return UiStatus(
+) -> StatusResponse:
+    return StatusResponse(
         serving=not handler.record_log_failed,
         started=started,
         host=host,
@@ -49,9 +49,9 @@ def read_status(
     )
 
 
-def read_in_flight(handler: Handler) -> UiInFlight:
+def read_in_flight(handler: Handler) -> InFlightResponse:
     counted = handler.in_flight()
-    return UiInFlight(
+    return InFlightResponse(
         judging=counted.judging,
         running=counted.awaiting_reply,
         human_review=counted.awaiting_review,
@@ -59,11 +59,11 @@ def read_in_flight(handler: Handler) -> UiInFlight:
     )
 
 
-def read_calls(counts: CallCounts, window: Window) -> UiCalls:
+def read_calls(counts: CallCounts, window: Window) -> CallsResponse:
     _, span = WINDOWS[window]
     counted = counts.window(window)
     buckets = [
-        UiCallsBucket(
+        CallsBucket(
             start=datetime.fromtimestamp(bucket.start, timezone.utc),
             calls=bucket.calls,
             terminate=bucket.terminate,
@@ -78,7 +78,7 @@ def read_calls(counts: CallCounts, window: Window) -> UiCalls:
     # the window's percentiles are read from its bins added up: percentiles
     # don't add up
     judging = [sum(bins) for bins in zip(*(b.judging for b in counted), strict=True)]
-    return UiCalls(
+    return CallsResponse(
         window=window,
         bucket_seconds=span,
         since=datetime.fromtimestamp(counts.since, timezone.utc),
@@ -93,13 +93,13 @@ def read_calls(counts: CallCounts, window: Window) -> UiCalls:
     )
 
 
-def read_monitors(counts: MonitorCounts) -> UiMonitors:
-    monitors: list[UiMonitor] = []
+def read_monitors(counts: MonitorCounts) -> MonitorsResponse:
+    monitors: list[MonitorInfo] = []
     for counted in counts.read():
         scored = sum(counted.scores)
         failure = counted.last_failure
         monitors.append(
-            UiMonitor(
+            MonitorInfo(
                 name=counted.row.name,
                 path=counted.row.path,
                 registry_name=counted.row.registry_name,
@@ -117,22 +117,22 @@ def read_monitors(counts: MonitorCounts) -> UiMonitors:
                 mean_score=counted.score_sum / scored if scored else None,
                 scores=list(counted.scores),
                 out_of_range=counted.out_of_range,
-                last_failure=UiMonitorFailure(exception=failure[0], at=failure[1])
+                last_failure=MonitorFailureInfo(exception=failure[0], at=failure[1])
                 if failure is not None
                 else None,
             )
         )
-    return UiMonitors(
+    return MonitorsResponse(
         since=datetime.fromtimestamp(counts.since, timezone.utc), monitors=monitors
     )
 
 
-def read_model_roles(counts: RoleCounts | None, since: datetime) -> UiModelRoles:
+def read_model_roles(counts: RoleCounts | None, since: datetime) -> ModelRolesResponse:
     if counts is None:
         # a host other than the server's own, whose calls aren't counted
-        return UiModelRoles(since=since, roles=None, other=None)
+        return ModelRolesResponse(since=since, roles=None, other=None)
     roles = [
-        UiModelRoleUse(
+        ModelRoleUse(
             role=counted.row.role,
             model=counted.row.model,
             calls=counted.used.calls,
@@ -146,15 +146,15 @@ def read_model_roles(counts: RoleCounts | None, since: datetime) -> UiModelRoles
         )
         for counted in counts.read()
     ]
-    return UiModelRoles(
+    return ModelRolesResponse(
         since=datetime.fromtimestamp(counts.since, timezone.utc),
         roles=roles,
         other=_model_use(counts.other()),
     )
 
 
-def _model_use(used: Used) -> UiModelUse:
-    return UiModelUse(
+def _model_use(used: Used) -> ModelUse:
+    return ModelUse(
         calls=used.calls,
         failed=used.failed,
         input_tokens=used.input_tokens,
@@ -162,14 +162,16 @@ def _model_use(used: Used) -> UiModelUse:
     )
 
 
-def read_endpoint_calls(counts: EndpointCounts | None, since: datetime) -> UiEndpoints:
+def read_endpoint_calls(
+    counts: EndpointCounts | None, since: datetime
+) -> EndpointsResponse:
     if counts is None:
         # a host other than the server's own, whose calls aren't counted
-        return UiEndpoints(since=since, endpoints=None)
-    return UiEndpoints(
+        return EndpointsResponse(since=since, endpoints=None)
+    return EndpointsResponse(
         since=datetime.fromtimestamp(counts.since, timezone.utc),
         endpoints=[
-            UiEndpointUse(
+            EndpointUse(
                 name=counted.name,
                 calls=counted.calls,
                 errors=counted.errors,
@@ -182,19 +184,19 @@ def read_endpoint_calls(counts: EndpointCounts | None, since: datetime) -> UiEnd
 
 
 _WINDOWS: dict[str, Window] = {window: window for window in get_args(Window)}
-_BAD_WINDOW = UiError(
+_BAD_WINDOW = ErrorResponse(
     error=f"The window must be given once, as one of {', '.join(_WINDOWS)}, or left out for {DEFAULT_WINDOW}."
 )
 
 
 def api_routes(
-    status: Callable[[], UiStatus],
-    configuration: UiConfiguration,
-    in_flight: Callable[[], UiInFlight],
-    calls: Callable[[Window], UiCalls],
-    monitors: Callable[[], UiMonitors],
-    model_roles: Callable[[], UiModelRoles],
-    endpoints: Callable[[], UiEndpoints],
+    status: Callable[[], StatusResponse],
+    configuration: ConfigurationResponse,
+    in_flight: Callable[[], InFlightResponse],
+    calls: Callable[[Window], CallsResponse],
+    monitors: Callable[[], MonitorsResponse],
+    model_roles: Callable[[], ModelRolesResponse],
+    endpoints: Callable[[], EndpointsResponse],
 ) -> list[Route]:
     async def get_status(request: Request) -> JSONResponse:
         return JSONResponse(
