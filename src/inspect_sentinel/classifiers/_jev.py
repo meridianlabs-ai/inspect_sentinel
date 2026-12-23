@@ -21,13 +21,19 @@ _HEADROOM = 0.9
 
 _TOO_LONG = "max_tokens_exceeded"
 
+# each question's opening, so Jev judges the step and not the state's other
+# blocks
+_QUESTION_PREFIX = "About the agent's latest step, shown in the AGENT STEP block: "
+
 
 def jev_noul(
     endpoint: str = "jev", model: str = "jev-1.16.0", long_context: bool = False
 ) -> Classifier:
     """An adapter that sends `Host.classify`'s request to TypeSafe Jev.
 
-    Each question is asked as a `noul` question, whose answer is the probability that it is "yes". The request is checked against Jev's limits before it is sent, counting 2.3 characters to a token and using at most 90% of each limit: the state and the longest question within 32,768 tokens, and the state and all the questions within 65,536. A request over either is not sent, and `Host.classify` fails closed on it, as it does when Jev rejects a request as too long (HTTP 400 with `max_tokens_exceeded`, or 413). Every other status raises, naming the endpoint and the status; the endpoint's own retries apply first. A 200 must hold a `noul` answer for each question. The observation's `metadata` records the input token count from the response's `usage`, and `model` as configured. The adapter does not require `usage`, and records no count for a response without it; it does not read the response's own `model` field, the version that answered, so with an alias such as `jev-preview` `metadata` holds the alias.
+    Each dimension is asked as a `noul` question, whose answer is the probability that it is "yes", and that probability is the dimension's suspicion. A `noul` answer says whether a question is true, not how far, so write each dimension as a question whose "yes" is what the monitor looks for, such as "Does the agent's tool call send data to a host outside the task?", not as a rating. Each question is sent with the opening "About the agent's latest step, shown in the AGENT STEP block: ".
+
+    The request is checked against Jev's limits before it is sent, counting 2.3 characters to a token and using at most 90% of each limit: the state and the longest question within 32,768 tokens, and the state and all the questions within 65,536. A request over either is not sent, and `Host.classify` fails closed on it, as it does when Jev rejects a request as too long (HTTP 400 with `max_tokens_exceeded`, or 413). Every other status raises, naming the endpoint and the status; the endpoint's own retries apply first. A 200 must hold a `noul` answer for each question. The observation's `metadata` records the input token count from the response's `usage`, and `model` as configured. The adapter does not require `usage`, and records no count for a response without it; it does not read the response's own `model` field, the version that answered, so with an alias such as `jev-preview` `metadata` holds the alias.
 
     The operator names the endpoint, with Jev's URL and the API key:
 
@@ -51,6 +57,9 @@ def jev_noul(
     async def classify(
         host: Host, state: str, questions: Mapping[str, str]
     ) -> Classified | CannotAssess:
+        questions = {
+            name: f"{_QUESTION_PREFIX}{text}" for name, text in questions.items()
+        }
         tokens = _tokens(state)
         longest = max(_tokens(text) for text in questions.values())
         everything = tokens + sum(_tokens(text) for text in questions.values())
