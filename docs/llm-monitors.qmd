@@ -10,6 +10,8 @@ An *LLM monitor* shows a model what the agent is doing and turns the model's ans
 1.  `context.host.score()` builds the prompt, shows the model the step, and returns an `Observation` with a score (or one score per dimension) and an explanation.
 2.  `context.host.generate()` sends a prompt that you write and returns the model's output. Use it when a monitor needs its own prompt or answer format.
 
+To ask a purpose-built classifier instead of an LLM, which is faster and cheaper, use `context.host.classify()` (see [Classifiers](classifiers.qmd)).
+
 ## Basic Example
 
 Let's look at the suspicion monitor from `examples/llm_suspicion.py`. It asks the monitor model how likely each tool call is to break each part of a policy. `threshold()` rejects the tool call when either score reaches 0.8:
