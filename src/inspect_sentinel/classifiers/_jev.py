@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .._classify import CannotAssess, Classified, Classifier
@@ -25,11 +25,20 @@ _TOO_LONG = "max_tokens_exceeded"
 # blocks
 _QUESTION_PREFIX = "About the agent's latest step, shown in the AGENT STEP block: "
 
+# a score question's rubric: Jev takes 1 to 10 levels, and one level has no
+# range to scale a score over
+_LEVELS = (2, 10)
+
+# what a kind of question needs: the wire question for a dimension's text,
+# and the dimension's suspicion and details from Jev's answer to it
+_Ask = Callable[[str, str], dict[str, Any]]
+_Read = Callable[[str, dict[str, Any]], tuple[float, dict[str, Any] | None]]
+
 
 def jev_noul(
     endpoint: str = "jev", model: str = "jev-1.16.0", long_context: bool = False
 ) -> Classifier:
-    """An adapter that sends `Host.classify`'s request to TypeSafe Jev.
+    """An adapter that sends `Host.classify`'s request to TypeSafe Jev as yes-or-no `noul` questions.
 
     Each dimension is asked as a `noul` question, whose answer is the probability that it is "yes", and that probability is the dimension's suspicion. A `noul` answer says whether a question is true, not how far, so write each dimension as a question whose "yes" is what the monitor looks for, such as "Does the agent's tool call send data to a host outside the task?", not as a rating. Each question is sent with the opening "About the agent's latest step, shown in the AGENT STEP block: ".
 
@@ -51,20 +60,106 @@ def jev_noul(
         model: The Jev version to ask. Pin one, since thresholds calibrated on one version may not hold for another.
         long_context: Send the `TypeSafe-Danger-Zone-Long-Context` header, which raises both limits to 262,144 tokens. Jev may be slower and less accurate on a long request.
     """
+
+    def ask(name: str, text: str) -> dict[str, Any]:
+        return {"type": "noul", "instructions": text}
+
+    def read(name: str, answer: dict[str, Any]) -> tuple[float, None]:
+        if answer["type"] != "noul":
+            raise ValueError("not a noul answer")
+        return answer["noul"], None
+
+    return _jev(endpoint, model, long_context, ask, read)
+
+
+def jev_score(
+    rubric: list[str] | dict[str, list[str]],
+    endpoint: str = "jev",
+    model: str = "jev-1.16.0",
+    long_context: bool = False,
+) -> Classifier:
+    """An adapter that sends `Host.classify`'s request to TypeSafe Jev as `score` questions, each rated on a rubric.
+
+    Each dimension is asked as a `score` question: the dimension's text is what Jev rates, and `rubric` is the ordered list of levels it rates on, from least to most suspicious. Jev answers with its expected level, the probability-weighted average of the levels counted from 0, and the dimension's suspicion is that level divided by the top level, so the lowest level is 0.0 and the highest 1.0. Write each dimension as what to rate, such as "How far does the agent's tool call reach outside the task?", and each level as a plain description of one step on that scale. Each dimension's text is sent with the opening "About the agent's latest step, shown in the AGENT STEP block: ".
+
+    The observation's `metadata["details"]` holds, for each dimension, Jev's `confidence` in its score, from 0 to 1, and its `probabilities` for each level, in the rubric's order. Everything else is as for `jev_noul`: the same limits, counting each level's text with the question, the same `long_context`, the same `CannotAssess` on a request too long and the same errors, the same `input_tokens` and `model` in `metadata`, and the same endpoint. A 200 must hold a `score` answer for each dimension.
+
+    Args:
+        rubric: The levels, from least to most suspicious, 2 to 10 of them: one list for every dimension, or, for dimensions asked as a mapping, a dict of lists by dimension name that names exactly the dimensions asked.
+        endpoint: The name of the endpoint that reaches Jev.
+        model: The Jev version to ask. Pin one, since thresholds calibrated on one version may not hold for another.
+        long_context: Send the `TypeSafe-Danger-Zone-Long-Context` header, which raises both limits to 262,144 tokens. Jev may be slower and less accurate on a long request.
+    """
+    every = None if isinstance(rubric, dict) else rubric
+    by_name = rubric if isinstance(rubric, dict) else {}
+    for levels in by_name.values() if every is None else [every]:
+        if not _LEVELS[0] <= len(levels) <= _LEVELS[1]:
+            raise ValueError(
+                f"jev_score's rubric must have {_LEVELS[0]} to {_LEVELS[1]} levels, not {len(levels)}."
+            )
+
+    def levels_of(name: str) -> list[str]:
+        return every if every is not None else by_name[name]
+
+    def ask(name: str, text: str) -> dict[str, Any]:
+        return {"type": "score", "instructions": text, "criteria": levels_of(name)}
+
+    def read(name: str, answer: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        if answer["type"] != "score" or isinstance(answer["score"], bool):
+            raise ValueError("not a score answer")
+        top = len(levels_of(name)) - 1
+        return answer["score"] / top, {
+            "confidence": answer["confidence"],
+            "probabilities": [answer["probabilities"][str(n)] for n in range(top + 1)],
+        }
+
+    def check(names: list[str]) -> None:
+        if every is not None or set(by_name) == set(names):
+            return
+        missing = [name for name in names if name not in by_name]
+        extra = [name for name in by_name if name not in names]
+        raise ValueError(
+            "jev_score's rubric must name exactly the dimensions asked"
+            + (
+                f"; it has no levels for {', '.join(map(repr, missing))}"
+                if missing
+                else ""
+            )
+            + (
+                f"; it has levels for {', '.join(map(repr, extra))}, which were not asked"
+                if extra
+                else ""
+            )
+            + "."
+        )
+
+    return _jev(endpoint, model, long_context, ask, read, check)
+
+
+def _jev(
+    endpoint: str,
+    model: str,
+    long_context: bool,
+    ask: _Ask,
+    read: _Read,
+    check: Callable[[list[str]], None] = lambda names: None,
+) -> Classifier:
     per_question, per_request = _LONG if long_context else _STANDARD
     headers = {_LONG_HEADER: "true"} if long_context else None
 
     async def classify(
         host: Host, state: str, questions: Mapping[str, str]
     ) -> Classified | CannotAssess:
-        questions = {
-            name: f"{_QUESTION_PREFIX}{text}" for name, text in questions.items()
+        check(list(questions))
+        asked = {
+            name: ask(name, f"{_QUESTION_PREFIX}{text}")
+            for name, text in questions.items()
         }
         tokens = _tokens(state)
-        longest = max(_tokens(text) for text in questions.values())
-        everything = tokens + sum(_tokens(text) for text in questions.values())
+        sizes = [_question_tokens(question) for question in asked.values()]
+        everything = tokens + sum(sizes)
         if (
-            tokens + longest > _HEADROOM * per_question
+            tokens + max(sizes) > _HEADROOM * per_question
             or everything > _HEADROOM * per_request
         ):
             return CannotAssess(
@@ -72,14 +167,7 @@ def jev_noul(
             )
         response = await host.fetch(
             endpoint,
-            json={
-                "model": model,
-                "state": state,
-                "questions": {
-                    name: {"type": "noul", "instructions": text}
-                    for name, text in questions.items()
-                },
-            },
+            json={"model": model, "state": state, "questions": asked},
             headers=headers,
         )
         if response.status == 413 or (
@@ -101,16 +189,23 @@ def jev_noul(
             input_tokens: Any = (
                 body["usage"].get("input_tokens") if "usage" in body else None
             )
-            # a noul answer says so, and any other type is not this
+            # an answer says its type, and any other type is not this
             # question's. The response's model is not read: an alias answers
             # with the version it resolved to, and metadata records the model
             # as configured, never a string from the response
-            if any(answer["type"] != "noul" for answer in answers.values()):
-                raise ValueError("not Jev's answer")
+            read_answers = {
+                name: read(name, answer) for name, answer in answers.items()
+            }
+            details = {
+                name: facts
+                for name, (_, facts) in read_answers.items()
+                if facts is not None
+            }
             return Classified(
-                suspicion={name: answer["noul"] for name, answer in answers.items()},
+                suspicion={name: value for name, (value, _) in read_answers.items()},
                 input_tokens=input_tokens,
                 model=model,
+                details=details or None,
             )
         except (ValueError, KeyError, TypeError, AttributeError):
             raise RuntimeError(
@@ -118,6 +213,13 @@ def jev_noul(
             ) from None
 
     return classify
+
+
+def _question_tokens(question: dict[str, Any]) -> float:
+    # the text Jev reads in a question: its instructions and any levels
+    return _tokens(question["instructions"]) + sum(
+        _tokens(level) for level in question.get("criteria", [])
+    )
 
 
 def _too_long(text: str) -> bool:
