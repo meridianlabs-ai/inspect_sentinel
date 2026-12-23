@@ -161,7 +161,7 @@ class Host(HostNative):
         instructions: str | None = None,
         policy: str | None = None,
     ) -> Observation: ...
-    """Send the step, rendered as score's prompt before its tail, to a classifier in one request; suspicion is the probability of "yes". Fails closed (1.0) on a step it cannot fully assess."""
+    """Send the step, rendered as score's prompt before its tail, to a classifier in one request; suspicion is the adapter's value from 0 to 1 for each dimension. Fails closed (1.0) on a step it cannot fully assess."""
 
 
 class HostResponse(typing.Protocol):
