@@ -10,8 +10,10 @@ A sentinel server runs a sentinel in a separate process, next to a model proxy s
 Install the server along with the SDK for each model provider whose calls it will check:
 
 ``` bash
-pip install 'inspect-sentinel[sidecar,anthropic,openai]'
+pip install 'inspect-sentinel[sidecar,anthropic,openai,google]'
 ```
+
+The `google` extra is for Gemini's `generateContent` API, on the Gemini API or Vertex AI ([Gemini Agents](#gemini)).
 
 ## The Configuration File {#configuration-file}
 
@@ -105,8 +107,34 @@ The table has no row for `escalate` because the agent never sees one. An escalat
 Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the question itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise ends the session.
 
 ::: {.callout-note appearance="simple"}
-If the sentinel rejects every tool call in three replies in a row, the server ends the session. A reply in which at least one tool call goes ahead resets the count.
+If the server refuses three replies in a row, the server ends the session. If the sentinel rejects any tool call, the server refuses the whole reply when every call was rejected or it can't make all the edits the sentinel decided, as on Gemini's own API. A reply in which a tool call goes ahead resets the count.
 :::
+
+### Gemini Agents {#gemini}
+
+The server checks calls to Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API and on Vertex AI, as it checks Anthropic and OpenAI calls. Gemini works differently in three ways.
+
+**The server gives a tool call its own id when Gemini gives it none.** Gemini can return a tool call without an id. The agent then sees the call under an id that starts with `call_sentinel_`, and the sentinel's decisions and the record log name the call by that id. The server takes the id out again before the call goes back to Gemini in a later request, so Gemini gets back the call as it made it.
+
+**A rejected tool call refuses the whole reply.** Behind other providers, the server takes a rejected call out of the reply and passes on the rest. A Gemini reply ties each call to its place and signature in the reply, so the server refuses the whole reply instead. The agent gets an error with status `--reject-status`. When it sends its request again, the server adds each call with a result that says why it didn't run. The third such reply in a row ends the session instead, with status 400. A `modify` still changes the call in place.
+
+**Some Gemini features can't be checked.** A call that uses one of them isn't judged, because the sentinel would see less than the model or the agent does, and the proxy handles it as any call that wasn't judged ([What the Caller Sees](proxies.qmd#what-the-caller-sees)):
+
+-   computer use;
+-   tool calls whose arguments arrive in pieces (`streamFunctionCallArguments`, on Vertex AI);
+-   cached content the provider keeps (`cachedContent`);
+-   tools other than function declarations, Google Search and code execution, such as URL context or Google Maps;
+-   video clipped to a time range or set to a frame rate (`videoMetadata`);
+-   other parts of a message that the server doesn't read.
+
+Behind Envoy, a `streamGenerateContent` request must ask for server-sent events with `alt=sse`, as google-genai does. Any other is refused before it reaches Gemini ([Starting the Server and Envoy](proxies.qmd#envoy-starting)).
+
+A tool result is checked as a tool call's result only if it carries that call's id. An agent that builds its results itself must copy each call's id onto its result, as in `part.function_response.id = call.id`: google-genai's `Part.from_function_response` writes a result without an id, and older releases of google-genai's automatic function calling sent none. A result without its call's id isn't checked as a tool result. When the sentinel checks tool results, the server logs a warning for each request that holds one. A tool call without an id in the agent's request comes from a reply the server never saw, as when a conversation began before the server was in place. The sentinel still sees it in the request, and Gemini gets it as the agent sent it, but no tool result is matched to it.
+
+**A model call that Gemini answers in several replies has a known limit.** Gemini can stop a long reply and have it continued in a further request, and Inspect asks again in a further request when Gemini fails to write a tool call properly. The server checks each request and reply on its own, and acts on each decision. Two cases are refused ([#181](https://github.com/meridianlabs-ai/inspect_sentinel/issues/181)):
+
+-   If the sentinel changes a tool call (`modify`) in one reply and another reply of the same model call also holds tool calls, the agent's next request can't be checked. By default it is refused.
+-   If a person was asked about the model call, its further requests are refused.
 
 ### Sessions {#sessions}
 

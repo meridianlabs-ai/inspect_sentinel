@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from typing import Any, NamedTuple, TypeVar, cast, get_args
+from urllib.parse import parse_qs, unquote
 
 import grpc
 
@@ -22,7 +24,7 @@ from .._reply_stream import (
     ReplyStream,
 )
 from .._tls import ServerTls
-from .._wire import Format
+from .._wire import GEMINI_FORMATS, Format
 from ._metadata import (
     EXCHANGE_METADATA,
     FORMAT_METADATA,
@@ -174,6 +176,7 @@ _CREDENTIALS = frozenset(
         "proxy-authorization",
         "x-api-key",
         "api-key",
+        "x-goog-api-key",
         "cookie",
     }
 )
@@ -220,6 +223,9 @@ class _Exchange:
         self._headers: dict[str, str] = {}
         self._sdk_headers: dict[str, str] = {}
         self._model = ""
+        # the request's path, without its query string, which names the
+        # model of a Gemini request
+        self._path = ""
         self._status = 0
         self._content_type = ""
         # The reply's headers as the provider sent them, without pseudo-headers
@@ -415,6 +421,14 @@ class _Exchange:
                 )
             ]
         received = _read(headers.headers)
+        self._path, _, query = received.get(":path", "").partition("?")
+        if self._format == "google-stream-generate-content" and not _asks_for_events(
+            query
+        ):
+            # refused here, at the request's headers, so that it never
+            # reaches Gemini: by the time the reply showed its form, Gemini
+            # would have written it
+            return [self._refuse(400, _NOT_EVENTS)]
         self._headers = {
             name: value for name, value in received.items() if name in self._shown
         }
@@ -465,7 +479,9 @@ class _Exchange:
                 self._id,
                 self._request_encoding,
             )
-        self._model = _model(body)
+        self._model = (
+            _path_model(self._path) if self._format in GEMINI_FORMATS else _model(body)
+        )
         request = Request(
             id=self._id,
             provider=self._provider,
@@ -763,6 +779,25 @@ def _streamed(body: bytes, *, end_of_stream: bool) -> pb.ProcessingResponse:
     )
 
 
+# The refusal of a request to Gemini's `streamGenerateContent` that doesn't
+# ask for server-sent events. Gemini then answers with a JSON array, written
+# as the reply is generated, which the sentinel server doesn't read: a stream
+# is read, released early, kept alive and refused as events.
+_NOT_EVENTS = (
+    "This sentinel server judges a Gemini stream only as server-sent events. "
+    "Send streamGenerateContent with alt=sse in the query string, as "
+    "google-genai does, or call generateContent."
+)
+
+
+def _asks_for_events(query: str) -> bool:
+    # whether a request's query string asks Gemini for server-sent events:
+    # `alt=sse`, by either name Google's APIs take the parameter under, and
+    # nothing else for it
+    asked = parse_qs(query, keep_blank_values=True)
+    return {*asked.get("alt", []), *asked.get("$alt", [])} == {"sse"}
+
+
 def _read(headers: core.HeaderMap) -> dict[str, str]:
     # Envoy sends a value as bytes in `raw_value`, or as text in `value`. For
     # a header sent more than once, this keeps the last value.
@@ -807,6 +842,17 @@ def _model(body: bytes) -> str:
         if isinstance(model, str):
             return model
     return ""
+
+
+# the model a Gemini request is for, in its path: `/v1beta/models/<model>:` on
+# the Gemini API, `.../publishers/google/models/<model>:` on Vertex AI
+_PATH_MODEL = re.compile(r"/models/([^/:]+):[^/]*$")
+
+
+def _path_model(path: str) -> str:
+    # as the proxy would name it, as for a body's `model`
+    found = _PATH_MODEL.search(path)
+    return unquote(found.group(1)) if found is not None else ""
 
 
 _MESSAGE_OVERHEAD = 1024 * 1024

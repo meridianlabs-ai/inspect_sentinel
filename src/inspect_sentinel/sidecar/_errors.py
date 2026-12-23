@@ -10,7 +10,7 @@ from typing import Any, cast
 from ._exchange import Refuse
 from ._registration import UnregisteredSampleError
 from ._state import NotJudged
-from ._wire import Format, StreamEvent, TooLargeError, UnreadableError
+from ._wire import GEMINI_FORMATS, Format, StreamEvent, TooLargeError, UnreadableError
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +86,36 @@ def bounded(status: int) -> int:
     return status if 400 <= status <= 599 else 500
 
 
+# The canonical status Google's APIs name an error by, for each HTTP status
+# they give it with.
+_GOOGLE_STATUSES = {
+    400: "INVALID_ARGUMENT",
+    401: "UNAUTHENTICATED",
+    403: "PERMISSION_DENIED",
+    404: "NOT_FOUND",
+    409: "ABORTED",
+    429: "RESOURCE_EXHAUSTED",
+    499: "CANCELLED",
+    500: "INTERNAL",
+    501: "UNIMPLEMENTED",
+    503: "UNAVAILABLE",
+    504: "DEADLINE_EXCEEDED",
+}
+
+
+def _google_error(status: int, message: str) -> dict[str, Any]:
+    # as Gemini writes an error, which google-genai raises as a ClientError or
+    # a ServerError by its code
+    named = _GOOGLE_STATUSES.get(
+        status, "INTERNAL" if status >= 500 else "FAILED_PRECONDITION"
+    )
+    return {"error": {"code": status, "message": message, "status": named}}
+
+
 def error_body(format: Format | None, status: int, message: str) -> dict[str, Any]:
     """An error in the provider's own format, as the body of an HTTP error."""
+    if format in GEMINI_FORMATS:
+        return _google_error(status, message)
     if format == "anthropic-messages":
         kind = _ANTHROPIC_ERRORS.get(
             status, "api_error" if status >= 500 else "invalid_request_error"
@@ -116,6 +144,9 @@ def error_event(
     status, message = bounded(refused.status), refused.message
     if format == "anthropic-messages":
         return _written(error_body(format, status, message), event="error")
+    if format in GEMINI_FORMATS:
+        # google-genai raises on a chunk whose first field is `error`
+        return _written(_google_error(status, message))
     code = _openai_code(status)
     error: dict[str, Any] = {
         "message": message,

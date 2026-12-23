@@ -71,6 +71,7 @@ from ._exchange import (
     is_event_stream,
     succeeded,
 )
+from ._google import issue_ids, strip_ids
 from ._history import (
     not_sent_before,
     record_sent,
@@ -187,6 +188,7 @@ from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
 from ._ui_monitors import CountingRecorder, MonitorCounts
 from ._wire import (
+    GEMINI_FORMATS,
     Amendment,
     Edited,
     Edits,
@@ -655,7 +657,7 @@ class Handler:
             max_task_registrations: How many tasks registered by evals are kept at once, and how many evals' tokens. A registration past it is refused. It also bounds the evals whose tokens are kept, with runtime registration on or off: a token is kept until no request has named its eval for the run expiry, so an eval that has finished holds a place until then.
             max_registration_bytes: The most a task registered by an eval holds, in bytes of JSON: its registration, the facts of each sample whose registration is complete, and each sample id a sample's registration added. A sample's registration past it fails. It defaults to the largest request body, which is what a task's whole registration could hold when it came in one call.
             release: How a streamed reply is passed on. `whole`, the default, holds every reply until the sentinel has judged it. `early` passes on the text and reasoning that come before the turn's first tool call as they arrive, holds the rest of the turn, and judges it once the turn has ended, as `whole` does. Only a stream its request asked for is released early. The sentinel is given the whole turn either way.
-            keepalive: Under early release, the longest a client is sent nothing while a streamed reply is held, in seconds, after which it is sent a keepalive, an SSE comment that every provider SDK skips. The keepalive sends the status, so a turn refused after it is refused with an error event in the stream. None sends no keepalives.
+            keepalive: Under early release, the longest a client is sent nothing while a streamed reply is held, in seconds, after which it is sent a keepalive that the client's SDK skips: an SSE comment, or a blank line for Gemini, as google-genai reads a comment as JSON. The keepalive sends the status, so a turn refused after it is refused with an error event in the stream. None sends no keepalives.
             timestamp_window: How far, in seconds, the `timestamp` of an Inspect eval's model request or call to the endpoint for evals may be from this process's clock. One further is refused, so a `mac` copied from a log is of no use once the window has passed.
             review_timeout: How long, in seconds, a question waits for a person's answer before it expires, when a sentinel asks a person during a run an Inspect eval names. The eval lists the question with `list_pending_questions` and answers it with `answer_question`. The sidecar answers an expired question with caution: `reject` if that was offered, otherwise `terminate`. The judging then continues. None, the default, means no expiry, because a person may take days. The time a question is open doesn't count against `judging_timeout`, nor against the client's own timeout.
             run_header: A request header whose value names the run of a request no eval names, such as an agent's id for its session. Conversations that send the same value are one run, however they open: a tally is kept for the run, and a sentinel that ends it ends them all. The caller sets the header, so the name is trusted as the caller is, and one not seen before starts a run. By default no header does, and such a run is named by how its conversation opens. An eval's `x-inspect-context` names its run whatever else the request carries.
@@ -2821,7 +2823,7 @@ class Handler:
         # the mode is read from the body as the client sent it, whatever the
         # sidecar sends on in its place. A `stream` that names no mode is
         # refused below, once the run is known not to have ended.
-        stream = request_stream(request.body)
+        stream = request_stream(request.body, request.format)
         # an Inspect eval names the run: its sample, across retries
         named = sample is not None
         # For a request no eval names, a header may name the run, such as an
@@ -2919,7 +2921,7 @@ class Handler:
                 {
                     id: call
                     for id, (format, call) in redacted_here.items()
-                    if format == written
+                    if _encoding(format) == _encoding(written)
                 },
                 request.format,
                 refused={back.id: back.written for back in put_back.values()},
@@ -3113,6 +3115,13 @@ class Handler:
             return self._judged(refusal, proxy, held.exchange, attempt)
         # the request goes on to the model, as the client sent it with what
         # this sidecar added
+        if held.format in GEMINI_FORMATS:
+            # Gemini is sent what Gemini made: each call it gave no id goes
+            # back without the id the sidecar issued for it, and so does each
+            # response that names it, whatever else the request holds
+            stripped = strip_ids(body, run.given_ids)
+            if stripped is not None:
+                answer = Replace(stripped)
         judging = _JUDGING.get()
         if judging is None or self._operation_of(judging.attempt) is None:
             # it goes to the provider now; a request a person was asked about
@@ -3135,6 +3144,8 @@ class Handler:
     ) -> Refuse | None:
         if AfterToolCall not in self._watched:
             return None
+        if held.format in GEMINI_FORMATS:
+            _warn_unmatched(held.run, client)
         made: dict[str, tuple[ChatMessageAssistant, ToolCall, str]] = {}
         for entry in client:
             if isinstance(entry, ChatMessageAssistant):
@@ -3143,6 +3154,14 @@ class Handler:
             if not isinstance(entry, ChatMessageTool):
                 continue
             found = made.get(entry.tool_call_id or "")
+            if found is None and held.format in GEMINI_FORMATS:
+                # A Gemini client can send a response with no id, or one that
+                # names no call the request holds: google-genai's automatic
+                # function calling once did, and an agent that writes its
+                # responses with `Part.from_function_response` does unless it
+                # copies the call's id onto them. It is left unmatched, and
+                # judged as no call's result.
+                continue
             if found is None:
                 raise UnreadableError(
                     f"The request holds a result for a call it doesn't hold: {entry.tool_call_id!r}."
@@ -3184,7 +3203,11 @@ class Handler:
             # writing, not the result of a call that ran
             if digest in conversation.judged or entry.tool_call_id in restored:
                 continue
-            sent = conversation.made.get(call.id)
+            # A call the sidecar issued the id of is found in the conversation
+            # it was made in, which a request whose opening changed is not of.
+            owner = run.conversations.get(run.given_ids.get(call.id, ""))
+            made_in = owner if owner is not None else conversation
+            sent = made_in.made.get(call.id)
             # a call this sidecar did not hand out has only the id its
             # reading of the request gave it
             message_id = sent.message_id if sent is not None else assistant.id
@@ -3200,7 +3223,8 @@ class Handler:
                 # a monitor must not take that for everything the tool returned
                 output=None,
                 view=self._view(call, run),
-                input=resolve_input(conversation, sent.input_refs)
+                # its refs are into the pool of the conversation it was made in
+                input=resolve_input(made_in, sent.input_refs)
                 if sent is not None
                 else None,
                 agent_messages=None,
@@ -3266,6 +3290,38 @@ class Handler:
                 if not held.stream
                 else "The reply is not a stream, which the request asked for."
             )
+        reply, issued = self._issue_ids(reply, held, run, released)
+        answer = await self._judge_turn(reply, held, run, released)
+        # the client is handed each call under the id issued for it, whatever
+        # was decided of the turn
+        return Replace(reply.body) if issued and isinstance(answer, Pass) else answer
+
+    def _issue_ids(
+        self, reply: Reply, held: Held, run: Run, released: bytes
+    ) -> tuple[Reply, bool]:
+        # Gemini may give a call no id. Each such call is given one here,
+        # before anything reads the reply, and is known by it from here on,
+        # to the sentinel and the client both. The run keeps the conversation
+        # it was made in for each, so that a later request's call is looked
+        # up there, and so that Gemini is sent the call without it.
+        if _reply_format(held, reply) not in GEMINI_FORMATS:
+            return reply, False
+        body, issued = issue_ids(reply.content_type, reply.body)
+        if not issued:
+            return reply, False
+        if not body.startswith(released):
+            # what has gone out can't be taken back; a call is never released
+            # early, so it never has
+            raise UnreadableError(
+                "The reply's calls were released before an id was issued for them."
+            )
+        for id in issued:
+            run.given_ids[id] = held.conversation
+        return replace(reply, body=body), True
+
+    async def _judge_turn(
+        self, reply: Reply, held: Held, run: Run, released: bytes
+    ) -> Answer:
         conversation = run.conversations.setdefault(held.conversation, Conversation())
         # what the reply is read from, which an edit of it is read back from
         start = conversation.noted
@@ -3349,6 +3405,12 @@ class Handler:
             return refusal
         if not rejected and not modified:
             return self._passed(held, run, conversation, message)
+        if rejected and _reply_format(held, reply) in GEMINI_FORMATS:
+            # A call can't be taken out of a Gemini turn (`_google.edit_reply`),
+            # so a turn with a call rejected is refused whole.
+            return await self._reject(
+                held, run, conversation, message, noted, rejected, changed=modified
+            )
         taken = {call.id for call, _ in rejected}
         if all(call.id in taken for call in message.tool_calls or []):
             return await self._reject(held, run, conversation, message, noted, rejected)
@@ -4470,6 +4532,13 @@ def _time_left(name: str, value: str, waited: float) -> str:
     return str(math.ceil(max(0.0, asked - waited * scale)))
 
 
+def _encoding(format: Format) -> Format:
+    # The format a request's body is written in. Gemini's two endpoints take
+    # one body, so a call written for one is written for the other: an eval
+    # may stream one model call and not the next.
+    return "google-generate-content" if format in GEMINI_FORMATS else format
+
+
 def _reply_format(held: Held, reply: Reply) -> Format | None:
     # what the proxy said of the request it answers, before what it says of
     # the reply, so that a reply is read as what was asked for
@@ -4771,3 +4840,22 @@ _ARGUMENTS_HIDDEN = ToolCallContent(
     format="text",
     content="Its arguments are hidden here. A decision acted on this call, and the eval holds it without them. The model is sent them.",
 )
+
+
+def _warn_unmatched(run: str, client: Sequence[ChatMessage]) -> None:
+    # Logs the Gemini function responses that name no call before them, which
+    # no AfterToolCall step is shown, before any result is judged
+    made: set[str] = set()
+    unmatched: list[str] = []
+    for entry in client:
+        if isinstance(entry, ChatMessageAssistant):
+            made.update(call.id for call in entry.tool_calls or [])
+        elif isinstance(entry, ChatMessageTool) and entry.tool_call_id not in made:
+            unmatched.append(entry.function or "")
+    if unmatched:
+        logger.warning(
+            "A request of the run %r holds %d Gemini function response(s) that name no call before them (%s), so no AfterToolCall step is shown them. A client must copy each call's id onto its response.",
+            run,
+            len(unmatched),
+            ", ".join(sorted(set(unmatched))),
+        )
