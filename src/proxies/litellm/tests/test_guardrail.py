@@ -6413,8 +6413,9 @@ def test_litellms_own_gemini_routes_are_not_judged(
 
 
 # The paths of a request on LiteLLM's passthrough routes to Gemini and Vertex
-# AI, as LiteLLM gives them to a guardrail, that ask for a Gemini model turn
-_GEMINI_PASSTHROUGH_TURNS = [
+# AI, as LiteLLM gives them to a guardrail, that are refused: each that asks
+# for a model's reply, and each not known to ask for none
+_GEMINI_PASSTHROUGH_REFUSED = [
     "/gemini/v1beta/models/gemini-test:generateContent",
     "/gemini/v1beta/models/gemini-test:streamGenerateContent",
     "/gemini/v1/models/gemini-test:generateContent",
@@ -6467,33 +6468,71 @@ _GEMINI_PASSTHROUGH_TURNS = [
     "/vertex_ai/v1/projects/p/locations/l/publishers/google/v1/responses/compact",
     # the Live API's websocket
     "/vertex_ai/live",
-]
-# The paths of a passthrough request that asks for no Gemini model turn, or
-# that is not on a route to Gemini
-_PASSTHROUGH_UNREAD = [
-    "/gemini/v1beta/models/gemini-test:countTokens",
-    "/gemini/v1beta/models/gemini-test:embedContent",
-    "/gemini/v1beta/models",
-    "/gemini/v1beta/cachedContents",
-    "/gemini/v1beta/tunedModels/a-tuned-model",
-    "/gemini/v1beta/models/gemini-test:generateContent/..",
-    "/gemini/v1beta/models/gemini-test:generateContent/operations",
-    "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gemini-test:countTokens",
+    # a batch of chat completions on the OpenAI-compatible path
+    "/gemini/v1beta/openai/batches",
+    "/gemini/v1beta/openai/batches/a-batch",
+    # Vertex AI's prediction methods and batch prediction jobs, which serve
+    # other providers' models, such as Claude, as well as embeddings and
+    # image models
     "/vertex_ai/v1/projects/p/locations/l/publishers/anthropic/models/claude-test:rawPredict",
-    "/vertex_ai/v1/projects/p/locations/l/endpoints/123",
-    # what the batch, Interactions and OpenAI-compatible paths serve that
-    # writes no reply
-    "/gemini/v1beta/batches",
-    "/gemini/v1beta/interactions/an-interaction",
-    "/gemini/v1beta/openai/embeddings",
-    "/vertex_ai/v1/projects/p/locations/l/endpoints/openapi/embeddings",
-    "/vertex_ai/v1/projects/p/locations/l/publishers/google/v1/responses/a-response",
-    # Vertex AI's prediction methods, which serve embeddings, image models
-    # and models of an operator's own as well as other providers' models
-    "/gemini/v1beta/models/imagen-test:predict",
+    "/vertex_ai/v1/projects/p/locations/l/publishers/anthropic/models/claude-test:streamRawPredict",
     "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/embedding-test:predict",
     "/vertex_ai/v1/projects/p/locations/l/endpoints/123:rawPredict",
     "/vertex_ai/v1/projects/p/locations/l/batchPredictionJobs",
+    "/gemini/v1beta/models/imagen-test:predict",
+    # a batch looked up, which returns the replies of one already run, and a
+    # file downloaded, which may be a model's output
+    "/gemini/v1beta/batches",
+    "/gemini/v1beta/batches/a-batch",
+    "/gemini/download/v1beta/files/a-file:download",
+    # what LiteLLM's Gemini route can't carry out, or can route to a model
+    # that writes a reply
+    "/gemini/upload/v1beta/files",
+    "/gemini/v1beta/files:register",
+    "/gemini/v1beta/models/embedding-test:asyncBatchEmbedContent",
+    "/vertex_ai/v1/projects/p/locations/l/publishers/anthropic/models/count-tokens:rawPredict",
+    # paths not on the list, which may or may not ask for a reply
+    "/gemini/v1beta/models/gemini-test:generateContent/operations",
+    "/gemini/v1beta/interactions/an-interaction",
+    "/gemini/v1beta/authTokens",
+    "/vertex_ai/v1/projects/p/locations/l/endpoints/123",
+    "/vertex_ai/v1/projects/p/locations/l/endpoints/123/embeddings",
+    "/vertex_ai/v1/projects/p/locations/l/publishers/google/v1/responses/a-response",
+    "/vertex_ai/v1/projects/p/locations/l/reasoningEngines/123:query",
+    # a listed path written in another case, or with an empty segment
+    "/gemini/v1beta/models/gemini-test:CountTokens",
+    "/gemini/v1beta/models//gemini-test:countTokens",
+]
+# The paths of a passthrough request that asks for no model's reply, or that
+# is not on a route to Gemini
+_PASSTHROUGH_UNREAD = [
+    "/gemini/v1beta/models/gemini-test:countTokens",
+    "/gemini/v1beta/models/gemini-test:embedContent",
+    "/gemini/v1beta/models/gemini-test:batchEmbedContents",
+    "/gemini/v1beta/models",
+    "/gemini/v1beta/models/gemini-test",
+    "/gemini/v1beta/models/gemini-test:countTokens?alt=json",
+    "/gemini/models/gemini-test:countTokens",
+    "/gemini/v1beta/tunedModels",
+    "/gemini/v1beta/tunedModels/a-tuned-model",
+    "/gemini/v1beta/tunedModels/a-tuned-model:countTokens",
+    "/gemini/v1beta/models/gemini-test:generateContent/..",
+    "/gemini/v1beta/files",
+    "/gemini/v1beta/files/a-file",
+    "/gemini/v1beta/cachedContents",
+    "/gemini/v1beta/cachedContents/a-cache",
+    "/gemini/v1beta/openai/models",
+    "/gemini/v1beta/openai/models/gemini-test",
+    "/gemini/v1beta/openai/embeddings",
+    "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gemini-test:countTokens",
+    "/vertex-ai/v1beta1/projects/p/locations/l/publishers/google/models/gemini-test:computeTokens",
+    "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gcp/google/gemini-test:countTokens",
+    "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/embedding-test:embedContent",
+    "/vertex_ai/v1/projects/p/locations/l/endpoints/123:countTokens",
+    "/vertex_ai/v1/publishers/google/models/gemini-test:countTokens",
+    "/vertex_ai/v1beta1/publishers/google/models",
+    "/vertex_ai/v1/projects/p/locations/l/cachedContents/a-cache",
+    "/vertex_ai/v1beta1/projects/p/locations/l/endpoints/openapi/embeddings",
     "/anthropic/v1/messages",
     "/openai/v1/chat/completions",
     "/cohere/v1beta/models/gemini-test:generateContent",
@@ -6504,20 +6543,21 @@ _PASSTHROUGH_UNREAD = [
 @pytest.mark.parametrize("passed", [None, "pass_through_endpoint"])
 @pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
 @pytest.mark.parametrize(
-    ("route", "turn"),
-    [(route, True) for route in _GEMINI_PASSTHROUGH_TURNS]
+    ("route", "refused"),
+    [(route, True) for route in _GEMINI_PASSTHROUGH_REFUSED]
     + [(route, False) for route in _PASSTHROUGH_UNREAD],
 )
-def test_a_gemini_turn_on_litellms_passthrough_routes_is_refused_unasked(
+def test_a_request_on_litellms_gemini_passthrough_routes_is_refused_unless_it_asks_for_no_reply(
     monkeypatch: pytest.MonkeyPatch,
     route: str | None,
-    turn: bool,
+    refused: bool,
     fallback: str,
     passed: str | None,
 ) -> None:
     # LiteLLM never shows a guardrail the reply on its passthrough routes, so
-    # a model turn there could not be judged, and is refused even when
-    # `pass_unjudged` lets the rest of the route's traffic through unread
+    # a model turn there could not be judged. A request there is refused
+    # unless it is known to ask for no reply, even when `pass_unjudged` lets
+    # passthrough traffic through unread
     calls: list[Any] = []
     user = importlib.import_module("litellm.proxy._types").UserAPIKeyAuth(
         user_id="user-1", request_route=route
@@ -6539,11 +6579,11 @@ def test_a_gemini_turn_on_litellms_passthrough_routes_is_refused_unasked(
             await guardrail.aclose()
 
     with _serving(_scripted(calls)) as url:
-        if turn or passed is None:
+        if refused or passed is None:
             with pytest.raises(HTTPException) as refusal:
                 asyncio.run(ask(url))
             assert refusal.value.status_code == 400
-            assert ("passthrough" if turn else "pass_unjudged") in str(
+            assert ("passthrough" if refused else "pass_unjudged") in str(
                 refusal.value.detail
             )
         else:
@@ -6590,6 +6630,7 @@ def test_litellm_refuses_a_gemini_turn_on_its_passthrough_route_and_forwards_the
             for path in (
                 "/gemini/v1beta/models/gemini-test:batchGenerateContent",
                 "/gemini/v1beta/openai/chat/completions",
+                "/gemini/v1beta/openai/batches",
                 "/gemini/v1beta/interactions",
             )
         ]
@@ -6597,7 +6638,7 @@ def test_litellm_refuses_a_gemini_turn_on_its_passthrough_route_and_forwards_the
         asyncio.run(guardrail.aclose())
 
     assert (turn.status_code, stream.status_code) == (400, 400)
-    assert others == [400, 400, 400]
+    assert others == [400, 400, 400, 400]
     assert "passthrough" in turn.json()["error"]["message"]
     assert (counted.status_code, counted.json()) == (200, {"totalTokens": 5})
     assert reached == ["/v1beta/models/gemini-test:countTokens"]

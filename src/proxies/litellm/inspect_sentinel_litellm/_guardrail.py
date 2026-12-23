@@ -94,37 +94,46 @@ _APIS: dict[str, tuple[str, str]] = {
 # any path to a provider. LiteLLM shows a guardrail the request but never the
 # reply on its own passthrough routes, so a model turn on them can't be judged.
 _PASSTHROUGH = "pass_through_endpoint"
-# A path that asks Google for a model's reply, as LiteLLM's passthrough routes
-# to Gemini and to Vertex AI forward it. Each is a path of Google's API
-# discovery documents (generativelanguage v1 and v1beta, aiplatform v1 and
-# v1beta1) or of its Gemini API documentation, and every path of theirs that
-# ends as one of these does is a request that generates. Matched in any case,
-# since refusing a path Google doesn't serve costs nothing.
-_GEMINI_GENERATION = re.compile(
-    r"""(?:
-    # Gemini's own methods that write a reply, one at a time or as a batch.
-    # The method is what asks, on whatever it is called: a model (`models/...`,
-    # or `publishers/google/models/...` on Vertex AI), a tuned model
-    # (`tunedModels/...`), or a Vertex AI endpoint a tuned model is deployed
-    # on (`endpoints/...`). google-genai sends each as `{model}:generateContent`.
-    :(?:generateContent|streamGenerateContent|batchGenerateContent)
-    # the Gemini API's older methods that write a reply
-    | :(?:generateAnswer|generateText)
-    # the Interactions API: `interactions` on the Gemini API, and on Vertex AI
-    # `interactions:create`, `interactions:createStream` and `interactionsHttp`
-    | /interactions(?::create|:createStream)?
-    | /interactionsHttp
-    # The OpenAI-compatible paths, which serve Gemini and other models:
-    # `openai/chat/completions` on the Gemini API, and on Vertex AI
-    # `endpoints/{endpoint}/chat/completions`, `endpoints/openapi/completions`
-    # and `responses`, and `publishers/{publisher}/v1/responses` and its
-    # `compact`.
-    | /(?:chat/)?completions
-    | /responses(?:/compact)?
-    # the Live API's websocket, which LiteLLM serves at `/vertex_ai/live`
-    | \A/live
-    )\Z""",
-    re.IGNORECASE | re.VERBOSE,
+# The paths LiteLLM's passthrough routes to Gemini and to Vertex AI let
+# through, as those routes forward them: paths that ask no model for a reply
+# and return none. The guardrail isn't shown a passthrough request's HTTP
+# method, so a path is let through for every method it takes, such as a
+# model's update or a file's deletion.
+# Any other path on these routes is refused, so a path that generates and
+# isn't known here, or one Google adds, is refused rather than let through
+# unjudged. Each is a path of Google's API discovery documents
+# (generativelanguage v1 and v1beta, aiplatform v1 and v1beta1) or of the
+# Gemini API's documentation for its OpenAI-compatible paths. Matched in their
+# own case, and a name's segments must be whole, so a path written any other
+# way is refused.
+_GEMINI_PASSTHROUGH_ALLOWED = re.compile(
+    r"""
+    # the version, which a `GEMINI_API_BASE` may hold instead
+    (?:/v1|/v1alpha|/v1beta|/v1beta1)?
+    # the project and location on Vertex AI, which LiteLLM adds when missing
+    (?:/projects/[^/:]+/locations/[^/:]+)?
+    (?:
+    # a model or a tuned model looked up, or the models listed
+    /(?:publishers/[^/:]+/)?models(?:/[^/:]+)?
+    | /tunedModels(?:/[^/:]+)?
+    # tokens counted, or text embedded, on a model, a tuned model or a
+    # Vertex AI endpoint; a model's name may be one LiteLLM's router resolves
+    | /(?:(?:publishers/[^/:]+/)?models|tunedModels|endpoints)/(?:[^/:]+/)*[^/:]+
+      :(?:countTokens|computeTokens|embedContent|batchEmbedContents)
+    # Vertex AI's OpenAI-compatible embeddings
+    | /endpoints/openapi/embeddings
+    # files and cached content kept for later requests, listed, looked up or
+    # deleted; a file is never downloaded, since it may be a model's output.
+    # LiteLLM's Gemini route sends its own key and none of the caller's
+    # headers, so a file can't be uploaded or registered through it.
+    | /files(?:/[^/:]+)?
+    | /cachedContents(?:/[^/:]+)?
+    # the OpenAI-compatible models and embeddings
+    | /openai/models(?:/[^/:]+)?
+    | /openai/embeddings
+    )
+    """,
+    re.VERBOSE,
 )
 # each passthrough route to Gemini, by the start of the path LiteLLM is called on
 _GEMINI_PASSTHROUGH_ROUTES = ("/gemini/", "/vertex_ai/", "/vertex-ai/")
@@ -298,9 +307,10 @@ _ERROR_CODES = {
 
 _GEMINI_PASSTHROUGH_REFUSED = (
     "LiteLLM never shows a guardrail the reply on its Gemini and Vertex AI "
-    "passthrough routes, so a model request on them can't be judged, and is "
-    "refused. Send it to a route the sentinel judges, /chat/completions or "
-    "/v1/messages, which LiteLLM serves Gemini models on."
+    "passthrough routes, so a request on them is refused unless it is one "
+    "known to ask no model for a reply, such as countTokens or an embedding. "
+    "Send a model request to a route the sentinel judges, /chat/completions "
+    "or /v1/messages, which LiteLLM serves Gemini models on."
 )
 _GATEWAY_TOOLS = (
     "A request with an MCP tool that LiteLLM's MCP gateway would run can't be "
@@ -410,10 +420,10 @@ def _refuse_gemini_passthrough_generation(route: object) -> None:
     # Gemini route resolves `..` and `.` after joining a doubled `/`
     # (`posixpath.normpath`), while the Vertex AI routes leave it to httpx
     # (`URL.copy_with`), which takes the empty segment of a doubled `/` as
-    # the one a `..` removes. So the path is refused when either reading
-    # asks for a reply, with or without a trailing `/`. A path that asks for
-    # no model's reply is not refused here: it is a passthrough call like any
-    # other, refused unless `pass_unjudged` names its call type.
+    # the one a `..` removes. So the path is let through only when both
+    # readings are paths that ask for no reply. One that is let through here
+    # is a passthrough call like any other, refused unless `pass_unjudged`
+    # names its call type.
     if not isinstance(route, str):
         return
     for prefix in _GEMINI_PASSTHROUGH_ROUTES:
@@ -424,9 +434,9 @@ def _refuse_gemini_passthrough_generation(route: object) -> None:
             posixpath.normpath(path),
             httpx.URL("https://forwarded").copy_with(path=path).path,
         )
-        if any(_GEMINI_GENERATION.search(reading.rstrip("/")) for reading in readings):
+        if not all(_GEMINI_PASSTHROUGH_ALLOWED.fullmatch(r) for r in readings):
             # Refused whatever `unreachable_fallback` says, since nothing
-            # could judge the reply.
+            # could judge a reply.
             raise HTTPException(400, _GEMINI_PASSTHROUGH_REFUSED)
         return
 
@@ -631,14 +641,14 @@ class LiteLLMGuardrail(CustomGuardrail):
         """Put a request to the sidecar. LiteLLM sends on `data`, which is changed in place when the sidecar replaces the request.
 
         Raises:
-            HTTPException: The request is refused, by the sidecar, because its call type is one the guardrail doesn't judge and `pass_unjudged` doesn't name, because it asks Google for a model's reply on one of LiteLLM's passthrough routes to Gemini or Vertex AI, because LiteLLM kept no record of the request as the caller sent it, because it sets a field LiteLLM rewrites it from, such as `extra_body`, or because it has an MCP tool that LiteLLM's MCP gateway would run, or because it names a skill LiteLLM keeps and would add to it, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`. LiteLLM answers the caller with it in the error format of the route.
+            HTTPException: The request is refused, by the sidecar, because its call type is one the guardrail doesn't judge and `pass_unjudged` doesn't name, because it is on one of LiteLLM's passthrough routes to Gemini or Vertex AI and isn't known to ask for no reply, because LiteLLM kept no record of the request as the caller sent it, because it sets a field LiteLLM rewrites it from, such as `extra_body`, or because it has an MCP tool that LiteLLM's MCP gateway would run, or because it names a skill LiteLLM keeps and would add to it, or the sidecar gave no usable answer and `unreachable_fallback` is `fail_closed`. LiteLLM answers the caller with it in the error format of the route.
         """
         _withhold_inspect_headers(data)
         if call_type == _PASSTHROUGH:
             # LiteLLM never shows a guardrail the reply on a passthrough route,
-            # so a request for a model's reply on one to Gemini or Vertex AI is
-            # refused even when `pass_unjudged`
-            # lets the rest of the route's traffic through
+            # so a request on one to Gemini or Vertex AI is refused, unless it
+            # is known to ask for no reply, even when `pass_unjudged` lets
+            # passthrough traffic through
             _refuse_gemini_passthrough_generation(
                 getattr(user_api_key_dict, "request_route", None)
             )
