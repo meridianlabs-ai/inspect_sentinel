@@ -68,8 +68,8 @@ class FakeClassifier:
         return answer
 
 
-def says(**probabilities: Any) -> Classified:
-    return Classified(probabilities=probabilities)
+def says(**suspicion: Any) -> Classified:
+    return Classified(suspicion=suspicion)
 
 
 async def classify(
@@ -354,16 +354,16 @@ async def test_a_truncated_result_is_classified() -> None:
     [
         (says(network=0.1), "missing 'files'"),
         (says(network=0.1, files=0.2, other=0.3), "1 more than asked"),
-        (says(network=1.2, files=0.2), "not a probability"),
-        (says(network=float("nan"), files=0.2), "not a probability"),
-        (says(network=True, files=0.2), "not a probability"),
-        (says(network="0.1", files=0.2), "not a probability"),
+        (says(network=1.2, files=0.2), "not a number"),
+        (says(network=float("nan"), files=0.2), "not a number"),
+        (says(network=True, files=0.2), "not a number"),
+        (says(network="0.1", files=0.2), "not a number"),
         (RuntimeError("HTTP 500"), "HTTP 500"),
     ],
     ids=["missing", "extra", "above-one", "nan", "bool", "string", "adapter-raises"],
 )
 @pytest.mark.anyio
-async def test_an_answer_that_is_not_the_probabilities_asked_raises(
+async def test_an_answer_that_is_not_the_values_asked_raises(
     answer: Classified | Exception, raised: str
 ) -> None:
     with pytest.raises(RuntimeError, match=raised):

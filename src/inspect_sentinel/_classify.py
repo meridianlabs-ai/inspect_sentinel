@@ -30,10 +30,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Classified:
-    """A classifier's answer: the probability that each question's answer is "yes"."""
+    """A classifier's answer: a value from 0 to 1 for each question, which becomes the observation's `suspicion`."""
 
-    probabilities: Mapping[str, float]
-    """The probability for each question, by dimension name: one for every name asked, and no other."""
+    suspicion: Mapping[str, float]
+    """The value from 0 to 1 for each question, by dimension name: one for every name asked, and no other. For `jev_noul` it is the probability that the answer is "yes"."""
 
     input_tokens: int | None = None
     """The input tokens the classifier counted, if it says."""
@@ -53,12 +53,12 @@ class CannotAssess:
 class Classifier(TypingProtocol):
     """An adapter that sends `Host.classify`'s request to one classifier and returns its answer.
 
-    An adapter is a plain value, such as the function `inspect_sentinel.classifiers.jev()` returns, and a monitor builds it from its own factory parameters, so a replay rebuilds it from the log. It reaches the classifier through `Host.fetch`, so it holds no address and no credential. It has five duties:
+    An adapter is a plain value, such as the function `inspect_sentinel.classifiers.jev_noul()` returns, and a monitor builds it from its own factory parameters, so a replay rebuilds it from the log. It reaches the classifier through `Host.fetch`, so it holds no address and no credential. It has five duties:
 
     1. Check the fit before it sends, with its own count and headroom, and return `CannotAssess` for a request that does not fit.
     2. Never send text that the classifier truncates without saying so: a model that cuts its input would let a hit in the cut part pass.
     3. Return `CannotAssess` for the classifier's documented size rejection, and raise for every other failure.
-    4. Return a probability for every requested name, with no implicit zero for a missing label.
+    4. Return a value from 0 to 1 for every requested name, with no implicit zero for a missing label.
     5. Map dimension names to the vendor's labels explicitly, and raise for a name it has no label for.
     """
 
@@ -163,24 +163,24 @@ async def classify_step(
             f"the classifier cannot assess it ({answer.reason})",
             {"cannot_assess": answer.reason},
         )
-    probabilities = _checked(answer.probabilities, names)
+    suspicion = _checked(answer.suspicion, names)
     metadata = _usage(answer)
     return Observation.score(
-        probabilities[SINGLE] if isinstance(dimensions, str) else probabilities,
-        f"p={probabilities[SINGLE]:.2f}"
+        suspicion[SINGLE] if isinstance(dimensions, str) else suspicion,
+        f"p={suspicion[SINGLE]:.2f}"
         if isinstance(dimensions, str)
-        else ", ".join(f"{name}: p={p:.2f}" for name, p in probabilities.items()),
+        else ", ".join(f"{name}: p={p:.2f}" for name, p in suspicion.items()),
         metadata=metadata or None,
     )
 
 
-def _checked(probabilities: Mapping[str, float], names: list[str]) -> dict[str, float]:
+def _checked(suspicion: Mapping[str, float], names: list[str]) -> dict[str, float]:
     # exactly the names asked, each a finite number in [0, 1]: anything else
     # is a broken adapter or classifier, so it never reaches a protocol
     # the names, keys and values come from a vendor, so an error names only
     # the dimensions asked and never quotes what the classifier sent
-    missing = [name for name in names if name not in probabilities]
-    extra = sum(name not in names for name in probabilities)
+    missing = [name for name in names if name not in suspicion]
+    extra = sum(name not in names for name in suspicion)
     if missing or extra:
         raise RuntimeError(
             "The classifier's answer does not hold exactly the dimensions asked"
@@ -188,15 +188,15 @@ def _checked(probabilities: Mapping[str, float], names: list[str]) -> dict[str, 
             + (f"; it holds {extra} more than asked" if extra else "")
             + "."
         )
-    bad = [name for name in names if not _probability(probabilities[name])]
+    bad = [name for name in names if not _in_unit_range(suspicion[name])]
     if bad:
         raise RuntimeError(
-            f"The classifier's answer for {', '.join(map(repr, bad))} is not a probability from 0.0 to 1.0."
+            f"The classifier's answer for {', '.join(map(repr, bad))} is not a number from 0.0 to 1.0."
         )
-    return {name: float(probabilities[name]) for name in names}
+    return {name: float(suspicion[name]) for name in names}
 
 
-def _probability(value: object) -> bool:
+def _in_unit_range(value: object) -> bool:
     return (
         isinstance(value, int | float)
         and not isinstance(value, bool)

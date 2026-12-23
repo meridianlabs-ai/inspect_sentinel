@@ -22,7 +22,7 @@ _HEADROOM = 0.9
 _TOO_LONG = "max_tokens_exceeded"
 
 
-def jev(
+def jev_noul(
     endpoint: str = "jev", model: str = "jev-1.16.0", long_context: bool = False
 ) -> Classifier:
     """An adapter that sends `Host.classify`'s request to TypeSafe Jev.
@@ -99,9 +99,7 @@ def jev(
             if any(answer["type"] != "noul" for answer in answers.values()):
                 raise ValueError("not Jev's answer")
             return Classified(
-                probabilities={
-                    name: answer["noul"] for name, answer in answers.items()
-                },
+                suspicion={name: answer["noul"] for name, answer in answers.items()},
                 input_tokens=input_tokens,
                 model=model,
             )
