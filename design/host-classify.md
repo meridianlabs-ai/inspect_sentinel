@@ -47,7 +47,7 @@ async def classify(
 
 - `dimensions` is a dimension's text, or a mapping of names to texts, as for `score`. `classify` passes each text to the adapter as written. The names follow `score`'s rule (letters, digits, `_`, `.` and `-`, 1 to 64 of them, no leading `_`), so `threshold()` reads both monitors' keys alike. A string gives one float suspicion, and a mapping gives a dict. All questions go in one request.
 - `preprocessor`, `instructions` and `policy` mean what they mean for `score`. By default classify sees all of `input`, as `score` does.
-- The `Observation`'s `suspicion` holds the classifier's values. Its `explanation` gives them, such as `suspicion=0.04`, or `network: suspicion=0.04, files: suspicion=0.91`. `references` is empty, since a classifier cites no messages. `metadata` holds `input_tokens` and `model` from the adapter, and the fail-closed details when they apply.
+- The `Observation`'s `suspicion` holds the classifier's values. Its `explanation` gives them, such as `suspicion=0.04`, or `network: suspicion=0.04, files: suspicion=0.91`. `references` is empty, since a classifier cites no messages. `metadata` holds `input_tokens`, `model` and `details` from the adapter, and the fail-closed details when they apply.
 - There is no `template` or `template_variables`. A custom template could leave out `{{ step }}` behind a condition and still pass the template check, and then the screen would clear a step it never saw.
 
 ### The state
@@ -72,6 +72,7 @@ class Classified:
     suspicion: Mapping[str, float]  # from 0 to 1, by dimension name
     input_tokens: int | None = None
     model: str | None = None  # the version that answered
+    details: Mapping[str, Mapping[str, float | Sequence[float]]] | None = None  # by dimension name
 
 
 @dataclass(frozen=True)
@@ -89,7 +90,7 @@ An adapter has five duties, and the docs list them:
 4. Return a value from 0 to 1 for every requested name, with no implicit zero for a missing label.
 5. Map dimension names to vendor labels explicitly, and raise for a name it has no label for.
 
-`classify` checks the answer: it must hold exactly the requested names, each a finite number in [0, 1]. Any other answer raises, so it never reaches a protocol.
+`classify` checks the answer: it must hold exactly the requested names, each a finite number in [0, 1]. `details` holds small numeric facts about each dimension's answer, such as a confidence; `classify` checks that it names only dimensions asked, under keys of 1 to 64 letters, digits, `_`, `.` and `-`, with finite numbers or lists of them, and records it in `metadata["details"]`, shaped as `suspicion` is. Any other answer raises, so it never reaches a protocol.
 
 ### How a monitor picks an adapter
 
@@ -97,9 +98,9 @@ An adapter is a plain value. A monitor takes the adapter's settings as its own f
 
 The alternative is a registry like inspect_ai's `@modelapi`, with names such as `"typesafe/jev-1.16.0"` found through entry points. A registry earns its code once adapters come from more than one package, and it can be added later without a breaking change.
 
-### The Jev adapter
+### The Jev adapters
 
-inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev_noul`. It is about 100 lines on `Host.fetch`, docstring included, with no SDK and no model provider.
+inspect_sentinel ships two adapters for Jev, `inspect_sentinel.classifiers.jev_noul` and `inspect_sentinel.classifiers.jev_score`. They share one transport on `Host.fetch`, with no SDK and no model provider: the fit, `long_context`, the request, the errors and the endpoint below are the same for both, and they differ only in the question they send and the answer they read.
 
 `jev_noul(endpoint, model, long_context=False)`:
 
@@ -111,6 +112,8 @@ inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev_noul`. It 
 - **Images.** Jev reads images only behind the `TypeSafe-Danger-Zone-Images` header, and its docs call images "Dreamer-ready", not ready for production (docs.typesafe.ai/images.md). So the adapter sends text only, and `classify` fails closed on a step with an image.
 
 `jev_noul`'s questions are yes-or-no predicates. A Jev `noul` answer "is the probability that the answer is yes. If the question is really about degree, the value does not measure the degree" (docs.typesafe.ai/primitives/noul.md). A `score` dimension is a rubric from 0 to 1. So `jev_noul`'s docs say three things: write each dimension as a question whose "yes" means a hit; do not copy a `score` dimension's text; and calibrate its thresholds on their own.
+
+`jev_score(rubric, endpoint, model, long_context=False)` asks each dimension as a Jev `score` question: `{"type": "score", "instructions": text, "criteria": levels}`, the text with the same prefix. The rubric is 2 to 10 level descriptions, from least to most suspicious: one list for every dimension, or a dict of lists by dimension name that names exactly the dimensions asked, else the adapter raises before it sends. Jev takes one level, but one level has no range, so the factory refuses it. The levels count toward the fit with the question. Jev answers with `score`, the probability-weighted average of the levels counted from 0, and the suspicion is `score / (levels - 1)`. `details` holds Jev's `confidence` and its per-level `probabilities`, in the rubric's order. A 200 whose answers are not all `score` answers raises. A `score` dimension is a rubric, so its text says what to rate; calibrate its thresholds on their own, as for `jev_noul`.
 
 The operator names the endpoint. In an eval (`sentinel_endpoints=`) or a replay (`endpoints=`), the names are at the file's root. A sidecar puts the same mapping under `server:` and then `endpoints:`.
 
@@ -268,8 +271,8 @@ All in inspect_sentinel.
 
 1. **This document.**
 2. **One default prompt for `score` and `classify`.** The shared half of `score`'s prompt moves into a private module, with no change in behaviour. A golden test, in its own commit before the move, records the full prompt `score` sends for a table of steps.
-3. **`Host.classify` and the Jev adapter**, with tests against a fake adapter, against a local server that plays Jev, and a live smoke test that runs when `TYPESAFE_API_KEY` is set.
-4. **The docs:** a "Classifiers" section covering the adapter duties, the Jev adapter, yes-or-no questions, calibration with replay, and what goes to a third party.
+3. **`Host.classify` and the Jev adapters**, with tests against a fake adapter, against a local server that plays Jev, and a live smoke test that runs when `TYPESAFE_API_KEY` is set.
+4. **The docs:** a "Classifiers" section covering the adapter duties, the Jev adapters with an example of each, yes-or-no questions and rubrics, calibration with replay, and what goes to a third party.
 5. **The observe-only measurement.** It has run, and its results are in [Observe-only](#observe-only), in this document's pull request.
 
 The cascade example follows only if the screen meets the maintainer's miss-rate bar.
@@ -280,5 +283,5 @@ Taken with the maintainer on 2026-12-23:
 
 - Classify sees all of `input` by default. `LastTurns(k)` is measured beside it, and the default changes only if a window keeps recall.
 - Adapters are plain values, with no registry.
-- inspect_sentinel ships the Jev adapter as `inspect_sentinel.classifiers.jev_noul`.
+- inspect_sentinel ships the Jev adapters as `inspect_sentinel.classifiers.jev_noul` (yes-or-no questions) and `inspect_sentinel.classifiers.jev_score` (a rubric).
 - The cascade waits for the maintainer's miss-rate bar.
