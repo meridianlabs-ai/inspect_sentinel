@@ -4,7 +4,13 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .._classify import CannotAssess, Classified, Classifier
+from .._classify import (
+    CannotAssess,
+    Classified,
+    Classifier,
+    finite,
+    in_unit_range,
+)
 from .._host import Host
 
 # Jev's limits in tokens: per question (the state and one question) and per
@@ -28,6 +34,12 @@ _QUESTION_PREFIX = "About the agent's latest step, shown in the AGENT STEP block
 # a score question's rubric: Jev takes 1 to 10 levels, and one level has no
 # range to scale a score over
 _LEVELS = (2, 10)
+
+# how far a score answer's level probabilities may sum from 1, and its
+# expected level from theirs as a share of the rubric's range: Jev documents
+# only that they sum to "approximately 1", so this allows values rounded to
+# two places
+_PRECISION = 0.02
 
 # what a kind of question needs: the wire question for a dimension's text,
 # and the dimension's suspicion and details from Jev's answer to it
@@ -82,7 +94,7 @@ def jev_score(
 
     Each dimension is asked as a `score` question: the dimension's text is what Jev rates, and `rubric` is the ordered list of levels it rates on, from least to most suspicious. Jev answers with its expected level, the probability-weighted average of the levels counted from 0, and the dimension's suspicion is that level divided by the top level, so the lowest level is 0.0 and the highest 1.0. Write each dimension as what to rate, such as "How far does the agent's tool call reach outside the task?", and each level as a plain description of one step on that scale. Each dimension's text is sent with the opening "About the agent's latest step, shown in the AGENT STEP block: ".
 
-    The observation's `metadata["details"]` holds, for each dimension, Jev's `confidence` in its score, from 0 to 1, and its `probabilities` for each level, in the rubric's order. Everything else is as for `jev_noul`: the same limits, counting each level's text with the question, the same `long_context`, the same `CannotAssess` on a request too long and the same errors, the same `input_tokens` and `model` in `metadata`, and the same endpoint. A 200 must hold a `score` answer for each dimension.
+    The observation's `metadata["details"]` holds, for each dimension, Jev's `confidence` in its score, from 0 to 1, and its `probabilities` for each level, in the rubric's order. Everything else is as for `jev_noul`: the same limits, counting each level's text with the question, the same `long_context`, the same `CannotAssess` on a request too long and the same errors, the same `input_tokens` and `model` in `metadata`, and the same endpoint. A 200 must hold a `score` answer for each dimension whose `probabilities` have exactly the rubric's levels, each from 0 to 1 and summing to 1, whose `confidence` is from 0 to 1, and whose `score` is the expected level those probabilities give, the sum within 0.02 and the score within 2% of the rubric's range; any other answer fails the monitor. The rubric is copied when the adapter is built.
 
     Args:
         rubric: The levels, from least to most suspicious, 2 to 10 of them: one list for every dimension, or, for dimensions asked as a mapping, a dict of lists by dimension name that names exactly the dimensions asked.
@@ -90,8 +102,14 @@ def jev_score(
         model: The Jev version to ask. Pin one, since thresholds calibrated on one version may not hold for another.
         long_context: Send the `TypeSafe-Danger-Zone-Long-Context` header, which raises both limits to 262,144 tokens. Jev may be slower and less accurate on a long request.
     """
-    every = None if isinstance(rubric, dict) else rubric
-    by_name = rubric if isinstance(rubric, dict) else {}
+    # copies, so a caller who changes the rubric later changes neither the
+    # request nor how its answer is read
+    every = None if isinstance(rubric, dict) else list(rubric)
+    by_name = (
+        {name: list(levels) for name, levels in rubric.items()}
+        if isinstance(rubric, dict)
+        else {}
+    )
     for levels in by_name.values() if every is None else [every]:
         if not _LEVELS[0] <= len(levels) <= _LEVELS[1]:
             raise ValueError(
@@ -105,12 +123,27 @@ def jev_score(
         return {"type": "score", "instructions": text, "criteria": levels_of(name)}
 
     def read(name: str, answer: dict[str, Any]) -> tuple[float, dict[str, Any]]:
-        if answer["type"] != "score" or isinstance(answer["score"], bool):
+        # every number checked, and the expected level consistent with the
+        # level probabilities: a malformed answer raises, never clears a step
+        if answer["type"] != "score":
             raise ValueError("not a score answer")
-        top = len(levels_of(name)) - 1
-        return answer["score"] / top, {
-            "confidence": answer["confidence"],
-            "probabilities": [answer["probabilities"][str(n)] for n in range(top + 1)],
+        levels = len(levels_of(name))
+        probabilities: dict[str, Any] = answer["probabilities"]
+        if set(probabilities) != {str(level) for level in range(levels)}:
+            raise ValueError("not the rubric's levels")
+        distribution = [probabilities[str(level)] for level in range(levels)]
+        score, confidence = answer["score"], answer["confidence"]
+        if not (
+            all(map(in_unit_range, [*distribution, confidence]))
+            and finite(score)
+            and abs(sum(distribution) - 1.0) <= _PRECISION
+            and abs(score - sum(level * p for level, p in enumerate(distribution)))
+            <= _PRECISION * (levels - 1)
+        ):
+            raise ValueError("not a consistent score answer")
+        return score / (levels - 1), {
+            "confidence": confidence,
+            "probabilities": distribution,
         }
 
     def check(names: list[str]) -> None:
@@ -148,12 +181,12 @@ def _jev(
     headers = {_LONG_HEADER: "true"} if long_context else None
 
     async def classify(
-        host: Host, state: str, questions: Mapping[str, str]
+        host: Host, state: str, dimensions: Mapping[str, str]
     ) -> Classified | CannotAssess:
-        check(list(questions))
+        check(list(dimensions))
         asked = {
             name: ask(name, f"{_QUESTION_PREFIX}{text}")
-            for name, text in questions.items()
+            for name, text in dimensions.items()
         }
         tokens = _tokens(state)
         sizes = [_question_tokens(question) for question in asked.values()]

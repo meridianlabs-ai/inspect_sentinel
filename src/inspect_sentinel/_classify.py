@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from inspect_ai.util import Store
 
@@ -38,10 +38,10 @@ class Classified:
     """The input tokens the classifier counted, if it says."""
 
     model: str | None = None
-    """The classifier model the adapter reports, if it reports one, such as the model it was configured with."""
+    """The classifier model the adapter reports, if it reports one, such as the model it was configured with. `Host.classify` checks only that it looks like a version name, so an adapter that reads it from the response must check it is one the adapter expects, or report the model it was configured with."""
 
-    details: Mapping[str, Mapping[str, float | Sequence[float]]] | None = None
-    """Small numeric facts about each dimension's answer, by dimension name, such as a confidence, which the observation's `metadata` records under `"details"`: for one dimension asked as a string, that dimension's facts; for a mapping, every dimension's, by name. Each name is a dimension asked, each key is 1 to 64 letters, digits, `_`, `.` and `-`, and each value is a finite number or a list of finite numbers, so no text from the response reaches the log."""
+    details: Mapping[str, Mapping[str, float | list[float]]] | None = None
+    """Small numeric facts about each dimension's answer, by dimension name, such as a confidence, which the observation's `metadata` records under `"details"`: for one dimension asked as a string, that dimension's facts; for a mapping, every dimension's, by name. Each key is the adapter's own name for a fact, never one taken from the response, and each value is a number the adapter reads from a field it knows. `Host.classify` checks that each name is a dimension asked, each key is 1 to 64 letters, digits, `_`, `.` and `-`, and each value is a finite number or a list of finite numbers; those checks are of format, and cannot tell text echoed from the response from the adapter's own keys, so keeping response text out is the adapter's duty."""
 
 
 @dataclass(frozen=True)
@@ -65,14 +65,14 @@ class Classifier(Protocol):
     """
 
     async def __call__(
-        self, host: Host, state: str, questions: Mapping[str, str]
+        self, host: Host, state: str, dimensions: Mapping[str, str]
     ) -> Classified | CannotAssess:
         """Ask the classifier about `state`.
 
         Args:
             host: The host, for `Host.fetch`.
             state: The text to classify: the step, rendered as `Host.score`'s default prompt before its tail.
-            questions: Each dimension's name to its text, as the monitor wrote it.
+            dimensions: Each dimension's name to its text, as the monitor wrote it.
         """
         ...
 
@@ -104,7 +104,7 @@ async def classify_step(
     policy: str | None = None,
 ) -> Observation:
     names = dimension_names(dimensions, "classify")
-    questions = {SINGLE: dimensions} if isinstance(dimensions, str) else dimensions
+    asked = {SINGLE: dimensions} if isinstance(dimensions, str) else dimensions
     prompt = await prepare_prompt(
         host,
         store,
@@ -153,7 +153,7 @@ async def classify_step(
         )
 
     state, _ = await prompt.render({})
-    answer = await classifier(host, state, questions)
+    answer = await classifier(host, state, asked)
     if isinstance(answer, CannotAssess):
         return flagged(
             f"the classifier cannot assess it ({answer.reason})",
@@ -191,7 +191,7 @@ def _checked(suspicion: Mapping[str, float], names: list[str]) -> dict[str, floa
             + (f"; it holds {extra} more than asked" if extra else "")
             + "."
         )
-    bad = [name for name in names if not _in_unit_range(suspicion[name])]
+    bad = [name for name in names if not in_unit_range(suspicion[name])]
     if bad:
         raise RuntimeError(
             f"The classifier's answer for {', '.join(map(repr, bad))} is not a number from 0.0 to 1.0."
@@ -199,7 +199,7 @@ def _checked(suspicion: Mapping[str, float], names: list[str]) -> dict[str, floa
     return {name: float(suspicion[name]) for name in names}
 
 
-def _in_unit_range(value: object) -> bool:
+def in_unit_range(value: object) -> bool:
     return (
         isinstance(value, int | float)
         and not isinstance(value, bool)
@@ -228,7 +228,7 @@ def _usage(answer: Classified) -> dict[str, Any]:
 
 
 def _details(
-    details: Mapping[str, Mapping[str, float | Sequence[float]]] | None,
+    details: Mapping[str, Mapping[str, float | list[float]]] | None,
     names: list[str],
 ) -> dict[str, dict[str, float | list[float]]]:
     # numbers under short keys, for dimensions asked: they come from the
@@ -244,7 +244,7 @@ def _details(
     return {
         name: {
             key: [float(item) for item in value]
-            if isinstance(value, Sequence)
+            if isinstance(value, list)
             else float(value)
             for key, value in facts.items()
         }
@@ -252,26 +252,19 @@ def _details(
     }
 
 
-def _facts(facts: object) -> bool:
-    return isinstance(facts, Mapping) and all(
-        isinstance(key, str)
-        and bool(_DETAIL.fullmatch(key))
-        and (_finite(value) or _finite_list(value))
-        for key, value in cast(Mapping[object, object], facts).items()
+def _facts(facts: Mapping[str, float | list[float]]) -> bool:
+    return all(
+        bool(_DETAIL.fullmatch(key))
+        and (all(map(finite, value)) if isinstance(value, list) else finite(value))
+        for key, value in facts.items()
     )
 
 
-def _finite(value: object) -> bool:
+def finite(value: object) -> bool:
     return (
         isinstance(value, int | float)
         and not isinstance(value, bool)
         and math.isfinite(value)
-    )
-
-
-def _finite_list(value: object) -> bool:
-    return isinstance(value, list | tuple) and all(
-        _finite(item) for item in cast(Sequence[object], value)
     )
 
 

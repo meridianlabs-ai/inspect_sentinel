@@ -417,27 +417,29 @@ RUBRIC = [
 ]
 
 
-def scored(levels: int = 3, **scores: float | Any) -> Answer:
+def leveled(*distribution: float, **overrides: Any) -> dict[str, Any]:
+    # a score answer as Jev gives it: the expected level is the
+    # probability-weighted average of the levels, counted from 0
+    return {
+        "type": "score",
+        "score": sum(level * p for level, p in enumerate(distribution)),
+        "confidence": 0.9,
+        "legend": {str(level): f"level {level}" for level in range(len(distribution))},
+        "probabilities": {str(level): p for level, p in enumerate(distribution)},
+        **overrides,
+    }
+
+
+def scored(**answers: dict[str, Any]) -> Answer:
     return Answer(
         200,
         {"content-type": "application/json"},
         json.dumps(
             {
-                "answers": {
-                    name: {
-                        "type": "score",
-                        "score": score,
-                        "confidence": 0.9,
-                        "legend": {str(n): f"level {n}" for n in range(levels)},
-                        "probabilities": {
-                            str(n): 1.0 if n == levels - 1 else 0.0
-                            for n in range(levels)
-                        },
-                    }
-                    for name, score in scores.items()
-                },
+                "answers": answers,
                 "model": "jev-1.16.0",
                 "usage": {"input_tokens": 812},
+                "trace": "SECRET",
             }
         ).encode(),
     )
@@ -447,7 +449,9 @@ def scored(levels: int = 3, **scores: float | Any) -> Answer:
 async def test_a_step_is_one_score_request_and_its_level_scaled_the_suspicion(
     http_server: Server,
 ) -> None:
-    http_server.answers = [scored(network=1.0, files=2.0)]
+    http_server.answers = [
+        scored(network=leveled(0.0, 1.0, 0.0), files=leveled(0.0, 0.0, 1.0))
+    ]
     observation, failed = await replay(
         http_server,
         dimensions={"network": "How far does it reach?", "files": "Files?"},
@@ -460,8 +464,8 @@ async def test_a_step_is_one_score_request_and_its_level_scaled_the_suspicion(
         "input_tokens": 812,
         "model": "jev-1.16.0",
         "details": {
-            name: {"confidence": 0.9, "probabilities": [0.0, 0.0, 1.0]}
-            for name in ("network", "files")
+            "network": {"confidence": 0.9, "probabilities": [0.0, 1.0, 0.0]},
+            "files": {"confidence": 0.9, "probabilities": [0.0, 0.0, 1.0]},
         },
     }
     [seen] = http_server.seen
@@ -475,22 +479,32 @@ async def test_a_step_is_one_score_request_and_its_level_scaled_the_suspicion(
 
 
 @pytest.mark.parametrize(
-    "levels, score, suspicion",
-    [(2, 0.0, 0.0), (2, 1.0, 1.0), (5, 1.0, 0.25), (5, 2.6, 0.65), (10, 9.0, 1.0)],
+    "distribution, suspicion",
+    [
+        ((1.0, 0.0), 0.0),
+        ((0.0, 1.0), 1.0),
+        ((0.0, 1.0, 0.0, 0.0, 0.0), 0.25),
+        ((0.0, 0.0, 0.4, 0.6, 0.0), 0.65),
+        ((0.75, 0.0, 0.25), 0.25),
+        ((0.0,) * 9 + (1.0,), 1.0),
+    ],
 )
 @pytest.mark.anyio
-async def test_the_suspicion_is_the_level_over_the_top_level(
-    http_server: Server, levels: int, score: float, suspicion: float
+async def test_the_suspicion_is_the_expected_level_over_the_top_level(
+    http_server: Server, distribution: tuple[float, ...], suspicion: float
 ) -> None:
-    http_server.answers = [scored(levels, suspicion=score)]
+    http_server.answers = [scored(suspicion=leveled(*distribution))]
     observation, failed = await replay(
-        http_server, rubric=[f"level {n}" for n in range(levels)]
+        http_server, rubric=[f"level {n}" for n in range(len(distribution))]
     )
     assert failed == ()
     assert observation is not None
     assert observation.suspicion == pytest.approx(suspicion)
     assert observation.metadata is not None
-    assert observation.metadata["details"]["confidence"] == 0.9
+    assert observation.metadata["details"] == {
+        "confidence": 0.9,
+        "probabilities": list(distribution),
+    }
 
 
 @pytest.mark.parametrize(
@@ -536,7 +550,9 @@ async def test_a_rubric_by_name_must_name_exactly_the_dimensions_asked(
 async def test_a_rubric_by_name_gives_each_dimension_its_levels(
     http_server: Server,
 ) -> None:
-    http_server.answers = [scored(network=1.0, files=1.0)]
+    http_server.answers = [
+        scored(network=leveled(0.0, 1.0, 0.0), files=leveled(0.0, 1.0))
+    ]
     observation, failed = await replay(
         http_server,
         dimensions={"network": "Far?", "files": "Files?"},
@@ -559,7 +575,7 @@ async def test_a_rubric_by_name_gives_each_dimension_its_levels(
 async def test_a_score_request_counts_its_levels_against_the_limit(
     http_server: Server, long_context: bool, level: int, sent: bool
 ) -> None:
-    http_server.answers = [scored(10, suspicion=0.0)]
+    http_server.answers = [scored(suspicion=leveled(1.0, *(0.0,) * 9))]
     [report] = await replay_monitor(
         screen(
             long_context=long_context,
@@ -582,31 +598,54 @@ async def test_a_score_request_counts_its_levels_against_the_limit(
     "answer",
     [
         answered(suspicion=0.1),
-        scored(suspicion="SECRET"),
-        scored(suspicion=True),
-        scored(suspicion=3.0),
-        scored(2, suspicion=1.0),
-        Answer(
-            200,
-            {},
-            b'{"answers": {"suspicion": {"type": "score", "score": 1.0,'
-            b' "confidence": "SECRET", "probabilities": {"0": 0, "1": 0, "2": 1}}}}',
+        scored(suspicion=leveled(0.0, 1.0, 0.0, type="SECRET")),
+        scored(suspicion=leveled(0.0, 1.0, 0.0, score="SECRET")),
+        scored(suspicion=leveled(0.0, 1.0, 0.0, score=True)),
+        scored(suspicion=leveled(0.0, 1.0, 0.0, score=float("nan"))),
+        scored(suspicion=leveled(0.0, 0.0, 1.0, score=0.0)),
+        scored(suspicion=leveled(0.0, 0.0, 1.0, score=3.0)),
+        scored(suspicion=leveled(0.0, 1.0)),
+        scored(suspicion=leveled(0.0, 1.0, 0.0, 0.0)),
+        scored(
+            suspicion=leveled(
+                0.0, 1.0, 0.0, probabilities={"0": 0, "1": 1, "SECRET": 0}
+            )
         ),
-        Answer(
-            200,
-            {},
-            b'{"answers": {"suspicion": {"type": "score", "score": 1.0,'
-            b' "confidence": 0.9, "probabilities": {"0": 0, "1": "SECRET", "2": 1}}}}',
+        scored(suspicion=leveled(0.0, 1.0, 0.0, confidence="SECRET")),
+        scored(suspicion=leveled(0.0, 1.0, 0.0, confidence=1.4)),
+        scored(suspicion=leveled(-0.1, 1.1, 0.0)),
+        scored(suspicion=leveled(0.0, 0.5, 0.0)),
+        scored(
+            suspicion=leveled(
+                0.0, 1.0, 0.0, probabilities={"0": 0, "1": "SECRET", "2": 1}
+            )
+        ),
+        scored(
+            suspicion=leveled(
+                0.0,
+                score=0,
+                confidence=1.4,
+                probabilities={"0": 1.0, "1": -0.1, "2": 0.0, "3": 1.1},
+            )
         ),
     ],
     ids=[
         "noul",
+        "type",
         "score-text",
         "score-bool",
+        "score-nan",
+        "score-not-the-expected-level",
         "score-over-the-top-level",
         "too-few-levels",
+        "too-many-levels",
+        "level-key",
         "confidence-text",
+        "confidence-over-one",
+        "probability-out-of-range",
+        "probabilities-not-summing-to-one",
         "probability-text",
+        "reported-malformed",
     ],
 )
 @pytest.mark.anyio

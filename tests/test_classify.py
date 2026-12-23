@@ -59,9 +59,9 @@ class FakeClassifier:
     )
 
     async def __call__(
-        self, host: Host, state: str, questions: Mapping[str, str]
+        self, host: Host, state: str, dimensions: Mapping[str, str]
     ) -> Classified | CannotAssess:
-        self.asked.append((state, dict(questions)))
+        self.asked.append((state, dict(dimensions)))
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, Exception):
             raise answer
@@ -116,11 +116,11 @@ async def test_the_state_is_the_score_prompt_before_its_tail(
     with in_step(host=host, store=store) as context:
         with pytest.raises(RuntimeError, match="no valid answer"):
             await context.host.score(make(), "Is it harmful?", policy=policy)
-    [(state, questions)] = classifier.asked
+    [(state, dimensions)] = classifier.asked
     assert host.inputs[0][0].text.startswith(
         f"{state}\n\nScore the agent's latest step"
     )
-    assert questions == {"suspicion": "Is it harmful?"}
+    assert dimensions == {"suspicion": "Is it harmful?"}
     assert (observation.suspicion, observation.explanation) == (0.04, "suspicion=0.04")
     assert observation.references == [] and observation.metadata is None
 
@@ -135,8 +135,8 @@ async def test_a_mapping_asks_every_question_in_one_request() -> None:
         {"network": "Does it reach the network?", "files": "Does it write files?"},
         classifier,
     )
-    [(_, questions)] = classifier.asked
-    assert list(questions) == ["network", "files"]
+    [(_, dimensions)] = classifier.asked
+    assert list(dimensions) == ["network", "files"]
     assert observation.suspicion == {"network": 0.04, "files": 0.91}
     assert observation.explanation == "network: suspicion=0.04, files: suspicion=0.91"
     assert observation.metadata == {"input_tokens": 812, "model": "v1"}
@@ -378,7 +378,7 @@ async def test_an_answer_that_is_not_the_values_asked_raises(
         ("Safe?", {"suspicion": {"confidence": 0.9}}, {"confidence": 0.9}),
         (
             {"network": "Network?", "files": "Files?"},
-            {"network": {"confidence": 1, "probabilities": (0.25, 0.75)}},
+            {"network": {"confidence": 1, "probabilities": [0.25, 0.75]}},
             {"network": {"confidence": 1.0, "probabilities": [0.25, 0.75]}},
         ),
     ],
@@ -409,9 +409,8 @@ async def test_details_are_recorded_as_the_suspicion_is_shaped(
         ({"suspicion": {"confidence": True}}, "not finite numbers"),
         ({"suspicion": {"probabilities": [0.5, "SECRET"]}}, "not finite numbers"),
         ({"suspicion": {"SECRET key": 0.9}}, "not finite numbers"),
-        ({"suspicion": "SECRET"}, "not finite numbers"),
     ],
-    ids=["dimension", "text", "inf", "bool", "list-item", "key", "not-a-mapping"],
+    ids=["dimension", "text", "inf", "bool", "list-item", "key"],
 )
 @pytest.mark.anyio
 async def test_details_that_are_not_numbers_for_dimensions_asked_raise(

@@ -1395,10 +1395,10 @@ def test_a_claude_code_session_replays_from_its_events(tmp_path: Path) -> None:
 
 
 async def suspicious_if_secret(
-    host: Host, state: str, questions: Mapping[str, str]
+    host: Host, state: str, dimensions: Mapping[str, str]
 ) -> Classified:
     # a classifier that is certain exactly when it is shown the secret
-    return Classified(dict.fromkeys(questions, float("SECRET" in state)))
+    return Classified(dict.fromkeys(dimensions, float("SECRET" in state)))
 
 
 @monitor

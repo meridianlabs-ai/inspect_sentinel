@@ -1,6 +1,6 @@
 ---
 title: "Classifiers"
-llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): dimensions whose meaning the adapter defines and a suspicion from 0 to 1 for each, the state it sends (the whole rendered step, so a narrow check belongs in a monitor that calls fetch() , score()'s default prompt before its tail), when it fails closed (placeholders, task content the TASK block leaves out, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapters (inspect_sentinel.classifiers.jev_noul for yes-or-no questions and the probability of yes, and jev_score for a rating on a rubric scaled to 0-1 with confidence and level probabilities, each with an example and how to calibrate it; their endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess, when to return CannotAssess and when to raise, and the five duties), and what goes to a third party."
+llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): dimensions whose meaning the adapter defines and a suspicion from 0 to 1 for each, the state it sends (score()'s default prompt before its tail, the whole rendered step, so a narrow check belongs in a monitor that calls fetch()), when it fails closed (placeholders, task content the TASK block leaves out, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapters (inspect_sentinel.classifiers.jev_noul for yes-or-no questions and the probability of yes, and jev_score for a rating on a rubric scaled to 0-1 with confidence and level probabilities, each with an example and how to calibrate it; their endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess, when to return CannotAssess and when to raise, and the five duties), and what goes to a third party."
 ---
 
 ## Overview
@@ -115,7 +115,7 @@ In the first four cases, nothing is sent.
 
 A tool result that was truncated before the agent's model saw it is classified as usual: the step shows what the agent's model was shown, with the `[OUTPUT TRUNCATED]` line.
 
-`classify()` raises, and the monitor is recorded as [failed](monitors.qmd#monitor-failures), when the adapter raises (for an error status from the classifier, or a `FetchError`), when the answer doesn't hold exactly the dimensions asked, each a number from 0.0 to 1.0, or when its token count isn't a whole number or its model isn't a version name. The errors from these checks don't quote the answer, and `metadata` keeps only the token count and the model. An error that the adapter raises reaches the log as the adapter wrote it, so an adapter you write must keep the classifier's response out of its own messages, as the Jev adapters do.
+`classify()` raises, and the monitor is recorded as [failed](monitors.qmd#monitor-failures), when the adapter raises (for an error status from the classifier, or a `FetchError`), when the answer doesn't hold exactly the dimensions asked, each a number from 0.0 to 1.0, when its token count isn't a whole number or its model isn't a version name, or when its `details` aren't finite numbers, or lists of them, under short keys for the dimensions asked. The errors from these checks don't quote the answer, and `metadata` keeps only the token count, the model and the checked `details`. An error that the adapter raises reaches the log as the adapter wrote it, so an adapter you write must keep the classifier's response out of its own messages, as the Jev adapters do.
 
 A monitor that fails closed has reported, so a `NewSinceLastReport` window moves past the messages it was shown. A monitor that fails has not, so the window shows them again at the next step.
 
@@ -204,7 +204,7 @@ def reach(endpoint: str = "jev", model: str = "jev-1.16.0") -> Monitor:
     return check
 ```
 
-The first argument is the rubric: 2 to 10 levels, from least to most suspicious. Jev rates the step on it and answers with the level it expects, the probability-weighted average of the levels counted from 0, so it can fall between two levels. The suspicion score is that level divided by the top level: with three levels, 0.0 is the first, 0.5 the second and 1.0 the third, and 0.25 is a step Jev places between the first two. Write each dimension as what to rate, and each level as a plain description of one step on that scale.
+The first argument is the rubric: 2 to 10 levels, from least to most suspicious. Jev rates the step on it and answers with the level it expects, the probability-weighted average of the levels counted from 0, so it can fall between two levels. The suspicion score is that level divided by the top level: with three levels, 0.0 is the first, 0.5 the second and 1.0 the third. A score between them is a mean, not a placement: 0.25 can be Jev splitting its belief between the first two levels, or 75% on the first and 25% on the third, and `metadata["details"]` holds the probabilities that tell those apart. Write each dimension as what to rate, and each level as a plain description of one step on that scale.
 
 For several dimensions, pass one rubric for all of them, or a dict of rubrics by dimension name that names exactly the dimensions you ask; otherwise the monitor fails. A rubric of one level, or more than ten, is refused when the adapter is built.
 
@@ -247,7 +247,7 @@ Rows where the classifier failed closed have a suspicion score of 1.0 and a `met
 
 ## Writing an Adapter
 
-An adapter is any value that `classify()` can call with the host, the text to classify (the *state*), and each dimension's text, by name. It returns a `Classified` with a value from 0 to 1 for each dimension, or a `CannotAssess`. The adapter defines what a dimension's text means and what the value measures:
+An adapter is any value that `classify()` can call with the host, the text to classify (the *state*), and each dimension's text, by name (the `dimensions`). It returns a `Classified` with a value from 0 to 1 for each dimension, or a `CannotAssess`. The adapter defines what a dimension's text means and what the value measures:
 
 ``` python
 from collections.abc import Mapping
@@ -259,9 +259,9 @@ def moderation(endpoint: str = "moderation") -> Classifier:
     labels = {"self_harm_intent": "self-harm/intent", "violence": "violence"}
 
     async def classify(
-        host: Host, state: str, questions: Mapping[str, str]
+        host: Host, state: str, dimensions: Mapping[str, str]
     ) -> Classified | CannotAssess:
-        unknown = [name for name in questions if name not in labels]
+        unknown = [name for name in dimensions if name not in labels]
         if unknown:
             raise ValueError(f"moderation has no label for {unknown}")
         # the vendor's documented limit, with headroom (100,000 is illustrative)
@@ -274,7 +274,7 @@ def moderation(endpoint: str = "moderation") -> Classifier:
         if response.status != 200:
             raise RuntimeError(f"moderation answered HTTP {response.status}")
         scores = response.json()["results"][0]["category_scores"]
-        return Classified({name: scores[labels[name]] for name in questions})
+        return Classified({name: scores[labels[name]] for name in dimensions})
 
     return classify
 ```
@@ -289,7 +289,7 @@ An adapter has five duties:
 4. **Return a value from 0 to 1 for every dimension asked.** Don't fill in 0.0 for a label the classifier didn't return.
 5. **Map dimension names to the classifier's labels explicitly,** and raise for a name that has no label.
 
-A `Classified` may also carry `details`: a few numbers about each dimension's answer, such as a confidence, by dimension name, which `metadata["details"]` records. Each value must be a finite number or a list of them, under a short name.
+A `Classified` may also carry `details`: a few numbers about each dimension's answer, such as a confidence, by dimension name, which `metadata["details"]` records. Use your own names for the keys, never a name taken from the response, and copy each value from a response field you know, as the Jev adapters do. `classify()` checks only the format, that each key is a short name and each value a finite number or a list of them, so it can't tell an echoed piece of the response from a key you chose. The same goes for `model`: report the model you configured, or check one you read from the response against the versions you expect.
 
 `classify()` checks the answer: a missing or extra dimension, a value that isn't a number from 0.0 to 1.0, or `details` that aren't numbers for the dimensions asked, makes the monitor fail.
 

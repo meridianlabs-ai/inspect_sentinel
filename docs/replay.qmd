@@ -535,6 +535,8 @@ Scout imports transcripts from other agent frameworks (Claude Code, LangSmith, L
 
 -   A tool call that isn't in the transcript's messages, such as a sub-agent's, has no tool steps.
 
+-   `context.eval.sample_input` is a list holding the transcript's first user message, as it was recorded, so a `hide_messages` filter that matches that message hides the task too. Before this version it was the message's text. `context.eval.sample_input_text` still gives the text.
+
 -   If a tool call has the same id as an earlier call in the messages, replay skips it and logs a warning, because step ids must be unique in a transcript.
 
 Otherwise, what a step contains depends on the source. Its tool steps have no `truncated` and no `view.context`, and its model calls contain whatever the importer recorded: for example, Claude Code's have no system prompt and no tools.
