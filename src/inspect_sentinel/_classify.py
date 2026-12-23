@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -8,7 +9,7 @@ from typing import Protocol as TypingProtocol
 
 from inspect_ai.util import Store
 
-from ._preprocess import StepPreprocessor
+from ._preprocess import StepPreprocessor, task_dropped
 from ._prompt import (
     DEFAULT_BODY,
     SINGLE,
@@ -24,7 +25,6 @@ from ._step import Step
 S = TypeVar("S", bound=Step)
 
 if TYPE_CHECKING:
-    from ._context import EvalContext
     from ._host import Host
 
 
@@ -79,6 +79,10 @@ class Classifier(TypingProtocol):
 # prompt's other blocks
 QUESTION_PREFIX = "About the agent's latest step, shown in the AGENT STEP block: "
 
+# what a model version may look like in metadata, such as "jev-1.16.0": a
+# vendor's value that is not one is never recorded
+_MODEL = re.compile(r"[A-Za-z0-9._:/+-]{1,128}")
+
 # the lists a preprocessor can ask to show, as the state names them
 _LISTS = {
     "history": "HISTORY",
@@ -128,8 +132,16 @@ async def classify_step(
     # what the state would show only as a placeholder, or not at all: the
     # task drops content that is not text with no placeholder
     found = counts(shown_unrenderable(pstep, {}))
-    task = _task_content(
-        host.eval, () if pstep.hidden is None else pstep.hidden.filters
+    # the same selection the TASK block makes, so a message it shows is
+    # counted even where a filter matches it (an assistant message is never
+    # hidden)
+    task = (
+        task_dropped(
+            host.eval.sample_input,
+            () if pstep.hidden is None else pstep.hidden.filters,
+        )
+        if host.eval is not None
+        else {}
     )
     if task:
         found["task"] = task
@@ -137,6 +149,14 @@ async def classify_step(
         return flagged(
             f"the step holds content that cannot be shown as text, {described(found)}",
             {"unrenderable": found},
+        )
+    # the step's own tool result, hidden by `hide_messages`: the result is
+    # the step being judged, so a screen that saw only its marker did not see
+    # the step
+    if pstep.hidden is not None and pstep.hidden.result:
+        return flagged(
+            "the step's own tool result is hidden from it (hide_messages)",
+            {"hidden": ["result"]},
         )
     # a list the preprocessor asks to show that the host does not have
     missing = [name for name in _LISTS if getattr(pstep, name) is None]
@@ -154,14 +174,7 @@ async def classify_step(
             {"cannot_assess": answer.reason},
         )
     probabilities = _checked(answer.probabilities, names)
-    metadata = {
-        name: value
-        for name, value in (
-            ("input_tokens", answer.input_tokens),
-            ("model", answer.model),
-        )
-        if value is not None
-    }
+    metadata = _usage(answer)
     return Observation.score(
         probabilities[SINGLE] if isinstance(dimensions, str) else probabilities,
         f"p={probabilities[SINGLE]:.2f}"
@@ -171,42 +184,24 @@ async def classify_step(
     )
 
 
-def _task_content(eval: EvalContext | None, filters: tuple[Any, ...]) -> dict[str, int]:
-    # the content the TASK block drops, by type: everything in the sample's
-    # input that is not text, in messages not hidden from it
-    if eval is None or isinstance(eval.sample_input, str):
-        return {}
-    found: dict[str, int] = {}
-    for message in eval.sample_input:
-        if isinstance(message.content, str) or any(hides(message) for hides in filters):
-            continue
-        for content in message.content:
-            if content.type != "text":
-                found[content.type] = found.get(content.type, 0) + 1
-    return found
-
-
 def _checked(probabilities: Mapping[str, float], names: list[str]) -> dict[str, float]:
     # exactly the names asked, each a finite number in [0, 1]: anything else
     # is a broken adapter or classifier, so it never reaches a protocol
+    # the names, keys and values come from a vendor, so an error names only
+    # the dimensions asked and never quotes what the classifier sent
     missing = [name for name in names if name not in probabilities]
-    extra = [name for name in probabilities if name not in names]
+    extra = sum(name not in names for name in probabilities)
     if missing or extra:
         raise RuntimeError(
             "The classifier's answer does not hold exactly the dimensions asked"
             + (f"; it is missing {', '.join(map(repr, missing))}" if missing else "")
-            + (
-                f"; it has {', '.join(map(repr, extra))}, which was not asked"
-                if extra
-                else ""
-            )
+            + (f"; it holds {extra} more than asked" if extra else "")
             + "."
         )
-    # the values come from a vendor's JSON, whatever the adapter's types say
     bad = [name for name in names if not _probability(probabilities[name])]
     if bad:
         raise RuntimeError(
-            f"The classifier's answer for {', '.join(map(repr, bad))} is not a probability from 0.0 to 1.0: {', '.join(repr(probabilities[name]) for name in bad)}."
+            f"The classifier's answer for {', '.join(map(repr, bad))} is not a probability from 0.0 to 1.0."
         )
     return {name: float(probabilities[name]) for name in names}
 
@@ -218,3 +213,32 @@ def _probability(value: object) -> bool:
         and math.isfinite(value)
         and 0.0 <= value <= 1.0
     )
+
+
+def _usage(answer: Classified) -> dict[str, Any]:
+    # the token count and model version, checked: they come from the vendor's
+    # response, so anything else would put response data in the log
+    if not _count(answer.input_tokens):
+        raise RuntimeError("The classifier's input token count is not a count.")
+    if not _version(answer.model):
+        raise RuntimeError(
+            "The classifier's model is not a version name of 1 to 128 letters, digits and '._:/+-'."
+        )
+    return {
+        name: value
+        for name, value in (
+            ("input_tokens", answer.input_tokens),
+            ("model", answer.model),
+        )
+        if value is not None
+    }
+
+
+def _count(value: object) -> bool:
+    return value is None or (
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    )
+
+
+def _version(value: object) -> bool:
+    return value is None or (isinstance(value, str) and bool(_MODEL.fullmatch(value)))

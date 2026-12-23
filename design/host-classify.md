@@ -1,6 +1,6 @@
 # `Host.classify`
 
-Status: design, 2026-12-23. [What lands, in order](#what-lands-in-order) lists the pull requests. [Measurements](#measurements) holds how often a step fits and an observe-only run beside `score`; the cascade waits for a miss-rate bar the maintainer has not set, and for logs that can measure one.
+Status: built, 2026-12-23, except the cascade. [What lands, in order](#what-lands-in-order) lists the pull requests. [Measurements](#measurements) holds how often a step fits and an observe-only run beside `score`; the cascade waits for a miss-rate bar the maintainer has not set, and for logs that can measure one.
 
 A monitor that asks an LLM to score every step is slow and costly. A purpose-built classifier, such as TypeSafe's Jev, answers yes-or-no questions about a text in about 150 ms (TypeSafe's own demo), and a typical step of 2,500 tokens costs about a hundredth of a cent at $0.042 per million input tokens. `Host.classify` sends a step to such a classifier and returns an ordinary `Observation`, so a protocol can use it alone or as a cheap screen in front of `Host.score`.
 
@@ -23,7 +23,7 @@ A classifier plugs in as an adapter: a small value that a monitor builds from it
 
 One rule decides every case: **classify may report a low suspicion only when it saw the whole step and got a clean, valid answer.** Anything else fails closed or fails the monitor:
 
-- When classify cannot assess the step, it fails closed with suspicion 1.0. The cases are a step too long for one request, the classifier's own size rejection, content shown only as a placeholder, and a part the preprocessor asks to show that the host does not have.
+- When classify cannot assess the step, it fails closed with suspicion 1.0. The cases are a step too long for one request, the classifier's own size rejection, content shown only as a placeholder, the step's own tool result hidden by `hide_messages`, and a part the preprocessor asks to show that the host does not have.
 - An error from the classifier, or an answer that is not exactly the probabilities asked for, makes the monitor fail.
 
 "The whole step" means every part the monitor's `StepPreprocessor` asks to show, as the host gives it.
@@ -103,15 +103,15 @@ The alternative is a registry like inspect_ai's `@modelapi`, with names such as 
 
 ### The Jev adapter
 
-inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev`. It is about 100 lines on `Host.fetch`, docstring included, with no SDK and no model provider.
+inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev`. It is about 120 lines on `Host.fetch`, docstring included, with no SDK and no model provider.
 
 `jev(endpoint, model, long_context=False)`:
 
 - **Fit.** It counts 2.3 characters per token, the estimate from inspect_scout pr 714, with 90% headroom. It checks the state plus the longest question against 32k tokens, and the state plus all questions against 64k.
 - **Long context.** With `long_context=True` it sends the `TypeSafe-Danger-Zone-Long-Context: true` header through `fetch(headers=)` and checks against 262k. The header and the limits always match.
 - **Request.** It posts `{model, state, questions}`, each question `{"type": "noul", "instructions": text}`.
-- **Answer.** A 200 gives `Classified` from `answers[name].noul`, `usage.input_tokens` and `model`.
-- **Errors.** A 400 with `max_tokens_exceeded`, or a 413, gives `CannotAssess`. Every other status raises, naming the endpoint and the status, 529 Overloaded included.
+- **Answer.** A 200 gives `Classified` from `answers[name].noul`, `usage.input_tokens` and `model`. Each answer must say `"type": "noul"`; any other body fails the monitor, with an error that does not quote it.
+- **Errors.** A 400 whose structured error is `max_tokens_exceeded` (`{"detail": {"error_type": "max_tokens_exceeded"}}`), or a 413, gives `CannotAssess`. A 400 body that only contains the words is not a size rejection. Every other status raises, naming the endpoint and the status, 529 Overloaded included.
 - **Images.** Jev reads images only behind the `TypeSafe-Danger-Zone-Images` header, and its docs call images "Dreamer-ready", not ready for production (docs.typesafe.ai/images.md). So the adapter sends text only, and `classify` fails closed on a step with an image.
 
 The operator names the endpoint. In an eval (`sentinel_endpoints=`) or a replay (`endpoints=`), the names are at the file's root. A sidecar puts the same mapping under `server:` and then `endpoints:`.
@@ -139,7 +139,7 @@ Fixed-label classifiers judge text, not an agent's step against a policy. For th
 ### Prior art
 
 - inspect_ai model providers are `ModelAPI` classes, registered with `@modelapi(name=...)`, found through entry points and picked by a `"provider/model"` string. inspect_scout registers scanners through the same entry point.
-- inspect_scout pr 714 (closed) made Jev an Inspect model provider with two scanners, about 4,500 lines. The maintainer declined it: "It adds a model provider and two scanners for one vendor's paid API". The adapter here is about 100 lines on `fetch`, tested against a fake server and, with a key, against Jev.
+- inspect_scout pr 714 (closed) made Jev an Inspect model provider with two scanners, about 4,500 lines. The maintainer declined it: "It adds a model provider and two scanners for one vendor's paid API". The adapter here is about 120 lines on `fetch`, tested against a fake server and, with a key, against Jev.
 - pr 714's `cascade_scanner` is prior art for [the cascade](#the-cascade). Its default `redact_secrets` is the contrast: sentinel does not redact (see [What goes to a third party](#what-goes-to-a-third-party)).
 
 ## When classify cannot assess a step
@@ -154,7 +154,8 @@ Classify fails closed. It gives 1.0 for every dimension, as `on_unrenderable="fl
 
 - the adapter returns `CannotAssess`; `metadata["cannot_assess"]` holds the adapter's reason;
 - the state shows content only as a placeholder (`unrenderable()`), such as an image; `metadata["unrenderable"]` counts it by part and type, as for `score`;
-- the sample's input holds content that is not text. The TASK block drops such content with no placeholder, so `unrenderable()` does not see it, and classify checks the sample's input itself; it is counted under `"task"`;
+- the sample's input holds content that is not text in a message the TASK block shows. The TASK block drops such content with no placeholder, so `unrenderable()` does not see it, and classify checks the sample's input itself with the TASK block's own selection: a message `hide_messages` hides is not counted, and an assistant message, which is never hidden, always is. It is counted under `"task"`;
+- the step's own tool result is hidden by `hide_messages`, so the state shows only the marker in its place. The result is part of the step being judged; `metadata["hidden"]` is `["result"]`;
 - a list the preprocessor asks to show is not available from the host, such as `agent_messages` in a replay. The state then says "not available" in place of the list; `metadata["not_available"]` names the lists.
 
 A truncated tool result does not fail closed. The RESULT block shows what the agent's model was shown, with the `[OUTPUT TRUNCATED]` line, so the screen judges what the agent saw, as `score` does.
@@ -166,7 +167,10 @@ The runner records a `NewSinceLastReport` cursor when the monitor returns, not w
 These raise, and the runner records the monitor as failed:
 
 - the adapter raises: an HTTP status other than 200 and the size rejection, a `FetchError`, or a body that is not the documented shape;
-- the answer is missing a requested name, has a name that was not requested, or has a value that is not a finite number in [0, 1].
+- the answer is missing a requested name, has a name that was not requested, or has a value that is not a finite number in [0, 1];
+- the token count is not a whole number of zero or more, or the model is not a version name (1 to 128 letters, digits and `._:/+-`).
+
+The errors never quote the vendor's response: they name only the dimensions asked, count the names that were not, and give no values. `metadata` holds only the token count and model, checked as above, so no other part of the response reaches the log.
 
 A protocol that reads a failed monitor's layer fails, unless it checks for the failure first ([sentinel.md](sentinel.md#failure-semantics)). `threshold()` does not check, so a failed screen under `threshold()` fails the sample. A cascade reads `observations.failed` and runs the judge instead.
 

@@ -756,7 +756,35 @@ def task_text(
 ) -> str:
     # the sample's input as `Host.score` shows it: its messages' text joined
     # with newlines, each run of messages any filter matches a marker line in
-    # its place. A string input is tested as the user message it becomes
+    # its place
+    return "\n".join(
+        hidden_line(len(m.hidden_ids), nonce) if isinstance(m, _Hidden) else m.text
+        for m in _task_messages(sample_input, filters)
+    )
+
+
+def task_dropped(
+    sample_input: str | Sequence[ChatMessage],
+    filters: Sequence[Callable[[ChatMessage], bool]],
+) -> dict[str, int]:
+    # what `task_text` drops with no placeholder, counted by type: the content
+    # that is not text in the messages it shows
+    found: dict[str, int] = {}
+    for message in _task_messages(sample_input, filters):
+        if isinstance(message, _Hidden) or isinstance(message.content, str):
+            continue
+        for content in message.content:
+            if content.type != "text":
+                found[content.type] = found.get(content.type, 0) + 1
+    return found
+
+
+def _task_messages(
+    sample_input: str | Sequence[ChatMessage],
+    filters: Sequence[Callable[[ChatMessage], bool]],
+) -> list[ChatMessage]:
+    # the messages the TASK block shows, with a placeholder for each run that
+    # any filter hides. A string input is tested as the user message it becomes
     messages = (
         [ChatMessageUser(content=sample_input)]
         if isinstance(sample_input, str)
@@ -766,10 +794,7 @@ def task_text(
     def hide(message: ChatMessage) -> bool:
         return any(hides(message) for hides in filters)
 
-    return "\n".join(
-        hidden_line(len(m.hidden_ids), nonce) if isinstance(m, _Hidden) else m.text
-        for m in _placed(messages, hide, False)
-    )
+    return _placed(messages, hide, False)
 
 
 def _mark_key(context: Context, step: Step, source: _Source, function: str) -> str:

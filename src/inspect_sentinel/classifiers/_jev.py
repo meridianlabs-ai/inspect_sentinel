@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -73,7 +74,7 @@ def jev(
             headers=headers,
         )
         if response.status == 413 or (
-            response.status == 400 and _TOO_LONG in response.text
+            response.status == 400 and _too_long(response.text)
         ):
             return CannotAssess(
                 f"Jev rejected the request as too long (HTTP {response.status})"
@@ -84,8 +85,11 @@ def jev(
             )
         try:
             body: dict[str, Any] = response.json()
-            answers: dict[str, dict[str, float]] = body["answers"]
+            answers: dict[str, dict[str, Any]] = body["answers"]
             usage: dict[str, int | None] = body.get("usage") or {}
+            # a noul answer says so; any other type is not this question's
+            if any(answer["type"] != "noul" for answer in answers.values()):
+                raise ValueError("not a noul answer")
             return Classified(
                 probabilities={
                     name: answer["noul"] for name, answer in answers.items()
@@ -99,6 +103,16 @@ def jev(
             ) from None
 
     return classify
+
+
+def _too_long(text: str) -> bool:
+    # Jev's documented rejection of a request over its token limit, read from
+    # its structured error, so a body that only echoes the words is not one
+    try:
+        body: Any = json.loads(text)
+        return body["detail"]["error_type"] == _TOO_LONG
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def _tokens(text: str) -> float:

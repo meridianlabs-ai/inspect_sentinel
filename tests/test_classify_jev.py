@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -63,7 +64,9 @@ def answered(**noul: float) -> Answer:
         {"content-type": "application/json"},
         json.dumps(
             {
-                "answers": {name: {"noul": p} for name, p in noul.items()},
+                "answers": {
+                    name: {"type": "noul", "noul": p} for name, p in noul.items()
+                },
                 "model": "jev-1.16.0",
                 "usage": {"input_tokens": 812},
             }
@@ -145,11 +148,38 @@ async def test_a_request_over_90_percent_of_a_limit_is_not_sent(
         assert "over 90% of Jev's limit" in observation.metadata["cannot_assess"]
 
 
+# a task of 40,000 characters and questions of 20,000 each: every question
+# is within the per-question limit, and three are within the per-request
+# limit while five are not
+@pytest.mark.parametrize("count, sent", [(3, True), (5, False)])
+@pytest.mark.anyio
+async def test_a_request_over_90_percent_of_the_per_request_limit_is_not_sent(
+    http_server: Server, count: int, sent: bool
+) -> None:
+    names = [f"q{i}" for i in range(count)]
+    http_server.answers = [answered(**dict.fromkeys(names, 0.1))]
+    [report] = await replay_monitor(
+        screen({name: "y" * 20_000 for name in names}),
+        [step("x" * 40_000)],
+        endpoints={"jev": http_server.url},
+    )
+    assert report.report is not None
+    observation = report.report.report
+    assert isinstance(observation, Observation)
+    assert (len(http_server.seen) == 1) == sent
+    if not sent:
+        assert observation.suspicion == dict.fromkeys(names, 1.0)
+        assert observation.metadata is not None
+        assert "65,536 per request" in observation.metadata["cannot_assess"]
+
+
 @pytest.mark.parametrize(
     "answer",
     [
         Answer(
-            400, {}, b'{"error": {"code": "max_tokens_exceeded", "echo": "SECRET"}}'
+            400,
+            {},
+            b'{"detail": {"error_type": "max_tokens_exceeded", "echo": "SECRET"}}',
         ),
         Answer(413, {}, b"SECRET"),
     ],
@@ -172,13 +202,38 @@ async def test_jevs_size_rejection_fails_closed_without_its_body(
 @pytest.mark.parametrize(
     "answer, attempts",
     [
-        (Answer(400, {}, b'{"error": {"code": "invalid_request"}}'), 1),
+        (Answer(400, {}, b'{"detail": {"error_type": "invalid_request"}}'), 1),
+        # a body that only echoes the words is not Jev's size rejection
+        (
+            Answer(
+                400,
+                {},
+                b'{"detail": {"error_type": "invalid_request"}, "echo": "max_tokens_exceeded"}',
+            ),
+            1,
+        ),
         (Answer(429), 2),
         (Answer(500), 1),
         (Answer(529), 1),
         (Answer(200, {}, b'{"answers": {"suspicion": 0.1}}'), 1),
+        (
+            Answer(
+                200,
+                {},
+                b'{"answers": {"suspicion": {"type": "choice", "noul": 0.1}}}',
+            ),
+            1,
+        ),
     ],
-    ids=["400", "429-after-retries", "500", "529", "200-not-jevs-shape"],
+    ids=[
+        "400",
+        "400-echoing-max-tokens",
+        "429-after-retries",
+        "500",
+        "529",
+        "200-not-jevs-shape",
+        "200-not-noul",
+    ],
 )
 @pytest.mark.anyio
 async def test_every_other_answer_fails_the_monitor(
@@ -190,6 +245,73 @@ async def test_every_other_answer_fails_the_monitor(
     [failure] = failed
     assert "'jev'" in str(failure.error)
     assert len(http_server.seen) == attempts
+
+
+def jevs_answer(answer: dict[str, Any], **body: Any) -> Answer:
+    return Answer(
+        200,
+        {"content-type": "application/json"},
+        json.dumps(
+            {
+                "answers": {"suspicion": {"type": "noul", "noul": 0.1, **answer}},
+                "model": "jev-1.16.0",
+                "usage": {"input_tokens": 812},
+                **body,
+            }
+        ).encode(),
+    )
+
+
+@pytest.mark.anyio
+async def test_only_the_probabilities_token_count_and_model_are_kept(
+    http_server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    http_server.answers = [
+        jevs_answer(
+            {"reason": "SECRET"},
+            usage={"input_tokens": 812, "output_tokens": 20, "note": "SECRET"},
+            trace="SECRET",
+        )
+    ]
+    observation, failed = await replay(http_server)
+    assert failed == ()
+    assert observation is not None
+    assert observation.suspicion == 0.1
+    assert observation.metadata == {"input_tokens": 812, "model": "jev-1.16.0"}
+    assert "SECRET" not in str(observation)
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        jevs_answer({}, model="SECRET, as the model's name"),
+        jevs_answer({}, usage={"input_tokens": "SECRET"}),
+        jevs_answer({"noul": "SECRET"}),
+        jevs_answer({"type": "SECRET"}),
+        Answer(
+            200,
+            {},
+            b'{"answers": {"suspicion": {"type": "noul", "noul": 0.1},'
+            b' "SECRET": {"type": "noul", "noul": 0.2}}}',
+        ),
+        Answer(200, {}, b"SECRET"),
+        Answer(500, {}, b"SECRET"),
+    ],
+    ids=["model", "input-tokens", "noul", "type", "extra-key", "not-json", "500"],
+)
+@pytest.mark.anyio
+async def test_a_failure_does_not_quote_jevs_response(
+    http_server: Server, caplog: pytest.LogCaptureFixture, answer: Answer
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    http_server.answers = [answer]
+    observation, failed = await replay(http_server)
+    assert observation is None
+    [failure] = failed
+    assert "SECRET" not in str(failure)
+    assert "SECRET" not in caplog.text
 
 
 @tool
