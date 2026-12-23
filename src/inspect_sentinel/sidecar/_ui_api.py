@@ -8,6 +8,7 @@ from starlette.routing import Route
 
 from ._handler import Handler
 from ._ui_calls import WINDOWS, CallCounts, percentile
+from ._ui_decisions import DecisionCounts
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import (
     API_PREFIX,
@@ -15,6 +16,7 @@ from ._ui_models import (
     CallsBucket,
     CallsResponse,
     ConfigurationResponse,
+    DecisionsResponse,
     EndpointsResponse,
     EndpointUse,
     ErrorResponse,
@@ -25,6 +27,7 @@ from ._ui_models import (
     MonitorFailureInfo,
     MonitorInfo,
     MonitorsResponse,
+    StageDecisions,
     StatusResponse,
     Window,
 )
@@ -90,6 +93,26 @@ def read_calls(counts: CallCounts, window: Window) -> CallsResponse:
         judging_p50=percentile(judging, 0.5),
         judging_p95=percentile(judging, 0.95),
         buckets=buckets,
+    )
+
+
+def read_decisions(counts: DecisionCounts) -> DecisionsResponse:
+    return DecisionsResponse(
+        since=datetime.fromtimestamp(counts.since, timezone.utc),
+        stages=[
+            StageDecisions(
+                stage=counted.stage,
+                steps=sum(counted.judging),
+                proceed=counted.proceed,
+                modify=counted.modify,
+                reject=counted.reject,
+                terminate=counted.terminate,
+                undecided=counted.undecided,
+                judging_p50=percentile(counted.judging, 0.5),
+                judging_p95=percentile(counted.judging, 0.95),
+            )
+            for counted in counts.read()
+        ],
     )
 
 
@@ -194,6 +217,7 @@ def api_routes(
     configuration: ConfigurationResponse,
     in_flight: Callable[[], InFlightResponse],
     calls: Callable[[Window], CallsResponse],
+    decisions: Callable[[], DecisionsResponse],
     monitors: Callable[[], MonitorsResponse],
     model_roles: Callable[[], ModelRolesResponse],
     endpoints: Callable[[], EndpointsResponse],
@@ -230,6 +254,12 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_decisions(request: Request) -> JSONResponse:
+        return JSONResponse(
+            decisions().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     async def get_monitors(request: Request) -> JSONResponse:
         return JSONResponse(
             monitors().model_dump(mode="json"),
@@ -253,6 +283,7 @@ def api_routes(
         Route(f"{API_PREFIX}/configuration", get_configuration, methods=["GET"]),
         Route(f"{API_PREFIX}/in-flight", get_in_flight, methods=["GET"]),
         Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
+        Route(f"{API_PREFIX}/decisions", get_decisions, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
         Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
         Route(f"{API_PREFIX}/endpoints", get_endpoints, methods=["GET"]),

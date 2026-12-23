@@ -24,6 +24,7 @@ from ._http import HEALTH_PATH, health_route
 from ._ui_api import (
     api_routes,
     read_calls,
+    read_decisions,
     read_endpoint_calls,
     read_in_flight,
     read_model_roles,
@@ -38,6 +39,7 @@ from ._ui_auth import (
     signed_in,
 )
 from ._ui_calls import CallCounts
+from ._ui_decisions import DecisionCounts
 from ._ui_details import monitor_rows
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, ConfigurationResponse
@@ -217,6 +219,9 @@ def ui_app(
     # counts nothing
     counts = CallCounts()
     handler.count_calls(counts)
+    # each stage the sentinel watches
+    decisions = DecisionCounts(handler.watched_stages)
+    handler.count_decisions(decisions)
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
     handler.count_monitors(monitors)
@@ -247,6 +252,7 @@ def ui_app(
                 configuration,
                 lambda: read_in_flight(handler),
                 lambda window: read_calls(counts, window),
+                lambda: read_decisions(decisions),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
                 lambda: read_endpoint_calls(endpoints, configuration.process.started),
