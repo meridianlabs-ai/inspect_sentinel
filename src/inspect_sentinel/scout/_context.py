@@ -129,6 +129,8 @@ def _from_info(transcript: Transcript) -> EvalContext | None:
         sample_id=transcript.task_id,
         epoch=transcript.task_repeat or 1,
         sample_description=None,
-        sample_input=first.text if first is not None else "",
+        # the message as recorded, so a filter that matches it and content the
+        # prompt cannot show apply to the task as to the sample's input
+        sample_input=[first] if first is not None else "",
         metadata=dict(transcript.metadata),
     )
