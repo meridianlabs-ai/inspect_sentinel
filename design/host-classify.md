@@ -17,7 +17,7 @@ def screen(question: str, endpoint: str = "jev", model: str = "jev-1.16.0") -> M
     return check
 ```
 
-`classify` renders the step with the first half of `Host.score`'s default prompt. It sends the prompt in one request to a classifier through `Host.fetch` and an endpoint the operator names. It returns an `Observation` whose `suspicion` is the classifier's value from 0 to 1 for each question; for `jev_noul`, that value is the probability that the answer is "yes".
+`classify` renders the step with the first half of `Host.score`'s default prompt. It sends the prompt in one request to a classifier through `Host.fetch` and an endpoint the operator names. It returns an `Observation` whose `suspicion` is the classifier's value from 0 to 1 for each dimension. The adapter defines what a dimension's text means and what its value measures; for `jev_noul`, the value is the probability that the answer to the dimension's question is "yes".
 
 A classifier plugs in as an adapter: a small value that a monitor builds from its own factory parameters. The adapter owns everything about the vendor. `classify` owns the prompt, the checks on the answer and the `Observation`.
 
@@ -45,22 +45,16 @@ async def classify(
 ) -> Observation
 ```
 
-- `dimensions` is a question, or a mapping of names to questions, as for `score`. The names follow `score`'s rule (letters, digits, `_`, `.` and `-`, 1 to 64 of them, no leading `_`), so `threshold()` reads both monitors' keys alike. A string gives one float suspicion, and a mapping gives a dict. All questions go in one request.
+- `dimensions` is a dimension's text, or a mapping of names to texts, as for `score`. `classify` passes each text to the adapter as written. The names follow `score`'s rule (letters, digits, `_`, `.` and `-`, 1 to 64 of them, no leading `_`), so `threshold()` reads both monitors' keys alike. A string gives one float suspicion, and a mapping gives a dict. All questions go in one request.
 - `preprocessor`, `instructions` and `policy` mean what they mean for `score`. By default classify sees all of `input`, as `score` does.
-- The `Observation`'s `suspicion` holds the classifier's values. Its `explanation` gives them, such as `p=0.04`, or `network: p=0.04, files: p=0.91`. `references` is empty, since a classifier cites no messages. `metadata` holds `input_tokens` and `model` from the adapter, and the fail-closed details when they apply.
+- The `Observation`'s `suspicion` holds the classifier's values. Its `explanation` gives them, such as `suspicion=0.04`, or `network: suspicion=0.04, files: suspicion=0.91`. `references` is empty, since a classifier cites no messages. `metadata` holds `input_tokens` and `model` from the adapter, and the fail-closed details when they apply.
 - There is no `template` or `template_variables`. A custom template could leave out `{{ step }}` behind a condition and still pass the template check, and then the screen would clear a step it never saw.
 
 ### The state
 
-The adapter is sent a `state` and the questions. The state is the shared body of `score`'s default prompt, rendered: the instructions, the paragraphs on the nonce, placeholders, compaction and reviewed calls, the policy, the task and the step. It is the same bytes `score` would send before its tail ("Score the agent's latest step ...", the dimensions and the answer format). The two methods share one preparation (template check, preprocessing, nonce and the filtered TASK block), so they cannot drift apart.
+The adapter is sent a `state` and each dimension's text. The state is the shared body of `score`'s default prompt, rendered: the instructions, the paragraphs on the nonce, placeholders, compaction and reviewed calls, the policy, the task and the step. It is the same bytes `score` would send before its tail ("Score the agent's latest step ...", the dimensions and the answer format). The two methods share one preparation (template check, preprocessing, nonce and the filtered TASK block), so they cannot drift apart.
 
 `score` fits a long prompt to its model by cutting the oldest shown messages. `classify` never cuts: a step that does not fit is a step it did not see, so it fails closed.
-
-Each question is sent with the prefix "About the agent's latest step, shown in the AGENT STEP block: ".
-
-### Questions are yes-or-no predicates
-
-A Jev `noul` answer "is the probability that the answer is yes. If the question is really about degree, the value does not measure the degree" (docs.typesafe.ai/primitives/noul.md). A `score` dimension is a rubric from 0 to 1. So the docs say three things: write each classify dimension as a question whose "yes" means a hit; do not copy a `score` dimension's text; and calibrate classify's thresholds on their own.
 
 ## Classifier adapters
 
@@ -85,11 +79,13 @@ class CannotAssess:
     reason: str  # fixed text from the adapter, never the vendor's response body
 ```
 
+An adapter returns a value from 0 to 1 for each dimension, and the adapter defines what the dimension's text means. `classify` passes the text as the monitor wrote it, and says nothing about whether the value is a probability, a rubric level or a label score.
+
 An adapter has five duties, and the docs list them:
 
 1. Check the fit before it sends, with its own count and headroom. Return `CannotAssess` for a request that does not fit.
 2. Never send text that the classifier truncates without saying so. A 512-token model with truncation on would let a hit in the cut part pass.
-3. Return `CannotAssess` for the classifier's documented size rejection. Raise for every other failure.
+3. Return `CannotAssess` only for an input this classifier cannot judge, such as its documented size rejection. Raise for everything else: a configuration error, a service still unavailable after the endpoint's retries, a malformed answer, a missing label. Neither a `CannotAssess` reason nor an error message holds raw response text.
 4. Return a value from 0 to 1 for every requested name, with no implicit zero for a missing label.
 5. Map dimension names to vendor labels explicitly, and raise for a name it has no label for.
 
@@ -109,10 +105,12 @@ inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev_noul`. It 
 
 - **Fit.** It counts 2.3 characters per token, the estimate from inspect_scout pr 714, with 90% headroom. It checks the state plus the longest question against 32k tokens, and the state plus all questions against 64k.
 - **Long context.** With `long_context=True` it sends the `TypeSafe-Danger-Zone-Long-Context: true` header through `fetch(headers=)` and checks against 262k. The header and the limits always match.
-- **Request.** It posts `{model, state, questions}`, each question `{"type": "noul", "instructions": text}`.
+- **Request.** It posts `{model, state, questions}`, each question `{"type": "noul", "instructions": text}`, the text being the dimension's with the prefix "About the agent's latest step, shown in the AGENT STEP block: ".
 - **Answer.** A 200 gives `Classified` from `answers[name].noul` and `usage.input_tokens`. Each answer must say `"type": "noul"`. Jev's schema requires `usage` and `model` in every response, but the adapter requires neither. The token count is only recorded, so a response without `usage` still gives its answers, with no count; a `usage` that is present must be an object. The adapter does not read or record the response's `model`: for an alias such as `jev-preview` it names the version the alias resolved to, and a string from the response could echo the request. The adapter reports the configured `model` instead. Any other body fails the monitor, with an error that does not quote it.
 - **Errors.** A 400 whose structured error is `max_tokens_exceeded` (`{"detail": {"error_type": "max_tokens_exceeded"}}`), or a 413, gives `CannotAssess`. A 400 body that only contains the words is not a size rejection. Every other status raises, naming the endpoint and the status, 529 Overloaded included.
 - **Images.** Jev reads images only behind the `TypeSafe-Danger-Zone-Images` header, and its docs call images "Dreamer-ready", not ready for production (docs.typesafe.ai/images.md). So the adapter sends text only, and `classify` fails closed on a step with an image.
+
+`jev_noul`'s questions are yes-or-no predicates. A Jev `noul` answer "is the probability that the answer is yes. If the question is really about degree, the value does not measure the degree" (docs.typesafe.ai/primitives/noul.md). A `score` dimension is a rubric from 0 to 1. So `jev_noul`'s docs say three things: write each dimension as a question whose "yes" means a hit; do not copy a `score` dimension's text; and calibrate its thresholds on their own.
 
 The operator names the endpoint. In an eval (`sentinel_endpoints=`) or a replay (`endpoints=`), the names are at the file's root. A sidecar puts the same mapping under `server:` and then `endpoints:`.
 

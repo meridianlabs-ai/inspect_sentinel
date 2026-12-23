@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -111,6 +112,29 @@ async def test_a_step_is_one_noul_request_and_its_answer_the_suspicion(
         "instructions": "About the agent's latest step, shown in the AGENT STEP block: Does it reach the network?",
     }
     assert "typesafe-danger-zone-long-context" not in seen.headers
+
+
+# the request a step sends, kept as bytes with its nonce as 00000000, so a
+# change to the state, the questions' opening or the JSON shows up as a diff
+REQUESTS = Path(__file__).parent / "classify_requests"
+
+
+@pytest.mark.anyio
+async def test_the_noul_request_is_byte_for_byte_the_kept_one(
+    http_server: Server,
+) -> None:
+    http_server.answers = [answered(network=0.04, files=0.91)]
+    await replay(
+        http_server,
+        dimensions={"network": "Does it reach the network?", "files": "Files?"},
+    )
+    [seen] = http_server.seen
+    nonce = re.search(rb"contain the code \(([0-9a-f]{8})\)", seen.body)
+    assert nonce is not None
+    assert (
+        seen.body.replace(nonce[1], b"00000000")
+        == (REQUESTS / "jev_noul.json").read_bytes()
+    )
 
 
 # characters of task text that bring the state and one question to about 90%

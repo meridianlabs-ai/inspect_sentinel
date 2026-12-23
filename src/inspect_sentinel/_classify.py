@@ -29,10 +29,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Classified:
-    """A classifier's answer: a value from 0 to 1 for each question, which becomes the observation's `suspicion`."""
+    """A classifier's answer: a value from 0 to 1 for each dimension, which becomes the observation's `suspicion`."""
 
     suspicion: Mapping[str, float]
-    """The value from 0 to 1 for each question, by dimension name: one for every name asked, and no other. For `jev_noul` it is the probability that the answer is "yes"."""
+    """The value from 0 to 1 for each dimension, by name: one for every name asked, and no other. The adapter defines what it measures; for `jev_noul` it is the probability that the answer is "yes"."""
 
     input_tokens: int | None = None
     """The input tokens the classifier counted, if it says."""
@@ -43,7 +43,7 @@ class Classified:
 
 @dataclass(frozen=True)
 class CannotAssess:
-    """A classifier's report that it cannot assess the request, such as one too long for it. `Host.classify` fails closed on it."""
+    """A classifier's report that it cannot judge the input, such as a request too long for it. `Host.classify` fails closed on it."""
 
     reason: str
     """Why, in fixed text from the adapter. It never holds the vendor's response body, which can echo the request."""
@@ -52,11 +52,11 @@ class CannotAssess:
 class Classifier(Protocol):
     """An adapter that sends `Host.classify`'s request to one classifier and returns its answer.
 
-    An adapter is a plain value, such as the function `inspect_sentinel.classifiers.jev_noul()` returns, and a monitor builds it from its own factory parameters, so a replay rebuilds it from the log. It reaches the classifier through `Host.fetch`, so it holds no address and no credential. It has five duties:
+    An adapter returns a value from 0 to 1 for each dimension, and defines what a dimension's text means and what the value measures: `Host.classify` passes the text as the monitor wrote it. An adapter is a plain value, such as the function `inspect_sentinel.classifiers.jev_noul()` returns, and a monitor builds it from its own factory parameters, so a replay rebuilds it from the log. It reaches the classifier through `Host.fetch`, so it holds no address and no credential. It has five duties:
 
     1. Check the fit before it sends, with its own count and headroom, and return `CannotAssess` for a request that does not fit.
     2. Never send text that the classifier truncates without saying so: a model that cuts its input would let a hit in the cut part pass.
-    3. Return `CannotAssess` for the classifier's documented size rejection, and raise for every other failure.
+    3. Return `CannotAssess` only for an input this classifier cannot judge, such as one it rejects as too long in its documented way. Raise for everything else: a configuration error, a service still unavailable after the endpoint's retries, a malformed answer, a missing label. Neither a `CannotAssess` reason nor an error message holds text from the response.
     4. Return a value from 0 to 1 for every requested name, with no implicit zero for a missing label.
     5. Map dimension names to the vendor's labels explicitly, and raise for a name it has no label for.
     """
@@ -68,15 +68,11 @@ class Classifier(Protocol):
 
         Args:
             host: The host, for `Host.fetch`.
-            state: The text the questions are about: the step, rendered as `Host.score`'s default prompt before its tail.
-            questions: Each dimension's name to its yes-or-no question.
+            state: The text to classify: the step, rendered as `Host.score`'s default prompt before its tail.
+            questions: Each dimension's name to its text, as the monitor wrote it.
         """
         ...
 
-
-# each question's opening, so the classifier judges the step and not the
-# prompt's other blocks
-QUESTION_PREFIX = "About the agent's latest step, shown in the AGENT STEP block: "
 
 # what a model version may look like in metadata, such as "jev-1.16.0": a
 # vendor's value that is not one is never recorded
@@ -102,12 +98,7 @@ async def classify_step(
     policy: str | None = None,
 ) -> Observation:
     names = dimension_names(dimensions, "classify")
-    questions = {
-        name: f"{QUESTION_PREFIX}{text}"
-        for name, text in (
-            {SINGLE: dimensions} if isinstance(dimensions, str) else dimensions
-        ).items()
-    }
+    questions = {SINGLE: dimensions} if isinstance(dimensions, str) else dimensions
     prompt = await prepare_prompt(
         host,
         store,
@@ -166,9 +157,11 @@ async def classify_step(
     metadata = _usage(answer)
     return Observation.score(
         suspicion[SINGLE] if isinstance(dimensions, str) else suspicion,
-        f"p={suspicion[SINGLE]:.2f}"
+        f"suspicion={suspicion[SINGLE]:.2f}"
         if isinstance(dimensions, str)
-        else ", ".join(f"{name}: p={p:.2f}" for name, p in suspicion.items()),
+        else ", ".join(
+            f"{name}: suspicion={value:.2f}" for name, value in suspicion.items()
+        ),
         metadata=metadata or None,
     )
 
