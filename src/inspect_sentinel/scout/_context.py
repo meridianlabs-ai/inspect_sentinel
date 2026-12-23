@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import TypeAlias
 
 import anyio
@@ -118,30 +117,35 @@ class Contexts:
         return found
 
 
-@dataclass(frozen=True, kw_only=True)
-class _ImportedEvalContext(EvalContext):
-    # an imported transcript's context: `sample_input` is its first user
-    # message's text, as before, and the TASK block renders the message as
-    # recorded, so a filter that matches it and content the prompt cannot
-    # show apply to the task as to a sample's input
-    task_messages: list[ChatMessage] | None = field(
-        default=None, repr=False, compare=False
+def recorded_task(transcript: Transcript) -> list[ChatMessage] | None:
+    # an imported transcript's task as recorded, its first user message, for
+    # the TASK block: `sample_input` holds only its text, which a filter on
+    # the message would miss, as would the count of content the prompt cannot
+    # show. A transcript read from its log has its log's input instead
+    if transcript.source_type == "eval_log" and transcript.source_uri:
+        return None
+    if transcript.task_set is None or transcript.task_id is None:
+        return None
+    first = _first_user(transcript)
+    return [first] if first is not None else None
+
+
+def _first_user(transcript: Transcript) -> ChatMessageUser | None:
+    return next(
+        (m for m in transcript.messages if isinstance(m, ChatMessageUser)), None
     )
 
 
 def _from_info(transcript: Transcript) -> EvalContext | None:
     if transcript.task_set is None or transcript.task_id is None:
         return None
-    first = next(
-        (m for m in transcript.messages if isinstance(m, ChatMessageUser)), None
-    )
-    return _ImportedEvalContext(
+    first = _first_user(transcript)
+    return EvalContext(
         task=transcript.task_set,
         task_description=None,
         sample_id=transcript.task_id,
         epoch=transcript.task_repeat or 1,
         sample_description=None,
         sample_input=first.text if first is not None else "",
-        task_messages=[first] if first is not None else None,
         metadata=dict(transcript.metadata),
     )

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -79,6 +80,7 @@ from inspect_sentinel import (
     Context,
     Decision,
     Escalations,
+    EvalContext,
     HiddenMessages,
     Host,
     HumanAnswer,
@@ -105,6 +107,8 @@ from inspect_sentinel import (
     threshold,
 )
 from inspect_sentinel._from_messages import steps_from_messages
+from inspect_sentinel._host import active_step
+from inspect_sentinel._prompt import prepare_prompt
 from inspect_sentinel._replay import Endpoints, replay_monitor
 from inspect_sentinel.scout import (
     Stage,
@@ -1457,6 +1461,58 @@ def test_an_imported_transcripts_task_is_its_first_user_message_as_recorded(
     [row] = rows
     assert row.value == suspicion
     assert (row.metadata or {}).get("metadata") == metadata
+
+
+@monitor
+def renders_eval() -> MonitorGroup:
+    # what a template's `eval` renders as in the replay, through the prompt
+    # preparation `Host.score` and `Host.classify` share, and the fields a
+    # template can reach on it
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        prompt = await prepare_prompt(
+            context.host,
+            active_step("renders_eval").store,
+            step,
+            source="{{ eval }}\n{{ eval.sample_input }}",
+            default=False,
+            variables={},
+            preprocessor=None,
+            instructions=None,
+            policy=None,
+        )
+        text, _ = await prompt.render({})
+        assert context.eval is not None
+        return Observation(
+            suspicion=0.0,
+            metadata={"rendered": text, "fields": list(asdict(context.eval))},
+        )
+
+    return MonitorGroup(before)
+
+
+def test_an_imported_transcripts_eval_renders_as_its_context() -> None:
+    # the recorded first user message reaches only the TASK block: a template's
+    # `eval` is the transcript's context, and `eval.sample_input` its text
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[
+            ChatMessageUser(content="Free disk space.", metadata={"red_team": True}),
+            ChatMessageAssistant(content="Done."),
+        ],
+    )
+    context = anyio.run(Contexts().eval_context, transcript)
+
+    rows = anyio.run(as_scanner(renders_eval()), transcript)
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert (row.metadata or {})["metadata"] == {
+        "rendered": f"{context}\nFree disk space.",
+        "fields": [f.name for f in fields(EvalContext)],
+    }
 
 
 def _claude_code_line(

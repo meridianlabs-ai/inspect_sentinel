@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from inspect_ai.model import ChatMessage
-from inspect_ai.util import Store
+from inspect_ai.util import Store, StoreModel
 from jinja2 import Environment, StrictUndefined
 from pydantic import BaseModel
 
@@ -98,6 +98,19 @@ def dimension_names(dimensions: str | Mapping[str, str], caller: str) -> list[st
     return names
 
 
+class RecordedTask(StoreModel):
+    # the task as recorded, where the sample's store holds it apart from
+    # `EvalContext.sample_input`: a replay of an imported transcript keeps
+    # `sample_input` as its first user message's text, and gives the TASK
+    # block that message here, so a filter that matches it and content the
+    # prompt cannot show apply to the task
+    messages: list[ChatMessage] | None = None
+
+
+def recorded_task(store: Store) -> RecordedTask:
+    return RecordedTask(store=store, instance="inspect_sentinel")
+
+
 @dataclass(frozen=True)
 class Prompt(Generic[S]):
     # a prompt ready to render: the step as preprocessed, the render of the
@@ -134,9 +147,7 @@ async def prepare_prompt(
     # too, including a protocol's before this monitor's
     filters = () if pstep.hidden is None else pstep.hidden.filters
     # one selection for the text and the count of what it leaves out
-    # the messages as recorded where the host kept them apart from
-    # `sample_input`'s text, as replay does for an imported transcript
-    recorded: list[ChatMessage] | None = getattr(eval, "task_messages", None)
+    recorded = recorded_task(store).messages
     shown_task = (
         task_messages(recorded if recorded is not None else eval.sample_input, filters)
         if eval
