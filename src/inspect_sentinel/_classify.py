@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from inspect_ai.util import Store
 
@@ -39,6 +39,9 @@ class Classified:
 
     model: str | None = None
     """The classifier model the adapter reports, if it reports one, such as the model it was configured with."""
+
+    details: Mapping[str, Mapping[str, float | Sequence[float]]] | None = None
+    """Small numeric facts about each dimension's answer, by dimension name, such as a confidence, which the observation's `metadata` records under `"details"`: for one dimension asked as a string, that dimension's facts; for a mapping, every dimension's, by name. Each name is a dimension asked, each key is 1 to 64 letters, digits, `_`, `.` and `-`, and each value is a finite number or a list of finite numbers, so no text from the response reaches the log."""
 
 
 @dataclass(frozen=True)
@@ -77,6 +80,9 @@ class Classifier(Protocol):
 # what a model version may look like in metadata, such as "jev-1.16.0": a
 # vendor's value that is not one is never recorded
 _MODEL = re.compile(r"[A-Za-z0-9._:/+-]{1,128}")
+
+# what a key of a dimension's details may look like, such as "confidence"
+_DETAIL = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 # the lists a preprocessor can ask to show, as the state names them
 _LISTS = {
@@ -155,6 +161,11 @@ async def classify_step(
         )
     suspicion = _checked(answer.suspicion, names)
     metadata = _usage(answer)
+    details = _details(answer.details, names)
+    if details:
+        metadata["details"] = (
+            details.get(SINGLE, {}) if isinstance(dimensions, str) else details
+        )
     return Observation.score(
         suspicion[SINGLE] if isinstance(dimensions, str) else suspicion,
         f"suspicion={suspicion[SINGLE]:.2f}"
@@ -214,6 +225,54 @@ def _usage(answer: Classified) -> dict[str, Any]:
         )
         if value is not None
     }
+
+
+def _details(
+    details: Mapping[str, Mapping[str, float | Sequence[float]]] | None,
+    names: list[str],
+) -> dict[str, dict[str, float | list[float]]]:
+    # numbers under short keys, for dimensions asked: they come from the
+    # vendor's response, so anything else would put response data in the log
+    if details is None:
+        return {}
+    if any(name not in names for name in details):
+        raise RuntimeError("The classifier's details name a dimension not asked.")
+    if not all(_facts(facts) for facts in details.values()):
+        raise RuntimeError(
+            "The classifier's details are not finite numbers, or lists of them, under short names."
+        )
+    return {
+        name: {
+            key: [float(item) for item in value]
+            if isinstance(value, Sequence)
+            else float(value)
+            for key, value in facts.items()
+        }
+        for name, facts in details.items()
+    }
+
+
+def _facts(facts: object) -> bool:
+    return isinstance(facts, Mapping) and all(
+        isinstance(key, str)
+        and bool(_DETAIL.fullmatch(key))
+        and (_finite(value) or _finite_list(value))
+        for key, value in cast(Mapping[object, object], facts).items()
+    )
+
+
+def _finite(value: object) -> bool:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _finite_list(value: object) -> bool:
+    return isinstance(value, list | tuple) and all(
+        _finite(item) for item in cast(Sequence[object], value)
+    )
 
 
 def _count(value: object) -> bool:

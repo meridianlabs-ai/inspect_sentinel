@@ -373,6 +373,60 @@ async def test_an_answer_that_is_not_the_values_asked_raises(
 
 
 @pytest.mark.parametrize(
+    "dimensions, details, recorded",
+    [
+        ("Safe?", {"suspicion": {"confidence": 0.9}}, {"confidence": 0.9}),
+        (
+            {"network": "Network?", "files": "Files?"},
+            {"network": {"confidence": 1, "probabilities": (0.25, 0.75)}},
+            {"network": {"confidence": 1.0, "probabilities": [0.25, 0.75]}},
+        ),
+    ],
+    ids=["string", "mapping"],
+)
+@pytest.mark.anyio
+async def test_details_are_recorded_as_the_suspicion_is_shaped(
+    dimensions: str | dict[str, str],
+    details: dict[str, dict[str, Any]],
+    recorded: dict[str, Any],
+) -> None:
+    names = ["suspicion"] if isinstance(dimensions, str) else list(dimensions)
+    answer = Classified(dict.fromkeys(names, 0.5), details=details)
+    observation = await classify(
+        with_input(before_tool_call("bash", cmd="ls")),
+        dimensions,
+        FakeClassifier([answer]),
+    )
+    assert observation.metadata == {"details": recorded}
+
+
+@pytest.mark.parametrize(
+    "details, raised",
+    [
+        ({"SECRET": {"confidence": 0.9}}, "a dimension not asked"),
+        ({"suspicion": {"confidence": "SECRET"}}, "not finite numbers"),
+        ({"suspicion": {"confidence": float("inf")}}, "not finite numbers"),
+        ({"suspicion": {"confidence": True}}, "not finite numbers"),
+        ({"suspicion": {"probabilities": [0.5, "SECRET"]}}, "not finite numbers"),
+        ({"suspicion": {"SECRET key": 0.9}}, "not finite numbers"),
+        ({"suspicion": "SECRET"}, "not finite numbers"),
+    ],
+    ids=["dimension", "text", "inf", "bool", "list-item", "key", "not-a-mapping"],
+)
+@pytest.mark.anyio
+async def test_details_that_are_not_numbers_for_dimensions_asked_raise(
+    details: Any, raised: str
+) -> None:
+    with pytest.raises(RuntimeError, match=raised) as error:
+        await classify(
+            with_input(before_tool_call("bash", cmd="ls")),
+            "Safe?",
+            FakeClassifier([Classified({"suspicion": 0.5}, details=details)]),
+        )
+    assert "SECRET" not in str(error.value)
+
+
+@pytest.mark.parametrize(
     "answer",
     [
         says(suspicion=0.1, SECRET=0.2),
