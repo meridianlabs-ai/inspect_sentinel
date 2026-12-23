@@ -924,6 +924,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
                 "post_quantum": "required",
                 "anthropic": "http://provider",
                 "openai": None,
+                "gemini": None,
             },
             "None of them uses it",
         ),

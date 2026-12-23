@@ -726,6 +726,9 @@ class Run:
     issued: dict[str, Issued] = field(default_factory=dict[str, Issued])
     """For a run an eval names, the calls of the turns the eval was refused, by the id the sidecar issued for each. The eval holds each call under that id, and each later request that holds it has the model's own id put back."""
 
+    given_ids: dict[str, str] = field(default_factory=dict[str, str])
+    """For every run, the id the sidecar issued for each call a Gemini model made without one, with the conversation the call was made in. The sentinel and the client know the call by it, a later request's call is looked up in that conversation, and the provider is sent the call without it."""
+
 
 @dataclass(frozen=True)
 class EndedOn:

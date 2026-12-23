@@ -14,12 +14,13 @@ from ._release import (
     ChatTurn,
     ClientCheck,
     EventReader,
+    GeminiTurn,
     ResponsesTurn,
     Role,
     Turn,
 )
 from ._state import NotJudged
-from ._wire import Format, StreamEvent, TooLargeError, write_events
+from ._wire import GEMINI_FORMATS, Format, StreamEvent, TooLargeError, write_events
 
 if TYPE_CHECKING:
     from ._handler import Handler
@@ -33,7 +34,16 @@ KEEPALIVE_SECONDS = 15.0
 """How long a client of a reply released early is sent nothing, by default, before it is sent a keepalive."""
 
 KEEPALIVE = b": keepalive\n\n"
-"""A keepalive: an SSE comment, which every provider SDK skips."""
+"""A keepalive: an SSE comment, which the Anthropic and OpenAI SDKs skip."""
+
+BLANK_KEEPALIVE = b"\n"
+"""A keepalive for a Gemini stream: a blank line, which google-genai skips. It reads an SSE comment as JSON, and fails on it."""
+
+
+def keepalive_for(format: Format) -> bytes:
+    """The keepalive a client of a stream in `format` skips."""
+    return BLANK_KEEPALIVE if format in GEMINI_FORMATS else KEEPALIVE
+
 
 ERROR_BODY_BYTES = 1024 * 1024
 """The largest body of a provider's error that the sidecar copies for an eval whose model call was paused for a person. A larger body still passes to the client whole, and the eval then gets the error without its body."""
@@ -105,7 +115,7 @@ class ReplyStream:
 
     Feeding waits only for output that can drain: while more than `max_pending_bytes` of a reply that goes out as it arrives is waiting for the proxy to collect it. It never waits on what is held back to judge, which can only go out once more has been fed. Once the output has ended, bytes still fed are dropped.
 
-    Under early release, only a stream whose request is held and asked for a stream is released as it arrives: any other is held whole, with no keepalives, and judged at its end. A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status.
+    Under early release, only a stream whose request is held and asked for a stream is released as it arrives: any other is held whole, with no keepalives, and judged at its end. A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, or `BLANK_KEEPALIVE` for Gemini, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status.
 
     If the proxy stops before the end, it calls `abort`. A judgment already running goes on to the end, and its decision is kept for the run. A reply that ended before it was judged is recorded as cut off.
 
@@ -283,7 +293,9 @@ class ReplyStream:
                 # is known, so until then nothing may send the status
                 await anyio.sleep(every)
                 continue
-            await self._out(Release(KEEPALIVE), keepalive=every)
+            await self._out(
+                Release(keepalive_for(self._events.format)), keepalive=every
+            )
 
     async def _run(self) -> None:
         start = self._start
@@ -580,6 +592,10 @@ class _Released:
         if self.format is None:
             if self.start.provider == "anthropic":
                 self.format = "anthropic-messages"
+            elif self.start.provider == "google":
+                # a Gemini stream is read only where the proxy names its
+                # format, so nothing of one that names none goes out early
+                return None
             elif event.data is None:
                 return None
             else:
@@ -589,6 +605,8 @@ class _Released:
             self.turn = AnthropicTurn()
         elif self.format == "openai-chat":
             self.turn = ChatTurn()
+        elif self.format in GEMINI_FORMATS:
+            self.turn = GeminiTurn()
         else:
             self.turn = ResponsesTurn()
         self.check = ClientCheck(self.format)

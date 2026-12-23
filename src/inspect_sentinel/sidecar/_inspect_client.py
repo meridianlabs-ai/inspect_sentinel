@@ -14,6 +14,7 @@ from .._context import InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._times import Fetched
 from ._host import Abstained, ModelUsed, Record, Stage
+from ._inspect_ai import renamed_anchors
 from ._wire import UnreadableError
 
 INSPECT_CONTEXT = "x-inspect-context"
@@ -345,6 +346,9 @@ def withheld_turn(
     message = withheld.message.model_copy(
         update={"tool_calls": calls} if withheld.message.tool_calls else {}
     )
+    # and a Gemini turn's second copy of each id, in the reasoning anchor
+    # that keeps the call's place and signature
+    message = renamed_anchors(message, issued)
     return WithheldTurn(
         message=message.model_dump(mode="json", exclude_none=True),
         results={issued.get(id, id): told for id, told in withheld.told.items()},

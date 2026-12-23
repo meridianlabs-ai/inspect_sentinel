@@ -235,7 +235,13 @@ class ReplyRecord(BaseModel):
     body: str = Field(
         description="The body, as base64: a whole JSON reply, or a streamed reply's events from first to last. It includes the sentinel's edits. Empty for a provider's error that was too large to keep."
     )
-    format: Literal["anthropic-messages", "openai-chat", "openai-responses"] = Field(
+    format: Literal[
+        "anthropic-messages",
+        "openai-chat",
+        "openai-responses",
+        "google-generate-content",
+        "google-stream-generate-content",
+    ] = Field(
         description="The API format of the request, which is also the format of the reply."
     )
     stream: bool = Field(description="Whether the body is a stream of events.")
