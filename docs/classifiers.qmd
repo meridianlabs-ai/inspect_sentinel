@@ -212,7 +212,7 @@ For several dimensions, pass one rubric for all of them, or a dict of rubrics by
 
 To calibrate, replay the monitor as for `jev_noul()` and choose a threshold on the scaled level (see [Calibrating](#calibrating)). The scale is the rubric's, so a change to the levels' wording or number changes what a score means: calibrate again after any change to the rubric. A low `confidence` marks a rating worth reviewing by hand while you calibrate.
 
-Jev's answer must be a `score` answer for each dimension.
+Jev's answer must be a `score` answer for each dimension, consistent with the rubric. The reference for `jev_score()` lists the checks and how far each number may be off.
 
 ### Limits and Errors
 
@@ -291,7 +291,7 @@ An adapter has five duties:
 
 A `Classified` may also carry `details`: a few numbers about each dimension's answer, such as a confidence, by dimension name, which `metadata["details"]` records. Use your own names for the keys, never a name taken from the response, and copy each value from a response field you know, as the Jev adapters do. `classify()` checks only the format, that each key is a short name and each value a finite number or a list of them, so it can't tell an echoed piece of the response from a key you chose. The same goes for `model`: report the model you configured, or check one you read from the response against the versions you expect.
 
-`classify()` checks the answer: a missing or extra dimension, a value that isn't a number from 0.0 to 1.0, or `details` that aren't numbers for the dimensions asked, makes the monitor fail.
+`classify()` checks every field of the answer, as the reference for `Classified` lists, and an answer that fails a check makes the monitor fail.
 
 ## What Goes to a Third Party
 

@@ -35,7 +35,7 @@ class Classified:
     """The value from 0 to 1 for each dimension, by name: one for every name asked, and no other. The adapter defines what it measures; for `jev_noul` it is the probability that the answer is "yes"."""
 
     input_tokens: int | None = None
-    """The input tokens the classifier counted, if it says."""
+    """The input tokens the classifier counted, if it says. `Host.classify` checks that it is a whole number from 0."""
 
     model: str | None = None
     """The classifier model the adapter reports, if it reports one, such as the model it was configured with. `Host.classify` checks only that it looks like a version name, so an adapter that reads it from the response must check it is one the adapter expects, or report the model it was configured with."""
