@@ -27,7 +27,7 @@ def jev(
 ) -> Classifier:
     """An adapter that sends `Host.classify`'s request to TypeSafe Jev.
 
-    Each question is asked as a `noul` question, whose answer is the probability that it is "yes". The request is checked against Jev's limits before it is sent, counting 2.3 characters to a token and using at most 90% of each limit: the state and the longest question within 32,768 tokens, and the state and all the questions within 65,536. A request over either is not sent, and `Host.classify` fails closed on it, as it does when Jev rejects a request as too long (HTTP 400 with `max_tokens_exceeded`, or 413). Every other status raises, naming the endpoint and the status; the endpoint's own retries apply first. A 200 must hold a `noul` answer for each question and name the model asked; the observation's `metadata` records that model as configured, and the input token count.
+    Each question is asked as a `noul` question, whose answer is the probability that it is "yes". The request is checked against Jev's limits before it is sent, counting 2.3 characters to a token and using at most 90% of each limit: the state and the longest question within 32,768 tokens, and the state and all the questions within 65,536. A request over either is not sent, and `Host.classify` fails closed on it, as it does when Jev rejects a request as too long (HTTP 400 with `max_tokens_exceeded`, or 413). Every other status raises, naming the endpoint and the status; the endpoint's own retries apply first. A 200 must hold a `noul` answer for each question. The observation's `metadata` records the input token count and `model` as configured; the response's own `model` field, which is optional and names the version an alias resolved to, is not read or recorded.
 
     The operator names the endpoint, with Jev's URL and the API key:
 
@@ -92,12 +92,10 @@ def jev(
                 body["usage"].get("input_tokens") if "usage" in body else None
             )
             # a noul answer says so, and any other type is not this
-            # question's; the model must be the one asked, and metadata
-            # records it as configured rather than as the response gives it
-            if (
-                any(answer["type"] != "noul" for answer in answers.values())
-                or body.get("model", model) != model
-            ):
+            # question's. The response's model is not read: an alias answers
+            # with the version it resolved to, and metadata records the model
+            # as configured, never a string from the response
+            if any(answer["type"] != "noul" for answer in answers.values()):
                 raise ValueError("not Jev's answer")
             return Classified(
                 probabilities={

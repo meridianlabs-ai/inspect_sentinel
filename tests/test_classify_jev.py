@@ -33,8 +33,9 @@ from tests._http import Answer, Server
 def screen(
     dimensions: str | dict[str, str] = "Does it delete files?",
     long_context: bool = False,
+    model: str = "jev-1.16.0",
 ) -> MonitorGroup:
-    classifier = jev(endpoint="jev", model="jev-1.16.0", long_context=long_context)
+    classifier = jev(endpoint="jev", model=model, long_context=long_context)
 
     async def check(context: Context, step: BeforeToolCall) -> Observation:
         return await context.host.classify(step, dimensions, classifier=classifier)
@@ -283,11 +284,40 @@ async def test_only_the_probabilities_token_count_and_model_are_kept(
     assert "SECRET" not in caplog.text
 
 
+# an alias answers with the version it resolved to, which is not recorded:
+# metadata holds the model as configured, never the response's string
+@pytest.mark.parametrize(
+    "resolved",
+    [{"model": "jev-1.16.0"}, {"model": "SECRET-1.0"}, {}],
+    ids=["resolved-version", "echo", "no-model"],
+)
+@pytest.mark.anyio
+async def test_metadata_records_the_configured_model_not_the_responses(
+    http_server: Server, resolved: dict[str, str]
+) -> None:
+    http_server.answers = [
+        Answer(
+            200,
+            {},
+            json.dumps(
+                {
+                    "answers": {"suspicion": {"type": "noul", "noul": 0.1}},
+                    "usage": {"input_tokens": 812},
+                    **resolved,
+                }
+            ).encode(),
+        )
+    ]
+    observation, failed = await replay(http_server, model="jev-preview")
+    assert failed == ()
+    assert observation is not None and observation.suspicion == 0.1
+    assert observation.metadata == {"input_tokens": 812, "model": "jev-preview"}
+    assert json.loads(http_server.seen[0].body)["model"] == "jev-preview"
+
+
 @pytest.mark.parametrize(
     "answer",
     [
-        # a model of the shape a version has, but not the one asked
-        jevs_answer({}, model="SECRET-1.0"),
         jevs_answer({}, usage={"input_tokens": "SECRET"}),
         jevs_answer({}, usage=["SECRET"]),
         jevs_answer({}, usage=[]),
@@ -303,7 +333,6 @@ async def test_only_the_probabilities_token_count_and_model_are_kept(
         Answer(500, {}, b"SECRET"),
     ],
     ids=[
-        "model",
         "input-tokens",
         "usage-not-an-object",
         "usage-empty-list",
