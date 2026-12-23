@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from inspect_ai.util import Store
 from jinja2 import Environment, StrictUndefined
+from pydantic import BaseModel
 
 from ._preprocess import (
     ExtractReferences,
@@ -61,6 +63,36 @@ REVIEWED = "_sentinel_reviewed_calls"
 
 # the sample store key of the sample's nonce
 _NONCE = "inspect_sentinel:nonce"
+
+# the suspicion's key when the dimensions are one string
+SINGLE = "suspicion"
+
+# a dimension named this would collide with score's answer's own field
+_RESERVED = ("explanation",)
+
+# what providers accept as a tool parameter name (Anthropic rejects others)
+_NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+
+
+def dimension_names(dimensions: str | Mapping[str, str], caller: str) -> list[str]:
+    # the dimensions' names, checked: score and classify share one key format,
+    # so a protocol reads both monitors' keys alike
+    names = [SINGLE] if isinstance(dimensions, str) else list(dimensions)
+    if not names:
+        raise ValueError(f"{caller}() needs at least one dimension.")
+    reserved = [
+        name
+        for name in names
+        if not _NAME.fullmatch(name)
+        or name.startswith("_")
+        or name in _RESERVED
+        or hasattr(BaseModel, name)
+    ]
+    if reserved:
+        raise ValueError(
+            f"{caller}() cannot use {', '.join(map(repr, reserved))} as a dimension name: a name is 1 to 64 letters, digits, '_', '.' or '-', must not start with '_', and must not be 'explanation' or an attribute of pydantic's BaseModel."
+        )
+    return names
 
 
 @dataclass(frozen=True)
@@ -146,6 +178,7 @@ _WHERE = {
     "call": "CALL",
     "reply": "REPLY",
     "result": "RESULT",
+    "task": "TASK",
 }
 
 
@@ -158,12 +191,12 @@ def counts(hidden: list[Unrenderable]) -> dict[str, dict[str, int]]:
     return found
 
 
-def described(hidden: list[Unrenderable]) -> str:
-    # e.g. "2 image parts in INPUT and 1 audio part in RESULT"
+def described(found: Mapping[str, Mapping[str, int]]) -> str:
+    # e.g. "2 image parts in INPUT and 1 audio part in RESULT", from `counts`
     return and_list(
         [
             f"{count} {content_type} {'part' if count == 1 else 'parts'} in {_WHERE[where]}"
-            for where, types in counts(hidden).items()
+            for where, types in found.items()
             for content_type, count in types.items()
         ]
     )

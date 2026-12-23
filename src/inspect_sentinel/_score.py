@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -28,9 +27,11 @@ from ._preprocess import (
 from ._prompt import (
     DEFAULT_BODY,
     REVIEWED,
+    SINGLE,
     and_list,
     counts,
     described,
+    dimension_names,
     prepare_prompt,
     shown_unrenderable,
 )
@@ -69,17 +70,9 @@ _BUILT_IN = (
 
 _REQUIRED = ("step", "answer_format")
 
-_SINGLE = "suspicion"
-
 _ANSWER = "answer"
 
 _ATTEMPTS = 3
-
-# a dimension named this would collide with the answer's own field
-_RESERVED = ("explanation",)
-
-# what providers accept as a tool parameter name (Anthropic rejects others)
-_NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
 
 
 async def score_step(
@@ -134,21 +127,7 @@ async def score_step(
             f"The score template uses {', '.join(map(repr, unknown))}, which is not a variable: the variables are {', '.join(_BUILT_IN)} and those in template_variables."
         )
 
-    names = [_SINGLE] if isinstance(dimensions, str) else list(dimensions)
-    if not names:
-        raise ValueError("score() needs at least one dimension.")
-    reserved = [
-        name
-        for name in names
-        if not _NAME.fullmatch(name)
-        or name.startswith("_")
-        or name in _RESERVED
-        or hasattr(BaseModel, name)
-    ]
-    if reserved:
-        raise ValueError(
-            f"score() cannot use {', '.join(map(repr, reserved))} as a dimension name: a name is 1 to 64 letters, digits, '_', '.' or '-', must not start with '_', and must not be 'explanation' or an attribute of pydantic's BaseModel."
-        )
+    names = dimension_names(dimensions, "score")
     # explanation first, so the model reasons before it scores
     fields: dict[str, Any] = {
         "explanation": (
@@ -225,12 +204,12 @@ async def score_step(
     }
     if hidden and on_unrenderable == "raise":
         raise RuntimeError(
-            f"score() was asked not to score a step it cannot fully show (on_unrenderable='raise'), and the prompt would show {described(hidden)} only as a placeholder."
+            f"score() was asked not to score a step it cannot fully show (on_unrenderable='raise'), and the prompt would show {described(counts(hidden))} only as a placeholder."
         )
     if hidden and on_unrenderable == "flag":
         return Observation.score(
             1.0 if isinstance(dimensions, str) else dict.fromkeys(names, 1.0),
-            f"Not scored: the step holds content that cannot be shown as text, {described(hidden)}, and the monitor fails closed on it (on_unrenderable='flag').",
+            f"Not scored: the step holds content that cannot be shown as text, {described(counts(hidden))}, and the monitor fails closed on it (on_unrenderable='flag').",
             metadata=metadata,
         )
     messages: list[ChatMessage] = [ChatMessageUser(content=content)]
@@ -256,7 +235,7 @@ async def score_step(
             scores = valid.model_dump()
             explanation: str = scores.pop("explanation")
             return Observation.score(
-                scores[_SINGLE] if isinstance(dimensions, str) else scores,
+                scores[SINGLE] if isinstance(dimensions, str) else scores,
                 explanation,
                 references=extract_refs(explanation),
                 metadata=metadata or None,
