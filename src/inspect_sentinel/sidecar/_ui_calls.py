@@ -91,7 +91,7 @@ class Bucket:
 class CallCounts:
     """How many agent model calls ended, and how, in each span of 15 seconds of the last 24 hours, for the health UI's Calls chart.
 
-    A call is counted once, when it ends: in the span it ended in, with its outcome. It holds counts only, and never which call, session, sample or eval they were.
+    A call is counted once, when it ends: in the span it ended in, with its outcome, and as a reject where the sentinel rejected any step of it. It holds counts only, and never which call, session, sample or eval they were.
 
     For each call the sentinel judged, it also counts how long the judging took in one of `TIME_BINS` bins of time, so that a window's percentiles can be read from its spans' bins added up.
 
@@ -157,12 +157,17 @@ class CallCounts:
         outcome: str | None,
         reason: str | None,
         judging_time: float | None = None,
+        *,
+        rejected: bool = False,
     ) -> None:
         """Count a call that ended now.
+
+        It is counted under at most one of terminate, errors and reject, the first that holds: its outcome is `terminate`; it was not judged for one of `ERRORS`; its outcome is `reject` or the sentinel rejected a step of it. So a reply that went on with one of its tool calls rejected, whose outcome is `proceed`, counts as a reject.
 
         Args:
             outcome: What a decided call came to: `proceed`, `reject` or `terminate`.
             reason: Why a call that wasn't decided was not judged.
+            rejected: Whether the sentinel decided `reject` of any step of the call, as of one tool call of a reply whose others went on.
             judging_time: How long the sentinel spent judging the call, in seconds, for a call it judged; None for one whose judging time isn't counted.
         """
         span = self._now()
@@ -178,10 +183,10 @@ class CallCounts:
         self._calls[slot] += 1
         if outcome == "terminate":
             self._terminate[slot] += 1
-        elif outcome == "reject":
-            self._reject[slot] += 1
         elif outcome is None and reason in ERRORS:
             self._errors[slot] += 1
+        elif outcome == "reject" or rejected:
+            self._reject[slot] += 1
         if judging_time is not None:
             self._judging[slot * TIME_BINS + time_bin(judging_time)] += 1
 

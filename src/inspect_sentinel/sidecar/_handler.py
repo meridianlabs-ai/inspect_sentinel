@@ -4008,6 +4008,7 @@ class Handler:
                 outcome,
                 unjudged if outcome is None else None,
                 _judged_for(outcome, tried, tried.judging_time),
+                rejected=_rejected_a_step(tried),
             )
         if self._entries is None:
             return
@@ -4052,6 +4053,7 @@ class Handler:
                 attempt.outcome,
                 attempt.reason,
                 _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
+                rejected=_rejected_a_step(attempt.tried),
             )
         where = attempt.where
         if self._entries is None or where is None:
@@ -4364,6 +4366,13 @@ def _judged_for(outcome: str | None, tried: Tried, judging_time: float) -> float
     if outcome is None or not any(stage.judged for stage in tried.stages):
         return None
     return judging_time
+
+
+def _rejected_a_step(tried: Tried) -> bool:
+    # Whether the sentinel rejected any step of a call, for the health UI's
+    # reject count: a reply with one tool call rejected and another let through
+    # goes on, with the outcome `proceed`, and is still a call with a reject.
+    return any(stage.action == "reject" for stage in tried.stages)
 
 
 def _note_sample_ended(attempt: Attempt | None, refusal: Refuse) -> None:

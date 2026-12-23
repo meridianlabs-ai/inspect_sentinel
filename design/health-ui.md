@@ -142,12 +142,12 @@ Three lanes share the chart's x-axis. Each event is a discrete mark at its time.
 | Lane | Mark | Counts |
 |---|---|---|
 | terminate | Red square | Calls whose outcome is `terminate` |
-| reject | Orange dot, larger when a bucket holds more than one | Calls whose outcome is `reject` |
+| reject | Orange dot, larger when a bucket holds more than one | Calls in which the sentinel rejected something: the whole turn, or one tool call of a reply whose others went on |
 | errors | Dark triangle | Calls the sentinel failed to judge for its own reasons: not judged with reason `error`, `judging_timeout` or `busy` |
 
 - The three marks differ in shape as well as color. Keep that.
 - `terminate` must read as the most severe: it is the reddest mark. Do not give it extra decoration.
-- Other not-judged reasons (`provider_error`, `cut_off`, `client_timeout`, `replaced_attempt`, `cancelled`, `unregistered`, `unreadable` and the rest) are not errors here and are not drawn.
+- Other not-judged reasons (`provider_error`, `cut_off`, `client_timeout`, `replaced_attempt`, `cancelled`, `unregistered`, `unreadable` and the rest) are not errors here and are not drawn, unless the sentinel rejected a step of the call before it ended so, which is drawn as a reject.
 - Each mark is a link to the Decisions tab filtered to that event. Until that tab exists, marks are not links.
 
 **Hover**
@@ -264,7 +264,7 @@ The Calls chart and its legend read `GET /api/calls?window=1h`. Like the in-flig
 - An Inspect retry has an `x-irid` of its own, so it is another call.
 - A reply that arrives for a request the server no longer keeps (it keeps one for `--sample-expiry` from when it was sent on) has an `end` of its own in the record log, and is a call. But for a try of a call a person was asked about, as one closed as expired while the provider took its time, it isn't another call: the paused call's own end counts it.
 
-Each call is sorted by what `request_result` and the record log already say of it, not by a rule of the chart's own: `terminate` and `reject` by the outcome; `errors` by a reason not judged of `error`, `judging_timeout` or `busy`. Every other outcome or reason is a call and nothing more. A call refused because a sentinel had already ended its run is decided `terminate`, as `request_result` reports it, so an agent that keeps calling after a terminate adds a `terminate` mark for each call.
+Each call is counted under at most one of the three, the first that holds: `terminate` by its outcome; `errors` by a reason not judged of `error`, `judging_timeout` or `busy`; `reject` by its outcome, or by the sentinel having decided `reject` of any step of it. The last is a rule of the chart's own: a reply with one tool call rejected and another let through goes on without the rejected call, so `request_result` and the record log's `end` entry give it the outcome `proceed`, and its `stage` entry has the `reject`. To someone watching the server it is a call the sentinel rejected something in, so the chart says so; the Decisions table counts the rejected tool calls themselves. Every other outcome or reason is a call and nothing more. A call refused because a sentinel had already ended its run is decided `terminate`, as `request_result` reports it, so an agent that keeps calling after a terminate adds a `terminate` mark for each call.
 
 **Buckets.** Each window has its own bucket size, so the chart has 60 to 96 points whatever the window:
 
@@ -511,7 +511,7 @@ Labels are plain where an operator reads them at a glance, and use the server's 
 | Judging | State `judging` |
 | Running | State `awaiting_reply` |
 | Human review | State `awaiting_review` |
-| terminate, reject | Call outcomes `terminate` and `reject` |
+| terminate, reject | A call that ended `terminate`; a call in which the sentinel rejected the turn or a tool call |
 | errors | Not judged with reason `error`, `judging_timeout` or `busy` |
 | Calls | Model calls the proxy sent the server. Not judge-model calls, and not tool calls. |
 
@@ -567,7 +567,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 - Calls in each in-flight state: `judging`, `awaiting_reply`, `awaiting_review` (see "The in-flight route").
 - The `max_agent_calls` limit.
-- For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number that ended `reject`; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
+- For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number in which the sentinel rejected the turn or a tool call; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
 - Totals of the same over the whole window.
 - Per stage the sentinel watches: the steps judged, how many were decided `proceed`, `modify`, `reject` and `terminate`, and p50 and p95 judging time of a step.
 - Per monitor: name, stage, runs, failures, abstentions, cancellations, p50 and p95 working time, mean score, a ten-bin score histogram, and the last failure's exception class and time.

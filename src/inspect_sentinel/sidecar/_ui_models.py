@@ -64,7 +64,7 @@ class CallsBucket(BaseModel):
     """Calls that ended with the outcome `terminate`."""
 
     reject: int
-    """Calls that ended with the outcome `reject`."""
+    """Calls in which the sentinel rejected something: those that ended with the outcome `reject`, and those that went on with a step of theirs rejected, as one tool call of a reply. A call that ended `terminate`, or was not judged for an error, is counted there and not here."""
 
     errors: int
     """Calls the sentinel failed to judge for its own reasons: not judged with the reason `error`, `judging_timeout` or `busy`."""
@@ -102,7 +102,7 @@ class CallsResponse(BaseModel):
     """Calls in the whole window that ended with the outcome `terminate`."""
 
     reject: int
-    """Calls in the whole window that ended with the outcome `reject`."""
+    """Calls in the whole window in which the sentinel rejected something, as each bucket counts them."""
 
     errors: int
     """Calls in the whole window the sentinel failed to judge for its own reasons."""
