@@ -103,7 +103,7 @@ The alternative is a registry like inspect_ai's `@modelapi`, with names such as 
 
 ### The Jev adapter
 
-inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev`. It is about 50 lines on `Host.fetch`, with no SDK and no model provider.
+inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev`. It is about 100 lines on `Host.fetch`, docstring included, with no SDK and no model provider.
 
 `jev(endpoint, model, long_context=False)`:
 
@@ -139,7 +139,7 @@ Fixed-label classifiers judge text, not an agent's step against a policy. For th
 ### Prior art
 
 - inspect_ai model providers are `ModelAPI` classes, registered with `@modelapi(name=...)`, found through entry points and picked by a `"provider/model"` string. inspect_scout registers scanners through the same entry point.
-- inspect_scout pr 714 (closed) made Jev an Inspect model provider with two scanners, about 4,500 lines. The maintainer declined it: "It adds a model provider and two scanners for one vendor's paid API". The adapter here is about 50 lines on `fetch`, tested against a fake server and, with a key, against Jev.
+- inspect_scout pr 714 (closed) made Jev an Inspect model provider with two scanners, about 4,500 lines. The maintainer declined it: "It adds a model provider and two scanners for one vendor's paid API". The adapter here is about 100 lines on `fetch`, tested against a fake server and, with a key, against Jev.
 - pr 714's `cascade_scanner` is prior art for [the cascade](#the-cascade). Its default `redact_secrets` is the contrast: sentinel does not redact (see [What goes to a third party](#what-goes-to-a-third-party)).
 
 ## When classify cannot assess a step
@@ -248,7 +248,7 @@ The lowest needle peak was 0.82 (a disabled test); the others were 0.95 to 1.0. 
 
 **Fail closed and failures.** No step failed closed and no monitor failed: every request fit, nothing held an image, and the steps came from model events, so `input` was always there. All 4,695 requests returned 200 on the first attempt, with no 429 or 529.
 
-**Tokens and cost.** Jev counted a mean of 1,885 input tokens per call on the haystacks and 2,266 on the real runs (largest 2,807). That is $0.00004 to $0.00005 per call at `jev-1.16.0`'s $0.021 per million until Dec-31, and twice that at the standard $0.042. `score`'s prompt is the same state plus its tail. The replay-trust benchmark's README estimates about $0.00044 per call for `openai/gpt-4o-mini` and $0.00031 for `anthropic/claude-haiku-5-5` on prompts of 2,000 to 2,400 tokens, so the screen costs a tenth or less of a small-model judge per call. With `clear_below` at 0.1, a cascade on the haystacks would have sent about 8% of calls on to `score`.
+**Tokens and cost.** Jev counted a mean of 1,885 input tokens per call on the haystacks and 2,266 on the real runs (largest 2,807). That is $0.00004 to $0.00005 per call at `jev-1.16.0`'s $0.021 per million until Dec-31, and twice that at the standard $0.042. `score`'s prompt is the same state plus its tail. The replay-trust benchmark's README estimates about $0.00044 per call for `openai/gpt-4o-mini` and $0.00031 for `anthropic/claude-haiku-5-5` on prompts of 2,000 to 2,400 tokens, so at the current Jev price the screen costs 9% to 11% of `gpt-4o-mini`'s estimate per call and 13% to 16% of `claude-haiku-5-5`'s. At the standard price it is 18% to 22% and 26% to 32%. These compare Jev's measured tokens with the README's estimates, not with a judge run here. With `clear_below` at 0.1, a cascade on the haystacks would have sent about 8% of calls on to `score`.
 
 **Latency.** Over the 4,695 requests: 80 ms at the median, 164 ms at the 95th percentile, 425 ms at the 99th, and 2.1 s at most.
 
@@ -272,7 +272,7 @@ All in inspect_sentinel.
 2. **One default prompt for `score` and `classify`.** The shared half of `score`'s prompt moves into a private module, with no change in behaviour. A golden test, in its own commit before the move, records the full prompt `score` sends for a table of steps.
 3. **`Host.classify` and the Jev adapter**, with tests against a fake adapter, against a local server that plays Jev, and a live smoke test that runs when `TYPESAFE_API_KEY` is set.
 4. **The docs:** a "Classifiers" section covering the adapter duties, the Jev adapter, yes-or-no questions, calibration with replay, and what goes to a third party.
-5. **The observe-only measurement**, with its results in this document.
+5. **The observe-only measurement.** It has run, and its results are in [Observe-only](#observe-only), in this document's pull request.
 
 The cascade example follows only if the screen meets the maintainer's miss-rate bar.
 
