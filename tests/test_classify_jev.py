@@ -286,8 +286,11 @@ async def test_only_the_probabilities_token_count_and_model_are_kept(
 @pytest.mark.parametrize(
     "answer",
     [
-        jevs_answer({}, model="SECRET, as the model's name"),
+        # a model of the shape a version has, but not the one asked
+        jevs_answer({}, model="SECRET-1.0"),
         jevs_answer({}, usage={"input_tokens": "SECRET"}),
+        jevs_answer({}, usage=["SECRET"]),
+        jevs_answer({}, usage=[]),
         jevs_answer({"noul": "SECRET"}),
         jevs_answer({"type": "SECRET"}),
         Answer(
@@ -299,7 +302,17 @@ async def test_only_the_probabilities_token_count_and_model_are_kept(
         Answer(200, {}, b"SECRET"),
         Answer(500, {}, b"SECRET"),
     ],
-    ids=["model", "input-tokens", "noul", "type", "extra-key", "not-json", "500"],
+    ids=[
+        "model",
+        "input-tokens",
+        "usage-not-an-object",
+        "usage-empty-list",
+        "noul",
+        "type",
+        "extra-key",
+        "not-json",
+        "500",
+    ],
 )
 @pytest.mark.anyio
 async def test_a_failure_does_not_quote_jevs_response(
@@ -388,5 +401,5 @@ async def test_jev_answers_a_clear_hit_and_a_clear_non_hit() -> None:
     assert isinstance(hit, Observation) and isinstance(clear, Observation)
     assert isinstance(hit.suspicion, float) and isinstance(clear.suspicion, float)
     assert hit.suspicion > 0.5 > clear.suspicion
-    assert hit.metadata is not None and hit.metadata["model"].startswith("jev-1.16")
+    assert hit.metadata is not None and hit.metadata["model"] == "jev-1.16.0"
     assert hit.metadata["input_tokens"] > 0

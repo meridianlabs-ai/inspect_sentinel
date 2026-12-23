@@ -27,7 +27,7 @@ def jev(
 ) -> Classifier:
     """An adapter that sends `Host.classify`'s request to TypeSafe Jev.
 
-    Each question is asked as a `noul` question, whose answer is the probability that it is "yes". The request is checked against Jev's limits before it is sent, counting 2.3 characters to a token and using at most 90% of each limit: the state and the longest question within 32,768 tokens, and the state and all the questions within 65,536. A request over either is not sent, and `Host.classify` fails closed on it, as it does when Jev rejects a request as too long (HTTP 400 with `max_tokens_exceeded`, or 413). Every other status raises, naming the endpoint and the status; the endpoint's own retries apply first.
+    Each question is asked as a `noul` question, whose answer is the probability that it is "yes". The request is checked against Jev's limits before it is sent, counting 2.3 characters to a token and using at most 90% of each limit: the state and the longest question within 32,768 tokens, and the state and all the questions within 65,536. A request over either is not sent, and `Host.classify` fails closed on it, as it does when Jev rejects a request as too long (HTTP 400 with `max_tokens_exceeded`, or 413). Every other status raises, naming the endpoint and the status; the endpoint's own retries apply first. A 200 must hold a `noul` answer for each question and name the model asked; the observation's `metadata` records that model as configured, and the input token count.
 
     The operator names the endpoint, with Jev's URL and the API key:
 
@@ -86,16 +86,25 @@ def jev(
         try:
             body: dict[str, Any] = response.json()
             answers: dict[str, dict[str, Any]] = body["answers"]
-            usage: dict[str, int | None] = body.get("usage") or {}
-            # a noul answer says so; any other type is not this question's
-            if any(answer["type"] != "noul" for answer in answers.values()):
-                raise ValueError("not a noul answer")
+            # usage is optional, but one that is present must be an object,
+            # or `.get` raises
+            input_tokens: Any = (
+                body["usage"].get("input_tokens") if "usage" in body else None
+            )
+            # a noul answer says so, and any other type is not this
+            # question's; the model must be the one asked, and metadata
+            # records it as configured rather than as the response gives it
+            if (
+                any(answer["type"] != "noul" for answer in answers.values())
+                or body.get("model", model) != model
+            ):
+                raise ValueError("not Jev's answer")
             return Classified(
                 probabilities={
                     name: answer["noul"] for name, answer in answers.items()
                 },
-                input_tokens=usage.get("input_tokens"),
-                model=body.get("model"),
+                input_tokens=input_tokens,
+                model=model,
             )
         except (ValueError, KeyError, TypeError, AttributeError):
             raise RuntimeError(

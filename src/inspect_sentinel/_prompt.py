@@ -19,6 +19,8 @@ from ._preprocess import (
     preprocess_step,
     render_step,
     shows_human_decisions,
+    task_dropped,
+    task_messages,
     task_text,
     unrenderable,
 )
@@ -97,10 +99,12 @@ def dimension_names(dimensions: str | Mapping[str, str], caller: str) -> list[st
 
 @dataclass(frozen=True)
 class Prompt(Generic[S]):
-    # a prompt ready to render: the step as preprocessed, and the render of
-    # the template with the head of each shown list cut as a `HeadCut` says
+    # a prompt ready to render: the step as preprocessed, the render of the
+    # template with the head of each shown list cut as a `HeadCut` says, and
+    # what the TASK block leaves out with no placeholder (`task_dropped`)
     step: S
     render: Callable[[HeadCut], Awaitable[tuple[str, ExtractReferences]]]
+    task_dropped: dict[str, int]
 
 
 async def prepare_prompt(
@@ -128,7 +132,9 @@ async def prepare_prompt(
     # the step, so what any preprocessing of it hid is hidden from the task
     # too, including a protocol's before this monitor's
     filters = () if pstep.hidden is None else pstep.hidden.filters
-    task = task_text(eval.sample_input, filters, nonce) if eval else ""
+    # one selection for the text and the count of what it leaves out
+    shown_task = task_messages(eval.sample_input, filters) if eval else []
+    task = task_text(shown_task, nonce)
     values: dict[str, Any] = {
         "instructions": (instructions or DEFAULT_INSTRUCTIONS).strip(),
         "policy": f"[BEGIN POLICY ({nonce})]\n{policy.strip()}\n[END POLICY ({nonce})]"
@@ -154,7 +160,7 @@ async def prepare_prompt(
         shown, extract_refs = await render_step(pstep, nonce=nonce, cut=cut)
         return rendered.render(**values, step=shown, **extra), extract_refs
 
-    return Prompt(pstep, render)
+    return Prompt(pstep, render, task_dropped(shown_task))
 
 
 def shown_unrenderable(step: Step, left_out: HeadCut) -> list[Unrenderable]:

@@ -9,7 +9,7 @@ from typing import Protocol as TypingProtocol
 
 from inspect_ai.util import Store
 
-from ._preprocess import StepPreprocessor, task_dropped
+from ._preprocess import StepPreprocessor
 from ._prompt import (
     DEFAULT_BODY,
     SINGLE,
@@ -130,24 +130,14 @@ async def classify_step(
         )
 
     # what the state would show only as a placeholder, or not at all: the
-    # task drops content that is not text with no placeholder
+    # TASK block leaves out content that is not text, tool calls and tool
+    # errors with no placeholder, counted from the selection it rendered
     found = counts(shown_unrenderable(pstep, {}))
-    # the same selection the TASK block makes, so a message it shows is
-    # counted even where a filter matches it (an assistant message is never
-    # hidden)
-    task = (
-        task_dropped(
-            host.eval.sample_input,
-            () if pstep.hidden is None else pstep.hidden.filters,
-        )
-        if host.eval is not None
-        else {}
-    )
-    if task:
-        found["task"] = task
+    if prompt.task_dropped:
+        found["task"] = prompt.task_dropped
     if found:
         return flagged(
-            f"the step holds content that cannot be shown as text, {described(found)}",
+            f"the state does not show all of the step's content as text, {described(found)}",
             {"unrenderable": found},
         )
     # the step's own tool result, hidden by `hide_messages`: the result is
