@@ -4,8 +4,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
-from typing import Protocol as TypingProtocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from inspect_ai.util import Store
 
@@ -50,7 +49,7 @@ class CannotAssess:
     """Why, in fixed text from the adapter. It never holds the vendor's response body, which can echo the request."""
 
 
-class Classifier(TypingProtocol):
+class Classifier(Protocol):
     """An adapter that sends `Host.classify`'s request to one classifier and returns its answer.
 
     An adapter is a plain value, such as the function `inspect_sentinel.classifiers.jev()` returns, and a monitor builds it from its own factory parameters, so a replay rebuilds it from the log. It reaches the classifier through `Host.fetch`, so it holds no address and no credential. It has five duties:

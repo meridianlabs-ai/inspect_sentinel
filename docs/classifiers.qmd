@@ -133,7 +133,7 @@ When `classify()` returns a probability, `metadata` holds the classifier's `inpu
 | `model` | The Jev version to ask (default `"jev-1.16.0"`). Pin one, since thresholds you calibrated for one version may not hold for another. |
 | `long_context` | Send the `TypeSafe-Danger-Zone-Long-Context` header, which raises Jev's limits (default `False`). |
 
-Each question is asked as a `noul` question, whose answer is the probability of "yes". Jev's answer must be a `noul` answer for each question. The observation's `metadata["model"]` is the `model` you configured: Jev's response may name a model too, such as the version an alias like `jev-preview` resolved to, but that field is optional and isn't recorded.
+Each question is asked as a `noul` question, whose answer is the probability of "yes". Jev's answer must be a `noul` answer for each question. The observation's `metadata["model"]` is the `model` you configured. Jev's response also names the version that answered, but the adapter doesn't read it: with an alias such as `jev-preview`, `metadata["model"]` holds the alias, not the version that answered.
 
 Before it sends, `jev()` checks the request against Jev's limits. It counts 2.3 characters to a token, and uses at most 90% of each limit, since Jev's own count can be higher:
 
