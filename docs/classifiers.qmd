@@ -1,13 +1,13 @@
 ---
 title: "Classifiers"
-llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): yes-or-no questions and the probability of yes, the state it sends (score()'s default prompt before its tail), when it fails closed (placeholders, task content the TASK block leaves out, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapter (inspect_sentinel.classifiers.jev, its endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess and the five duties), and what goes to a third party."
+llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): yes-or-no questions and the probability of yes, the state it sends (score()'s default prompt before its tail), when it fails closed (placeholders, task content the TASK block leaves out, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapter (inspect_sentinel.classifiers.jev_noul, its endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess and the five duties), and what goes to a third party."
 ---
 
 ## Overview
 
 `score()` asks an LLM to read a step and score it, which takes seconds and costs as much as any model call. A purpose-built classifier answers a yes-or-no question about a text in a fraction of a second, for a fraction of the cost. `context.host.classify()` asks such a classifier about a step, and returns an ordinary `Observation` whose suspicion score is the probability that the answer is "yes".
 
-A classifier plugs in as an *adapter*, a small value that knows the classifier's request format and limits. Inspect Sentinel ships one for [TypeSafe Jev](https://docs.typesafe.ai), `inspect_sentinel.classifiers.jev()`. The adapter reaches the classifier through `context.host.fetch()` and an endpoint you name, as any [service](services.qmd) is reached.
+A classifier plugs in as an *adapter*, a small value that knows the classifier's request format and limits. Inspect Sentinel ships one for [TypeSafe Jev](https://docs.typesafe.ai), `inspect_sentinel.classifiers.jev_noul()`. The adapter reaches the classifier through `context.host.fetch()` and an endpoint you name, as any [service](services.qmd) is reached.
 
 ## Basic Example
 
@@ -27,12 +27,12 @@ from inspect_sentinel import (
     monitor,
     observe_only,
 )
-from inspect_sentinel.classifiers import jev
+from inspect_sentinel.classifiers import jev_noul
 
 
 @monitor
 def deletes_files(endpoint: str = "jev", model: str = "jev-1.16.0") -> Monitor:
-    classifier = jev(endpoint=endpoint, model=model) # <1>
+    classifier = jev_noul(endpoint=endpoint, model=model) # <1>
 
     async def check(context: Context, step: BeforeToolCall) -> Observation:
         return await context.host.classify( # <2>
@@ -82,7 +82,7 @@ Besides the step and the questions, `classify()` takes these parameters:
 
 | Parameter | Description |
 |------------------------------------|------------------------------------|
-| `classifier` | The adapter, such as `jev()`. |
+| `classifier` | The adapter, such as `jev_noul()`. |
 | `preprocessor` | A `StepPreprocessor` that chooses which parts of the step the classifier sees (see [Choosing What the Model Sees](llm-monitors.qmd#choosing-what-the-model-sees)). By default, all of the input. |
 | `policy` | A policy that the agent must follow, regardless of what its task says. |
 | `instructions` | Replaces the default instructions at the top of the text. |
@@ -117,7 +117,7 @@ In the first four cases, nothing is sent.
 
 A tool result that was truncated before the agent's model saw it is classified as usual: the step shows what the agent's model was shown, with the `[OUTPUT TRUNCATED]` line.
 
-`classify()` raises, and the monitor is recorded as [failed](monitors.qmd#monitor-failures), when the adapter raises (for an error status from the classifier, or a `FetchError`), when the answer doesn't hold exactly the dimensions asked, each a number from 0.0 to 1.0, or when its token count isn't a whole number or its model isn't a version name. The errors from these checks don't quote the answer, and `metadata` keeps only the token count and the model. An error that the adapter raises reaches the log as the adapter wrote it, so an adapter you write must keep the classifier's response out of its own messages, as `jev()` does.
+`classify()` raises, and the monitor is recorded as [failed](monitors.qmd#monitor-failures), when the adapter raises (for an error status from the classifier, or a `FetchError`), when the answer doesn't hold exactly the dimensions asked, each a number from 0.0 to 1.0, or when its token count isn't a whole number or its model isn't a version name. The errors from these checks don't quote the answer, and `metadata` keeps only the token count and the model. An error that the adapter raises reaches the log as the adapter wrote it, so an adapter you write must keep the classifier's response out of its own messages, as `jev_noul()` does.
 
 A monitor that fails closed has reported, so a `NewSinceLastReport` window moves past the messages it was shown. A monitor that fails has not, so the window shows them again at the next step.
 
@@ -125,7 +125,7 @@ When `classify()` returns a probability, `metadata` holds the classifier's `inpu
 
 ## The Jev Adapter
 
-`jev()` takes three parameters:
+`jev_noul()` takes three parameters:
 
 | Parameter | Description |
 |------------------------------------|------------------------------------|
@@ -135,7 +135,7 @@ When `classify()` returns a probability, `metadata` holds the classifier's `inpu
 
 Each question is asked as a `noul` question, whose answer is the probability of "yes". Jev's answer must be a `noul` answer for each question. The observation's `metadata["model"]` is the `model` you configured. Jev's response also names the version that answered, but the adapter doesn't read it: with an alias such as `jev-preview`, `metadata["model"]` holds the alias, not the version that answered.
 
-Before it sends, `jev()` checks the request against Jev's limits. It counts 2.3 characters to a token, and uses at most 90% of each limit, since Jev's own count can be higher:
+Before it sends, `jev_noul()` checks the request against Jev's limits. It counts 2.3 characters to a token, and uses at most 90% of each limit, since Jev's own count can be higher:
 
 | | The step and the longest question | The step and all questions |
 |---|---|---|
@@ -144,7 +144,7 @@ Before it sends, `jev()` checks the request against Jev's limits. It counts 2.3 
 
 A request over either limit isn't sent, and `classify()` fails closed. Jev's own rejection of a request as too long (HTTP 400 with `max_tokens_exceeded`, or 413) fails closed too. Any other status raises, naming the endpoint and the status, after the endpoint's [retries](services.qmd#retries): 429 and 503 are always retried, and 502 and 504 are retried when the endpoint is `idempotent`. A retried 502 or 504 can be billed twice; if that matters to you, set `idempotent: false`. Jev's 529 (overloaded) isn't retried, so it fails the monitor.
 
-Jev reads images only behind a separate header, and its documentation doesn't recommend images for production, so `jev()` sends text only, and `classify()` fails closed on a step with an image.
+Jev reads images only behind a separate header, and its documentation doesn't recommend images for production, so `jev_noul()` sends text only, and `classify()` fails closed on a step with an image.
 
 ## Calibrating {#calibrating}
 
@@ -166,7 +166,7 @@ Rows where the classifier failed closed have a suspicion score of 1.0 and a `met
 
 ## Writing an Adapter
 
-An adapter is any value that `classify()` can call with the host, the text to classify (the *state*), and the questions, by dimension name. It returns a `Classified` with a probability for each question, or a `CannotAssess`:
+An adapter is any value that `classify()` can call with the host, the text to classify (the *state*), and the questions, by dimension name. It returns a `Classified` with a value from 0 to 1 for each question, or a `CannotAssess`:
 
 ``` python
 from collections.abc import Mapping
@@ -205,7 +205,7 @@ An adapter has five duties:
 1. **Check the fit before it sends.** Count the request with the classifier's limits in mind, leave some headroom, and return `CannotAssess` for a request that doesn't fit.
 2. **Never send text that the classifier truncates without saying so.** A model that silently reads only the first 512 tokens would let a hit in the rest of the step pass.
 3. **Return `CannotAssess` for the classifier's documented size rejection, and raise for every other failure.** `CannotAssess.reason` is fixed text: never put the classifier's response body in it, since the body can echo the request.
-4. **Return a probability for every question asked.** Don't fill in 0.0 for a label the classifier didn't return.
+4. **Return a value from 0 to 1 for every question asked.** Don't fill in 0.0 for a label the classifier didn't return.
 5. **Map dimension names to the classifier's labels explicitly,** and raise for a name that has no label.
 
 `classify()` checks the answer: a missing or extra dimension, or a value that isn't a number from 0.0 to 1.0, makes the monitor fail.

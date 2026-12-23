@@ -6,4 +6,4 @@ reference: inspect_sentinel.classifiers
 
 Adapters that connect `Host.classify()` to a classifier service. See [Classifiers](../classifiers.qmd).
 
-### jev
+### jev_noul
