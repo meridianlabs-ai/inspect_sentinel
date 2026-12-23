@@ -147,7 +147,7 @@ Three lanes share the chart's x-axis. Each event is a discrete mark at its time.
 
 - The three marks differ in shape as well as color. Keep that.
 - `terminate` must read as the most severe: it is the reddest mark. Do not give it extra decoration.
-- Other not-judged reasons (`provider_error`, `cut_off`, `client_timeout`, `replaced_attempt`, `cancelled`, `unregistered`, `unreadable` and the rest) are not errors here and are not drawn.
+- Other not-judged reasons (`provider_error`, `cut_off`, `client_timeout`, `replaced_attempt`, `cancelled`, `unregistered`, `unreadable` and the rest) are not errors here and are not drawn, unless the sentinel rejected a step of the call before it ended so, which is drawn as a reject.
 - Each mark is a link to the Decisions tab filtered to that event. Until that tab exists, marks are not links.
 
 **Hover**
@@ -567,7 +567,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 - Calls in each in-flight state: `judging`, `awaiting_reply`, `awaiting_review` (see "The in-flight route").
 - The `max_agent_calls` limit.
-- For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number that ended `reject`; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
+- For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number in which the sentinel rejected the turn or a tool call; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
 - Totals of the same over the whole window.
 - Per stage the sentinel watches: the steps judged, how many were decided `proceed`, `modify`, `reject` and `terminate`, and p50 and p95 judging time of a step.
 - Per monitor: name, stage, runs, failures, abstentions, cancellations, p50 and p95 working time, mean score, a ten-bin score histogram, and the last failure's exception class and time.
