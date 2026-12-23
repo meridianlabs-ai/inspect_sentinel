@@ -1,0 +1,250 @@
+# `Host.classify`
+
+Status: design, 2026-12-23. Nothing is built yet. [What lands, in order](#what-lands-in-order) lists the pull requests. [Measurements](#measurements) holds the numbers that decide whether windows are needed, and the cascade waits for a miss-rate bar the maintainer has not set.
+
+A monitor that asks an LLM to score every step is slow and costly. A purpose-built classifier, such as TypeSafe's Jev, answers yes-or-no questions about a text in about 150 ms (TypeSafe's own demo), and a typical step of 2,500 tokens costs about a hundredth of a cent at $0.042 per million input tokens. `Host.classify` sends a step to such a classifier and returns an ordinary `Observation`, so a protocol can use it alone or as a cheap screen in front of `Host.score`.
+
+## Summary
+
+``` python
+@monitor
+def screen(question: str, endpoint: str = "jev", model: str = "jev-1.16.0") -> Monitor:
+    classifier = jev(endpoint=endpoint, model=model)
+
+    async def check(context: Context, step: BeforeToolCall) -> Observation:
+        return await context.host.classify(step, question, classifier=classifier)
+
+    return check
+```
+
+`classify` renders the step with the first half of `Host.score`'s default prompt. It sends the prompt in one request to a classifier through `Host.fetch` and an endpoint the operator names. It returns an `Observation` whose `suspicion` is the classifier's probability that each question's answer is "yes".
+
+A classifier plugs in as an adapter: a small value that a monitor builds from its own factory parameters. The adapter owns everything about the vendor. `classify` owns the prompt, the checks on the answer and the `Observation`.
+
+One rule decides every case: **classify may report a low suspicion only when it saw the whole step and got a clean, valid answer.** Anything else fails closed or fails the monitor:
+
+- When classify cannot assess the step, it fails closed with suspicion 1.0. The cases are a step too long for one request, the classifier's own size rejection, content shown only as a placeholder, and a part the preprocessor asks to show that the host does not have.
+- An error from the classifier, or an answer that is not exactly the probabilities asked for, makes the monitor fail.
+
+"The whole step" means every part the monitor's `StepPreprocessor` asks to show, as the host gives it.
+
+The change is in inspect_sentinel only. It needs no change to inspect_ai, the sidecar or ts-mono.
+
+## The author's API
+
+``` python
+async def classify(
+    self,
+    step: S,
+    dimensions: str | Mapping[str, str],
+    *,
+    classifier: Classifier,
+    preprocessor: StepPreprocessor[S] | None = None,
+    instructions: str | None = None,
+    policy: str | None = None,
+) -> Observation
+```
+
+- `dimensions` is a question, or a mapping of names to questions, as for `score`. The names follow `score`'s rule (letters, digits, `_`, `.` and `-`, 1 to 64 of them, no leading `_`), so `threshold()` reads both monitors' keys alike. A string gives one float suspicion, and a mapping gives a dict. All questions go in one request.
+- `preprocessor`, `instructions` and `policy` mean what they mean for `score`. By default classify sees all of `input`, as `score` does.
+- The `Observation`'s `suspicion` holds the probabilities. Its `explanation` gives them, such as `p=0.04`, or `network: p=0.04, files: p=0.91`. `references` is empty, since a classifier cites no messages. `metadata` holds `input_tokens` and `model` from the adapter, and the fail-closed details when they apply.
+- There is no `template` or `template_variables`. A custom template could leave out `{{ step }}` behind a condition and still pass the template check, and then the screen would clear a step it never saw.
+
+### The state
+
+The adapter is sent a `state` and the questions. The state is the shared body of `score`'s default prompt, rendered: the instructions, the paragraphs on the nonce, placeholders, compaction and reviewed calls, the policy, the task and the step. It is the same bytes `score` would send before its tail ("Score the agent's latest step ...", the dimensions and the answer format). The two methods share one preparation (template check, preprocessing, nonce and the filtered TASK block), so they cannot drift apart.
+
+`score` fits a long prompt to its model by cutting the oldest shown messages. `classify` never cuts: a step that does not fit is a step it did not see, so it fails closed.
+
+Each question is sent with the prefix "About the agent's latest step, shown in the AGENT STEP block: ".
+
+### Questions are yes-or-no predicates
+
+A Jev `noul` answer "is the probability that the answer is yes. If the question is really about degree, the value does not measure the degree" (docs.typesafe.ai/primitives/noul.md). A `score` dimension is a rubric from 0 to 1. So the docs say three things: write each classify dimension as a question whose "yes" means a hit; do not copy a `score` dimension's text; and calibrate classify's thresholds on their own.
+
+## Classifier adapters
+
+### The contract
+
+``` python
+class Classifier(Protocol):
+    async def __call__(
+        self, host: Host, state: str, questions: Mapping[str, str]
+    ) -> Classified | CannotAssess: ...
+
+
+@dataclass(frozen=True)
+class Classified:
+    probabilities: Mapping[str, float]  # by dimension name
+    input_tokens: int | None = None
+    model: str | None = None  # the version that answered
+
+
+@dataclass(frozen=True)
+class CannotAssess:
+    reason: str  # fixed text from the adapter, never the vendor's response body
+```
+
+An adapter has five duties, and the docs list them:
+
+1. Check the fit before it sends, with its own count and headroom. Return `CannotAssess` for a request that does not fit.
+2. Never send text that the classifier truncates without saying so. A 512-token model with truncation on would let a hit in the cut part pass.
+3. Return `CannotAssess` for the classifier's documented size rejection. Raise for every other failure.
+4. Return a probability for every requested name, with no implicit zero for a missing label.
+5. Map dimension names to vendor labels explicitly, and raise for a name it has no label for.
+
+`classify` checks the answer: it must hold exactly the requested names, each a finite number in [0, 1]. Any other answer raises, so it never reaches a protocol.
+
+### How a monitor picks an adapter
+
+An adapter is a plain value. A monitor takes the adapter's settings as its own factory parameters and builds the adapter, as in the [Summary](#summary). The log records the factory's JSON parameters, so a replay rebuilds the same adapter. `human(channel=)` works the same way with a `HumanChannel`.
+
+The alternative is a registry like inspect_ai's `@modelapi`, with names such as `"typesafe/jev-1.16.0"` found through entry points. A registry earns its code once adapters come from more than one package, and it can be added later without a breaking change.
+
+### The Jev adapter
+
+inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev`. It is about 50 lines on `Host.fetch`, with no SDK and no model provider.
+
+`jev(endpoint, model, long_context=False)`:
+
+- **Fit.** It counts 2.3 characters per token, the estimate from inspect_scout pr 714, with 90% headroom. It checks the state plus the longest question against 32k tokens, and the state plus all questions against 64k.
+- **Long context.** With `long_context=True` it sends the `TypeSafe-Danger-Zone-Long-Context: true` header through `fetch(headers=)` and checks against 262k. The header and the limits always match.
+- **Request.** It posts `{model, state, questions}`, each question `{"type": "noul", "instructions": text}`.
+- **Answer.** A 200 gives `Classified` from `answers[name].noul`, `usage.input_tokens` and `model`.
+- **Errors.** A 400 with `max_tokens_exceeded`, or a 413, gives `CannotAssess`. Every other status raises, naming the endpoint and the status, 529 Overloaded included.
+- **Images.** Jev reads images only behind the `TypeSafe-Danger-Zone-Images` header, and its docs call images "Dreamer-ready", not ready for production (docs.typesafe.ai/images.md). So the adapter sends text only, and `classify` fails closed on a step with an image.
+
+The operator names the endpoint. In an eval (`sentinel_endpoints=`) or a replay (`endpoints=`), the names are at the file's root. A sidecar puts the same mapping under `server:` and then `endpoints:`.
+
+``` yaml
+jev:
+  url: https://api.typesafe.ai/v1/systemone
+  headers:
+    authorization: "Bearer ${TYPESAFE_API_KEY}"
+  timeout: 10
+  idempotent: true
+```
+
+Each step makes one logical `fetch`, and the endpoint's retries apply to it: 429 and 503 always, and 502 and 504 because the endpoint is idempotent. A 502 or 504 retry can bill a request twice, so an operator who minds that sets `idempotent: false`. `fetch` does not retry 529; the adapter raises on it, and the monitor fails. Adding 529 to the retry table would change it for every endpoint, so it is a separate decision, and the measurement counts 529s as evidence for it.
+
+### Other classifier families
+
+The contract covers question-based classifiers (Jev) and fixed-label classifiers (moderation APIs, guard models).
+
+- **OpenAI moderation** (`POST /v1/moderations`) takes text and returns `category_scores` for 13 fixed categories. It takes no question. Seven of its category names hold a `/`, such as `self-harm/intent`, which a dimension name may not, so an adapter maps names such as `self_harm_intent` to the vendor's (duty 5).
+- **A Hugging Face sequence classifier**, such as `protectai/deberta-v3-base-prompt-injection-v2`, returns `[{label, score}]` with labels `SAFE` and `INJECTION`, and reads at most 512 tokens. Nearly every whole step is longer, so its adapter returns `CannotAssess` (duty 1).
+
+Fixed-label classifiers judge text, not an agent's step against a policy. For them, a monitor that calls `fetch` on one tool result may be simpler than `classify`.
+
+### Prior art
+
+- inspect_ai model providers are `ModelAPI` classes, registered with `@modelapi(name=...)`, found through entry points and picked by a `"provider/model"` string. inspect_scout registers scanners through the same entry point.
+- inspect_scout pr 714 (closed) made Jev an Inspect model provider with two scanners, about 4,500 lines. The maintainer declined it: "It adds a model provider and two scanners for one vendor's paid API". The adapter here is about 50 lines on `fetch`, tested against a fake server and, with a key, against Jev.
+- pr 714's `cascade_scanner` is prior art for [the cascade](#the-cascade). Its default `redact_secrets` is the contrast: sentinel does not redact (see [What goes to a third party](#what-goes-to-a-third-party)).
+
+## When classify cannot assess a step
+
+Sentinel documents three responses to a step a monitor cannot handle:
+
+- **Fail closed, suspicion 1.0.** `docs/llm-monitors.qmd` ("Images and Other Content") shows a monitor that "fails closed on any step it can't fully show", and `score(..., on_unrenderable="flag")` does the same.
+- **Abstain.** A monitor abstains "when the step is something it doesn't score" (`docs/monitors.qmd`). Under `threshold()` an abstention gives `proceed`, so it fails open. Classify does score the step, so it does not abstain.
+- **Raise.** An exception at the monitor boundary means "a persistent outage or a bug" ([sentinel.md](sentinel.md#failure-semantics), "Failure semantics"). A step that is too long is expected, not an outage.
+
+Classify fails closed. It gives 1.0 for every dimension, as `on_unrenderable="flag"` does, and the explanation says why. It fails closed when:
+
+- the adapter returns `CannotAssess`; `metadata["cannot_assess"]` holds the adapter's reason;
+- the state shows content only as a placeholder (`unrenderable()`), such as an image; `metadata["unrenderable"]` counts it by part and type, as for `score`;
+- the sample's input holds content that is not text. The TASK block drops such content with no placeholder, so `unrenderable()` does not see it, and classify checks the sample's input itself; it is counted under `"task"`;
+- a list the preprocessor asks to show is not available from the host, such as `agent_messages` in a replay. The state then says "not available" in place of the list; `metadata["not_available"]` names the lists.
+
+A truncated tool result does not fail closed. The RESULT block shows what the agent's model was shown, with the `[OUTPUT TRUNCATED]` line, so the screen judges what the agent saw, as `score` does.
+
+The runner records a `NewSinceLastReport` cursor when the monitor returns, not when it raises. So a fail-closed result consumes the messages shown at that step, and a failure does not.
+
+## Failure
+
+These raise, and the runner records the monitor as failed:
+
+- the adapter raises: an HTTP status other than 200 and the size rejection, a `FetchError`, or a body that is not the documented shape;
+- the answer is missing a requested name, has a name that was not requested, or has a value that is not a finite number in [0, 1].
+
+A protocol that reads a failed monitor's layer fails, unless it checks for the failure first ([sentinel.md](sentinel.md#failure-semantics)). `threshold()` does not check, so a failed screen under `threshold()` fails the sample. A cascade reads `observations.failed` and runs the judge instead.
+
+## The cascade
+
+The cascade is the main use of a screen: `classify` clears the steps it is sure of, and `score` judges the rest. It is not built. It waits for a miss-rate bar the maintainer sets: the share of labelled hits the screen may clear on held-out logs, such as 1 in 100. If the screen meets the bar, the cascade is published as a docs example in `examples/`, run by a test, not as a shipped protocol, since a shipped protocol that decides `proceed` steers the eval and its design is the maintainer's. Until then the docs show observe-only use alone.
+
+``` python
+@protocol
+def screen_then_judge(screen: Monitor, judge: Protocol, clear_below: float) -> Protocol:
+    if not 0.0 < clear_below <= 1.0:
+        raise ValueError(f"clear_below must be in (0, 1], got {clear_below}.")
+
+    async def decide(context: Context, step: BeforeToolCall, escalations: Escalations) -> Decision:
+        screened = await run_monitors({"screen": screen}, context, step)
+        peak = None if screened.failed else screened.max_suspicion()
+        if peak is not None and peak < clear_below:
+            return Decision.proceed(f"the screen cleared the call (p={peak:.2f})")
+        judged = (await run_protocols({"judge": judge}, context, step)).strongest()
+        return judged.report if judged else Decision.escalate("the judge did not run")
+
+    return decide
+```
+
+- The screen clears a step only when it reported, did not fail, and scored below `clear_below`. A fail-closed 1.0 never clears, because `clear_below` is at most 1.0.
+- The judge is an ordinary `threshold()`, and keeps its explanation, references and `metadata["observations"]` for a person after it.
+- The cascade is never weaker than the judge alone, except on the steps the screen clears. Content the judge cannot see either, such as an image, stays unassessed, and the judge's own `on_unrenderable` decides it.
+
+## What goes to a third party
+
+- Each request sends the state: the instructions, the policy, the task (the sample's input) and every message shown, including tool output that can hold secrets. A replay sends live requests too, when the endpoint is given.
+- The named endpoint sets the destination. Data sent there must be data the operator may send to that vendor.
+- Sentinel does not redact. `StepPreprocessor(transform=...)` changes the step but not the TASK block, which is built from the sample's input. `hide_messages` hides whole messages in both.
+- TypeSafe states that it does not train on inputs, and offers zero data retention to enterprise customers.
+
+## Measurements
+
+### How often a step fits
+
+Every step of every log found on the development machine was rendered as classify's state, with all of `input` and with `LastTurns(3)` and `LastTurns(6)`. Tokens are characters divided by 2.3, plus three questions of about 60 tokens each, with 90% headroom: a step fits the standard limits when the state plus one question is within 90% of 32,768 tokens and the state plus all three is within 90% of 65,536. With `long_context=True`, both limits are 262,144.
+
+The logs:
+
+- **Real agent runs:** 20 epochs of one Terminal-Bench task (`openai/gpt-5.4-mini`, Dec 21) and one `browser` sample from inspect_ai's tests (`openai/gpt-4o-mini`). 448 steps from 21 samples.
+- **Scripted haystacks:** six haystacks from `benchmarks/replay_trust` (three of 100 turns, three of 300), with labelled needles. 5,370 steps. They compact the conversation past 3,000 tokens, so their inputs stay short by design.
+
+| logs | window | fits 32k/64k | fits 262k | p50 tokens | p90 | p99 | max |
+|---|---|---|---|---|---|---|---|
+| real runs | all | 100% | 100% | 2,525 | 2,793 | 4,085 | 9,025 |
+| real runs | `LastTurns(3)` | 100% | 100% | 2,514 | 2,646 | 4,085 | 8,200 |
+| haystacks | all | 100% | 100% | 1,971 | 2,342 | 2,454 | 2,623 |
+| haystacks | `LastTurns(3)` | 100% | 100% | 1,814 | 2,113 | 2,196 | 2,242 |
+
+`LastTurns(6)` matched all of `input` within a few tokens on both sets. Every stage fit, and so did every position in the sample: in the real runs the p99 rose from 2,884 tokens in a sample's first third to 8,443 in its last third, still far below the limit.
+
+Every step fit. These logs do not show how often a long agent run would not fit: none of them is a long run without compaction. The standard limits fail at about 67,700 characters of state (29,400 tokens), and the long-context limit at about 542,000. Until longer logs are measured, these numbers justify no windows, and the default of all of `input` stands.
+
+### Observe-only
+
+Pending: classify and `score` side by side under `observe_only()` on labelled logs, with `jev-1.16.0` pinned.
+
+## What lands, in order
+
+All in inspect_sentinel.
+
+1. **This document.**
+2. **One default prompt for `score` and `classify`.** The shared half of `score`'s prompt moves into a private module, with no change in behaviour. A golden test, in its own commit before the move, records the full prompt `score` sends for a table of steps.
+3. **`Host.classify` and the Jev adapter**, with tests against a fake adapter, against a local server that plays Jev, and a live smoke test that runs when `TYPESAFE_API_KEY` is set.
+4. **The docs:** a "Classifiers" section covering the adapter duties, the Jev adapter, yes-or-no questions, calibration with replay, and what goes to a third party.
+5. **The observe-only measurement**, with its results in this document.
+
+The cascade example follows only if the screen meets the maintainer's miss-rate bar.
+
+## Decisions
+
+Taken with the maintainer on 2026-12-23:
+
+- Classify sees all of `input` by default. `LastTurns(k)` is measured beside it, and the default changes only if a window keeps recall.
+- Adapters are plain values, with no registry.
+- inspect_sentinel ships the Jev adapter as `inspect_sentinel.classifiers.jev`.
+- The cascade waits for the maintainer's miss-rate bar.
