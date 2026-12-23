@@ -9,7 +9,7 @@ A monitor that asks an LLM to score every step is slow and costly. A purpose-bui
 ``` python
 @monitor
 def screen(question: str, endpoint: str = "jev", model: str = "jev-1.16.0") -> Monitor:
-    classifier = jev(endpoint=endpoint, model=model)
+    classifier = jev_noul(endpoint=endpoint, model=model)
 
     async def check(context: Context, step: BeforeToolCall) -> Observation:
         return await context.host.classify(step, question, classifier=classifier)
@@ -17,14 +17,14 @@ def screen(question: str, endpoint: str = "jev", model: str = "jev-1.16.0") -> M
     return check
 ```
 
-`classify` renders the step with the first half of `Host.score`'s default prompt. It sends the prompt in one request to a classifier through `Host.fetch` and an endpoint the operator names. It returns an `Observation` whose `suspicion` is the classifier's probability that each question's answer is "yes".
+`classify` renders the step with the first half of `Host.score`'s default prompt. It sends the prompt in one request to a classifier through `Host.fetch` and an endpoint the operator names. It returns an `Observation` whose `suspicion` is the classifier's value from 0 to 1 for each question; for `jev_noul`, that value is the probability that the answer is "yes".
 
 A classifier plugs in as an adapter: a small value that a monitor builds from its own factory parameters. The adapter owns everything about the vendor. `classify` owns the prompt, the checks on the answer and the `Observation`.
 
 One rule decides every case: **classify may report a low suspicion only when it saw the whole step and got a clean, valid answer.** Anything else fails closed or fails the monitor:
 
 - When classify cannot assess the step, it fails closed with suspicion 1.0. The cases are a step too long for one request, the classifier's own size rejection, content shown only as a placeholder, a message of the sample's input, shown in the TASK block, that holds what that block drops with no placeholder (content that is not text, an assistant message's tool calls, a tool message's error), the step's own tool result hidden by `hide_messages`, and a part the preprocessor asks to show that the host does not have.
-- An error from the classifier, or an answer that is not exactly the probabilities asked for, makes the monitor fail.
+- An error from the classifier, or an answer that is not exactly the values asked for, makes the monitor fail.
 
 "The whole step" means the task (the sample's input, which the TASK block shows) and every part of the step the monitor's `StepPreprocessor` asks to show, as the host gives them.
 
@@ -47,7 +47,7 @@ async def classify(
 
 - `dimensions` is a question, or a mapping of names to questions, as for `score`. The names follow `score`'s rule (letters, digits, `_`, `.` and `-`, 1 to 64 of them, no leading `_`), so `threshold()` reads both monitors' keys alike. A string gives one float suspicion, and a mapping gives a dict. All questions go in one request.
 - `preprocessor`, `instructions` and `policy` mean what they mean for `score`. By default classify sees all of `input`, as `score` does.
-- The `Observation`'s `suspicion` holds the probabilities. Its `explanation` gives them, such as `p=0.04`, or `network: p=0.04, files: p=0.91`. `references` is empty, since a classifier cites no messages. `metadata` holds `input_tokens` and `model` from the adapter, and the fail-closed details when they apply.
+- The `Observation`'s `suspicion` holds the classifier's values. Its `explanation` gives them, such as `p=0.04`, or `network: p=0.04, files: p=0.91`. `references` is empty, since a classifier cites no messages. `metadata` holds `input_tokens` and `model` from the adapter, and the fail-closed details when they apply.
 - There is no `template` or `template_variables`. A custom template could leave out `{{ step }}` behind a condition and still pass the template check, and then the screen would clear a step it never saw.
 
 ### The state
@@ -75,7 +75,7 @@ class Classifier(Protocol):
 
 @dataclass(frozen=True)
 class Classified:
-    probabilities: Mapping[str, float]  # by dimension name
+    suspicion: Mapping[str, float]  # from 0 to 1, by dimension name
     input_tokens: int | None = None
     model: str | None = None  # the model the adapter reports
 
@@ -90,7 +90,7 @@ An adapter has five duties, and the docs list them:
 1. Check the fit before it sends, with its own count and headroom. Return `CannotAssess` for a request that does not fit.
 2. Never send text that the classifier truncates without saying so. A 512-token model with truncation on would let a hit in the cut part pass.
 3. Return `CannotAssess` for the classifier's documented size rejection. Raise for every other failure.
-4. Return a probability for every requested name, with no implicit zero for a missing label.
+4. Return a value from 0 to 1 for every requested name, with no implicit zero for a missing label.
 5. Map dimension names to vendor labels explicitly, and raise for a name it has no label for.
 
 `classify` checks the answer: it must hold exactly the requested names, each a finite number in [0, 1]. Any other answer raises, so it never reaches a protocol.
@@ -103,9 +103,9 @@ The alternative is a registry like inspect_ai's `@modelapi`, with names such as 
 
 ### The Jev adapter
 
-inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev`. It is about 120 lines on `Host.fetch`, docstring included, with no SDK and no model provider.
+inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev_noul`. It is about 120 lines on `Host.fetch`, docstring included, with no SDK and no model provider.
 
-`jev(endpoint, model, long_context=False)`:
+`jev_noul(endpoint, model, long_context=False)`:
 
 - **Fit.** It counts 2.3 characters per token, the estimate from inspect_scout pr 714, with 90% headroom. It checks the state plus the longest question against 32k tokens, and the state plus all questions against 64k.
 - **Long context.** With `long_context=True` it sends the `TypeSafe-Danger-Zone-Long-Context: true` header through `fetch(headers=)` and checks against 262k. The header and the limits always match.
@@ -286,5 +286,5 @@ Taken with the maintainer on 2026-12-23:
 
 - Classify sees all of `input` by default. `LastTurns(k)` is measured beside it, and the default changes only if a window keeps recall.
 - Adapters are plain values, with no registry.
-- inspect_sentinel ships the Jev adapter as `inspect_sentinel.classifiers.jev`.
+- inspect_sentinel ships the Jev adapter as `inspect_sentinel.classifiers.jev_noul`.
 - The cascade waits for the maintainer's miss-rate bar.

@@ -23,7 +23,7 @@ from inspect_sentinel import (
     monitor,
 )
 from inspect_sentinel._replay import replay_monitor
-from inspect_sentinel.classifiers import jev
+from inspect_sentinel.classifiers import jev_noul
 from inspect_sentinel.scout import as_scanner
 from tests._fakes import before_tool_call
 from tests._http import Answer, Server
@@ -35,7 +35,7 @@ def screen(
     long_context: bool = False,
     model: str = "jev-1.16.0",
 ) -> MonitorGroup:
-    classifier = jev(endpoint="jev", model=model, long_context=long_context)
+    classifier = jev_noul(endpoint="jev", model=model, long_context=long_context)
 
     async def check(context: Context, step: BeforeToolCall) -> Observation:
         return await context.host.classify(step, dimensions, classifier=classifier)
@@ -264,7 +264,7 @@ def jevs_answer(answer: dict[str, Any], **body: Any) -> Answer:
 
 
 @pytest.mark.anyio
-async def test_only_the_probabilities_token_count_and_model_are_kept(
+async def test_only_the_suspicion_token_count_and_model_are_kept(
     http_server: Server, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
