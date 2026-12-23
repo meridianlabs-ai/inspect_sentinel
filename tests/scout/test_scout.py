@@ -34,8 +34,12 @@ from inspect_ai.event import (
     ToolEvent,
     timeline_build,
 )
-from inspect_ai.log import EvalLog, condense_events, write_eval_log
-from inspect_ai.log._condense import resolve_sample_attachments
+from inspect_ai.log import (
+    EvalLog,
+    condense_events,
+    resolve_sample_attachments,
+    write_eval_log,
+)
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessage,
@@ -1631,7 +1635,7 @@ def runs_an_eval(log_dir: str) -> MonitorGroup:
             log_dir=log_dir,
         )
         assert log.samples is not None
-        asked = [
+        [asked] = [
             e.input[0].text
             for e in resolve_sample_attachments(log.samples[0], "full").events
             if isinstance(e, ModelEvent) and e.role == "monitor"
@@ -1662,7 +1666,8 @@ async def test_an_eval_inside_a_replay_scores_its_own_task(tmp_path: Path) -> No
     assert report.report is not None
     observation = report.report.report
     assert isinstance(observation, Observation) and observation.metadata
-    [asked] = cast(list[str], observation.metadata["asked"])
+    asked = observation.metadata["asked"]
+    assert isinstance(asked, str)
     assert "add, task 0" in asked
     assert "SECRET" not in asked
 
