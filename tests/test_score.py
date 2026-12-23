@@ -1376,10 +1376,12 @@ def reviewed_step() -> BeforeToolCall:
         call_ids=("a",),
         decided=Reported("human", "human", Decision.proceed("fine"), "tool_result"),
     )
+    digest = call_digest(du)
+    assert digest is not None
     covered = ReviewedResult(
         decision=approved,
         execution_id="e",
-        call_digest=cast(str, call_digest(du)),
+        call_digest=digest,
         result=shown.model_copy(),
         observed=True,
     )
