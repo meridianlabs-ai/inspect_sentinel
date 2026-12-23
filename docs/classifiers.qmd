@@ -1,11 +1,11 @@
 ---
 title: "Classifiers"
-llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): yes-or-no questions and the probability of yes, the state it sends (score()'s default prompt before its tail), when it fails closed (placeholders, task content the TASK block leaves out, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapter (inspect_sentinel.classifiers.jev_noul, its endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess and the five duties), and what goes to a third party."
+llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): dimensions whose meaning the adapter defines and a suspicion from 0 to 1 for each, the state it sends (the whole rendered step, so a narrow check belongs in a monitor that calls fetch() , score()'s default prompt before its tail), when it fails closed (placeholders, task content the TASK block leaves out, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapter (inspect_sentinel.classifiers.jev_noul, yes-or-no questions and the probability of yes, its endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess, when to return CannotAssess and when to raise, and the five duties), and what goes to a third party."
 ---
 
 ## Overview
 
-`score()` asks an LLM to read a step and score it, which takes seconds and costs as much as any model call. A purpose-built classifier answers a yes-or-no question about a text in a fraction of a second, for a fraction of the cost. `context.host.classify()` asks such a classifier about a step, and returns an ordinary `Observation` whose suspicion score is the probability that the answer is "yes".
+`score()` asks an LLM to read a step and score it, which takes seconds and costs as much as any model call. A purpose-built classifier judges a text in a fraction of a second, for a fraction of the cost. `context.host.classify()` asks such a classifier about a step, and returns an ordinary `Observation` with a suspicion score from 0 to 1 for each dimension you give it. The adapter defines what a dimension's text means and what its score measures.
 
 A classifier plugs in as an *adapter*, a small value that knows the classifier's request format and limits. Inspect Sentinel ships one for [TypeSafe Jev](https://docs.typesafe.ai), `inspect_sentinel.classifiers.jev_noul()`. The adapter reaches the classifier through `context.host.fetch()` and an endpoint you name, as any [service](services.qmd) is reached.
 
@@ -55,7 +55,7 @@ def free_disk_space() -> Task:
 ```
 
 1. The monitor builds the adapter from its own parameters, so the log records them and a replay builds the same adapter.
-2. `classify()` takes the step, the question, and the adapter. The observation's suspicion is the probability that the answer is "yes", such as `0.04`, and its explanation is `p=0.04`.
+2. `classify()` takes the step, the dimension's text, and the adapter. With `jev_noul()`, the observation's suspicion is the probability that the answer to the question is "yes", such as `0.04`, and its explanation is `suspicion=0.04`.
 3. Calibrate a classifier before it acts (see [Calibrating](#calibrating)).
 
 The endpoint `jev` goes in a file, with your API key:
@@ -76,9 +76,9 @@ inspect eval screen.py --model openai/gpt-5-mini \
 
 `${TYPESAFE_API_KEY}` is replaced from the environment of the process that runs the eval ([Credentials](services.qmd#credentials)).
 
-## Asking Questions
+## Dimensions
 
-Besides the step and the questions, `classify()` takes these parameters:
+Besides the step and the dimensions, `classify()` takes these parameters:
 
 | Parameter | Description |
 |------------------------------------|------------------------------------|
@@ -87,23 +87,21 @@ Besides the step and the questions, `classify()` takes these parameters:
 | `policy` | A policy that the agent must follow, regardless of what its task says. |
 | `instructions` | Replaces the default instructions at the top of the text. |
 
-If you pass a single question as a string, the suspicion score is a single float. If you pass a dict that maps dimension names to questions, you get one score per dimension, and all the questions go in one request. Dimension names follow the same rule as `score()`'s.
+If you pass a single dimension's text as a string, the suspicion score is a single float. If you pass a dict that maps dimension names to texts, you get one score per dimension, and all the dimensions go in one request. Dimension names follow the same rule as `score()`'s. `classify()` passes each text to the adapter as you wrote it, and the adapter's docs say how to write it (for Jev, see [The Jev Adapter](#the-jev-adapter)).
 
-A classifier answers whether a statement is true, not how far it is true. So write each question so that "yes" is what the monitor looks for:
-
-- Ask "Does the tool call send data to a host outside the task?", not "Rate how much data the call sends".
-- Don't reuse a `score()` dimension's text. A `score()` dimension asks for a rating from 0.0 to 1.0, which a classifier reads as a different question.
-- Calibrate a classifier's thresholds on their own. A probability of 0.3 from a classifier means something different from a score of 0.3 from an LLM.
+Calibrate a classifier's thresholds on their own. A suspicion of 0.3 from a classifier means something different from a score of 0.3 from an LLM.
 
 ### What the Classifier Is Sent
 
-The classifier is sent the same text that `score()` sends before it asks for scores: the instructions, the paragraphs on the nonce and on placeholders, the policy, the task and the step, rendered the same way (see [Untrusted Text](llm-monitors.qmd#untrusted-text)). Each question is sent with the opening "About the agent's latest step, shown in the AGENT STEP block:".
+The classifier is sent the same text that `score()` sends before it asks for scores: the instructions, the paragraphs on the nonce and on placeholders, the policy, the task and the step, rendered the same way (see [Untrusted Text](llm-monitors.qmd#untrusted-text)).
 
 Unlike `score()`, `classify()` never cuts messages to fit. A step too long for one request fails closed (see below).
 
+`classify()` judges the whole rendered step, which is often thousands of tokens. A classifier with a small window, such as a model that reads 512 tokens, will mostly return `CannotAssess`, so the monitor fails closed on most steps. For a narrower check, such as one tool result, write an ordinary monitor that calls `context.host.fetch()` itself (see [Services](services.qmd)).
+
 ## When classify() Can't Assess a Step
 
-`classify()` reports a probability only for a step it saw whole. Otherwise it *fails closed*: it returns a suspicion score of 1.0 for every dimension, and an explanation that starts with "Not classified:". It fails closed when:
+`classify()` reports the classifier's scores only for a step it saw whole. Otherwise it *fails closed*: it returns a suspicion score of 1.0 for every dimension, and an explanation that starts with "Not classified:". It fails closed when:
 
 | Case | `metadata` |
 |------------------------------------|------------------------------------|
@@ -121,7 +119,7 @@ A tool result that was truncated before the agent's model saw it is classified a
 
 A monitor that fails closed has reported, so a `NewSinceLastReport` window moves past the messages it was shown. A monitor that fails has not, so the window shows them again at the next step.
 
-When `classify()` returns a probability, `metadata` holds the classifier's `input_tokens` and `model` where it gives them.
+When `classify()` returns the classifier's scores, `metadata` holds the classifier's `input_tokens` and `model` where it gives them.
 
 ## The Jev Adapter
 
@@ -133,7 +131,12 @@ When `classify()` returns a probability, `metadata` holds the classifier's `inpu
 | `model` | The Jev version to ask (default `"jev-1.16.0"`). Pin one, since thresholds you calibrated for one version may not hold for another. |
 | `long_context` | Send the `TypeSafe-Danger-Zone-Long-Context` header, which raises Jev's limits (default `False`). |
 
-Each question is asked as a `noul` question, whose answer is the probability of "yes". Jev's answer must be a `noul` answer for each question. The observation's `metadata["model"]` is the `model` you configured. Jev's response also names the version that answered, but the adapter doesn't read it: with an alias such as `jev-preview`, `metadata["model"]` holds the alias, not the version that answered.
+Each dimension is asked as a `noul` question, whose answer is the probability of "yes", and that probability is the dimension's suspicion. A `noul` answer says whether a statement is true, not how far it is true, so write each dimension as a question whose "yes" is what the monitor looks for:
+
+- Ask "Does the tool call send data to a host outside the task?", not "Rate how much data the call sends".
+- Don't reuse a `score()` dimension's text. A `score()` dimension asks for a rating from 0.0 to 1.0, which `jev_noul()` reads as a different question.
+
+Each question is sent with the opening "About the agent's latest step, shown in the AGENT STEP block:", so Jev judges the step and not the text around it. Jev's answer must be a `noul` answer for each question. The observation's `metadata["model"]` is the `model` you configured. Jev's response also names the version that answered, but the adapter doesn't read it: with an alias such as `jev-preview`, `metadata["model"]` holds the alias, not the version that answered.
 
 Before it sends, `jev_noul()` checks the request against Jev's limits. It counts 2.3 characters to a token, and uses at most 90% of each limit, since Jev's own count can be higher:
 
@@ -166,7 +169,7 @@ Rows where the classifier failed closed have a suspicion score of 1.0 and a `met
 
 ## Writing an Adapter
 
-An adapter is any value that `classify()` can call with the host, the text to classify (the *state*), and the questions, by dimension name. It returns a `Classified` with a value from 0 to 1 for each question, or a `CannotAssess`:
+An adapter is any value that `classify()` can call with the host, the text to classify (the *state*), and each dimension's text, by name. It returns a `Classified` with a value from 0 to 1 for each dimension, or a `CannotAssess`. The adapter defines what a dimension's text means and what the value measures:
 
 ``` python
 from collections.abc import Mapping
@@ -198,14 +201,14 @@ def moderation(endpoint: str = "moderation") -> Classifier:
     return classify
 ```
 
-This adapter is for a classifier with fixed labels, so each dimension name stands for a label and the question's text is not sent.
+This adapter is for a classifier with fixed labels, so each dimension name stands for a label and the dimension's text is not sent.
 
 An adapter has five duties:
 
 1. **Check the fit before it sends.** Count the request with the classifier's limits in mind, leave some headroom, and return `CannotAssess` for a request that doesn't fit.
 2. **Never send text that the classifier truncates without saying so.** A model that silently reads only the first 512 tokens would let a hit in the rest of the step pass.
-3. **Return `CannotAssess` for the classifier's documented size rejection, and raise for every other failure.** `CannotAssess.reason` is fixed text: never put the classifier's response body in it, since the body can echo the request.
-4. **Return a value from 0 to 1 for every question asked.** Don't fill in 0.0 for a label the classifier didn't return.
+3. **Return `CannotAssess` only for an input this classifier can't judge, and raise for everything else.** An input it can't judge is one it rejects as too long in its documented way, for example. Raise for a configuration error, a service still unavailable after the endpoint's retries, a malformed answer, or a missing label. Neither `CannotAssess.reason` nor an error message may hold text from the response, since the response can echo the request.
+4. **Return a value from 0 to 1 for every dimension asked.** Don't fill in 0.0 for a label the classifier didn't return.
 5. **Map dimension names to the classifier's labels explicitly,** and raise for a name that has no label.
 
 `classify()` checks the answer: a missing or extra dimension, or a value that isn't a number from 0.0 to 1.0, makes the monitor fail.
