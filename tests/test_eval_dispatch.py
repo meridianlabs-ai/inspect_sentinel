@@ -17,6 +17,7 @@ from inspect_ai.event import (
     SentinelEvent,
     SpanBeginEvent,
     SpanEndEvent,
+    StoreEvent,
     ToolEvent,
 )
 from inspect_ai.log import EvalLog
@@ -427,6 +428,14 @@ def test_host_score_asks_the_monitor_role_with_the_task() -> None:
     prompt = asked.input[0].text
     # Scout 0.6.0 and earlier write no nonce on the tool call line
     assert re.search(r"^Tool Call( \([0-9a-f]{8}\))?: addition$", prompt, re.MULTILINE)
+    # scoring keeps only its nonce in the sample's store, and so in the log
+    assert list(log.samples[0].store) == ["inspect_sentinel:nonce"]
+    assert {
+        change.path
+        for e in log.samples[0].events
+        if isinstance(e, StoreEvent)
+        for change in e.changes
+    } == {"/inspect_sentinel:nonce"}
 
 
 def sentinel_span_ids(events: Sequence[Event]) -> list[str]:

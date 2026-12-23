@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from inspect_ai.model import ChatMessage
-from inspect_ai.util import Store, StoreModel
+from inspect_ai.util import Store
 from jinja2 import Environment, StrictUndefined
 from pydantic import BaseModel
 
@@ -98,17 +100,23 @@ def dimension_names(dimensions: str | Mapping[str, str], caller: str) -> list[st
     return names
 
 
-class RecordedTask(StoreModel):
-    # the task as recorded, where the sample's store holds it apart from
-    # `EvalContext.sample_input`: a replay of an imported transcript keeps
-    # `sample_input` as its first user message's text, and gives the TASK
-    # block that message here, so a filter that matches it and content the
-    # prompt cannot show apply to the task
-    messages: list[ChatMessage] | None = None
+# the task as recorded, apart from `EvalContext.sample_input`: a replay of an
+# imported transcript keeps `sample_input` as its first user message's text,
+# and gives the TASK block that message here, so a filter that matches it and
+# content the prompt cannot show apply to the task. Not in the sample's store,
+# so no monitor reaches it and no log records it
+_recorded_task: ContextVar[list[ChatMessage] | None] = ContextVar(
+    "recorded_task", default=None
+)
 
 
-def recorded_task(store: Store) -> RecordedTask:
-    return RecordedTask(store=store, instance="inspect_sentinel")
+@contextmanager
+def recorded_task(task: list[ChatMessage] | None) -> Generator[None]:
+    token = _recorded_task.set(task)
+    try:
+        yield
+    finally:
+        _recorded_task.reset(token)
 
 
 @dataclass(frozen=True)
@@ -147,7 +155,7 @@ async def prepare_prompt(
     # too, including a protocol's before this monitor's
     filters = () if pstep.hidden is None else pstep.hidden.filters
     # one selection for the text and the count of what it leaves out
-    recorded = recorded_task(store).messages
+    recorded = _recorded_task.get()
     shown_task = (
         task_messages(recorded if recorded is not None else eval.sample_input, filters)
         if eval

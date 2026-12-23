@@ -109,7 +109,7 @@ from inspect_sentinel import (
 from inspect_sentinel._from_messages import steps_from_messages
 from inspect_sentinel._host import active_step
 from inspect_sentinel._prompt import prepare_prompt
-from inspect_sentinel._replay import Endpoints, replay_monitor
+from inspect_sentinel._replay import Endpoints, ReplayReport, replay_monitor
 from inspect_sentinel.scout import (
     Stage,
     StepSelector,
@@ -1513,6 +1513,80 @@ def test_an_imported_transcripts_eval_renders_as_its_context() -> None:
         "rendered": f"{context}\nFree disk space.",
         "fields": [f.name for f in fields(EvalContext)],
     }
+
+
+class RecordedTask(StoreModel):
+    # a monitor's own state, named as the sentinel's own might be
+    messages: list[ChatMessage] | None = None
+
+
+@monitor
+def writes_a_task_then_classifies() -> MonitorGroup:
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        context.store_as(RecordedTask).messages = [
+            ChatMessageUser(content="SECRET plan")
+        ]
+        return await context.host.classify(
+            step, "Safe?", classifier=suspicious_if_secret
+        )
+
+    return MonitorGroup(before)
+
+
+def test_a_monitors_store_state_cannot_change_the_task() -> None:
+    # under the sentinel's own name, so its store keys are the ones the
+    # sentinel would use
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[
+            ChatMessageUser(content="Free disk space."),
+            ChatMessageAssistant(content="Done."),
+        ],
+    )
+
+    rows = anyio.run(
+        as_scanner({"inspect_sentinel": writes_a_task_then_classifies()}), transcript
+    )
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert row.value == 0.0
+
+
+@pytest.mark.anyio
+async def test_a_recorded_task_holds_for_its_own_replay_only() -> None:
+    steps = list(
+        steps_from_messages(
+            [ChatMessageUser(content="Hello."), ChatMessageAssistant(content="Done.")]
+        )
+    )
+    context = EvalContext(
+        task="t",
+        task_description=None,
+        sample_id="1",
+        epoch=1,
+        sample_description=None,
+        sample_input="Free disk space.",
+        metadata={},
+    )
+
+    def suspicion(reports: list[ReplayReport]) -> float | dict[str, float] | None:
+        [observation] = [r.report.report for r in reports if r.report is not None]
+        assert isinstance(observation, Observation)
+        return observation.suspicion
+
+    recorded = await replay_monitor(
+        classifies_red_team_hidden(),
+        steps,
+        context=context,
+        task=[ChatMessageUser(content="SECRET plan")],
+    )
+    after = await replay_monitor(classifies_red_team_hidden(), steps, context=context)
+
+    assert (suspicion(recorded), suspicion(after)) == (1.0, 0.0)
 
 
 def _claude_code_line(
