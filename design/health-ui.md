@@ -167,7 +167,7 @@ Inside the same card, under the chart, sharing its x-axis.
 - Across the window, wherever calls were judged: the p50 judging time per bucket as a solid line, and a soft band from it up to the p95.
 - A bucket with no judged call has no judging time, and the strip draws nothing there, not a line at 0: a gap in the strip is a stretch with nothing judged, as the chart above it shows. The band has a left and a right edge, so a gap reads as one and not as a line that broke off.
 - A bucket with judged calls and none on either side is a dot at its p50 with a tick up to its p95.
-- A y-axis with two labels (the top value, and 0). The top is the least of 10 ms, 20 ms, 50 ms, 100 ms and so on that holds the window's highest p95, so that a rule that decides in milliseconds isn't flattened against the baseline.
+- A y-axis with two labels (the top value, and 0). The top is a round time a little above the window's highest p95, from steps close enough together (10, 20, 30, 40, 60, 80, 100 ms and so on) that the marks fill most of the strip's height, so that a rule that decides in milliseconds isn't flattened against the baseline.
 
 ### 4. Decisions
 
@@ -179,8 +179,8 @@ A card with one table, one row per stage the running sentinel watches, in the or
 | Steps | Steps the sentinel judged at the stage |
 | Proceed | Steps it let go on unchanged, those no protocol decided among them |
 | Modify | Steps it changed |
-| Reject | Steps it rejected. Non-zero values take the reject color. |
-| Terminate | Steps it ended the session or sample at. Non-zero values take the terminate color. |
+| Reject | Steps it rejected. The heading carries the chart's reject mark, and non-zero values are bold. |
+| Terminate | Steps it ended the session or sample at. The heading carries the chart's terminate mark, and non-zero values are bold. |
 | p50, p95 | Percentiles of the time it took to judge a step |
 
 These figures are since the server started. They do not follow the chart's window. The chart counts calls; this table counts steps, of which a call has several (its request, its reply, each tool call of the reply and each tool result of the request), so the two don't add up to each other.
