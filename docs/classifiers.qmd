@@ -1,6 +1,6 @@
 ---
 title: "Classifiers"
-llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): yes-or-no questions and the probability of yes, the state it sends (score()'s default prompt before its tail), when it fails closed (placeholders, non-text task content, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapter (inspect_sentinel.classifiers.jev, its endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess and the five duties), and what goes to a third party."
+llms-description: "How a monitor asks a purpose-built classifier, such as TypeSafe Jev, about a step with context.host.classify(): yes-or-no questions and the probability of yes, the state it sends (score()'s default prompt before its tail), when it fails closed (placeholders, task content the TASK block leaves out, a hidden tool result, lists the host lacks, CannotAssess) and when it fails, the Jev adapter (inspect_sentinel.classifiers.jev, its endpoint, model, long_context and limits), calibrating with replay, writing an adapter (Classifier, Classified, CannotAssess and the five duties), and what goes to a third party."
 ---
 
 ## Overview
@@ -108,7 +108,7 @@ Unlike `score()`, `classify()` never cuts messages to fit. A step too long for o
 | Case | `metadata` |
 |------------------------------------|------------------------------------|
 | The step holds content that can only be shown as a placeholder, such as an image (see [Images and Other Content](llm-monitors.qmd#images-and-other-content)). | `{"unrenderable": {"input": {"image": 1}}}` |
-| A message of the sample's input that the TASK block shows holds content that isn't text, which the TASK block drops. An assistant message is always shown, even where `hide_messages` matches it. | `{"unrenderable": {"task": {"image": 1}}}` |
+| A message of the sample's input that the TASK block shows holds something the TASK block leaves out: content that isn't text, an assistant message's tool calls, or a tool message's error. An assistant message is always shown, even where `hide_messages` matches it. | `{"unrenderable": {"task": {"image": 1, "tool_call": 2}}}` |
 | `hide_messages` hides the step's own tool result, so the step shows only the marker in its place. | `{"hidden": ["result"]}` |
 | A message list that the preprocessor asks to show isn't available from the host, such as `agent_messages` in a replay, or `input` for a tool call no model call made. | `{"not_available": ["input"]}` |
 | The adapter returns `CannotAssess`, such as for a step too long for one request. | `{"cannot_assess": "the request counts about 70,000 tokens, ..."}` |
@@ -117,7 +117,7 @@ In the first four cases, nothing is sent.
 
 A tool result that was truncated before the agent's model saw it is classified as usual: the step shows what the agent's model was shown, with the `[OUTPUT TRUNCATED]` line.
 
-`classify()` raises, and the monitor is recorded as [failed](monitors.qmd#monitor-failures), when the adapter raises (for an error status from the classifier, or a `FetchError`), or when the answer doesn't hold exactly the dimensions asked, each a number from 0.0 to 1.0. The error doesn't quote the answer, and `metadata` keeps only the token count and the model's version from it.
+`classify()` raises, and the monitor is recorded as [failed](monitors.qmd#monitor-failures), when the adapter raises (for an error status from the classifier, or a `FetchError`), when the answer doesn't hold exactly the dimensions asked, each a number from 0.0 to 1.0, or when its token count isn't a whole number or its model isn't a version name. The errors from these checks don't quote the answer, and `metadata` keeps only the token count and the model. An error that the adapter raises reaches the log as the adapter wrote it, so an adapter you write must keep the classifier's response out of its own messages, as `jev()` does.
 
 A monitor that fails closed has reported, so a `NewSinceLastReport` window moves past the messages it was shown. A monitor that fails has not, so the window shows them again at the next step.
 
@@ -133,7 +133,7 @@ When `classify()` returns a probability, `metadata` holds the classifier's `inpu
 | `model` | The Jev version to ask (default `"jev-1.16.0"`). Pin one, since thresholds you calibrated for one version may not hold for another. |
 | `long_context` | Send the `TypeSafe-Danger-Zone-Long-Context` header, which raises Jev's limits (default `False`). |
 
-Each question is asked as a `noul` question, whose answer is the probability of "yes".
+Each question is asked as a `noul` question, whose answer is the probability of "yes". Jev's answer must be a `noul` answer for each question and name the model asked; the observation's `metadata["model"]` is the model you pinned.
 
 Before it sends, `jev()` checks the request against Jev's limits. It counts 2.3 characters to a token, and uses at most 90% of each limit, since Jev's own count can be higher:
 
