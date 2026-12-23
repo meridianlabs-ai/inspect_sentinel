@@ -97,7 +97,7 @@ An adapter has five duties, and the docs list them:
 
 ### How a monitor picks an adapter
 
-An adapter is a plain value. A monitor takes the adapter's settings as its own factory parameters and builds the adapter, as in the [Summary](#summary). The log records the factory's JSON parameters, so a replay rebuilds the same adapter. This differs from `human(channel=)`, which takes the channel itself, a module-level `async` function or its `"module:function"` name, and records a function by that name. A monitor never takes an adapter itself, so an adapter needs no name the log can record.
+An adapter is a plain value. A monitor takes the adapter's settings as its own factory parameters and builds the adapter, as in the [Summary](#summary). The log records the factory's JSON parameters, so a replay rebuilds the same adapter. A monitor never takes an adapter itself, so an adapter needs no name the log can record.
 
 The alternative is a registry like inspect_ai's `@modelapi`, with names such as `"typesafe/jev-1.16.0"` found through entry points. A registry earns its code once adapters come from more than one package, and it can be added later without a breaking change.
 
