@@ -284,6 +284,29 @@ async def test_only_the_probabilities_token_count_and_model_are_kept(
     assert "SECRET" not in caplog.text
 
 
+@pytest.mark.anyio
+async def test_a_response_without_usage_gives_its_answers_with_no_count(
+    http_server: Server,
+) -> None:
+    # Jev's schema requires usage, but the adapter only records its count
+    http_server.answers = [
+        Answer(
+            200,
+            {},
+            json.dumps(
+                {
+                    "answers": {"suspicion": {"type": "noul", "noul": 0.1}},
+                    "model": "jev-1.16.0",
+                }
+            ).encode(),
+        )
+    ]
+    observation, failed = await replay(http_server)
+    assert failed == ()
+    assert observation is not None and observation.suspicion == 0.1
+    assert observation.metadata == {"model": "jev-1.16.0"}
+
+
 # an alias answers with the version it resolved to, which is not recorded:
 # metadata holds the model as configured, never the response's string
 @pytest.mark.parametrize(

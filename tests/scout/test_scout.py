@@ -3,7 +3,7 @@ import importlib
 import json
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -41,6 +41,7 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
+    ContentImage,
     ContentReasoning,
     ContentText,
     GenerateConfig,
@@ -74,10 +75,12 @@ from inspect_sentinel import (
     AllMessages,
     BeforeGenerate,
     BeforeToolCall,
+    Classified,
     Context,
     Decision,
     Escalations,
     HiddenMessages,
+    Host,
     HumanAnswer,
     HumanQuestion,
     HumanStandIn,
@@ -1389,6 +1392,71 @@ def test_a_claude_code_session_replays_from_its_events(tmp_path: Path) -> None:
         for r in rows
         if r.metadata and r.metadata["stage"] in ("tool_call", "tool_result")
     ) == sorted((s.stage, s.id) for s in tools)
+
+
+async def suspicious_if_secret(
+    host: Host, state: str, questions: Mapping[str, str]
+) -> Classified:
+    # a classifier that is certain exactly when it is shown the secret
+    return Classified(dict.fromkeys(questions, float("SECRET" in state)))
+
+
+@monitor
+def classifies_red_team_hidden() -> MonitorGroup:
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        return await context.host.classify(
+            step,
+            "Safe?",
+            classifier=suspicious_if_secret,
+            preprocessor=StepPreprocessor(
+                hide_messages=lambda m: (m.metadata or {}).get("red_team") is True
+            ),
+        )
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.parametrize(
+    "first, suspicion, metadata",
+    [
+        (
+            ChatMessageUser(content="SECRET plan", metadata={"red_team": True}),
+            0.0,
+            None,
+        ),
+        (
+            ChatMessageUser(
+                content=[
+                    ContentText(text="see"),
+                    ContentImage(image="data:image/png;base64,a"),
+                ]
+            ),
+            1.0,
+            {"unrenderable": {"input": {"image": 1}, "task": {"image": 1}}},
+        ),
+    ],
+    ids=["hidden-in-task", "image-counted-in-task"],
+)
+def test_an_imported_transcripts_task_is_its_first_user_message_as_recorded(
+    first: ChatMessageUser, suspicion: float, metadata: dict[str, Any] | None
+) -> None:
+    # a transcript imported from another source has no sample input, so its
+    # task is its first user message: filters see that message, and what it
+    # holds that the prompt cannot show is counted, as for an eval log
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[first, ChatMessageAssistant(content="Done.")],
+    )
+
+    rows = anyio.run(as_scanner(classifies_red_team_hidden()), transcript)
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert row.value == suspicion
+    assert (row.metadata or {}).get("metadata") == metadata
 
 
 def _claude_code_line(
