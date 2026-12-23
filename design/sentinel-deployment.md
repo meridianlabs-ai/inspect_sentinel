@@ -154,14 +154,14 @@ class Host(HostNative):
     async def classify(
         self,
         step: S,
-        dimensions: str | Mapping[str, str],  # one yes-or-no question, or each dimension's name to its question
+        dimensions: str | Mapping[str, str],  # a dimension's text, or each dimension's name to its text; host-classify.md gives their meaning
         *,
         classifier: Classifier,  # an adapter that sends the request through fetch
         preprocessor: StepPreprocessor[S] | None = None,
         instructions: str | None = None,
         policy: str | None = None,
     ) -> Observation: ...
-    """Send the step, rendered as score's prompt before its tail, to a classifier in one request; suspicion is the adapter's value from 0 to 1 for each dimension. Fails closed (1.0) on a step it cannot fully assess."""
+    """Send the step, rendered as score's prompt before its tail, to a classifier in one request; suspicion is the adapter's value for each dimension, as host-classify.md defines it. Fails closed (1.0) on a step it cannot fully assess."""
 
 
 class HostResponse(typing.Protocol):
