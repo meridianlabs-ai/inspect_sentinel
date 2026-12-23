@@ -110,7 +110,7 @@ inspect_sentinel ships one adapter, `inspect_sentinel.classifiers.jev`. It is ab
 - **Fit.** It counts 2.3 characters per token, the estimate from inspect_scout pr 714, with 90% headroom. It checks the state plus the longest question against 32k tokens, and the state plus all questions against 64k.
 - **Long context.** With `long_context=True` it sends the `TypeSafe-Danger-Zone-Long-Context: true` header through `fetch(headers=)` and checks against 262k. The header and the limits always match.
 - **Request.** It posts `{model, state, questions}`, each question `{"type": "noul", "instructions": text}`.
-- **Answer.** A 200 gives `Classified` from `answers[name].noul`, `usage.input_tokens` and `model`. Each answer must say `"type": "noul"`; any other body fails the monitor, with an error that does not quote it.
+- **Answer.** A 200 gives `Classified` from `answers[name].noul` and `usage.input_tokens`. Each answer must say `"type": "noul"`, a `usage` that is present must be an object, and the response's `model` must be the one asked. The adapter reports the configured model, not the response's string, so a response that echoes text in that field cannot put it in metadata. Any other body fails the monitor, with an error that does not quote it.
 - **Errors.** A 400 whose structured error is `max_tokens_exceeded` (`{"detail": {"error_type": "max_tokens_exceeded"}}`), or a 413, gives `CannotAssess`. A 400 body that only contains the words is not a size rejection. Every other status raises, naming the endpoint and the status, 529 Overloaded included.
 - **Images.** Jev reads images only behind the `TypeSafe-Danger-Zone-Images` header, and its docs call images "Dreamer-ready", not ready for production (docs.typesafe.ai/images.md). So the adapter sends text only, and `classify` fails closed on a step with an image.
 
@@ -154,7 +154,7 @@ Classify fails closed. It gives 1.0 for every dimension, as `on_unrenderable="fl
 
 - the adapter returns `CannotAssess`; `metadata["cannot_assess"]` holds the adapter's reason;
 - the state shows content only as a placeholder (`unrenderable()`), such as an image; `metadata["unrenderable"]` counts it by part and type, as for `score`;
-- the sample's input holds content that is not text in a message the TASK block shows. The TASK block drops such content with no placeholder, so `unrenderable()` does not see it, and classify checks the sample's input itself with the TASK block's own selection: a message `hide_messages` hides is not counted, and an assistant message, which is never hidden, always is. It is counted under `"task"`;
+- a message the TASK block shows holds what the TASK block leaves out with no placeholder: content that is not text, an assistant message's tool calls, or a tool message's error. `unrenderable()` does not see these, so classify counts them under `"task"`, from the same selection of messages the TASK block rendered: a message `hide_messages` hides is not counted, an assistant message, which is never hidden, always is, and a filter that answers differently when asked again cannot split the two. `score`'s prompt does not change;
 - the step's own tool result is hidden by `hide_messages`, so the state shows only the marker in its place. The result is part of the step being judged; `metadata["hidden"]` is `["result"]`;
 - a list the preprocessor asks to show is not available from the host, such as `agent_messages` in a replay. The state then says "not available" in place of the list; `metadata["not_available"]` names the lists.
 

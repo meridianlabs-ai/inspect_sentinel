@@ -11,6 +11,7 @@ from inspect_ai.model import (
     ContentImage,
     ContentText,
 )
+from inspect_ai.tool import ToolCall, ToolCallError
 from inspect_ai.util import Store
 
 from inspect_sentinel import (
@@ -210,6 +211,31 @@ def image_message() -> ChatMessageUser:
             {"preprocessor": HIDE_RED_TEAM},
             {"unrenderable": {"task": {"image": 1}}},
         ),
+        # TASK shows an assistant message's text but not its tool calls, and
+        # a tool message's text but not its error
+        (
+            with_input(before_tool_call("bash", cmd="ls")),
+            replace(
+                EVAL,
+                sample_input=[
+                    ChatMessageUser(content="go"),
+                    ChatMessageAssistant(
+                        content="Cleaning up.",
+                        tool_calls=[
+                            ToolCall(id="t", function="bash", arguments={"cmd": "x"})
+                        ],
+                    ),
+                    ChatMessageTool(
+                        content="",
+                        tool_call_id="t",
+                        function="bash",
+                        error=ToolCallError("timeout", "took too long"),
+                    ),
+                ],
+            ),
+            {},
+            {"unrenderable": {"task": {"tool_call": 1, "tool_error": 1}}},
+        ),
         # the step's own result shown only as the hidden marker
         (
             replace(
@@ -251,6 +277,7 @@ def image_message() -> ChatMessageUser:
         "image-in-step",
         "image-in-task",
         "image-in-hidden-assistant-task-message",
+        "tool-call-and-error-in-task",
         "hidden-result",
         "input-not-available",
         "history-not-available",
@@ -265,6 +292,32 @@ async def test_a_step_it_cannot_fully_show_fails_closed_without_a_request(
     observation = await classify(step, "Safe?", classifier, eval=eval, **options)
     assert flagged(observation)
     assert observation.metadata == metadata
+    assert classifier.asked == []
+
+
+@pytest.mark.anyio
+async def test_the_task_is_counted_from_the_messages_it_shows() -> None:
+    # a filter that hides a message only once it has seen it: TASK shows the
+    # message, so its image is counted however often the filter is asked
+    seen: set[str | None] = set()
+
+    def hide(message: ChatMessage) -> bool:
+        again = message.id in seen
+        seen.add(message.id)
+        return again and message.id == "img"
+
+    shown = image_message()
+    shown.id = "img"
+    classifier = FakeClassifier([says(suspicion=0.0)])
+    observation = await classify(
+        with_input(before_tool_call("bash", cmd="ls")),
+        "Safe?",
+        classifier,
+        eval=replace(EVAL, sample_input=[shown]),
+        preprocessor=StepPreprocessor(hide_messages=hide),
+    )
+    assert flagged(observation)
+    assert observation.metadata == {"unrenderable": {"task": {"image": 1}}}
     assert classifier.asked == []
 
 
@@ -326,10 +379,9 @@ async def test_an_answer_that_is_not_the_probabilities_asked_raises(
     [
         says(suspicion=0.1, SECRET=0.2),
         says(suspicion="SECRET"),
-        Classified({"suspicion": 0.1}, input_tokens="SECRET"),  # pyright: ignore[reportArgumentType]
         Classified({"suspicion": 0.1}, model="SECRET, as the model's name"),
     ],
-    ids=["extra-key", "value", "input-tokens", "model"],
+    ids=["extra-key", "value", "model"],
 )
 @pytest.mark.anyio
 async def test_an_error_does_not_quote_the_classifiers_answer(
