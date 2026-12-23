@@ -98,6 +98,10 @@ _MODEL_PARTS = frozenset(
 _USER_PARTS = frozenset(
     {"text", "inlineData", "fileData", "functionResponse", "mediaResolution"}
 )
+# The parts of a content in the role `tool`, which google-genai's README
+# sends a function's response in, and which is read as the user's: a
+# function's response alone.
+_TOOL_PARTS = frozenset({"functionResponse"})
 
 # Of those, the fields that each make a part what it is. A part holds one:
 # inspect_ai's readers read only the first they look for.
@@ -294,7 +298,7 @@ def _check_content(content: dict[str, Any], what: str, *, reply: bool = False) -
     role: object = content.get("role")
     if role is None:
         role = "model" if reply else "user"
-    if role not in ("user", "model") or (reply and role != "model"):
+    if role not in ("user", "model", "tool") or (reply and role != "model"):
         raise UnreadableError(
             f"The {what} holds content in a role that can't be read: {role!r}."
         )
@@ -303,7 +307,13 @@ def _check_content(content: dict[str, Any], what: str, *, reply: bool = False) -
         return cast(str, role)
     if not isinstance(parts, list):
         raise UnreadableError(f"The {what} holds content whose parts are not a list.")
-    allowed = _MODEL_PARTS if role == "model" else _USER_PARTS
+    allowed = (
+        _MODEL_PARTS
+        if role == "model"
+        else _TOOL_PARTS
+        if role == "tool"
+        else _USER_PARTS
+    )
     for part in cast("list[object]", parts):
         _check_part(part, allowed, what, reply=reply)
     return cast(str, role)
@@ -623,10 +633,12 @@ def strip_ids(body: bytes, issued: Collection[str]) -> bytes | None:
 
 
 def role_of(entry: object) -> object:
-    # a content that gives no role is the user's
+    # a content that gives no role is the user's, and so is one in the role
+    # `tool`, which holds only functions' responses
     if not isinstance(entry, dict):
         return None
-    return cast("dict[str, Any]", entry).get("role") or "user"
+    role: object = cast("dict[str, Any]", entry).get("role") or "user"
+    return "user" if role == "tool" else role
 
 
 async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
@@ -1007,7 +1019,14 @@ def _tool_message(response: dict[str, Any]) -> ChatMessageTool:
     if isinstance(said, dict):
         given = cast("dict[str, Any]", said)
         named = [key for key in ("output", "result", "content") if key in given]
-        if set(given) <= {"output", "result", "content", "error"} and len(named) <= 1:
+        # an `error` that is there but says none, such as `false`, is read
+        # with the rest: the model is shown it
+        unsaid = "error" in given and not given["error"]
+        if (
+            set(given) <= {"output", "result", "content", "error"}
+            and len(named) <= 1
+            and not unsaid
+        ):
             if given.get("error"):
                 error = ToolCallError("unknown", _text(given["error"]))
             text = (

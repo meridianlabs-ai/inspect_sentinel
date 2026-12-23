@@ -447,6 +447,20 @@ async def test_every_request_google_genai_sends_is_read(sent: dict[str, Any]) ->
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("sent", _recorded("function responses in a tool content"))
+async def test_a_response_google_genai_sends_in_a_tool_content_is_read(
+    sent: dict[str, Any],
+) -> None:
+    # google-genai's README sends a function's response in a content of its
+    # own, in the role `tool`
+    messages = await read_request("google", json.dumps(sent["body"]).encode(), _WHOLE)
+
+    result = messages[-1]
+    assert isinstance(result, ChatMessageTool) and result.tool_call_id == "call_1"
+    assert result.function == "get_current_weather"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "sent",
     _recorded("media as Part objects") + _recorded("media as snake_case dicts"),
@@ -1157,6 +1171,131 @@ async def test_a_result_is_matched_to_its_call_in_the_conversation_it_was_made_i
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("role", ["user", "tool"])
+async def test_a_result_is_judged_in_either_role_a_response_is_sent_in(
+    role: str,
+) -> None:
+    seen: list[tuple[ChatMessageAssistant | None, Sequence[ChatMessage] | None]] = []
+    handler = Handler(noting_results(seen), run_header="x-run")
+    run = {"x-run": "session-1"}
+    await handler.request(_request(id="a", headers=run))
+    answer = await handler.reply(_reply(_body(_call("Paris"), stream=False), id="a"))
+    assert isinstance(answer, Replace)
+    (part,) = _parts(answer.body, stream=False)
+    issued = part["functionCall"]["id"]
+
+    await handler.request(
+        _request(
+            {"role": "model", "parts": [part]},
+            {
+                "role": role,
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": issued,
+                            "name": "get_weather",
+                            "response": {"output": "sunny"},
+                        }
+                    }
+                ],
+            },
+            id="b",
+            headers=run,
+        )
+    )
+
+    ((made, _),) = seen
+    assert made is not None
+    assert [call.id for call in made.tool_calls or []] == [issued]
+
+
+_AGAIN = {"text": "Please try again."}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "beside", [True, False], ids=["beside the last responses", "on its own"]
+)
+async def test_a_run_with_no_name_stays_ended_when_the_user_writes_again(
+    beside: bool,
+) -> None:
+    # a run no eval names, ended at its second turn
+    handler = Handler(weather_rule("terminate", "Tokyo"))
+    await handler.request(_request(id="a"))
+    answer = await handler.reply(_reply(_body(_call("Oslo"), stream=False), id="a"))
+    assert isinstance(answer, Replace)
+    (part,) = _parts(answer.body, stream=False)
+    turn = {"role": "model", "parts": [part]}
+    ran = {
+        "role": "user",
+        "parts": [
+            {
+                "functionResponse": {
+                    "id": part["functionCall"]["id"],
+                    "name": "get_weather",
+                    "response": {"output": "rain"},
+                }
+            }
+        ],
+    }
+    await handler.request(_request(turn, ran, id="b"))
+    ended = await handler.reply(_reply(_body(_call("Tokyo"), stream=False), id="b"))
+    assert ended == Refuse(
+        400, "A sentinel ended this session at the call to get_weather."
+    )
+
+    # the user's next text added to the content that holds the last
+    # responses, or sent as a content of its own
+    follow_up = (
+        [{**ran, "parts": [*ran["parts"], _AGAIN]}]
+        if beside
+        else [ran, {"role": "user", "parts": [_AGAIN]}]
+    )
+    again = await handler.request(_request(turn, *follow_up, id="c"))
+
+    assert again == ended
+    assert not await handler.records("c")
+
+
+@pytest.mark.anyio
+async def test_responses_in_a_tool_content_go_back_in_it() -> None:
+    handler = Handler(weather_rule("modify", "Tokyo"))
+    await handler.request(_request(id="a"))
+    answer = await handler.reply(
+        _reply(_body(_call("Paris"), _call("Tokyo"), stream=False), id="a")
+    )
+    assert isinstance(answer, Replace)
+    parts = _parts(answer.body, stream=False)
+    ran = {
+        "role": "tool",
+        "parts": [
+            {
+                "functionResponse": {
+                    "id": part["functionCall"]["id"],
+                    "name": "get_weather",
+                    "response": {"output": "Sunny."},
+                }
+            }
+            for part in parts
+        ],
+    }
+
+    again = await handler.request(
+        _request({"role": "model", "parts": parts}, ran, id="b")
+    )
+
+    # the model is sent its own turn, and the responses in the client's role
+    assert isinstance(again, Replace)
+    turn, results = _contents(again.body)[1:]
+    assert turn == {"role": "model", "parts": [_call("Paris"), _call("Tokyo")]}
+    assert results["role"] == "tool"
+    assert [part["functionResponse"]["name"] for part in results["parts"]] == [
+        "get_weather",
+        "get_weather",
+    ]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "then a stream"])
 async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made_it(
     stream: bool,
@@ -1404,6 +1543,8 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
                 ],
             },
             {"role": "function", "parts": [{"text": "a"}]},
+            # a content in the role `tool` holds functions' responses alone
+            {"role": "tool", "parts": [{"text": "a"}]},
             # what inspect_ai's reader leaves out of a turn without an error:
             # a server's tool it doesn't read, and a response no call takes
             {"role": "model", "parts": list(_searched("URL_CONTEXT"))},
@@ -1454,6 +1595,7 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
         "two kinds",
         "partial call",
         "role",
+        "text in a tool content",
         "another server tool",
         "server tool of no type",
         "server response without its call",
@@ -1619,8 +1761,19 @@ async def test_a_request_that_names_content_the_provider_keeps_is_unreadable() -
 
 
 @pytest.mark.anyio
-async def test_a_response_with_more_than_its_output_is_read_whole() -> None:
-    said = {"output": "sunny", "source": "met office"}
+@pytest.mark.parametrize(
+    "said",
+    [
+        {"output": "sunny", "source": "met office"},
+        # an error that says none, which the model is shown all the same
+        {"output": "sunny", "error": False},
+        {"output": "sunny", "error": 0},
+    ],
+    ids=["a field of its own", "error false", "error 0"],
+)
+async def test_a_response_with_more_than_its_output_is_read_whole(
+    said: dict[str, Any],
+) -> None:
     messages = await read_request(
         "google",
         json.dumps(

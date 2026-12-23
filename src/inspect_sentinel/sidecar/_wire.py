@@ -909,7 +909,7 @@ def entry_digests(
     """A digest of each entry of a request's conversation, as its mark is taken of it.
 
     Returns:
-        One for each entry, or None for an entry that isn't an object or whose content isn't a list of blocks, which nothing is added to.
+        One for each entry, or None for an entry that isn't an object or whose content isn't a list of blocks, which nothing is added to. An entry's blocks are its `content`, or its `parts` on Gemini's API.
     """
     request = json_object(body, "request")
     api = _api(provider, request, format)
@@ -920,14 +920,14 @@ def entry_digests(
             digests.append(None)
             continue
         fields = cast("dict[str, Any]", settled)
-        content = fields.get("content")
+        content = fields.get(api.blocks)
         if not isinstance(content, list):
             digests.append(None)
             continue
         digests.append(
             EntryDigest(
                 _digest(
-                    {key: value for key, value in fields.items() if key != "content"}
+                    {key: value for key, value in fields.items() if key != api.blocks}
                 ),
                 [_digest(block) for block in cast("list[object]", content)],
             )
@@ -1366,6 +1366,8 @@ class _Api:
     result_as: Callable[[object | None, object], list[object] | None] | None = None
     # the role of an entry of the conversation, as the API reads it
     role_of: Callable[[object], object] = _role
+    # the field of an entry of the conversation that holds its blocks
+    blocks: str = "content"
 
 
 def _api(provider: str, request: dict[str, Any], format: Format | None) -> _Api:
@@ -1446,6 +1448,7 @@ def _api_of(format: Format) -> _Api:
                 _google.pick,
                 _google.renamed,
                 role_of=_google.role_of,
+                blocks="parts",
             )
 
 

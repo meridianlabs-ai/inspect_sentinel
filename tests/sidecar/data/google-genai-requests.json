@@ -944,6 +944,142 @@
   }
  },
  {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
   "client": "google-genai 3.3.0",
   "api": "gemini api",
   "case": "media as Part objects",
@@ -1785,6 +1921,142 @@
     }
    ]
   }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
  },
  {
   "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
