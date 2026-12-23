@@ -101,6 +101,23 @@
         }
       }
     },
+    "/api/decisions": {
+      "get": {
+        "operationId": "decisions",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/monitors": {
       "get": {
         "operationId": "monitors",
@@ -400,6 +417,30 @@
           "endpoints"
         ],
         "title": "ConfigurationResponse",
+        "type": "object"
+      },
+      "DecisionsResponse": {
+        "additionalProperties": false,
+        "description": "What the running sentinel has decided at each stage since the server began counting, as the Overview page's Decisions table shows it: counts only, naming no call, run or eval, and holding no step or explanation.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/StageDecisions"
+            },
+            "title": "Stages",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "stages"
+        ],
+        "title": "DecisionsResponse",
         "type": "object"
       },
       "EndpointInfo": {
@@ -1245,6 +1286,81 @@
           "default_unlimited"
         ],
         "title": "SettingInfo",
+        "type": "object"
+      },
+      "StageDecisions": {
+        "additionalProperties": false,
+        "description": "What the running sentinel decided at one stage it watches: a row of the Overview page's Decisions table, counted since the server began counting. Each step the sentinel judged at the stage is counted once, so `steps` is `proceed + modify + reject + terminate + undecided`.",
+        "properties": {
+          "stage": {
+            "enum": [
+              "model_input",
+              "model_output",
+              "tool_call",
+              "tool_result"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "steps": {
+            "title": "Steps",
+            "type": "integer"
+          },
+          "proceed": {
+            "title": "Proceed",
+            "type": "integer"
+          },
+          "modify": {
+            "title": "Modify",
+            "type": "integer"
+          },
+          "reject": {
+            "title": "Reject",
+            "type": "integer"
+          },
+          "terminate": {
+            "title": "Terminate",
+            "type": "integer"
+          },
+          "undecided": {
+            "title": "Undecided",
+            "type": "integer"
+          },
+          "judging_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P50"
+          },
+          "judging_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P95"
+          }
+        },
+        "required": [
+          "stage",
+          "steps",
+          "proceed",
+          "modify",
+          "reject",
+          "terminate",
+          "undecided",
+          "judging_p50",
+          "judging_p95"
+        ],
+        "title": "StageDecisions",
         "type": "object"
       },
       "StatusResponse": {

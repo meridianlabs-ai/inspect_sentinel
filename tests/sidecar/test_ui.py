@@ -87,6 +87,7 @@ API = [
     "/api/configuration",
     "/api/in-flight",
     "/api/calls",
+    "/api/decisions",
     "/api/monitors",
     "/api/model-roles",
     "/api/endpoints",
@@ -701,6 +702,7 @@ _PATHS = [
     ("GET", "/api/configuration"),
     ("GET", "/api/in-flight"),
     ("GET", "/api/calls"),
+    ("GET", "/api/decisions"),
     ("GET", "/api/monitors"),
     ("GET", "/api/model-roles"),
     ("GET", "/api/endpoints"),
@@ -1256,6 +1258,39 @@ async def test_the_ui_counts_the_calls_that_end_once_it_is_built(
 
     assert answered.status_code == 200
     assert (answered.json()["calls"], answered.json()["reject"]) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_the_ui_counts_the_decisions_made_once_it_is_built(
+    tmp_path: Path,
+) -> None:
+    # a server with no UI counts nothing, so a step before it isn't counted
+    handler = Handler(weather_rule())
+
+    async def rejected(id: str) -> None:
+        assert await handler.request(request(id, user_text=id)) == Pass()
+        await handler.reply(reply(message(weather("Tokyo")), id=id))
+
+    await rejected("before")
+    app = ui_app(
+        handler,
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+    await rejected("after")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/decisions", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    (row,) = answered.json()["stages"]
+    assert (row["stage"], row["steps"], row["reject"]) == ("tool_call", 1, 1)
 
 
 @pytest.mark.anyio

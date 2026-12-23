@@ -24,11 +24,13 @@ from inspect_sentinel.sidecar._record_log import RecordLogError
 from inspect_sentinel.sidecar._ui_api import (
     api_routes,
     read_calls,
+    read_decisions,
     read_in_flight,
     read_monitors,
     read_status,
 )
 from inspect_sentinel.sidecar._ui_calls import CallCounts
+from inspect_sentinel.sidecar._ui_decisions import DecisionCounts
 from inspect_sentinel.sidecar._ui_details import monitor_rows
 from inspect_sentinel.sidecar._ui_models import (
     API_PREFIX,
@@ -36,6 +38,7 @@ from inspect_sentinel.sidecar._ui_models import (
     CallsBucket,
     CallsResponse,
     ConfigurationResponse,
+    DecisionsResponse,
     EndpointInfo,
     EndpointsResponse,
     EndpointUse,
@@ -54,6 +57,7 @@ from inspect_sentinel.sidecar._ui_models import (
     SentinelNodeInfo,
     SettingGroup,
     SettingInfo,
+    StageDecisions,
     StatusResponse,
     VersionsInfo,
     Window,
@@ -207,6 +211,33 @@ CALLS = CallsResponse(
         ),
     ],
 )
+DECISIONS = DecisionsResponse(
+    since=STARTED,
+    stages=[
+        StageDecisions(
+            stage="tool_call",
+            steps=9,
+            proceed=5,
+            modify=1,
+            reject=1,
+            terminate=1,
+            undecided=1,
+            judging_p50=0.02,
+            judging_p95=0.4,
+        ),
+        StageDecisions(
+            stage="tool_result",
+            steps=0,
+            proceed=0,
+            modify=0,
+            reject=0,
+            terminate=0,
+            undecided=0,
+            judging_p50=None,
+            judging_p95=None,
+        ),
+    ],
+)
 MONITORS = MonitorsResponse(
     since=STARTED,
     monitors=[
@@ -295,6 +326,7 @@ def _routes() -> list[Route]:
         CONFIGURATION,
         lambda: IN_FLIGHT,
         lambda window: CALLS.model_copy(update={"window": window}),
+        lambda: DECISIONS,
         lambda: MONITORS,
         lambda: MODEL_ROLES,
         lambda: ENDPOINTS,
@@ -326,6 +358,7 @@ def _handler(*, failed: bool) -> Handler:
         ("/configuration", CONFIGURATION),
         ("/in-flight", IN_FLIGHT),
         ("/calls", CALLS),
+        ("/decisions", DECISIONS),
         ("/monitors", MONITORS),
         ("/model-roles", MODEL_ROLES),
         ("/endpoints", ENDPOINTS),
@@ -630,6 +663,7 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             CONFIGURATION,
             lambda: read_in_flight(handler),
             lambda window: CALLS,
+            lambda: DECISIONS,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -688,6 +722,7 @@ async def test_the_calls_route_answers_for_the_window_asked(
             CONFIGURATION,
             lambda: IN_FLIGHT,
             calls,
+            lambda: DECISIONS,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -730,6 +765,7 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
             CONFIGURATION,
             lambda: IN_FLIGHT,
             calls,
+            lambda: DECISIONS,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -761,6 +797,7 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             CONFIGURATION,
             lambda: IN_FLIGHT,
             lambda window: read_calls(counts, window),
+            lambda: DECISIONS,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -840,6 +877,55 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
     ]
 
 
+# --- the decisions table ---
+
+
+@pytest.mark.anyio
+async def test_the_decisions_route_answers_counts_and_nothing_else() -> None:
+    handler = Handler(weather_rule())
+    counts = DecisionCounts(handler.watched_stages, wall=lambda: STARTED.timestamp())
+    handler.count_decisions(counts)
+    app = Starlette(
+        routes=api_routes(
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: IN_FLIGHT,
+            lambda window: CALLS,
+            lambda: read_decisions(counts),
+            lambda: MONITORS,
+            lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
+        )
+    )
+
+    assert await handler.request(_asking("a")) == Pass()
+    await handler.reply(reply(message(weather("Tokyo")), id="a"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}/decisions")
+
+    assert answered.status_code == 200
+    assert answered.headers["cache-control"] == "no-store"
+    body = answered.json()
+    assert set(body) == {"since", "stages"}
+    (row,) = body["stages"]
+    assert set(row) == {
+        "stage",
+        "steps",
+        "proceed",
+        "modify",
+        "reject",
+        "terminate",
+        "undecided",
+        "judging_p50",
+        "judging_p95",
+    }
+    assert (row["stage"], row["steps"], row["reject"]) == ("tool_call", 1, 1)
+    # the rule's explanation and message name the city, and neither is sent
+    assert "Tokyo" not in answered.text
+
+
 # --- the monitors table ---
 
 
@@ -862,6 +948,7 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
             CONFIGURATION,
             lambda: IN_FLIGHT,
             lambda window: CALLS,
+            lambda: DECISIONS,
             lambda: read_monitors(counts),
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,

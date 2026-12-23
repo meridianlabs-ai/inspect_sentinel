@@ -416,6 +416,55 @@ class MonitorsResponse(BaseModel):
     """Each monitor instance at each stage it watches, in the order of the sentinel tree of `/configuration` and of the stages, whether or not it has run."""
 
 
+class StageDecisions(BaseModel):
+    """What the running sentinel decided at one stage it watches: a row of the Overview page's Decisions table, counted since the server began counting. Each step the sentinel judged at the stage is counted once, so `steps` is `proceed + modify + reject + terminate + undecided`."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    stage: StageName
+    """The stage."""
+
+    steps: int
+    """Steps the sentinel judged at the stage: a request or a reply at a model stage, and one tool call or one tool result at a tool stage. A step whose judging raised, was cancelled or ran out of time is not counted."""
+
+    proceed: int
+    """Steps it let go on unchanged."""
+
+    modify: int
+    """Steps it changed and let go on."""
+
+    reject: int
+    """Steps it rejected."""
+
+    terminate: int
+    """Steps it ended the session or sample at, an `escalate` nothing handled among them."""
+
+    undecided: int
+    """Steps it judged without any protocol deciding, which went on unchanged."""
+
+    judging_p50: float | None
+    """The median time it took to judge a step counted here, in seconds, any time a person took to answer included, read from bins of time and so within a factor of 10 ** 0.1, about 1.259, of the exact value. None where `steps` is 0."""
+
+    judging_p95: float | None
+    """The 95th percentile of the time it took to judge a step, in seconds, as `judging_p50` is read. None where `steps` is 0."""
+
+
+class DecisionsResponse(BaseModel):
+    """What the running sentinel has decided at each stage since the server began counting, as the Overview page's Decisions table shows it: counts only, naming no call, run or eval, and holding no step or explanation."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began counting, as it started its UI."""
+
+    stages: list[StageDecisions]
+    """Each stage the sentinel watches, in the order a call reaches them, whether or not a step of it has been judged; empty for a sentinel that watches none."""
+
+
 class ModelUse(BaseModel):
     """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
 
@@ -534,6 +583,7 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/configuration": ConfigurationResponse,
     "/in-flight": InFlightResponse,
     "/calls": CallsResponse,
+    "/decisions": DecisionsResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
     "/endpoints": EndpointsResponse,

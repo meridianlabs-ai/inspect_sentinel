@@ -184,6 +184,7 @@ from ._state import (
     resolve_input,
 )
 from ._ui_calls import CallCounts
+from ._ui_decisions import DecisionCounts
 from ._ui_monitors import CountingRecorder, MonitorCounts
 from ._wire import (
     Amendment,
@@ -739,6 +740,7 @@ class Handler:
         # how many calls ended in each span of time, once the health UI asks
         self._calls: CallCounts | None = None
         self._monitors: MonitorCounts | None = None
+        self._decisions: DecisionCounts | None = None
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._judging_timeout = judging_timeout
@@ -985,6 +987,26 @@ class Handler:
         if self._monitors is not None:
             raise ValueError("The handler already counts its monitors.")
         self._monitors = counts
+
+    @property
+    def watched_stages(self) -> frozenset[Stage]:
+        """The stages the sentinel watches. A stage it doesn't has no step, and is never judged."""
+        return self._watched_stages
+
+    def count_decisions(self, counts: DecisionCounts) -> None:
+        """Count each step the sentinel judges in `counts`, by its stage and the action of its decision, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
+
+        A step is counted where the record log writes its `stage` entry as judged, whether or not the handler writes one: once the sentinel has run on it to the end, unless its attempt was stopped meanwhile. A step whose judging raised, was cancelled or ran out of time is not counted. Its time is what the sentinel took to judge it, which includes any time a person took to answer.
+
+        Args:
+            counts: Where to count them.
+
+        Raises:
+            ValueError: If the handler already counts its decisions.
+        """
+        if self._decisions is not None:
+            raise ValueError("The handler already counts its decisions.")
+        self._decisions = counts
 
     async def request(self, request: Request) -> Answer:
         """Judge a request before the proxy sends it.
@@ -3609,6 +3631,7 @@ class Handler:
                 # review". The time a person takes, and any judging after that, is not
                 # time the client spent waiting on the call.
                 ended = time.monotonic()
+                took = ended - started
                 if held.attempt is not None:
                     if judging is not None and judging.answered_pending_at is not None:
                         ended = min(ended, judging.answered_pending_at)
@@ -3622,6 +3645,8 @@ class Handler:
             outcome.judged = True
             outcome.action = decision.action if decision is not None else None
             self._log_stage(where, outcome)
+            if self._decisions is not None:
+                self._decisions.judged(outcome.stage, outcome.action, took)
         held.exchange.judged.append(
             Judged(
                 stage(step),

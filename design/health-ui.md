@@ -163,11 +163,29 @@ Hovering anywhere over the chart or lanes shows a dashed vertical line at that b
 
 Inside the same card, under the chart, sharing its x-axis.
 
-- A label "Judging time" with a two-entry legend: p50 (solid line) and p95 (dashed line), each followed by its value over the whole window.
-- Two lines across the window: p50 and p95 judging time per bucket.
-- A y-axis with two labels (top value in seconds, and 0).
+- A label "Judging time" with a two-entry legend: p50 (a solid line) and p95 (the top of a shaded band), each followed by its value over the whole window.
+- Across the window, wherever calls were judged: the p50 judging time per bucket as a solid line, and a soft band from it up to the p95.
+- A bucket with no judged call has no judging time, and the strip draws nothing there, not a line at 0: a gap in the strip is a stretch with nothing judged, as the chart above it shows. The band has a left and a right edge, so a gap reads as one and not as a line that broke off.
+- A bucket with judged calls and none on either side is a dot at its p50 with a tick up to its p95.
+- A y-axis with two labels (the top value, and 0). The top is the least of 10 ms, 20 ms, 50 ms, 100 ms and so on that holds the window's highest p95, so that a rule that decides in milliseconds isn't flattened against the baseline.
 
-### 4. Monitors
+### 4. Decisions
+
+A card with one table, one row per stage the running sentinel watches, in the order a call reaches them. It says what the sentinel decided, whatever it is made of: a sentinel that is one rule with no monitors has every row here and none in Monitors.
+
+| Column | Shows |
+|---|---|
+| Stage | The stage: `model_input`, `model_output`, `tool_call` or `tool_result` |
+| Steps | Steps the sentinel judged at the stage |
+| Proceed | Steps it let go on unchanged, those no protocol decided among them |
+| Modify | Steps it changed |
+| Reject | Steps it rejected. Non-zero values take the reject color. |
+| Terminate | Steps it ended the session or sample at. Non-zero values take the terminate color. |
+| p50, p95 | Percentiles of the time it took to judge a step |
+
+These figures are since the server started. They do not follow the chart's window. The chart counts calls; this table counts steps, of which a call has several (its request, its reply, each tool call of the reply and each tool result of the request), so the two don't add up to each other.
+
+### 5. Monitors
 
 A card with one table, one row per monitor instance in the running sentinel and stage it watches. A monitor function watches one stage, so a monitor has one row, but for a `MonitorGroup` whose functions watch several, which has one for each (see "The monitors route").
 
@@ -186,7 +204,9 @@ A card with one table, one row per monitor instance in the running sentinel and 
 
 These figures are since the server started. They do not follow the chart's window.
 
-### 5. Model roles
+A sentinel with no monitors shows no table, and a line that says so and that its protocols decide by themselves, pointing at Decisions.
+
+### 6. Model roles
 
 A card with one table, one row per judge model role.
 
@@ -200,7 +220,7 @@ A card with one table, one row per judge model role.
 
 Since the server started. See "The model roles route".
 
-### 6. Endpoints
+### 7. Endpoints
 
 A card with one table, one row per endpoint monitors may call with `Host.fetch`.
 
@@ -269,11 +289,29 @@ This settles open question 4. The 15m window's buckets are 15 seconds rather tha
 
 **Judging time.** The judging-time strip (section 3) needs p50 and p95 per bucket, which can't be added up from percentiles, so for each 15-second slot the server keeps a fixed histogram of judging times, added up bin by bin into a window's buckets, and reads the percentiles from the sum. The window's own `judging_p50` and `judging_p95` are read from all its buckets' bins added up, not from the buckets' percentiles.
 
-- *The measure* is the `judging_time` the call's `end` entry has, which `request_result` reports: the time the sentinel spent judging the call's request and reply while its client waited, taken from where the `end` entry takes it and not timed again. It is not a monitor's working time (section 4), which is each monitor's own. For a call an eval follows that was answered "pending review", the person's time, and any judging after it, is not in it, so a person's time is never judging time there; the tries that joined such a call add the time they were judged for. A wait at a `human()` channel of the deployment's own is in it, as the client waits on the call meanwhile, as it is in the `end` entry.
+- *The measure* is the `judging_time` the call's `end` entry has, which `request_result` reports: the time the sentinel spent judging the call's request and reply while its client waited, taken from where the `end` entry takes it and not timed again. It is not a monitor's working time (section 5), which is each monitor's own. For a call an eval follows that was answered "pending review", the person's time, and any judging after it, is not in it, so a person's time is never judging time there; the tries that joined such a call add the time they were judged for. A wait at a `human()` channel of the deployment's own is in it, as the client waits on the call meanwhile, as it is in the `end` entry.
 - *The calls that count* are those decided, with at least one step judged. A call not judged has none, whether it failed (`error`, `judging_timeout`, which the errors lane shows), was refused as `busy`, or was cut off. Nor has a call decided without any step of it judged, whatever its `end` says it took: one refused `terminate` because a sentinel had already ended its run, whose `end` has a judging time of 0, or one whose judging was stopped short of a step, as at a person's channel that its ended run never asks, whose `end` has the time it took until then. A call whose request was judged and which its run's end then decided `terminate` counts, with its request's judging time. A call paused for a person counts once, when it ends, with the time above. `judged` says how many calls the percentiles are of, in each bucket and in the window, so the app can tell a bucket with calls but none judged, or a percentile of only a few calls.
 - *Bins.* 62 of them: under a millisecond, then ten a decade, evenly spaced on a log scale, from a millisecond to 1000 seconds (edges at 10^(k/10) seconds for k from −30 to 30: 1, 1.26, 1.58, 2.0, 2.5 ms and so on), then 1000 seconds or more. That covers a rule that decides in microseconds to a judge model that takes minutes, past the default `judging_timeout` of 600 seconds. A bin holds its lower edge and not its upper. A time that isn't more than 0, as a negative one or NaN, which the server never measures, falls in the first bin, and infinity in the last: the bin is found by a binary search on the constant edges, with nothing to raise.
 - *Percentiles.* Of `n` judged calls the p-th percentile is the `k`th smallest time, `k = ⌈p·n⌉`. The server knows its bin from the counts, and places the rank `p·n` in it by geometric interpolation from the bin's lower edge `a` to its upper `b`, as `a·(b/a)^f` for the fraction `f` of the bin's calls the rank passes, as though the bin's times were evenly spread on the log scale the bins are; a steady time is so read near the middle of its bin, not toward its top. The first bin starts at 0, where a log scale can't, so there it is linear, `f` milliseconds. The value lies in the same bin as the exact percentile, and each edge is 10^0.1 ≈ 1.259 times the one before: it is within a factor of 1.259 of the exact value (at most 26% above it or 21% below), and under a millisecond within a millisecond of it. The last bin has no upper edge, so it reads as 1000, a floor. A bucket or window with no judged call has `null` percentiles, not 0, and the strip should draw no point there.
 - *Memory.* The bins are one array of 5,760 × 62 four-byte unsigned integers, 1,428,480 bytes. Four bytes are enough: a bin of one slot would overflow only at over four billion calls in 15 seconds. Counting a call's time is one more integer added, in the same step as the counts; a slot reused after a day has its bins cleared with its counts. Reading the 24h window adds up the bins of every slot that has calls, at most 5,760 × 62 additions: about 12 ms with every slot holding calls, on a developer's machine, and far less for the shorter windows or a quieter day.
+
+### The decisions route
+
+The Decisions table reads `GET /api/decisions`. Like the calls route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, counted afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Rows.** `stages` has one for each stage the sentinel watches, in the order `model_input`, `model_output`, `tool_call`, `tool_result`, whether or not a step of it has been judged. A stage nothing in the sentinel watches has no step and no row. The sentinel doesn't change while the server runs, so the rows are fixed when counting starts.
+
+| Field | What it is |
+|---|---|
+| `stage` | The stage. |
+| `steps` | Steps the sentinel judged at the stage: `proceed + modify + reject + terminate + undecided`. |
+| `proceed`, `modify`, `reject`, `terminate` | Steps by the action of the sentinel's decision, as the handler is given it: the root protocol's, so an `escalate` nothing handled is a `terminate`. |
+| `undecided` | Steps the sentinel judged without any protocol deciding, as under `observe_only`, which go on unchanged. The table adds them to Proceed. |
+| `judging_p50`, `judging_p95` | Percentiles of the time the sentinel took to judge a step, in seconds, read from the same 62 bins and in the same way as the calls route's judging time; `null` where `steps` is 0. Unlike a call's judging time, a step's includes any time a person took to answer. |
+
+**Where the counts come from.** The handler counts a step where it marks it judged, which is where the record log's `stage` entry says so: once the sentinel has run on it to its end, unless the step's attempt was stopped meanwhile. A step whose judging raised, was cancelled, or ran out of time is not counted; the Calls chart's errors lane has the call. It keeps counts only: no step, call, explanation or message. For each stage it holds five integers and 62 bins, fixed when counting starts.
+
+`since` says when counting began, as for the calls route.
 
 ### The monitors route
 
@@ -531,6 +569,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 - The `max_agent_calls` limit.
 - For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number that ended `reject`; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
 - Totals of the same over the whole window.
+- Per stage the sentinel watches: the steps judged, how many were decided `proceed`, `modify`, `reject` and `terminate`, and p50 and p95 judging time of a step.
 - Per monitor: name, stage, runs, failures, abstentions, cancellations, p50 and p95 working time, mean score, a ten-bin score histogram, and the last failure's exception class and time.
 - Per judge model role: role, model, calls, input and output tokens, connections in use and the connection limit.
 - Per endpoint: name, calls, errors, p95 call time.
@@ -548,7 +587,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's, the monitors', the model roles' and the endpoints' counts. Everything the pages show is held now.
 
-The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), each endpoint's calls, errors and p50 and p95 call time, since the server started (see "The endpoints route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each watched stage's steps by decision and p50 and p95 judging time of a step, since the server started (see "The decisions route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), each endpoint's calls, errors and p50 and p95 call time, since the server started (see "The endpoints route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 
