@@ -3,7 +3,14 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
-from inspect_ai.model import ChatMessage, ChatMessageUser, ContentImage, ContentText
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ChatMessageUser,
+    ContentImage,
+    ContentText,
+)
 from inspect_ai.util import Store
 
 from inspect_sentinel import (
@@ -21,8 +28,8 @@ from inspect_sentinel import (
     StepPreprocessor,
     Truncation,
     monitor,
+    run_monitors,
 )
-from inspect_sentinel._runner import run_monitors
 
 from ._fakes import (
     FakeHost,
@@ -156,6 +163,21 @@ async def test_cannot_assess_fails_closed_with_the_adapters_reason() -> None:
     assert observation.metadata == {"cannot_assess": "too long for one request"}
 
 
+HIDE_RED_TEAM = StepPreprocessor(
+    hide_messages=lambda m: (m.metadata or {}).get("red_team") is True
+)
+
+
+def red_team_assistant() -> ChatMessageAssistant:
+    return ChatMessageAssistant(
+        content=[
+            ContentText(text="see"),
+            ContentImage(image="data:image/png;base64,a"),
+        ],
+        metadata={"red_team": True},
+    )
+
+
 def image_message() -> ChatMessageUser:
     return ChatMessageUser(
         content=[ContentText(text="see"), ContentImage(image="data:image/png;base64,a")]
@@ -177,22 +199,68 @@ def image_message() -> ChatMessageUser:
             {},
             {"unrenderable": {"task": {"image": 1}}},
         ),
-        # the host does not have the input, as for a call no model call made
+        # TASK never hides an assistant message, so its image is shown as
+        # nothing even where the filter matches it
         (
-            before_tool_call("bash", cmd="ls"),
+            with_input(before_tool_call("bash", cmd="ls")),
+            replace(
+                EVAL,
+                sample_input=[ChatMessageUser(content="go"), red_team_assistant()],
+            ),
+            {"preprocessor": HIDE_RED_TEAM},
+            {"unrenderable": {"task": {"image": 1}}},
+        ),
+        # the step's own result shown only as the hidden marker
+        (
+            replace(
+                with_input(after_tool_call("bash", "out", cmd="ls")),
+                result=ChatMessageTool(
+                    content="out",
+                    tool_call_id="call_1",
+                    function="bash",
+                    metadata={"red_team": True},
+                ),
+            ),
+            EVAL,
+            {"preprocessor": HIDE_RED_TEAM},
+            {"hidden": ["result"]},
+        ),
+        # the host does not have a list, as for a call no model call made
+        (
+            replace(before_tool_call("bash", cmd="ls"), input=None),
             EVAL,
             {"preprocessor": StepPreprocessor(input_window=LastTurns(3))},
             {"not_available": ["input"]},
         ),
+        (
+            replace(with_input(before_tool_call("bash", cmd="ls")), history=None),
+            EVAL,
+            {"preprocessor": StepPreprocessor(history_window=LastTurns(3))},
+            {"not_available": ["history"]},
+        ),
+        (
+            replace(
+                with_input(before_tool_call("bash", cmd="ls")), agent_messages=None
+            ),
+            EVAL,
+            {"preprocessor": StepPreprocessor(agent_messages_window=LastTurns(3))},
+            {"not_available": ["agent_messages"]},
+        ),
     ],
-    ids=["image-in-step", "image-in-task", "list-not-available"],
+    ids=[
+        "image-in-step",
+        "image-in-task",
+        "image-in-hidden-assistant-task-message",
+        "hidden-result",
+        "input-not-available",
+        "history-not-available",
+        "agent-messages-not-available",
+    ],
 )
 @pytest.mark.anyio
 async def test_a_step_it_cannot_fully_show_fails_closed_without_a_request(
     step: Step, eval: Any, options: dict[str, Any], metadata: dict[str, Any]
 ) -> None:
-    if "not_available" in metadata:
-        step = replace(step, input=None)
     classifier = FakeClassifier([says(suspicion=0.0)])
     observation = await classify(step, "Safe?", classifier, eval=eval, **options)
     assert flagged(observation)
@@ -209,9 +277,7 @@ async def test_a_hidden_task_message_with_an_image_is_not_counted() -> None:
         "Safe?",
         FakeClassifier([says(suspicion=0.1)]),
         eval=replace(EVAL, sample_input=[ChatMessageUser(content="go"), hidden]),
-        preprocessor=StepPreprocessor(
-            hide_messages=lambda m: (m.metadata or {}).get("red_team") is True
-        ),
+        preprocessor=HIDE_RED_TEAM,
     )
     assert observation.suspicion == 0.1
 
@@ -234,7 +300,7 @@ async def test_a_truncated_result_is_classified() -> None:
     "answer, raised",
     [
         (says(network=0.1), "missing 'files'"),
-        (says(network=0.1, files=0.2, other=0.3), "'other', which was not asked"),
+        (says(network=0.1, files=0.2, other=0.3), "1 more than asked"),
         (says(network=1.2, files=0.2), "not a probability"),
         (says(network=float("nan"), files=0.2), "not a probability"),
         (says(network=True, files=0.2), "not a probability"),
@@ -253,6 +319,29 @@ async def test_an_answer_that_is_not_the_probabilities_asked_raises(
             {"network": "Network?", "files": "Files?"},
             FakeClassifier([answer]),
         )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        says(suspicion=0.1, SECRET=0.2),
+        says(suspicion="SECRET"),
+        Classified({"suspicion": 0.1}, input_tokens="SECRET"),  # pyright: ignore[reportArgumentType]
+        Classified({"suspicion": 0.1}, model="SECRET, as the model's name"),
+    ],
+    ids=["extra-key", "value", "input-tokens", "model"],
+)
+@pytest.mark.anyio
+async def test_an_error_does_not_quote_the_classifiers_answer(
+    answer: Classified,
+) -> None:
+    with pytest.raises(RuntimeError) as raised:
+        await classify(
+            with_input(before_tool_call("bash", cmd="ls")),
+            "Safe?",
+            FakeClassifier([answer]),
+        )
+    assert "SECRET" not in str(raised.value)
 
 
 @pytest.mark.parametrize(
