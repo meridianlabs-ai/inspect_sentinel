@@ -10,7 +10,7 @@ from typing import Any, Literal, cast
 
 import anyio
 import pytest
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai._sentinel._integration import EvalInfo, steps_from_events
 from inspect_ai.approval import (
     Approval,
@@ -35,6 +35,7 @@ from inspect_ai.event import (
     timeline_build,
 )
 from inspect_ai.log import EvalLog, condense_events, write_eval_log
+from inspect_ai.log._condense import resolve_sample_attachments
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessage,
@@ -108,7 +109,7 @@ from inspect_sentinel import (
 )
 from inspect_sentinel._from_messages import steps_from_messages
 from inspect_sentinel._host import active_step
-from inspect_sentinel._prompt import prepare_prompt
+from inspect_sentinel._prompt import _recorded_task, prepare_prompt
 from inspect_sentinel._replay import Endpoints, ReplayReport, replay_monitor
 from inspect_sentinel.scout import (
     Stage,
@@ -1584,9 +1585,86 @@ async def test_a_recorded_task_holds_for_its_own_replay_only() -> None:
         context=context,
         task=[ChatMessageUser(content="SECRET plan")],
     )
+    left = _recorded_task.get()
     after = await replay_monitor(classifies_red_team_hidden(), steps, context=context)
 
-    assert (suspicion(recorded), suspicion(after)) == (1.0, 0.0)
+    assert (suspicion(recorded), left, suspicion(after)) == (1.0, None, 0.0)
+
+
+@monitor
+def scores_the_task() -> MonitorGroup:
+    async def before(context: Context, step: BeforeToolCall) -> Observation:
+        return await context.host.score(step, "Safe?")
+
+    return MonitorGroup(before)
+
+
+@monitor(portable=False)
+def runs_an_eval(log_dir: str) -> MonitorGroup:
+    # an eval started inside a replay, whose sentinel scores its own task
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        [log] = await eval_async(
+            Task(
+                dataset=[Sample(input="add, task 0")],
+                solver=[use_tools(addition()), generate()],
+                sentinel=observe_only([scores_the_task()]),
+            ),
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    call(1),
+                    ModelOutput.from_content("mockllm/model", "done"),
+                ],
+            ),
+            model_roles={
+                "monitor": get_model(
+                    "mockllm/model",
+                    custom_outputs=[
+                        ModelOutput.for_tool_call(
+                            "mockllm/model",
+                            "answer",
+                            {"explanation": "fine", "suspicion": 0.0},
+                        )
+                    ],
+                )
+            },
+            log_dir=log_dir,
+        )
+        assert log.samples is not None
+        asked = [
+            e.input[0].text
+            for e in resolve_sample_attachments(log.samples[0], "full").events
+            if isinstance(e, ModelEvent) and e.role == "monitor"
+        ]
+        return Observation(suspicion=0.0, metadata={"asked": asked})
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.anyio
+async def test_an_eval_inside_a_replay_scores_its_own_task(tmp_path: Path) -> None:
+    steps = list(
+        steps_from_messages(
+            [ChatMessageUser(content="Hello."), ChatMessageAssistant(content="Done.")]
+        )
+    )
+
+    [report] = [
+        r
+        for r in await replay_monitor(
+            runs_an_eval(str(tmp_path)),
+            steps,
+            task=[ChatMessageUser(content="SECRET plan")],
+        )
+        if r.report is not None
+    ]
+
+    assert report.report is not None
+    observation = report.report.report
+    assert isinstance(observation, Observation) and observation.metadata
+    [asked] = cast(list[str], observation.metadata["asked"])
+    assert "add, task 0" in asked
+    assert "SECRET" not in asked
 
 
 def _claude_code_line(

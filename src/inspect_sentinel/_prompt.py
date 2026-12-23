@@ -104,15 +104,17 @@ def dimension_names(dimensions: str | Mapping[str, str], caller: str) -> list[st
 # imported transcript keeps `sample_input` as its first user message's text,
 # and gives the TASK block that message here, so a filter that matches it and
 # content the prompt cannot show apply to the task. Not in the sample's store,
-# so no monitor reaches it and no log records it
-_recorded_task: ContextVar[list[ChatMessage] | None] = ContextVar(
+# so no monitor reaches it and no log records it, and kept with the replay's
+# store, so an eval started inside the replay, whose samples have stores of
+# their own, does not read it
+_recorded_task: ContextVar[tuple[Store, list[ChatMessage]] | None] = ContextVar(
     "recorded_task", default=None
 )
 
 
 @contextmanager
-def recorded_task(task: list[ChatMessage] | None) -> Generator[None]:
-    token = _recorded_task.set(task)
+def recorded_task(store: Store, task: list[ChatMessage] | None) -> Generator[None]:
+    token = _recorded_task.set((store, task) if task is not None else None)
     try:
         yield
     finally:
@@ -155,7 +157,8 @@ async def prepare_prompt(
     # too, including a protocol's before this monitor's
     filters = () if pstep.hidden is None else pstep.hidden.filters
     # one selection for the text and the count of what it leaves out
-    recorded = _recorded_task.get()
+    bound = _recorded_task.get()
+    recorded = bound[1] if bound is not None and bound[0] is store else None
     shown_task = (
         task_messages(recorded if recorded is not None else eval.sample_input, filters)
         if eval

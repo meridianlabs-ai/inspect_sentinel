@@ -139,12 +139,10 @@ async def replay_monitor(
         ValueError: If two steps of one stage and conversation share an id, or an endpoint can't be called, for example because an environment variable it names is not set.
     """
     if isinstance(endpoints, HostEndpoints):
-        with recorded_task(task):
-            return await _replay(sentinel, steps, context, select, human, endpoints)
+        return await _replay(sentinel, steps, context, select, human, endpoints, task)
     owned = HostEndpoints(endpoints)
     try:
-        with recorded_task(task):
-            return await _replay(sentinel, steps, context, select, human, owned)
+        return await _replay(sentinel, steps, context, select, human, owned, task)
     finally:
         # closed also when the replay is cancelled
         with anyio.CancelScope(shield=True):
@@ -158,6 +156,7 @@ async def _replay(
     select: Callable[[ReplayStep], bool] | None,
     human: HumanFallback,
     endpoints: HostEndpoints,
+    task: list[ChatMessage] | None,
 ) -> list[ReplayReport]:
     root, name, path = _root(sentinel)
     watched = watched_stages(root)
@@ -177,11 +176,12 @@ async def _replay(
             continue
         host.begin(replay_step)
         at = recorder.mark()
-        decision = await run_sentinel(
-            root,
-            HostContext(host=host, recorder=recorder, store=store),
-            replay_step.step,
-        )
+        with recorded_task(store, task):
+            decision = await run_sentinel(
+                root,
+                HostContext(host=host, recorder=recorder, store=store),
+                replay_step.step,
+            )
         recorded, failed, superseded, fetches = recorder.since(at)
         source, answer, asked = host.answered()
         reports.append(
