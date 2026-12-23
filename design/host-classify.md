@@ -23,10 +23,10 @@ A classifier plugs in as an adapter: a small value that a monitor builds from it
 
 One rule decides every case: **classify may report a low suspicion only when it saw the whole step and got a clean, valid answer.** Anything else fails closed or fails the monitor:
 
-- When classify cannot assess the step, it fails closed with suspicion 1.0. The cases are a step too long for one request, the classifier's own size rejection, content shown only as a placeholder, and a part the preprocessor asks to show that the host does not have.
+- When classify cannot assess the step, it fails closed with suspicion 1.0. The cases are a step too long for one request, the classifier's own size rejection, content shown only as a placeholder, sample input that holds content that is not text (the TASK block drops it with no placeholder), and a part the preprocessor asks to show that the host does not have.
 - An error from the classifier, or an answer that is not exactly the probabilities asked for, makes the monitor fail.
 
-"The whole step" means every part the monitor's `StepPreprocessor` asks to show, as the host gives it.
+"The whole step" means the task (the sample's input, which the TASK block shows) and every part of the step the monitor's `StepPreprocessor` asks to show, as the host gives them.
 
 The change is in inspect_sentinel only. It needs no change to inspect_ai, the sidecar or ts-mono.
 
