@@ -39,7 +39,7 @@ class Classified:
     """The input tokens the classifier counted, if it says."""
 
     model: str | None = None
-    """The version of the classifier that answered, if it says."""
+    """The classifier model the adapter reports, if it reports one, such as the model it was configured with."""
 
 
 @dataclass(frozen=True)

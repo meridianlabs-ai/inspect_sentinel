@@ -77,7 +77,7 @@ class Classifier(Protocol):
 class Classified:
     probabilities: Mapping[str, float]  # by dimension name
     input_tokens: int | None = None
-    model: str | None = None  # the version that answered
+    model: str | None = None  # the model the adapter reports
 
 
 @dataclass(frozen=True)
