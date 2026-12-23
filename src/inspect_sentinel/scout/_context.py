@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TypeAlias
 
 import anyio
@@ -12,7 +13,7 @@ from inspect_ai.log import (
     read_eval_log_sample_async,
     read_eval_log_sample_summaries_async,
 )
-from inspect_ai.model import ChatMessageUser
+from inspect_ai.model import ChatMessage, ChatMessageUser
 from inspect_scout import Transcript
 
 from inspect_sentinel import EvalContext
@@ -117,20 +118,30 @@ class Contexts:
         return found
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ImportedEvalContext(EvalContext):
+    # an imported transcript's context: `sample_input` is its first user
+    # message's text, as before, and the TASK block renders the message as
+    # recorded, so a filter that matches it and content the prompt cannot
+    # show apply to the task as to a sample's input
+    task_messages: list[ChatMessage] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+
 def _from_info(transcript: Transcript) -> EvalContext | None:
     if transcript.task_set is None or transcript.task_id is None:
         return None
     first = next(
         (m for m in transcript.messages if isinstance(m, ChatMessageUser)), None
     )
-    return EvalContext(
+    return _ImportedEvalContext(
         task=transcript.task_set,
         task_description=None,
         sample_id=transcript.task_id,
         epoch=transcript.task_repeat or 1,
         sample_description=None,
-        # the message as recorded, so a filter that matches it and content the
-        # prompt cannot show apply to the task as to the sample's input
-        sample_input=[first] if first is not None else "",
+        sample_input=first.text if first is not None else "",
+        task_messages=[first] if first is not None else None,
         metadata=dict(transcript.metadata),
     )

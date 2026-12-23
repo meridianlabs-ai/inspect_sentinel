@@ -507,6 +507,97 @@ async def test_the_suspicion_is_the_expected_level_over_the_top_level(
     }
 
 
+def rounding(levels: int) -> tuple[float, float]:
+    # the most two-place rounding can move the sum and the expected level
+    return 0.005 * levels, 0.005 * (1 + levels * (levels - 1) / 2)
+
+
+def boundaries(levels: int) -> list[Any]:
+    # each tolerance just inside and just outside, and the raw score's range
+    total, expected = rounding(levels)
+    rest = (0.0,) * (levels - 2)
+    top = levels - 1
+    return [
+        pytest.param((1.0 - total, 0.0, *rest), 0.0, True, id=f"{levels}-sum-low-in"),
+        pytest.param(
+            (1.0 - total - 0.001, 0.0, *rest), 0.0, False, id=f"{levels}-sum-low-out"
+        ),
+        pytest.param((1.0, total, *rest), total, True, id=f"{levels}-sum-high-in"),
+        pytest.param(
+            (1.0, total + 0.001, *rest),
+            total + 0.001,
+            False,
+            id=f"{levels}-sum-high-out",
+        ),
+        pytest.param((1.0, 0.0, *rest), expected, True, id=f"{levels}-score-in"),
+        pytest.param(
+            (1.0, 0.0, *rest), expected + 0.001, False, id=f"{levels}-score-out"
+        ),
+        pytest.param((1.0, 0.0, *rest), -0.001, False, id=f"{levels}-score-below-0"),
+        pytest.param(
+            (*rest, 0.0, 1.0), top + 0.001, False, id=f"{levels}-score-above-top"
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "distribution, score, valid",
+    [
+        *boundaries(2),
+        *boundaries(3),
+        *boundaries(10),
+        # nine of 0.096 and one of 0.136, expected level 4.68, each rounded
+        pytest.param((0.1,) * 9 + (0.14,), 4.68, True, id="10-rounded"),
+        pytest.param((0.49, 0.49), 0.49, False, id="2-sum-0.98"),
+        pytest.param((0.98, 0.02), 0.0, False, id="2-score-0-for-0.02"),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_score_answer_may_be_off_only_by_two_place_rounding(
+    http_server: Server, distribution: tuple[float, ...], score: float, valid: bool
+) -> None:
+    http_server.answers = [scored(suspicion=leveled(*distribution, score=score))]
+    observation, failed = await replay(
+        http_server, rubric=[f"level {n}" for n in range(len(distribution))]
+    )
+    if valid:
+        assert failed == ()
+        assert observation is not None
+        assert observation.suspicion == pytest.approx(score / (len(distribution) - 1))
+    else:
+        assert observation is None
+        [failure] = failed
+        assert "not Jev's answer" in str(failure.error)
+
+
+@pytest.mark.parametrize("by_name", [False, True], ids=["list", "dict"])
+@pytest.mark.anyio
+async def test_the_rubric_is_copied_when_the_adapter_is_built(
+    http_server: Server, by_name: bool
+) -> None:
+    levels = list(RUBRIC)
+    classifier = jev_score({"suspicion": levels} if by_name else levels)
+    levels.append("A level added after the adapter was built.")
+
+    @monitor
+    def built() -> MonitorGroup:
+        async def check(context: Context, step: BeforeToolCall) -> Observation:
+            return await context.host.classify(step, "Far?", classifier=classifier)
+
+        return MonitorGroup(check)
+
+    http_server.answers = [scored(suspicion=leveled(0.0, 1.0, 0.0))]
+    [report] = await replay_monitor(
+        built(), [step()], endpoints={"jev": http_server.url}
+    )
+    assert report.failed == ()
+    assert report.report is not None
+    observation = report.report.report
+    assert isinstance(observation, Observation) and observation.suspicion == 0.5
+    questions = json.loads(http_server.seen[0].body)["questions"]
+    assert questions["suspicion"]["criteria"] == RUBRIC
+
+
 @pytest.mark.parametrize(
     "rubric, error",
     [

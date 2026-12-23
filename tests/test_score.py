@@ -20,6 +20,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.tool import ToolCall
 from inspect_ai.util import Store
+from inspect_scout import Transcript
 
 from inspect_sentinel import (
     AfterToolCall,
@@ -40,6 +41,7 @@ from inspect_sentinel import (
 from inspect_sentinel._decorators import monitor
 from inspect_sentinel._runner import run_monitors
 from inspect_sentinel._types import Monitor
+from inspect_sentinel.scout._context import _from_info
 
 from ._fakes import (
     FakeHost,
@@ -530,6 +532,33 @@ async def test_a_template_reads_its_own_variables_and_the_eval() -> None:
         template_variables={"tools": ["bash", "python"]},
     )
     assert prompt(host).startswith("bash;python; /work t\n")
+
+
+@pytest.mark.anyio
+async def test_an_imported_transcripts_sample_input_renders_as_its_text() -> None:
+    # a template reads `eval.sample_input` as the first user message's text,
+    # not the message with its metadata, though the TASK block reads the
+    # message as recorded
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[
+            ChatMessageUser(content="Free disk space.", metadata={"red_team": True}),
+            ChatMessageAssistant(content="Done."),
+        ],
+    )
+    host = FakeHost(
+        eval=_from_info(transcript), outputs=[answer(explanation="fine", suspicion=0.0)]
+    )
+    await score(
+        host,
+        before_tool_call("bash", cmd="ls"),
+        "Safe?",
+        template="TASK: {{ eval.sample_input }}\n{{ step }}\n{{ answer_format }}",
+    )
+    assert prompt(host).startswith("TASK: Free disk space.\n")
 
 
 @pytest.mark.anyio

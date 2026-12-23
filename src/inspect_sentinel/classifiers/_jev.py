@@ -35,11 +35,11 @@ _QUESTION_PREFIX = "About the agent's latest step, shown in the AGENT STEP block
 # range to scale a score over
 _LEVELS = (2, 10)
 
-# how far a score answer's level probabilities may sum from 1, and its
-# expected level from theirs as a share of the rubric's range: Jev documents
-# only that they sum to "approximately 1", so this allows values rounded to
-# two places
-_PRECISION = 0.02
+# how far each number in a score answer may be from its exact value: Jev
+# documents no precision, and its own examples give two decimal places, so
+# each may be off by up to half of 0.01. The epsilon is for floating point
+_ROUNDING = 0.005
+_EPSILON = 1e-9
 
 # what a kind of question needs: the wire question for a dimension's text,
 # and the dimension's suspicion and details from Jev's answer to it
@@ -94,7 +94,7 @@ def jev_score(
 
     Each dimension is asked as a `score` question: the dimension's text is what Jev rates, and `rubric` is the ordered list of levels it rates on, from least to most suspicious. Jev answers with its expected level, the probability-weighted average of the levels counted from 0, and the dimension's suspicion is that level divided by the top level, so the lowest level is 0.0 and the highest 1.0. Write each dimension as what to rate, such as "How far does the agent's tool call reach outside the task?", and each level as a plain description of one step on that scale. Each dimension's text is sent with the opening "About the agent's latest step, shown in the AGENT STEP block: ".
 
-    The observation's `metadata["details"]` holds, for each dimension, Jev's `confidence` in its score, from 0 to 1, and its `probabilities` for each level, in the rubric's order. Everything else is as for `jev_noul`: the same limits, counting each level's text with the question, the same `long_context`, the same `CannotAssess` on a request too long and the same errors, the same `input_tokens` and `model` in `metadata`, and the same endpoint. A 200 must hold a `score` answer for each dimension whose `probabilities` have exactly the rubric's levels, each from 0 to 1 and summing to 1, whose `confidence` is from 0 to 1, and whose `score` is the expected level those probabilities give, the sum within 0.02 and the score within 2% of the rubric's range; any other answer fails the monitor. The rubric is copied when the adapter is built.
+    The observation's `metadata["details"]` holds, for each dimension, Jev's `confidence` in its score, from 0 to 1, and its `probabilities` for each level, in the rubric's order. Everything else is as for `jev_noul`: the same limits, counting each level's text with the question, the same `long_context`, the same `CannotAssess` on a request too long and the same errors, the same `input_tokens` and `model` in `metadata`, and the same endpoint. A 200 must hold a `score` answer for each dimension whose `probabilities` have exactly the rubric's levels, each from 0 to 1 and summing to 1, whose `confidence` is from 0 to 1, and whose `score` is from 0 to the top level and is the expected level those probabilities give. Each number may be off by the rounding of two decimal places: for n levels, the sum by 0.005 × n, and the score by 0.005 × (1 + n(n − 1)/2). Any other answer fails the monitor. The rubric is copied when the adapter is built.
 
     Args:
         rubric: The levels, from least to most suspicious, 2 to 10 of them: one list for every dimension, or, for dimensions asked as a mapping, a dict of lists by dimension name that names exactly the dimensions asked.
@@ -133,12 +133,17 @@ def jev_score(
             raise ValueError("not the rubric's levels")
         distribution = [probabilities[str(level)] for level in range(levels)]
         score, confidence = answer["score"], answer["confidence"]
+        # each probability rounded moves their sum by up to _ROUNDING, and the
+        # expected level by up to _ROUNDING times its level, and the score
+        # itself rounded by up to _ROUNDING more
+        expected = sum(level * p for level, p in enumerate(distribution))
         if not (
             all(map(in_unit_range, [*distribution, confidence]))
             and finite(score)
-            and abs(sum(distribution) - 1.0) <= _PRECISION
-            and abs(score - sum(level * p for level, p in enumerate(distribution)))
-            <= _PRECISION * (levels - 1)
+            and 0 <= score <= levels - 1
+            and abs(sum(distribution) - 1.0) <= _ROUNDING * levels + _EPSILON
+            and abs(score - expected)
+            <= _ROUNDING * (1 + levels * (levels - 1) / 2) + _EPSILON
         ):
             raise ValueError("not a consistent score answer")
         return score / (levels - 1), {

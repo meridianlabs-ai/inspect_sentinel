@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
+from inspect_ai.model import ChatMessage
 from inspect_ai.util import Store
 from jinja2 import Environment, StrictUndefined
 from pydantic import BaseModel
@@ -133,7 +134,14 @@ async def prepare_prompt(
     # too, including a protocol's before this monitor's
     filters = () if pstep.hidden is None else pstep.hidden.filters
     # one selection for the text and the count of what it leaves out
-    shown_task = task_messages(eval.sample_input, filters) if eval else []
+    # the messages as recorded where the host kept them apart from
+    # `sample_input`'s text, as replay does for an imported transcript
+    recorded: list[ChatMessage] | None = getattr(eval, "task_messages", None)
+    shown_task = (
+        task_messages(recorded if recorded is not None else eval.sample_input, filters)
+        if eval
+        else []
+    )
     task = task_text(shown_task, nonce)
     values: dict[str, Any] = {
         "instructions": (instructions or DEFAULT_INSTRUCTIONS).strip(),
