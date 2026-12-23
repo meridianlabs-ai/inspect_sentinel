@@ -124,6 +124,27 @@ def test_a_call_counts_once_with_its_outcome(
     assert _totals(counts) == counted
 
 
+@pytest.mark.parametrize(
+    ("outcome", "reason", "counted"),
+    [
+        # a reply that went on with one of its tool calls rejected
+        ("proceed", None, _totals_of(1, reject=1)),
+        ("reject", None, _totals_of(1, reject=1)),
+        ("terminate", None, _totals_of(1, terminate=1)),
+        (None, "error", _totals_of(1, errors=1)),
+        (None, "client_timeout", _totals_of(1, reject=1)),
+    ],
+)
+def test_a_call_with_a_step_rejected_is_a_reject_unless_it_ended_worse(
+    outcome: str | None, reason: str | None, counted: dict[str, int]
+) -> None:
+    counts = _counts(_Clock())
+
+    counts.ended(outcome, reason, rejected=True)
+
+    assert _totals(counts) == counted
+
+
 @pytest.mark.parametrize("window", get_args(Window))
 def test_each_window_is_its_buckets_contiguous_and_ending_now(window: Window) -> None:
     clock = _Clock()
@@ -536,6 +557,21 @@ async def _rejected(traffic: _Traffic) -> None:
     await _looks_up(traffic, "Paris")
 
 
+async def _one_tool_call_rejected(traffic: _Traffic) -> None:
+    # the reply goes on with its other call, so the call's outcome is proceed
+    await traffic.asks()
+    await traffic.handler.reply(
+        reply(message(weather("Paris", "toolu_1"), weather("Oslo", "toolu_2")), id="a")
+    )
+
+
+async def _one_tool_call_rejected_and_one_terminated(traffic: _Traffic) -> None:
+    await traffic.asks()
+    await traffic.handler.reply(
+        reply(message(weather("Paris", "toolu_1"), weather("Tokyo", "toolu_2")), id="a")
+    )
+
+
 async def _sentinel_raised(traffic: _Traffic) -> None:
     with pytest.raises(RuntimeError):
         await _looks_up(traffic, "Lima")
@@ -580,6 +616,9 @@ def _rules() -> Protocol:
         (_allowed, _totals_of(1)),
         (_terminated, _totals_of(1, terminate=1)),
         (_rejected, _totals_of(1, reject=1)),
+        (_one_tool_call_rejected, _totals_of(1, reject=1)),
+        # counted once, as the worse of the two
+        (_one_tool_call_rejected_and_one_terminated, _totals_of(1, terminate=1)),
         (_sentinel_raised, _totals_of(1, errors=1)),
         (_provider_failed, _totals_of(1)),
         (_cut_off, _totals_of(1)),
