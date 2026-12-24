@@ -676,16 +676,31 @@ async def test_document_of_one_block_is_read() -> None:
             id="system prompt that is not a string or a list",
         ),
         pytest.param(
+            _system_of([{"type": "text", "text": ["Be brief."]}]),
+            "system text block whose text is not a string",
+            id="system prompt with text that is not a string",
+        ),
+        pytest.param(
             _system_message(
                 [
                     {
                         "type": "tool_addition",
-                        "tool": {"type": "tool_reference", "name": "get_weather"},
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "get_weather",
+                                "description": "The weather at a location.",
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {"location": {"type": "string"}},
+                                },
+                            },
+                        },
                     }
                 ]
             ),
             "system content of a kind that would not be read: 'tool_addition'",
-            id="system message that adds a tool",
+            id="system message that defines a tool",
         ),
     ],
 )

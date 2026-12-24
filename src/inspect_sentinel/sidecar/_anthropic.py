@@ -430,8 +430,9 @@ def _check_system(system: object) -> None:
     # among the messages can also hold blocks that add or remove tools.
     # _system() reads only the `text` of each block, and inspect_ai's Anthropic
     # converter only the text blocks of a system message. Both drop the rest
-    # without an error, while the model is sent all of it. See
-    # anthropic_system_to_texts() in inspect_ai's
+    # without an error, while the model is sent all of it. Both also read a
+    # `text` that is not a string as Python writes it, and a missing one as
+    # nothing. See anthropic_system_to_texts() in inspect_ai's
     # src/inspect_ai/agent/_bridge/anthropic_api_impl.py.
     if system is None or isinstance(system, str):
         return
@@ -444,6 +445,15 @@ def _check_system(system: object) -> None:
         if kind != "text":
             raise UnreadableError(
                 f"The request holds system content of a kind that would not be read: {kind!r}."
+            )
+        text: object = (
+            cast("dict[str, object]", block).get("text")
+            if isinstance(block, dict)
+            else None
+        )
+        if not isinstance(text, str):
+            raise UnreadableError(
+                "The request holds a system text block whose text is not a string."
             )
 
 
