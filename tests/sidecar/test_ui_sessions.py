@@ -675,3 +675,8 @@ def test_an_evals_task_is_named_only_by_a_name_that_looks_like_one(
     name: str, listed: str | None
 ) -> None:
     assert task_name(name) == listed
+
+
+def test_a_kind_needs_room_for_one_session() -> None:
+    with pytest.raises(ValueError, match="room for one"):
+        Sessions(capacity=0)

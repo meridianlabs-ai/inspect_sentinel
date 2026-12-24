@@ -542,7 +542,7 @@ class RecentEventsResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping them, as it started its UI."""
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions, calls that ended and recent decisions and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
 
     capacity: int
     """The most events the server holds. Steps and errors are held apart, each with its own share, and an older one makes way for each new one of its sort."""
@@ -621,7 +621,7 @@ class SessionsResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping them, as it started its UI."""
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions, calls that ended and recent decisions and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
 
     capacity: int
     """The most sessions of each kind the server holds. An `eval` makes way only for an `eval`, and an `agent` only for an `agent`: one with nothing in progress whose registration the server no longer holds, the one longest without a call first; where there is none such, one still registered with nothing in progress; and only then one with something in progress."""
@@ -763,7 +763,7 @@ class EndedCallsResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping them, as it started its UI."""
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions, calls that ended and recent decisions and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
 
     capacity: int
     """The most calls the server holds. An older one makes way for each new one."""
@@ -783,7 +783,7 @@ class SessionResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping sessions, as it started its UI: the same as the sessions list's. A number read from a server that began at another time is another session's."""
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers. A number read from a server that began at another time is another session's."""
 
     session: SessionInfo | None
     """The session, or None where the server holds none of that number: one never given, or one that has made way for others."""

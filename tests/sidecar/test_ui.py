@@ -1484,3 +1484,23 @@ async def test_the_ui_counts_no_call_to_an_endpoint_of_another_host(
 
     assert answered.status_code == 200
     assert answered.json() == {"since": "2026-01-02T03:04:05Z", "endpoints": None}
+
+
+@pytest.mark.anyio
+async def test_every_answer_that_gives_a_number_began_at_one_instant(
+    open_app: Starlette,
+) -> None:
+    # a server that started again numbers from 1 again, and the app tells it by
+    # the `since` of any one of these: so they must all be the same
+    async with _client(open_app, base_url=LOCAL) as client:
+        since = {
+            path: (await client.get(path)).json()["since"]
+            for path in (
+                "/api/sessions",
+                "/api/session?number=1",
+                "/api/calls/recent",
+                "/api/decisions/recent",
+            )
+        }
+
+    assert len(set(since.values())) == 1, since

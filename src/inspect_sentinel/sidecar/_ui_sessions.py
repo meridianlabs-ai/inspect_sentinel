@@ -110,7 +110,7 @@ class Sessions:
 
     Its memory is bounded: `capacity` rows of each kind, each a fixed number of counts and short checked strings. Where a kind is full, a new session takes the place of one with nothing in progress whose registration the server no longer holds, the one longest without a call first, a session that has had no call counted from when it started. Where there is none such, one that is still registered and has nothing in progress makes way, and only where every session has something in progress does the one longest without a call among them. So an eval that finished makes way before one that is setting up, and that before one that is running, and neither kind pushes out the other. Each session that made way is handed over by `taken`, so that what is kept of its samples can go with it.
 
-    Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Making way reads what the server holds now, once for each session kept past `capacity`.
+    Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Making way is more, and happens only as a session is first kept while its kind is full, never for a later call of a session kept: it reads what the server holds now, once, which is a pass over the registrations kept, over the calls that await a reply and over the kind's `capacity` sessions, still with nothing awaited.
     """
 
     def __init__(
@@ -120,20 +120,27 @@ class Sessions:
         *,
         live: Live | None = None,
         wall: Callable[[], float] = time.time,
+        since: float | None = None,
     ) -> None:
         """Start keeping now, with nothing kept.
 
         Args:
             files: The tasks registered beforehand, by name.
-            capacity: The most sessions of each kind held.
+            capacity: The most sessions of each kind held, 1 at least.
             live: Reads what the server holds now, to tell which sessions have something in progress or are still registered when one must make way. None where nothing is held.
             wall: The wall clock, in seconds since the epoch.
+            since: When keeping began, where the caller read the clock itself so that all it keeps began at one instant; None to read it now.
+
+        Raises:
+            ValueError: If `capacity` is less than 1.
         """
+        if capacity < 1:
+            raise ValueError("A kind of session needs room for one at least.")
         self._files: Mapping[str, FileTask] = files if files is not None else {}
         self._live = live
         self._taken: list[int] = []
         self._wall = wall
-        self._since = wall()
+        self._since = wall() if since is None else since
         self._capacity = capacity
         self._kept: dict[SessionKind, OrderedDict[str, SeenSession]] = {
             "eval": OrderedDict(),
@@ -376,10 +383,13 @@ class Sessions:
 
     def _make_way(self, kind: SessionKind) -> None:
         kept = self._kept[kind]
+        if len(kept) <= self._capacity:
+            return
+        # read once, however many make way: one does, as each is kept by itself
+        held, awaiting_reply = self._live() if self._live is not None else ((), ())
         while len(kept) > self._capacity:
             # the newest is the one just kept or counted, and stays
             newest = next(reversed(kept))
-            held, awaiting_reply = self._live() if self._live is not None else ((), ())
             rows = [
                 (key, row)
                 for key, row in zip(
