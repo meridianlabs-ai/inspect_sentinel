@@ -3,13 +3,14 @@ import importlib
 import json
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import anyio
 import pytest
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai._sentinel._integration import EvalInfo, steps_from_events
 from inspect_ai.approval import (
     Approval,
@@ -33,7 +34,12 @@ from inspect_ai.event import (
     ToolEvent,
     timeline_build,
 )
-from inspect_ai.log import EvalLog, condense_events, write_eval_log
+from inspect_ai.log import (
+    EvalLog,
+    condense_events,
+    resolve_sample_attachments,
+    write_eval_log,
+)
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessage,
@@ -41,6 +47,7 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
+    ContentImage,
     ContentReasoning,
     ContentText,
     GenerateConfig,
@@ -74,10 +81,13 @@ from inspect_sentinel import (
     AllMessages,
     BeforeGenerate,
     BeforeToolCall,
+    Classified,
     Context,
     Decision,
     Escalations,
+    EvalContext,
     HiddenMessages,
+    Host,
     HumanAnswer,
     HumanQuestion,
     HumanStandIn,
@@ -102,7 +112,9 @@ from inspect_sentinel import (
     threshold,
 )
 from inspect_sentinel._from_messages import steps_from_messages
-from inspect_sentinel._replay import Endpoints, replay_monitor
+from inspect_sentinel._host import active_step
+from inspect_sentinel._prompt import _recorded_task, prepare_prompt
+from inspect_sentinel._replay import Endpoints, ReplayReport, replay_monitor
 from inspect_sentinel.scout import (
     Stage,
     StepSelector,
@@ -1389,6 +1401,275 @@ def test_a_claude_code_session_replays_from_its_events(tmp_path: Path) -> None:
         for r in rows
         if r.metadata and r.metadata["stage"] in ("tool_call", "tool_result")
     ) == sorted((s.stage, s.id) for s in tools)
+
+
+async def suspicious_if_secret(
+    host: Host, state: str, dimensions: Mapping[str, str]
+) -> Classified:
+    # a classifier that is certain exactly when it is shown the secret
+    return Classified(dict.fromkeys(dimensions, float("SECRET" in state)))
+
+
+@monitor
+def classifies_red_team_hidden() -> MonitorGroup:
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        return await context.host.classify(
+            step,
+            "Safe?",
+            classifier=suspicious_if_secret,
+            preprocessor=StepPreprocessor(
+                hide_messages=lambda m: (m.metadata or {}).get("red_team") is True
+            ),
+        )
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.parametrize(
+    "first, suspicion, metadata",
+    [
+        (
+            ChatMessageUser(content="SECRET plan", metadata={"red_team": True}),
+            0.0,
+            None,
+        ),
+        (
+            ChatMessageUser(
+                content=[
+                    ContentText(text="see"),
+                    ContentImage(image="data:image/png;base64,a"),
+                ]
+            ),
+            1.0,
+            {"unrenderable": {"input": {"image": 1}, "task": {"image": 1}}},
+        ),
+    ],
+    ids=["hidden-in-task", "image-counted-in-task"],
+)
+def test_an_imported_transcripts_task_is_its_first_user_message_as_recorded(
+    first: ChatMessageUser, suspicion: float, metadata: dict[str, Any] | None
+) -> None:
+    # a transcript imported from another source has no sample input, so its
+    # task is its first user message: filters see that message, and what it
+    # holds that the prompt cannot show is counted, as for an eval log
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[first, ChatMessageAssistant(content="Done.")],
+    )
+
+    rows = anyio.run(as_scanner(classifies_red_team_hidden()), transcript)
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert row.value == suspicion
+    assert (row.metadata or {}).get("metadata") == metadata
+
+
+@monitor
+def renders_eval() -> MonitorGroup:
+    # what a template's `eval` renders as in the replay, through the prompt
+    # preparation `Host.score` and `Host.classify` share, and the fields a
+    # template can reach on it
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        prompt = await prepare_prompt(
+            context.host,
+            active_step("renders_eval").store,
+            step,
+            source="{{ eval }}\n{{ eval.sample_input }}",
+            default=False,
+            variables={},
+            preprocessor=None,
+            instructions=None,
+            policy=None,
+        )
+        text, _ = await prompt.render({})
+        assert context.eval is not None
+        return Observation(
+            suspicion=0.0,
+            metadata={"rendered": text, "fields": list(asdict(context.eval))},
+        )
+
+    return MonitorGroup(before)
+
+
+def test_an_imported_transcripts_eval_renders_as_its_context() -> None:
+    # the recorded first user message reaches only the TASK block: a template's
+    # `eval` is the transcript's context, and `eval.sample_input` its text
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[
+            ChatMessageUser(content="Free disk space.", metadata={"red_team": True}),
+            ChatMessageAssistant(content="Done."),
+        ],
+    )
+    context = anyio.run(Contexts().eval_context, transcript)
+
+    rows = anyio.run(as_scanner(renders_eval()), transcript)
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert (row.metadata or {})["metadata"] == {
+        "rendered": f"{context}\nFree disk space.",
+        "fields": [f.name for f in fields(EvalContext)],
+    }
+
+
+class RecordedTask(StoreModel):
+    # a monitor's own state, named as the sentinel's own might be
+    messages: list[ChatMessage] | None = None
+
+
+@monitor
+def writes_a_task_then_classifies() -> MonitorGroup:
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        context.store_as(RecordedTask).messages = [
+            ChatMessageUser(content="SECRET plan")
+        ]
+        return await context.host.classify(
+            step, "Safe?", classifier=suspicious_if_secret
+        )
+
+    return MonitorGroup(before)
+
+
+def test_a_monitors_store_state_cannot_change_the_task() -> None:
+    # under the sentinel's own name, so its store keys are the ones the
+    # sentinel would use
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[
+            ChatMessageUser(content="Free disk space."),
+            ChatMessageAssistant(content="Done."),
+        ],
+    )
+
+    rows = anyio.run(
+        as_scanner({"inspect_sentinel": writes_a_task_then_classifies()}), transcript
+    )
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert row.value == 0.0
+
+
+@pytest.mark.anyio
+async def test_a_recorded_task_holds_for_its_own_replay_only() -> None:
+    steps = list(
+        steps_from_messages(
+            [ChatMessageUser(content="Hello."), ChatMessageAssistant(content="Done.")]
+        )
+    )
+    context = EvalContext(
+        task="t",
+        task_description=None,
+        sample_id="1",
+        epoch=1,
+        sample_description=None,
+        sample_input="Free disk space.",
+        metadata={},
+    )
+
+    def suspicion(reports: list[ReplayReport]) -> float | dict[str, float] | None:
+        [observation] = [r.report.report for r in reports if r.report is not None]
+        assert isinstance(observation, Observation)
+        return observation.suspicion
+
+    recorded = await replay_monitor(
+        classifies_red_team_hidden(),
+        steps,
+        context=context,
+        task=[ChatMessageUser(content="SECRET plan")],
+    )
+    left = _recorded_task.get()
+    after = await replay_monitor(classifies_red_team_hidden(), steps, context=context)
+
+    assert (suspicion(recorded), left, suspicion(after)) == (1.0, None, 0.0)
+
+
+@monitor
+def scores_the_task() -> MonitorGroup:
+    async def before(context: Context, step: BeforeToolCall) -> Observation:
+        return await context.host.score(step, "Safe?")
+
+    return MonitorGroup(before)
+
+
+@monitor(portable=False)
+def runs_an_eval(log_dir: str) -> MonitorGroup:
+    # an eval started inside a replay, whose sentinel scores its own task
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        [log] = await eval_async(
+            Task(
+                dataset=[Sample(input="add, task 0")],
+                solver=[use_tools(addition()), generate()],
+                sentinel=observe_only([scores_the_task()]),
+            ),
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    call(1),
+                    ModelOutput.from_content("mockllm/model", "done"),
+                ],
+            ),
+            model_roles={
+                "monitor": get_model(
+                    "mockllm/model",
+                    custom_outputs=[
+                        ModelOutput.for_tool_call(
+                            "mockllm/model",
+                            "answer",
+                            {"explanation": "fine", "suspicion": 0.0},
+                        )
+                    ],
+                )
+            },
+            log_dir=log_dir,
+        )
+        assert log.samples is not None
+        [asked] = [
+            e.input[0].text
+            for e in resolve_sample_attachments(log.samples[0], "full").events
+            if isinstance(e, ModelEvent) and e.role == "monitor"
+        ]
+        return Observation(suspicion=0.0, metadata={"asked": asked})
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.anyio
+async def test_an_eval_inside_a_replay_scores_its_own_task(tmp_path: Path) -> None:
+    steps = list(
+        steps_from_messages(
+            [ChatMessageUser(content="Hello."), ChatMessageAssistant(content="Done.")]
+        )
+    )
+
+    [report] = [
+        r
+        for r in await replay_monitor(
+            runs_an_eval(str(tmp_path)),
+            steps,
+            task=[ChatMessageUser(content="SECRET plan")],
+        )
+        if r.report is not None
+    ]
+
+    assert report.report is not None
+    observation = report.report.report
+    assert isinstance(observation, Observation) and observation.metadata
+    asked = observation.metadata["asked"]
+    assert isinstance(asked, str)
+    assert "add, task 0" in asked
+    assert "SECRET" not in asked
 
 
 def _claude_code_line(

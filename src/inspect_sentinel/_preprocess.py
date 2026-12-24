@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -749,14 +750,14 @@ def _reviewed(step: S, original: Step) -> S:
     )
 
 
-def task_text(
+def task_messages(
     sample_input: str | Sequence[ChatMessage],
     filters: Sequence[Callable[[ChatMessage], bool]],
-    nonce: str | None,
-) -> str:
-    # the sample's input as `Host.score` shows it: its messages' text joined
-    # with newlines, each run of messages any filter matches a marker line in
-    # its place. A string input is tested as the user message it becomes
+) -> list[ChatMessage]:
+    # the messages the TASK block shows, with a placeholder for each run that
+    # any filter hides. A string input is tested as the user message it
+    # becomes. Select once and pass the result to both `task_text` and
+    # `task_dropped`, since a filter may not answer the same way twice
     messages = (
         [ChatMessageUser(content=sample_input)]
         if isinstance(sample_input, str)
@@ -766,9 +767,44 @@ def task_text(
     def hide(message: ChatMessage) -> bool:
         return any(hides(message) for hides in filters)
 
+    return _placed(messages, hide, False)
+
+
+def task_text(messages: Sequence[ChatMessage], nonce: str | None) -> str:
+    # the sample's input as `Host.score` shows it, from `task_messages`: its
+    # messages' text joined with newlines, each hidden run a marker line
     return "\n".join(
         hidden_line(len(m.hidden_ids), nonce) if isinstance(m, _Hidden) else m.text
-        for m in _placed(messages, hide, False)
+        for m in messages
+    )
+
+
+def task_dropped(messages: Sequence[ChatMessage]) -> dict[str, int]:
+    # what `task_text` leaves out of the messages it shows, with no
+    # placeholder, counted by type: content that is not text, an assistant
+    # message's tool calls and a tool message's error
+    shown = [m for m in messages if not isinstance(m, _Hidden)]
+    return dict(
+        Counter(
+            [
+                content.type
+                for m in shown
+                if not isinstance(m.content, str)
+                for content in m.content
+                if content.type != "text"
+            ]
+            + [
+                "tool_call"
+                for m in shown
+                if isinstance(m, ChatMessageAssistant)
+                for _ in m.tool_calls or []
+            ]
+            + [
+                "tool_error"
+                for m in shown
+                if isinstance(m, ChatMessageTool) and m.error is not None
+            ]
+        )
     )
 
 
