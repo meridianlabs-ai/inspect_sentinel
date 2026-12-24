@@ -128,6 +128,10 @@ def test_a_session_a_header_names_is_listed_by_a_digest_and_never_its_name() -> 
         (None, "busy", False, (0, 0, 1), "open"),
         # not the sentinel's failure: only a call
         (None, "provider_error", False, (0, 0, 0), "open"),
+        # counted once, as the Calls chart counts it: a run ended, or a call
+        # not judged, after a step of the call was rejected
+        ("terminate", None, True, (0, 1, 0), "terminated"),
+        (None, "judging_timeout", True, (0, 0, 1), "open"),
     ],
 )
 def test_a_call_is_counted_by_how_it_ended(
@@ -220,6 +224,17 @@ def test_a_later_attempt_at_a_sample_adds_to_its_row_and_opens_it_again() -> Non
     assert (row.attempt, row.calls, row.terminated, row.state) == (2, 3, 1, "open")
 
 
+def test_an_earlier_attempts_late_call_does_not_end_the_latest() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "proceed", None)
+    totals.ended(None, _sample(attempt="attempt_2", attempt_number=2), "proceed", None)
+    # a call of the first attempt, refused because that attempt was ended
+    totals.ended(None, _sample(), "terminate", None)
+
+    (row,) = _rows(totals)
+    assert (row.attempt, row.calls, row.terminated, row.state) == (2, 3, 1, "open")
+
+
 def test_a_sample_its_eval_ended_is_finished_whatever_ends_after() -> None:
     totals, _ = _totals()
     totals.ended(None, _sample(), "proceed", None)
@@ -266,6 +281,15 @@ def test_a_call_whose_run_is_not_a_sessions_is_in_no_row(run: str | None) -> Non
     totals.ended(run, None, None, "unreadable")
 
     assert (read_runs(totals).total, _rows(totals)) == (0, [])
+
+
+def test_a_call_no_eval_names_is_never_added_to_a_samples_row() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "proceed", None)
+    # the sample's own key, from a call whose header didn't pass its check
+    totals.ended("sample:sample_123", None, "terminate", None)
+
+    assert [(row.calls, row.state) for row in _rows(totals)] == [(1, "open")]
 
 
 @pytest.mark.anyio

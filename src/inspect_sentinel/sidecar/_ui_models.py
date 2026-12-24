@@ -615,7 +615,7 @@ class SeenRun(BaseModel):
     """How many of its calls ended, every attempt at a sample counted together."""
 
     rejected: int
-    """How many of those the sentinel rejected, or rejected a step of."""
+    """How many of those the sentinel rejected, or rejected a step of, and that aren't counted in `terminated` or `errors`: a call is counted in one of the three at most, as the Calls chart counts it."""
 
     terminated: int
     """How many of those ended with the sentinel ending the run, or were refused because it had."""

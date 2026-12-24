@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Final, Literal
 
 from .._context import InspectSample
-from ._ui_calls import ERRORS
+from ._ui_calls import call_mark
 from ._ui_recent import plain_id
 from ._ui_tasks import task_name
 
@@ -16,6 +16,9 @@ MAX_RUNS: Final = 500
 
 SESSION_DIGITS: Final = 8
 """How many hex digits a session is told apart by."""
+
+_SESSION_KEYS: Final = ("header:", "header-digest:", "opening:")
+# how the server's key for a run no eval names begins
 
 _HEX: Final = re.compile(r"[0-9a-f]+", re.ASCII)
 
@@ -57,7 +60,7 @@ class SeenRun:
     """How many of its calls ended, every attempt at a sample counted together."""
 
     rejected: int
-    """How many of those the sentinel rejected, or rejected a step of."""
+    """How many of those the sentinel rejected, or rejected a step of, and that aren't counted in `terminated` or `errors`: a call is counted in one of the three at most, as the Calls chart counts it."""
 
     terminated: int
     """How many of those ended with the sentinel ending the run, or were refused because it had."""
@@ -137,8 +140,13 @@ class RunTotals:
             judging_time: How long the sentinel spent judging the call, in seconds, for a call it judged.
             rejected: Whether the sentinel decided `reject` of any step of the call.
         """
-        key = f"sample:{sample.sample_uuid}" if sample is not None else run
-        if key is None:
+        if sample is not None:
+            key = f"sample:{sample.sample_uuid}"
+        elif run is not None and run.startswith(_SESSION_KEYS):
+            key = run
+        else:
+            # a call no eval's checked header names is only ever a session's:
+            # never added to a sample's row, whatever its run is called
             return
         kept = self._kept.get(key)
         if kept is None:
@@ -149,15 +157,19 @@ class RunTotals:
         if sample is not None:
             attempt = max(sample.attempt_number, attempt or 0)
         state: RunState = kept.state
-        if state != "finished":
+        # an earlier attempt's call that ends late says nothing of the latest
+        if state != "finished" and (
+            sample is None or sample.attempt_number >= (kept.attempt or 0)
+        ):
             state = "terminated" if outcome == "terminate" else "open"
+        mark = call_mark(outcome, reason, rejected)
         self._kept[key] = replace(
             kept,
             attempt=attempt,
             calls=kept.calls + 1,
-            rejected=kept.rejected + (outcome == "reject" or rejected),
-            terminated=kept.terminated + (outcome == "terminate"),
-            errors=kept.errors + (outcome is None and reason in ERRORS),
+            rejected=kept.rejected + (mark == "reject"),
+            terminated=kept.terminated + (mark == "terminate"),
+            errors=kept.errors + (mark == "errors"),
             judging_time=kept.judging_time + _seconds(judging_time),
             last_call=self._wall(),
             state=state,

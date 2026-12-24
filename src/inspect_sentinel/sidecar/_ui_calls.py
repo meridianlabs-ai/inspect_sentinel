@@ -4,7 +4,7 @@ from array import array
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from ._ui_models import Window
 
@@ -26,6 +26,31 @@ RING_LENGTH: Final = max(count * span for count, span in WINDOWS.values()) // (
 
 ERRORS: Final = frozenset({"error", "judging_timeout", "busy"})
 """The reasons a call was not judged that are the sentinel's own failures, which the chart counts as errors. A call not judged for another reason, as the provider failed or the client went, is only a call."""
+
+
+CallMark = Literal["terminate", "errors", "reject"]
+"""What a call that ended is counted under, where it is counted under more than the calls."""
+
+
+def call_mark(
+    outcome: str | None, reason: str | None, rejected: bool
+) -> CallMark | None:
+    """What a call that ended is counted under: at most one of terminate, errors and reject, the first that holds.
+
+    Its outcome is `terminate`; it was not judged for one of `ERRORS`; its outcome is `reject` or the sentinel rejected a step of it. So a reply that went on with one of its tool calls rejected, whose outcome is `proceed`, counts as a reject, and a call the sentinel ended its run at after rejecting a step counts as a terminate only.
+
+    Args:
+        outcome: What a decided call came to: `proceed`, `reject` or `terminate`.
+        reason: Why a call that wasn't decided was not judged.
+        rejected: Whether the sentinel decided `reject` of any step of the call.
+    """
+    if outcome == "terminate":
+        return "terminate"
+    if outcome is None and reason in ERRORS:
+        return "errors"
+    if outcome == "reject" or rejected:
+        return "reject"
+    return None
 
 
 TIME_EDGES: Final = tuple(10.0 ** (tenth / 10) for tenth in range(-30, 31))
@@ -181,11 +206,12 @@ class CallCounts:
             self._errors[slot] = 0
             self._judging[slot * TIME_BINS : (slot + 1) * TIME_BINS] = _NO_TIMES
         self._calls[slot] += 1
-        if outcome == "terminate":
+        mark = call_mark(outcome, reason, rejected)
+        if mark == "terminate":
             self._terminate[slot] += 1
-        elif outcome is None and reason in ERRORS:
+        elif mark == "errors":
             self._errors[slot] += 1
-        elif outcome == "reject" or rejected:
+        elif mark == "reject":
             self._reject[slot] += 1
         if judging_time is not None:
             self._judging[slot * TIME_BINS + time_bin(judging_time)] += 1
