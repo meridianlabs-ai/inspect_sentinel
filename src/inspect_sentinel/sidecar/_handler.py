@@ -165,6 +165,7 @@ from ._state import (
     EndedOn,
     Held,
     Issued,
+    KeptTask,
     Made,
     MemoryState,
     NotJudged,
@@ -961,6 +962,10 @@ class Handler:
             awaiting_review=self._judged_now.waiting_for_person(),
             max_agent_calls=self._judged_now.limit,
         )
+
+    def held_tasks(self) -> tuple[Mapping[str, FileTask], list[KeptTask]]:
+        """The tasks the handler holds now, for the health UI: those registered beforehand, by name, and those evals registered that are still kept. Reading them renews no registration, waits for nothing, and holds up no call."""
+        return self._tasks, self._state.kept_tasks()
 
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.

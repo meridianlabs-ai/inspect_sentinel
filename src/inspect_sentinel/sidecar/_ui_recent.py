@@ -78,10 +78,11 @@ def _cut(name: str) -> str:
     return name[:MAX_NAME]
 
 
-def _call_id(call_id: str | None) -> str | None:
-    if call_id is None or _CALL_ID.fullmatch(call_id) is None:
+def plain_id(id: str | None) -> str | None:
+    """An id as the health UI shows it: itself if it is 1 to 128 letters, digits, `_`, `.`, `:` and `-`, and otherwise None, so that no other text is shown as an id."""
+    if id is None or _CALL_ID.fullmatch(id) is None:
         return None
-    return call_id
+    return id
 
 
 class RecentEvents:
@@ -177,7 +178,7 @@ class RecentEvents:
                 decided_by=decided_by,
                 monitors=tuple(monitors),
                 judging_time=judging_time,
-                call_id=_call_id(call_id),
+                call_id=plain_id(call_id),
             )
         )
 
@@ -208,7 +209,7 @@ class RecentEvents:
                 decided_by=None,
                 monitors=(),
                 judging_time=None,
-                call_id=_call_id(call_id),
+                call_id=plain_id(call_id),
             )
         )
 

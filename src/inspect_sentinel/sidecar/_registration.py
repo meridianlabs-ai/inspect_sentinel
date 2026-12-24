@@ -125,6 +125,11 @@ class RegisteredTask:
         self.sample_ids = set(self.registration.sample_ids)
         self.held = _bytes(self.registration)
 
+    @property
+    def in_progress(self) -> int:
+        """How many runs of the task's samples are counted as in progress."""
+        return len(self._sample_of)
+
     def keep_from(self, before: RegisteredTask) -> None:
         """Keep what the registration this one replaces held of the samples this one still names: their facts, their runs in progress, and which were freed or are kept until expiry."""
         named = self.sample_ids

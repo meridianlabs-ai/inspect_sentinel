@@ -534,6 +534,52 @@ class RecentEventsResponse(BaseModel):
     """The events held, the latest first, `capacity` at most."""
 
 
+class HeldTask(BaseModel):
+    """One row of the Tasks page: a task the server holds, by its name and counts. It holds nothing a sentinel is told of the task: no description, sample input, sample id or metadata, and no token, run or file path."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    task: str | None
+    """The task's name. A `file` task's is as the tasks file gave it, its first 200 characters at most. An `eval` task's is as the eval's registration gave it, and None where it doesn't look like a name: anything but 1 to 200 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`."""
+
+    source: Literal["file", "eval"]
+    """`file` for a task registered beforehand, in a file of the server's tasks folder. `eval` for one an eval registered as it started."""
+
+    eval_id: str | None
+    """The id of the eval that registered the task. None for a `file` task, and where the id doesn't look like one: anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`."""
+
+    samples: int
+    """How many samples the task has: those a `file` task lists, or those the eval said it runs, with any a sample's own registration added since."""
+
+    epochs: int | None
+    """How many epochs the eval runs each sample. None for a `file` task, which doesn't say."""
+
+    runs_in_progress: int | None
+    """How many runs of the task's samples the server counts as in progress now: those that completed a sample's registration or made a request, and haven't ended. A run of a sample registered without naming its run isn't counted. None for a `file` task, whose runs the server doesn't count."""
+
+    last_used: AwareDatetime | None
+    """When the task was last named: registered, looked up for a request or a sample's registration, or let go by a call that had waited for a person's answer. None for a `file` task."""
+
+    expires_in: float | None
+    """How long the server keeps the registration if nothing names the task again, in seconds, counted down from when it was last named. None for a `file` task, which is never dropped, and while a call waiting for a person's answer keeps the registration."""
+
+
+class TasksResponse(BaseModel):
+    """The tasks the server holds now, as the Tasks page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    total: int
+    """How many tasks the server holds, those past the 500 listed among them."""
+
+    tasks: list[HeldTask]
+    """The tasks, 500 at most: those of the tasks folder first, by name, then those evals registered, the one named latest first."""
+
+
 class ModelUse(BaseModel):
     """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
 
@@ -654,6 +700,7 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/calls": CallsResponse,
     "/decisions": DecisionsResponse,
     "/decisions/recent": RecentEventsResponse,
+    "/tasks": TasksResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
     "/endpoints": EndpointsResponse,

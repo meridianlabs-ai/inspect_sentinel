@@ -827,6 +827,29 @@ class Pinned:
     """The proxy's ids for the exchanges of every attempt at the request. Their records are kept, because `request_result` reads them all, including those of tries before the one that asked the person."""
 
 
+@dataclass(frozen=True)
+class KeptTask:
+    """A task an eval registered, as the state keeps it at one moment."""
+
+    eval_id: str
+    """The eval that registered it."""
+
+    task: str
+    """The task's name."""
+
+    idle: float
+    """How long ago it was last named, in seconds: registered, looked up for a request, or let go by a call paused for a person."""
+
+    expiry: float
+    """How long it is kept once nothing names it, in seconds."""
+
+    pinned: bool
+    """Whether a call paused for a person keeps it past its expiry."""
+
+    registered: RegisteredTask
+    """What the registration holds."""
+
+
 class State(Protocol):
     """Where the sidecar keeps runs, the requests awaiting a reply, and what was recorded for each request.
 
@@ -864,6 +887,10 @@ class State(Protocol):
 
     def held_count(self) -> int:
         """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them. Synchronous, so that it can be read in one step with the handler's own counts."""
+        ...
+
+    def kept_tasks(self) -> list[KeptTask]:
+        """Each task an eval registered that is kept now, in no order. Asking renews none of them. Synchronous, so that they are read in one step."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -1059,6 +1086,21 @@ class MemoryState:
 
     def held_count(self) -> int:
         return self._held.count()
+
+    def kept_tasks(self) -> list[KeptTask]:
+        self._expire_tasks()
+        now = time.monotonic()
+        return [
+            KeptTask(
+                eval_id=eval_id,
+                task=task,
+                idle=max(0.0, now - used),
+                expiry=expiry,
+                pinned=(eval_id, task) in self._pinned_tasks,
+                registered=registered,
+            )
+            for (eval_id, task), (used, expiry, registered) in self._tasks.items()
+        ]
 
     async def pin(self, pinned: Pinned) -> None:
         self._runs.pin(pinned.run)

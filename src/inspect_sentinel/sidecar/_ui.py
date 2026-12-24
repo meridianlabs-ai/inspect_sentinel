@@ -31,6 +31,7 @@ from ._ui_api import (
     read_monitors,
     read_recent,
     read_status,
+    read_tasks,
 )
 from ._ui_auth import (
     LOGIN_PATH,
@@ -259,6 +260,7 @@ def ui_app(
                 lambda window: read_calls(counts, window),
                 lambda: read_decisions(decisions),
                 lambda: read_recent(recent),
+                lambda: read_tasks(handler),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
                 lambda: read_endpoint_calls(endpoints, configuration.process.started),
