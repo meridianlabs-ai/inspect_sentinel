@@ -1,6 +1,6 @@
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Literal, get_args
 
@@ -17,8 +17,8 @@ MAX_CALLS: Final = 500
 MAX_STEPS: Final = 32
 """The most steps kept of one call: the first it judged, and then those it began and didn't judge. A later one isn't kept, and the call says how many there were."""
 
-MAX_EVENTS: Final = 256
-"""The most Decisions-page events one call is found by: the first of them."""
+MAX_EVENTS: Final = 32
+"""The most Decisions-page events one call is found by: the first of them. The Decisions page holds 500 events in all, so more for one call would mostly be of events it no longer lists."""
 
 StepAction = Literal["proceed", "modify", "reject", "terminate"]
 """The action of a step's decision, as the Decisions table counts them."""
@@ -136,7 +136,7 @@ class EndedCalls:
 
     Its steps are kept with it, for the call's own page. Each step judged is noted on the call's `Tried` as it is judged (`judged`), and taken from there as the call ends, so a call that never ends here leaves nothing behind but what its `Tried` holds.
 
-    Its memory is bounded: `capacity` rows of a few short checked strings and numbers, `MAX_STEPS` steps each of `MAX_MONITORS` monitors' paths and scores, and `MAX_EVENTS` numbers, an older call making way for each new one. Keeping a call is one append, with nothing awaited and no lock, and nothing in it can raise.
+    Its memory is bounded, an older call making way for each new one: `capacity` rows, each a few short checked strings and numbers, `MAX_EVENTS` numbers, and `MAX_STEPS` steps of `MAX_MONITORS` monitors' scores each. The steps are most of it. With the defaults that is 500 × 32 × 20, 320,000 scores or some tens of megabytes, at the very most: only if every call held judged 32 steps with 20 monitors reporting on each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. A monitor's path is one string shared by all its scores, not a copy in each. Which call an event is of is kept as the calls are, not worked out as it is asked. Keeping a call is one append and a few dictionary entries, with nothing awaited and no lock, and nothing in it can raise.
     """
 
     def __init__(
@@ -165,6 +165,8 @@ class EndedCalls:
         self._kept: deque[EndedCall] = deque(maxlen=capacity)
         self._capacity = capacity
         self._total = 0
+        # the call each event is of, for the events of the calls held
+        self._of_events: dict[int, int] = {}
 
     @property
     def since(self) -> float:
@@ -201,6 +203,10 @@ class EndedCalls:
             event: The number of the Decisions-page event the step is, where it is one.
         """
         detail = tried.detail
+        # a try discarded for another try of its call is no call of its own,
+        # and nothing would take what was noted of it
+        if tried.forgotten:
+            return
         if detail is None:
             detail = tried.detail = CallDetail()
         if event is not None and len(detail.events) < MAX_EVENTS:
@@ -265,6 +271,12 @@ class EndedCalls:
                 steps.append(CallStep(begun.stage, False, None, None, (), None))
         if event is not None and len(events) < MAX_EVENTS:
             events.append(event)
+        if len(self._kept) == self._kept.maxlen and self._kept:
+            # the call about to make way takes its events with it
+            for gone in self._kept[0].events:
+                self._of_events.pop(gone, None)
+        for kept in events:
+            self._of_events[kept] = self._total
         self._kept.append(
             EndedCall(
                 number=self._total,
@@ -308,9 +320,9 @@ class EndedCalls:
                 return call
         return None
 
-    def of_events(self) -> dict[int, int]:
-        """The number of the call each Decisions-page event is of, for the events of the calls held."""
-        return {event: call.number for call in self._kept for event in call.events}
+    def of_events(self) -> Mapping[int, int]:
+        """The number of the call each Decisions-page event is of, for the events of the calls held. It is kept as calls are, and is not to be changed."""
+        return self._of_events
 
 
 def _outcome(outcome: str | None) -> Outcome | None:

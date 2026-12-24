@@ -1500,6 +1500,8 @@ async def test_every_answer_that_gives_a_number_began_at_one_instant(
                 "/api/session?number=1",
                 "/api/calls/recent",
                 "/api/decisions/recent",
+                "/api/sample?number=1",
+                "/api/call?number=1",
             )
         }
 

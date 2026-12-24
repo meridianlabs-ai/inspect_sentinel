@@ -803,7 +803,7 @@ class SampleResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping sessions, as it started its UI: the same as the sessions list's. A number read from a server that began at another time is another sample's."""
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers. A number read from a server that began at another time is another sample's."""
 
     sample: SeenSample | None
     """The sample, or None where the server holds none of that number: one never given, or one that has made way for others."""
@@ -848,7 +848,7 @@ class CallResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping sessions, as it started its UI: the same as the sessions list's. A number read from a server that began at another time is another call's."""
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers. A number read from a server that began at another time is another call's."""
 
     call: EndedCall | None
     """The call, or None where the server holds none of that number: one never given, or one that has made way for others."""

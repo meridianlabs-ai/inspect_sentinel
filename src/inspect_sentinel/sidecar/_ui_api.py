@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from typing import get_args
 
@@ -139,7 +139,7 @@ def read_recent(
     events: RecentEvents, calls: EndedCalls | None = None
 ) -> RecentEventsResponse:
     # the call each event is of, where it has ended and is still held
-    of = calls.of_events() if calls is not None else {}
+    of: Mapping[int, int] = calls.of_events() if calls is not None else {}
     return RecentEventsResponse(
         since=datetime.fromtimestamp(events.since, timezone.utc),
         capacity=events.capacity,

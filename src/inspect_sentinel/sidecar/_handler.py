@@ -2151,8 +2151,10 @@ class Handler:
             attempt.end_logged = True
             if attempt.where is not None:
                 self._log_discarded(attempt.where, judging, into, operation is not None)
-        # nor is it in the sample's totals
+        # nor is it in the sample's totals, nor a call of its own with steps
+        # for the health UI to show: what was noted of its steps goes with it
         judging.attempt.tried.forgotten = True
+        judging.attempt.tried.detail = None
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
 
     def _log_discarded(

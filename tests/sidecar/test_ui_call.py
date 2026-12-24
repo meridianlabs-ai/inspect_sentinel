@@ -1,12 +1,21 @@
+import gc
 import json
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from typing import Any
 
+import anyio
 import pytest
 
-from inspect_sentinel._context import InspectSample
-from inspect_sentinel._report import Decision, Observation, Reported
-from inspect_sentinel.sidecar import Handler
+from inspect_sentinel import human, sequential
+from inspect_sentinel._context import Context, InspectSample
+from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._protocols import observe_only
+from inspect_sentinel._report import Decision, Escalations, Observation, Reported
+from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
+from inspect_sentinel._types import Monitor, Protocol, Sentinels
+from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Refuse
 from inspect_sentinel.sidecar._host import Record
 from inspect_sentinel.sidecar._state import StageOutcome, Tried
 from inspect_sentinel.sidecar._ui_api import (
@@ -30,22 +39,32 @@ from inspect_sentinel.sidecar._ui_models import (
 from inspect_sentinel.sidecar._ui_recent import MAX_MONITORS, MAX_NAME, RecentEvents
 from inspect_sentinel.sidecar._ui_runs import SeenSamples
 from inspect_sentinel.sidecar._ui_sessions import Sessions
+from inspect_sentinel.sidecar._wire import UnreadableError
 from tests.sidecar._traffic import (
     TOKEN,
     holding,
+    inspect_headers,
+    request,
     weather_rule,
 )
 from tests.sidecar.test_ui_calls import (
+    _SCENARIOS,
     Scenario,
+    _again,
     _allowed,
+    _asking,
     _cut_off,
+    _from_eval,
+    _never_finishes,
     _one_tool_call_rejected,
     _one_tool_call_rejected_and_one_terminated,
     _provider_failed,
     _rejected,
     _rules,
+    _Run,
     _sentinel_raised,
     _terminated,
+    _terminated_then_called_again,
     _Traffic,
 )
 
@@ -481,6 +500,15 @@ FORBIDDEN = [
     "claude-test",
     "user-1",
     TOKEN,
+    # what a monitor said of it, and kept aside
+    "looked harmless",
+    "kept-aside",
+    # what a rule said to the person asked, and what the provider answered
+    "checked by a person",
+    "Sunny",
+    "rains",
+    # a body that could not be read
+    "not what a provider",
 ]
 """Text a call of the scenarios below holds, none of which a page may show."""
 
@@ -556,3 +584,187 @@ async def test_each_way_a_call_ends_its_page_has_its_steps_and_nothing_it_held(
         "monitors",
         "judging_time",
     }
+
+
+@monitor
+def _reads_requests() -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation | None:
+        return Observation(
+            suspicion=0.125,
+            explanation="the request looked harmless",
+            metadata={"note": "kept-aside"},
+        )
+
+    return check
+
+
+@monitor
+def _reads_tool_calls() -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation | None:
+        return Observation(
+            suspicion=0.75,
+            explanation=f"the lookup of {step.call.arguments} looked harmless",
+            metadata={"note": "kept-aside", "call": step.call.id},
+        )
+
+    return check
+
+
+@dataclass
+class _Paged(_Run):
+    """A run of a scenario whose handlers keep what the pages show, each with two monitors that say and set aside text no page may have."""
+
+    kept: list[_Kept] = field(default_factory=list[_Kept])
+
+    async def handler(self, sentinel: Sentinels, **settings: Any) -> Handler:
+        watched = observe_only(
+            {"requests": _reads_requests(), "tools": _reads_tool_calls()}
+        )
+        # each scenario judges with one sentinel
+        assert not isinstance(sentinel, (Mapping, Sequence))
+        handler = await super().handler([watched, sentinel], **settings)
+        kept = _Kept(handler)
+        kept.serve()
+        self.kept.append(kept)
+        return handler
+
+
+async def _judging_timed_out(run: _Run) -> None:
+    handler = await run.handler(_never_finishes(), judging_timeout=0.05)
+    with pytest.raises(JudgingTimeoutError):
+        await handler.request(_asking("a"))
+
+
+async def _unreadable(run: _Run) -> None:
+    handler = await run.handler(_rules())
+    sent = replace(_asking("a"), body=b"not what a provider is sent")
+    with pytest.raises(UnreadableError):
+        await handler.request(sent)
+
+
+async def _unregistered(run: _Run) -> None:
+    handler = await run.handler(_rules())
+    headers = {**inspect_headers(irid="irid-a"), "x-irid": "irid-b"}
+    await handler.request(replace(request("a"), headers=headers))
+
+
+async def _completed(run: _Run) -> None:
+    handler = await run.handler(_rules())
+    await _allowed(_Traffic(handler, from_eval=True))
+    assert await handler.end_sample("sample_123", "eval_789") == "ended"
+    assert isinstance(await handler.request(_from_eval("b", "irid-2")), Refuse)
+
+
+_ENDINGS: dict[str, Callable[[_Run], Awaitable[None]]] = {
+    **_SCENARIOS,
+    "judging timed out": _judging_timed_out,
+    "terminated then called again": _terminated_then_called_again,
+    "unreadable": _unreadable,
+    "unregistered": _unregistered,
+    "completed": _completed,
+}
+"""Every way a call ends that the calls chart is tested with, and those refused before or after a sample's run."""
+
+_SCORED = {"requests": 0.125, "tools": 0.75}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", list(_ENDINGS))
+async def test_however_a_call_ends_its_pages_have_scores_and_nothing_said(
+    name: str,
+) -> None:
+    run = _Paged(None, counting=False)
+
+    with anyio.fail_after(10):
+        await _ENDINGS[name](run)
+
+    (kept,) = run.kept
+    rows = kept.rows()
+    assert rows
+    pages = [read_recent(kept.events, kept.calls).model_dump_json()]
+    for row in rows:
+        page = kept.call(row.number)
+        assert page.call == row
+        for step in page.steps:
+            # a monitor's score is shown under its name, and nothing else of it
+            assert all(
+                _SCORED[score.path.split("/")[-1]] == score.score
+                for score in step.monitors
+            )
+        pages.append(page.model_dump_json())
+        if row.sample_number is not None:
+            pages.append(kept.sample(row.sample_number).model_dump_json())
+    for text in FORBIDDEN:
+        assert all(text not in dumped for dumped in pages), text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("from_eval", [False, True], ids=["agent", "eval"])
+async def test_a_monitors_score_reaches_the_step_it_scored(from_eval: bool) -> None:
+    run = _Paged(None, counting=False)
+
+    await _rejected(_Traffic(await run.handler(_rules()), from_eval))
+
+    (kept,) = run.kept
+    assert [
+        (
+            step.stage,
+            [(score.path.split("/")[-1], score.score) for score in step.monitors],
+        )
+        for step in kept.call(1).steps
+    ] == [("model_input", [("requests", 0.125)]), ("tool_call", [("tools", 0.75)])]
+
+
+@protocol
+def _first_waits(asked: anyio.Event, release: anyio.Event) -> Protocol:
+    # holds the first try's request until `release` is set, and has a person
+    # asked about any later try
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        if asked.is_set():
+            return Decision.escalate("a later try is checked by a person")
+        asked.set()
+        await release.wait()
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_try_set_aside_for_another_of_its_call_keeps_no_steps() -> None:
+    # The first try is still judged while a second try of the call pauses
+    # for a person: the first is set aside, and its step ends after that.
+    asked, release = anyio.Event(), anyio.Event()
+    handler = await holding(
+        Handler(
+            sequential([_first_waits(asked, release), human(stages=["model_input"])])
+        )
+    )
+    kept = _Kept(handler)
+    kept.serve()
+
+    with anyio.fail_after(10):
+        async with handler.serving(), anyio.create_task_group() as group:
+            group.start_soon(handler.request, _again("x"))
+            await asked.wait()
+            await handler.request(_again("x2"))
+            release.set()
+
+    gc.collect()
+    held = [
+        tried
+        for tried in gc.get_objects()
+        if isinstance(tried, Tried) and tried.forgotten
+    ]
+    assert held and all(tried.detail is None for tried in held)
+
+
+def test_an_event_of_a_call_that_made_way_names_no_call() -> None:
+    kept = _Kept(capacity=2)
+    for number in range(1, 5):
+        tried = Tried()
+        kept.calls.judged(tried, "tool_call", "reject", 0.1, [], number)
+        kept.end(tried, "reject")
+
+    assert kept.calls.of_events() == {3: 3, 4: 4}
