@@ -457,24 +457,24 @@ The first drawing had a "File / eval" column that named the tasks file each file
 
 The Tasks page reads `GET /api/tasks`. Like every route here, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, read afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
 
-**Shape.** `total`, how many tasks the server holds; and `tasks`, 500 at most: the evals' tasks first, the one named latest first, then the folder's tasks by name. Each has:
+**Shape.** `total`, how many tasks the server holds; and `tasks`, 500 at most: the folder's tasks first, by name, then the evals' tasks, the one named latest first. The folder's come first because the operator chose how many there are, while anything that reaches the endpoint for evals can register a task: listed last, registrations can never push the operator's own tasks off the page. Each has:
 
 | Field | What it is |
 |---|---|
-| `task` | The task's name. A file's task: its first 200 characters at most. An eval's task: `null` where the name is anything but 1 to 200 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`. |
+| `task` | The task's name. A file's task: its first 200 characters at most. An eval's task: `null` where the name is anything but 1 to 128 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`, or reads as a file's path: it starts or ends with `/`, or has `//` or a `..` part. |
 | `source` | `file` or `eval`. |
 | `eval_id` | The id of the eval that registered it; `null` for a file's task, and where the id is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. |
 | `samples` | How many samples a file's task lists, or how many the eval said it runs, with any a sample's own registration added since. |
 | `epochs` | How many epochs the eval runs each sample; `null` for a file's task. |
 | `runs_in_progress` | The runs of the task's samples that completed a sample's registration or made a request and haven't ended, as the server counts them to know when to free a sample's facts. A run of a sample registered without naming its run isn't counted, as nothing says when it ends. `null` for a file's task, whose runs the server doesn't count. |
-| `last_used` | When the task was last named, in UTC: registered, or looked up for a request or a sample's registration. `null` for a file's task. |
+| `last_used` | When the task was last named, in UTC: registered, looked up for a request or a sample's registration, or let go by a call that had waited for a person's answer. `null` for a file's task. |
 | `expires_in` | How many seconds the registration is kept if nothing names the task again. `null` for a file's task, and while a call waiting for a person's answer keeps the registration past its expiry. |
 
 One task registered by two evals is two rows, as the server keeps one registration for each.
 
 **Never sent.** A task's description and metadata; a sample's id, description, input and metadata; an eval's token; a run's uuid; the path of a tasks file. These are what a sentinel is told of a task, or what proves an eval is itself, and the page has no use for them. The task's name and the eval's id are sent. Whoever runs the eval or writes the tasks file chooses them, and the agent being monitored does not. But the server takes a first registration from anything that can reach its endpoint for evals, so what an eval registered is shown only if it looks like what it should be: a name that looks like a task's name, as inspect_ai names one, and an id that looks like an id. Anything else is left out and the row says so, so that a registration can't put prose on the screen. A file's task is the operator's own, and its name is only cut.
 
-**Memory and cost.** Nothing new is kept: the route reads what the server holds to judge requests. Reading it renews no registration, so a page left open keeps no task alive, and it waits for nothing. A row is a few counts, and there are 500 at most.
+**Memory and cost.** Nothing new is kept: the route reads what the server holds to judge requests. Reading it renews no registration, so a page left open keeps no task alive, and it waits for nothing. A row is a few counts the server already keeps, none of them worked out by walking a task's samples or runs, and there are 500 at most. Each read does look once at every registration the server keeps, 1000 at most by default, to drop the expired and sort the rest.
 
 ## Configuration
 

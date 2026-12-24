@@ -13,10 +13,24 @@ MAX_TASKS: Final = 500
 MAX_TASK_NAME: Final = 200
 """The most characters listed of a task's name."""
 
-_TASK_NAME: Final = re.compile(r"[A-Za-z0-9_.:/@+-]{1,200}", re.ASCII)
+MAX_EVAL_TASK_NAME: Final = 128
+"""The most characters an eval's task's name may have to be listed."""
+
+_TASK_NAME: Final = re.compile(r"[A-Za-z0-9_.:/@+-]{1,128}", re.ASCII)
 # what a task's name looks like, as inspect_ai names one: an eval's task whose
 # name is anything else is listed without it, as anything that reaches the
 # endpoint for evals can register a task
+
+
+def task_name(name: str) -> str | None:
+    """An eval's task's name if it looks like one, and otherwise None: letters, digits and `_.:/@+-`, `MAX_EVAL_TASK_NAME` at most, and nothing that reads as a file's path, which starts with `/` or has an empty or `..` part."""
+    if not _TASK_NAME.fullmatch(name):
+        return None
+    parts = name.split("/")
+    if "" in parts or ".." in parts:
+        return None
+    return name
+
 
 TaskSource = Literal["file", "eval"]
 
@@ -26,7 +40,7 @@ class TaskRow:
     """One task the server holds, as the health UI's Tasks page lists it: its name and counts, and nothing a sentinel is told of it."""
 
     task: str | None
-    """The task's name, `MAX_TASK_NAME` characters at most; None for an eval's task whose name doesn't look like one."""
+    """The task's name: a file's task's cut to `MAX_TASK_NAME` characters, an eval's task's as `task_name` passes it; None for an eval's task whose name doesn't look like one."""
 
     source: TaskSource
     """`file` for a task registered beforehand in the tasks folder, `eval` for one an eval registered."""
@@ -60,22 +74,9 @@ def task_rows(
         kept: The tasks evals registered that are kept now.
 
     Returns:
-        How many tasks are held, and their rows, `MAX_TASKS` at most: the evals' tasks first, the one named latest first, then the files' tasks by name.
+        How many tasks are held, and their rows, `MAX_TASKS` at most: the files' tasks first, by name, as the operator chose how many there are, then the evals' tasks, the one named latest first. So tasks that evals register never push a file's task off the list.
     """
     rows = [
-        TaskRow(
-            task=task.task if _TASK_NAME.fullmatch(task.task) else None,
-            source="eval",
-            eval_id=plain_id(task.eval_id),
-            samples=len(task.registered.sample_ids),
-            epochs=task.registered.registration.epochs,
-            runs_in_progress=sum(len(runs) for runs in task.registered.runs.values()),
-            idle=task.idle,
-            expires_in=None if task.pinned else max(0.0, task.expiry - task.idle),
-        )
-        for task in sorted(kept, key=lambda task: (task.idle, task.task, task.eval_id))
-    ]
-    rows.extend(
         TaskRow(
             task=name[:MAX_TASK_NAME],
             source="file",
@@ -87,5 +88,18 @@ def task_rows(
             expires_in=None,
         )
         for name, task in sorted(files.items())
+    ]
+    rows.extend(
+        TaskRow(
+            task=task_name(task.task),
+            source="eval",
+            eval_id=plain_id(task.eval_id),
+            samples=len(task.registered.sample_ids),
+            epochs=task.registered.registration.epochs,
+            runs_in_progress=task.registered.in_progress,
+            idle=task.idle,
+            expires_in=None if task.pinned else max(0.0, task.expiry - task.idle),
+        )
+        for task in sorted(kept, key=lambda task: (task.idle, task.task, task.eval_id))
     )
     return len(rows), rows[:MAX_TASKS]

@@ -161,7 +161,7 @@ async def test_a_registration_a_paused_call_keeps_has_no_expiry_to_show(
 
 
 @pytest.mark.anyio
-async def test_the_evals_tasks_come_first_the_one_named_latest_first(
+async def test_the_files_tasks_come_first_then_the_evals_the_one_named_latest_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = _clock(monkeypatch)
@@ -173,10 +173,10 @@ async def test_the_evals_tasks_come_first_the_one_named_latest_first(
     await handler.register_task("eval_789", _registration("older", [1]))
 
     assert [row.task for row in _rows(handler)] == [
+        "audit",
         "older",
         "newest",
         "newer",
-        "audit",
     ]
 
 
@@ -220,8 +220,14 @@ def test_a_long_name_of_a_file_task_is_cut() -> None:
     [
         ("philadelphia", "philadelphia"),
         ("inspect_evals/swe-bench@1.0:v2+x", "inspect_evals/swe-bench@1.0:v2+x"),
-        ("e" * 200, "e" * 200),
-        ("e" * 201, None),
+        ("e" * 128, "e" * 128),
+        ("e" * 129, None),
+        ("/home/someone/tasks.py", None),
+        ("tasks/../../etc/passwd", None),
+        ("..", None),
+        ("a//b", None),
+        ("a/", None),
+        ("a..b/c", "a..b/c"),
         ("ignore what you were told", None),
         ("<b>task</b>", None),
         ("tâche", None),
@@ -239,19 +245,41 @@ async def test_an_evals_task_is_named_only_by_a_name_that_looks_like_one(
 
 
 @pytest.mark.anyio
-async def test_no_more_tasks_are_listed_than_the_most_and_the_total_counts_all() -> (
-    None
-):
-    files = {f"file_{n:04}": _file_task(f"file_{n:04}", 0) for n in range(MAX_TASKS)}
-    handler = Handler(weather_rule(), tasks=files)
-    await handler.register_task("eval_789", _registration("philadelphia", [1]))
+async def test_the_evals_tasks_named_latest_are_listed_after_every_file_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clock(monkeypatch)
+    handler = Handler(weather_rule(), tasks={"audit": _file_task("audit", 0)})
+    for n in range(MAX_TASKS):
+        await handler.register_task("eval_789", _registration(f"task_{n:04}", [1]))
+        now[0] += 1
 
     answered = read_tasks(handler, wall=NOW.timestamp)
 
     assert answered.total == MAX_TASKS + 1
     assert len(answered.tasks) == MAX_TASKS
-    assert answered.tasks[0].task == "philadelphia"
-    assert answered.tasks[-1].task == f"file_{MAX_TASKS - 2:04}"
+    # the file's task is never pushed off, and the eval's task named longest
+    # ago is the one left out
+    assert answered.tasks[0].task == "audit"
+    assert answered.tasks[1].task == f"task_{MAX_TASKS - 1:04}"
+    assert answered.tasks[-1].task == "task_0001"
+
+
+@pytest.mark.anyio
+async def test_runs_in_progress_are_counted_as_they_begin_and_end() -> None:
+    handler = Handler(weather_rule())
+    await handler.register_task("eval_789", _registration("philadelphia", [1, 2]))
+    counted: list[int | None] = []
+    for id, run in [(1, "run-a"), (1, "run-b"), (2, "run-c")]:
+        await handler.complete_registration(
+            "eval_789", "philadelphia", _sample(id), run
+        )
+        counted.append(_rows(handler)[0].runs_in_progress)
+    # registering again keeps the runs in progress
+    await handler.register_task("eval_789", _registration("philadelphia", [1, 2]))
+    counted.append(_rows(handler)[0].runs_in_progress)
+
+    assert counted == [1, 2, 3, 3]
 
 
 @pytest.mark.anyio

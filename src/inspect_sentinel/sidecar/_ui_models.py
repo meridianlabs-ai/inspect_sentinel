@@ -560,7 +560,7 @@ class HeldTask(BaseModel):
     """How many runs of the task's samples the server counts as in progress now: those that completed a sample's registration or made a request, and haven't ended. A run of a sample registered without naming its run isn't counted. None for a `file` task, whose runs the server doesn't count."""
 
     last_used: AwareDatetime | None
-    """When the task was last named: registered, or looked up for a request or a sample's registration. None for a `file` task."""
+    """When the task was last named: registered, looked up for a request or a sample's registration, or let go by a call that had waited for a person's answer. None for a `file` task."""
 
     expires_in: float | None
     """How long the server keeps the registration if nothing names the task again, in seconds, counted down from when it was last named. None for a `file` task, which is never dropped, and while a call waiting for a person's answer keeps the registration."""
@@ -577,7 +577,7 @@ class TasksResponse(BaseModel):
     """How many tasks the server holds, those past the 500 listed among them."""
 
     tasks: list[HeldTask]
-    """The tasks, 500 at most: those evals registered first, the one named latest first, then those of the tasks folder by name."""
+    """The tasks, 500 at most: those of the tasks folder first, by name, then those evals registered, the one named latest first."""
 
 
 class ModelUse(BaseModel):
