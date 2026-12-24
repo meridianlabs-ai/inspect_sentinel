@@ -163,7 +163,9 @@ async def _raw(
     headers: dict[str, str] | None = None,
     hosts: Sequence[bytes] = (b"sidecar",),
 ) -> tuple[int, dict[str, str], bytes]:
-    # as a server sends it: `path` percent-decoded but not normalised, `raw_path` as received
+    # as a server sends it: `path` percent-decoded but not normalised, `raw_path`
+    # as received, and what follows a `?` apart from both
+    raw_path, _, query = raw_path.partition(b"?")
     scope: dict[str, Any] = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -172,7 +174,7 @@ async def _raw(
         "scheme": "http",
         "path": unquote(raw_path.decode("ascii")),
         "raw_path": raw_path,
-        "query_string": b"",
+        "query_string": query,
         "root_path": "",
         "headers": [(b"host", host) for host in hosts]
         + [(k.encode(), v.encode()) for k, v in (headers or {}).items()],
@@ -710,6 +712,7 @@ _PATHS = [
     ("GET", "/api/decisions"),
     ("GET", "/api/decisions/recent"),
     ("GET", "/api/sessions"),
+    ("GET", "/api/session?number=1"),
     ("GET", "/api/calls/recent"),
     ("GET", "/api/monitors"),
     ("GET", "/api/model-roles"),

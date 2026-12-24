@@ -17,9 +17,6 @@ MAX_RUNS: Final = 500
 SESSION_DIGITS: Final = 8
 """How many hex digits a session is told apart by."""
 
-_SESSION_KEYS: Final = ("header:", "header-digest:", "opening:")
-# how the server's key for a run no eval names begins
-
 _HEX: Final = re.compile(r"[0-9a-f]+", re.ASCII)
 
 NamedBy = Literal["eval", "header", "opening"]
@@ -96,6 +93,14 @@ class SessionTotals(Protocol):
         """Count a call that ended in its session's totals, and give the session's number."""
         ...
 
+    def sample_made_way(self, number: int) -> None:
+        """Note that a row of one of a session's samples made way for others."""
+        ...
+
+    def taken(self) -> list[int]:
+        """The number of each session that made way since this was last asked."""
+        ...
+
 
 class SeenSamples:
     """The samples whose calls ended latest, each with its totals, and each call counted under its session, for the health UI's Sessions page and its session pages.
@@ -104,7 +109,7 @@ class SeenSamples:
 
     It is told a call's run and sample, and keeps of them only what `SeenSample` holds. A sample's uuid is held as the key it is found by, and never read out.
 
-    Its memory is bounded: `capacity` rows of a fixed number of counts and short checked strings, the one longest without a call making way for a new one. Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise.
+    Its memory is bounded: `capacity` rows of a fixed number of counts and short checked strings, the one longest without a call making way for a new one. The rows of a session that made way go with it, so that no row is of a session no longer kept, and the session counts its samples from none if it is kept again. Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise.
     """
 
     def __init__(
@@ -152,6 +157,7 @@ class SeenSamples:
         """
         if self._sessions is not None:
             self._sessions.registered(eval_id, task)
+            self._drop_taken(self._sessions)
 
     def ended(
         self,
@@ -176,13 +182,13 @@ class SeenSamples:
         mark = call_mark(outcome, reason, rejected)
         key = f"sample:{sample.sample_uuid}" if sample is not None else None
         kept = self._kept.get(key) if key is not None else None
-        session = (
-            self._sessions.ended(
+        session: int | None = None
+        if self._sessions is not None:
+            session = self._sessions.ended(
                 run, sample, mark, new_sample=key is not None and kept is None
             )
-            if self._sessions is not None
-            else None
-        )
+            # the call's own session is the newest, and never the one taken
+            self._drop_taken(self._sessions)
         if sample is None or key is None:
             # a call no eval's checked header names is only ever a session's:
             # never added to a sample's row, whatever its run is called
@@ -226,7 +232,16 @@ class SeenSamples:
         )
         self._kept.move_to_end(key)
         if len(self._kept) > self._capacity:
-            self._kept.popitem(last=False)
+            _, gone = self._kept.popitem(last=False)
+            if self._sessions is not None and gone.session is not None:
+                self._sessions.sample_made_way(gone.session)
+
+    def _drop_taken(self, sessions: SessionTotals) -> None:
+        taken = set(sessions.taken())
+        if not taken:
+            return
+        for key in [key for key, seen in self._kept.items() if seen.session in taken]:
+            del self._kept[key]
 
     def finished(self, sample_uuid: str) -> None:
         """Mark a sample as one its eval ended, if it is kept. One the sentinel had ended stays `terminated`."""

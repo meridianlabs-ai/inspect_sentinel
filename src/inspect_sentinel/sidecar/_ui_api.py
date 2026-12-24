@@ -46,7 +46,7 @@ from ._ui_monitors import MonitorCounts
 from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts, Used
 from ._ui_runs import SeenSamples
-from ._ui_sessions import SessionRow, Sessions
+from ._ui_sessions import SeenSession, SessionRow, Sessions
 
 
 def read_status(
@@ -166,6 +166,8 @@ def _session(row: SessionRow) -> SessionInfo:
         task=seen.task,
         samples=seen.samples,
         samples_seen=seen.samples_seen,
+        recounted=seen.recounted,
+        sample_runs=_sample_runs(seen),
         calls=seen.calls,
         rejected=seen.rejected,
         terminated=seen.terminated,
@@ -178,6 +180,12 @@ def _session(row: SessionRow) -> SessionInfo:
     )
 
 
+def _sample_runs(seen: SeenSession) -> int | None:
+    if seen.samples is None or seen.epochs is None:
+        return None
+    return seen.samples * seen.epochs
+
+
 def read_sessions(handler: Handler, sessions: Sessions) -> SessionsResponse:
     _, kept = handler.held_tasks()
     return SessionsResponse(
@@ -185,8 +193,7 @@ def read_sessions(handler: Handler, sessions: Sessions) -> SessionsResponse:
         capacity=sessions.capacity,
         total=sessions.total,
         sessions=[
-            _session(row)
-            for row in sessions.read(kept, handler.agent_calls_awaiting_reply())
+            _session(row) for row in sessions.read(kept, handler.calls_awaiting_reply())
         ],
     )
 
@@ -199,10 +206,12 @@ def read_session(
     number: int,
 ) -> SessionResponse:
     _, kept = handler.held_tasks()
-    row = sessions.find(number, kept, handler.agent_calls_awaiting_reply())
+    row = sessions.find(number, kept, handler.calls_awaiting_reply())
+    since = datetime.fromtimestamp(sessions.since, timezone.utc)
     if row is None:
-        return SessionResponse(session=None, samples=[], calls=[])
+        return SessionResponse(since=since, session=None, samples=[], calls=[])
     return SessionResponse(
+        since=since,
         session=_session(row),
         samples=[
             SeenSample(

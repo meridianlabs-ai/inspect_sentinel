@@ -1876,6 +1876,21 @@
             "title": "Samples Seen",
             "type": "integer"
           },
+          "recounted": {
+            "title": "Recounted",
+            "type": "boolean"
+          },
+          "sample_runs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Runs"
+          },
           "calls": {
             "title": "Calls",
             "type": "integer"
@@ -1893,15 +1908,8 @@
             "type": "integer"
           },
           "in_progress": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "In Progress"
+            "title": "In Progress",
+            "type": "integer"
           },
           "started": {
             "format": "date-time",
@@ -1930,6 +1938,8 @@
           "task",
           "samples",
           "samples_seen",
+          "recounted",
+          "sample_runs",
           "calls",
           "rejected",
           "terminated",
@@ -1945,6 +1955,11 @@
         "additionalProperties": false,
         "description": "One session, with the rows its page lists: an eval's samples, or an agent's calls.",
         "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
           "session": {
             "anyOf": [
               {
@@ -1971,6 +1986,7 @@
           }
         },
         "required": [
+          "since",
           "session",
           "samples",
           "calls"

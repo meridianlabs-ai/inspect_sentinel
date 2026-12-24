@@ -9,9 +9,11 @@ from inspect_sentinel._context import InspectSample
 from inspect_sentinel.sidecar import Handler, Pass, Request
 from inspect_sentinel.sidecar._registration import (
     FileTask,
+    RegisteredTask,
     SampleFacts,
     TaskRegistration,
 )
+from inspect_sentinel.sidecar._state import KeptTask
 from inspect_sentinel.sidecar._ui_api import read_session, read_sessions
 from inspect_sentinel.sidecar._ui_ended import EndedCalls
 from inspect_sentinel.sidecar._ui_models import (
@@ -21,7 +23,7 @@ from inspect_sentinel.sidecar._ui_models import (
     SessionResponse,
 )
 from inspect_sentinel.sidecar._ui_runs import SeenSamples
-from inspect_sentinel.sidecar._ui_sessions import MAX_SESSIONS, Sessions
+from inspect_sentinel.sidecar._ui_sessions import MAX_SESSIONS, Live, Sessions
 from inspect_sentinel.sidecar._ui_tasks import (
     MAX_TASK_NAME,
     MAX_TASKS,
@@ -57,10 +59,12 @@ class _Clock:
 
 
 def _sessions(
-    capacity: int = MAX_SESSIONS, files: dict[str, FileTask] | None = None
+    capacity: int = MAX_SESSIONS,
+    files: dict[str, FileTask] | None = None,
+    live: Live | None = None,
 ) -> tuple[Sessions, _Clock]:
     clock = _Clock()
-    return Sessions(files, capacity, wall=clock), clock
+    return Sessions(files, capacity, live=live, wall=clock), clock
 
 
 def _sample(**changes: object) -> InspectSample:
@@ -113,7 +117,10 @@ class _Served:
 
     def __init__(self, handler: Handler) -> None:
         self.handler = handler
-        self.sessions = Sessions(handler.held_tasks()[0])
+        self.sessions = Sessions(
+            handler.held_tasks()[0],
+            live=lambda: (handler.held_tasks()[1], handler.calls_awaiting_reply()),
+        )
         self.samples = SeenSamples(sessions=self.sessions)
         self.calls = EndedCalls(session_of=self.sessions.number_of)
         handler.keep_runs(self.samples)
@@ -121,6 +128,9 @@ class _Served:
 
     def rows(self) -> list[SessionInfo]:
         return read_sessions(self.handler, self.sessions).sessions
+
+    def rows_since(self) -> datetime:
+        return read_sessions(self.handler, self.sessions).since
 
     def page(self, number: int) -> SessionResponse:
         return read_session(
@@ -146,7 +156,9 @@ def test_an_agents_calls_are_added_up_as_they_end() -> None:
     clock.now += 60
     sessions.ended(OPENING, None, "reject")
 
-    (row,) = sessions.read(awaiting_reply=[OPENING, OPENING, "opening:" + "f" * 16])
+    (row,) = sessions.read(
+        awaiting_reply=[(OPENING, None), (OPENING, None), ("opening:" + "f" * 16, None)]
+    )
     seen = row.seen
     assert (seen.number, seen.kind, seen.named_by, seen.session) == (
         1,
@@ -317,16 +329,78 @@ def test_the_one_longest_without_a_call_makes_way() -> None:
     assert sessions.ended("opening:" + "b" * 16, None, None) == 4
 
 
-def test_tasks_registered_and_never_run_make_way_before_an_eval_that_runs() -> None:
-    sessions, _ = _sessions(capacity=2)
-    sessions.ended(None, _sample(), None)
-    for n in range(5):
-        sessions.registered(f"eval_{n}", "never_run")
+def _kept(eval_id: str, task: str = "philadelphia") -> KeptTask:
+    return KeptTask(eval_id, task, RegisteredTask(_registration(task, [1])))
+
+
+def test_an_eval_that_finished_makes_way_before_those_setting_up() -> None:
+    registered: list[KeptTask] = []
+    sessions, clock = _sessions(capacity=3, live=lambda: (registered, []))
+    for n in range(3):
+        sessions.ended(None, _sample(eval_id=f"done_{n}"), None)
+        clock.now += 1
+    # three tasks of an eval set register, as the server holds only these
+    for n in range(3):
+        registered.append(_kept(f"new_{n}"))
+        sessions.registered(f"new_{n}", "philadelphia")
+        clock.now += 1
 
     assert [(row.seen.eval_id, row.seen.calls) for row in sessions.read()] == [
-        ("eval_4", 0),
-        ("eval_789", 1),
+        ("new_2", 0),
+        ("new_1", 0),
+        ("new_0", 0),
     ]
+    assert sessions.taken() == [1, 2, 3]
+    # each handed over once
+    assert sessions.taken() == []
+
+
+def test_one_with_something_in_progress_is_the_last_to_make_way() -> None:
+    waiting = [("opening:" + "a" * 16, None)]
+    sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
+    for letter in "abc":
+        sessions.ended("opening:" + letter * 16, None, None)
+        clock.now += 1
+
+    # the first has gone longest without a call, and awaits a reply
+    assert [row.seen.session for row in sessions.read()] == ["c" * 8, "a" * 8]
+
+
+def test_where_each_has_something_in_progress_the_one_idle_longest_makes_way() -> None:
+    waiting = [("opening:" + letter * 16, None) for letter in "abc"]
+    sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
+    for letter in "abc":
+        sessions.ended("opening:" + letter * 16, None, None)
+        clock.now += 1
+
+    assert [row.seen.session for row in sessions.read()] == ["c" * 8, "b" * 8]
+
+
+def test_the_samples_of_a_session_that_made_way_go_with_it() -> None:
+    samples = SeenSamples(sessions=(sessions := _sessions(capacity=1)[0]))
+    first = _sample(sample_uuid="sample_1")
+    samples.ended(None, first, "proceed", None)
+    samples.ended(None, _sample(sample_uuid="sample_2", sample_id=2), "proceed", None)
+    samples.ended(None, _sample(eval_id="eval_other"), "proceed", None)
+    # the first eval made way, and calls again as a new session
+    samples.ended(None, first, "proceed", None)
+
+    (row,) = sessions.read()
+    assert (row.seen.number, row.seen.calls, row.seen.samples_seen) == (3, 1, 1)
+    assert [(seen.session, seen.calls) for seen in samples.read()] == [(3, 1)]
+    assert [seen.sample_id for seen in samples.of_session(3)] == ["1"]
+
+
+def test_a_sample_row_that_made_way_leaves_its_sessions_count_inexact() -> None:
+    samples = SeenSamples(capacity=1, sessions=(sessions := _sessions()[0]))
+    samples.ended(None, _sample(sample_uuid="sample_1"), "proceed", None)
+    exact = sessions.read()[0].seen.recounted
+    samples.ended(None, _sample(sample_uuid="sample_2"), "proceed", None)
+    samples.ended(None, _sample(sample_uuid="sample_1"), "proceed", None)
+
+    (row,) = sessions.read()
+    assert exact is False
+    assert (row.seen.samples_seen, row.seen.recounted) == (3, True)
 
 
 def test_a_number_is_found_only_while_its_session_is_held() -> None:
@@ -366,6 +440,8 @@ async def test_an_eval_that_registered_a_task_is_a_session_before_it_calls() -> 
         "philadelphia",
     )
     assert (row.samples, row.samples_seen, row.calls, row.last_call) == (3, 0, 0, None)
+    # each of its samples once for each epoch
+    assert row.sample_runs == 6
     assert row.in_progress == 3
 
 
@@ -396,8 +472,11 @@ async def test_a_task_of_the_tasks_folder_is_a_session_only_once_an_eval_runs_it
         1,
         1,
     )
-    # the server doesn't count the runs of a task registered beforehand
-    assert row.in_progress is None
+    # a task registered beforehand doesn't say its epochs, so no total is given
+    assert (row.sample_runs, row.in_progress) == (None, 0)
+    # nor which of its samples are running: its calls awaiting a reply are counted
+    await served.handler.request(replace(request("b"), headers=inspect_headers()))
+    assert served.rows()[0].in_progress == 1
 
 
 @pytest.mark.anyio
@@ -493,7 +572,9 @@ def test_a_number_no_session_has_answers_that_none_is_held(number: int) -> None:
     served = _Served(Handler(weather_rule()))
     served.sessions.ended(OPENING, None, None)
 
-    assert served.page(number) == SessionResponse(session=None, samples=[], calls=[])
+    assert served.page(number) == SessionResponse(
+        since=served.rows_since(), session=None, samples=[], calls=[]
+    )
 
 
 @pytest.mark.anyio
@@ -526,6 +607,8 @@ async def test_nothing_a_sentinel_is_told_of_a_task_is_listed() -> None:
         "task",
         "samples",
         "samples_seen",
+        "recounted",
+        "sample_runs",
         "calls",
         "rejected",
         "terminated",

@@ -559,7 +559,7 @@ class SessionInfo(BaseModel):
     )
 
     number: int
-    """Its number among the sessions since the server began keeping them, from 1: what its page is asked for by. None is given twice while the server runs, and a later session has a higher one."""
+    """Its number among the sessions since the server began keeping them, from 1: what its page is asked for by. None is given twice while the server runs, and a later session has a higher one. A server that starts again numbers from 1 again, which the response's `since` tells apart."""
 
     kind: Literal["eval", "agent"]
     """`eval`: an Inspect eval running a task, every sample of it together. `agent`: an agent no eval names, calling by itself."""
@@ -580,7 +580,13 @@ class SessionInfo(BaseModel):
     """For an `eval`, how many samples its task has: those the eval said it runs, with any a sample's own registration added since, as last read while the server held the registration, or those a task registered beforehand lists. None until it is read, and for an `agent`."""
 
     samples_seen: int
-    """For an `eval`, how many of its samples had a call end. A sample whose row made way for others and then had another call is counted again. 0 for an `agent`."""
+    """For an `eval`, how many runs of its samples had a call end, a sample once for each epoch of it; where `recounted`, that many at most. 0 for an `agent`."""
+
+    recounted: bool
+    """Whether `samples_seen` may count a run twice: so once a row of one of the session's samples has made way for others, after which a run that calls again is counted again. False for an `agent`."""
+
+    sample_runs: int | None
+    """For an `eval`, how many runs of its samples there are to be: its samples times its epochs. None where the server can't say: for a task registered beforehand, which doesn't say its epochs; until the registration is read; and for an `agent`."""
 
     calls: int
     """How many of its calls ended."""
@@ -594,8 +600,8 @@ class SessionInfo(BaseModel):
     errors: int
     """How many of those the sentinel failed to judge: it raised, ran out of time, or was busy."""
 
-    in_progress: int | None
-    """What it has in progress now. For an `eval`, the runs of its samples the server counts as in progress: those that completed a sample's registration or made a request, and haven't ended; 0 once the server no longer holds the registration, and None for a task registered beforehand, whose runs it doesn't count. For an `agent`, how many of its calls await their reply from the provider."""
+    in_progress: int
+    """What it has in progress now. For an `eval`, the runs of its samples the server counts as in progress: those that completed a sample's registration or made a request, and haven't ended; 0 once the server no longer holds the registration. For an `eval` of a task registered beforehand, whose runs the server doesn't count, and for an `agent`: how many of its calls await their reply from the provider."""
 
     started: AwareDatetime
     """When the server first kept it: as its eval registered the task, or as the first of its calls ended."""
@@ -615,7 +621,7 @@ class SessionsResponse(BaseModel):
     """When the server began keeping them, as it started its UI."""
 
     capacity: int
-    """The most sessions of each kind the server holds. An `eval` makes way only for an `eval`, and an `agent` only for an `agent`: one that has had no call first, and otherwise the one longest without a call."""
+    """The most sessions of each kind the server holds. An `eval` makes way only for an `eval`, and an `agent` only for an `agent`: one with nothing in progress whose registration the server no longer holds, the one longest without a call first; where there is none such, one still registered with nothing in progress; and only then one with something in progress."""
 
     total: int
     """How many sessions there have been since the server began keeping them, those no longer held among them."""
@@ -769,6 +775,9 @@ class SessionResponse(BaseModel):
     model_config = ConfigDict(
         extra="forbid", json_schema_serialization_defaults_required=True
     )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same as the sessions list's. A number read from a server that began at another time is another session's."""
 
     session: SessionInfo | None
     """The session, or None where the server holds none of that number: one never given, or one that has made way for others."""

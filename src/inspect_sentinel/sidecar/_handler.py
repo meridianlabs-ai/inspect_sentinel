@@ -971,9 +971,9 @@ class Handler:
         """The tasks the handler holds now, for the health UI: those registered beforehand, by name, and those evals registered that are still kept. Reading them renews no registration, waits for nothing, and holds up no call."""
         return self._tasks, self._state.kept_tasks()
 
-    def agent_calls_awaiting_reply(self) -> list[str]:
-        """The run of each call no eval names that awaits its reply from the provider now, a run once for each such call, for the health UI. Reading them renews nothing, waits for nothing, and holds up no call."""
-        return self._state.held_agent_runs()
+    def calls_awaiting_reply(self) -> list[tuple[str, InspectSample | None]]:
+        """Each call that awaits its reply from the provider now, for the health UI: its run, and the sample an eval named, or None for a call no eval names. Reading them renews nothing, waits for nothing, and holds up no call."""
+        return self._state.held_calls()
 
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.

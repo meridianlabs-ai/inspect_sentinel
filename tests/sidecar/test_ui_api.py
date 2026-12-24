@@ -274,6 +274,8 @@ SESSION = SessionInfo(
     task="philadelphia",
     samples=3,
     samples_seen=1,
+    recounted=False,
+    sample_runs=6,
     calls=5,
     rejected=1,
     terminated=0,
@@ -297,6 +299,8 @@ SESSIONS = SessionsResponse(
             task=None,
             samples=None,
             samples_seen=0,
+            recounted=False,
+            sample_runs=None,
             calls=2,
             rejected=0,
             terminated=1,
@@ -308,6 +312,7 @@ SESSIONS = SessionsResponse(
     ],
 )
 ONE_SESSION = SessionResponse(
+    since=STARTED,
     session=SESSION,
     samples=[
         SeenSample(

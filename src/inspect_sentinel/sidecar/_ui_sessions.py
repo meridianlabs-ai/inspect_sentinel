@@ -3,7 +3,7 @@ import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from .._context import InspectSample
 from ._registration import FileTask
@@ -15,6 +15,12 @@ from ._ui_tasks import task_name
 
 MAX_SESSIONS: Final = 250
 """How many sessions of each kind are kept: an eval's make way only for an eval's, and an agent's only for an agent's."""
+
+AwaitingReply: TypeAlias = tuple[str, InspectSample | None]
+"""A call that awaits its reply from the provider: the server's key for its run, and the sample an eval named, or None for a call no eval names."""
+
+Live: TypeAlias = Callable[[], tuple[Sequence[KeptTask], Sequence[AwaitingReply]]]
+"""Reads what the server holds now: the tasks evals registered that it still keeps, and the calls that await their reply."""
 
 SessionKind = Literal["eval", "agent"]
 """`eval`: an Inspect eval running a task, every sample of it together. `agent`: an agent no eval names, calling by itself."""
@@ -42,7 +48,7 @@ class SeenSession:
     """For an eval's, the task's name; None where it doesn't look like a task's name, and for an agent's."""
 
     from_file: bool
-    """Whether an eval's task is one registered beforehand, whose runs the server doesn't count. False for an agent's."""
+    """Whether an eval's task is one registered beforehand, which says neither its epochs nor which of its samples are running. False for an agent's."""
 
     started: float
     """When it was first kept, in seconds since the epoch: as its eval registered the task, or as the first of its calls ended."""
@@ -63,7 +69,10 @@ class SeenSession:
     """How many of those the Calls chart counts as errors."""
 
     samples_seen: int
-    """For an eval's, how many of its samples had a call end; a sample whose row made way and then had another call is counted again. 0 for an agent's."""
+    """For an eval's, how many runs of its samples had a call end, a sample once for each epoch of it. Where `recounted`, one whose row made way and then had another call is in it twice. 0 for an agent's."""
+
+    recounted: bool
+    """Whether a row of one of its samples made way for others, so that `samples_seen` may count a run twice."""
 
     samples: int | None
     """For an eval's, how many samples its task has, as last read while the server held the task; None until it is read, and for an agent's."""
@@ -78,8 +87,18 @@ class SessionRow:
 
     seen: SeenSession
 
-    in_progress: int | None
-    """For an eval's, how many runs of its samples the server counts as in progress, 0 once it no longer holds the registration, and None for a task registered beforehand, whose runs it doesn't count. For an agent's, how many of its calls await their reply from the provider."""
+    in_progress: int
+    """For an eval's, how many runs of its samples the server counts as in progress, and 0 once it no longer holds the registration; for one whose task was registered beforehand, whose runs the server doesn't count, how many of its calls await their reply from the provider. For an agent's, how many of its calls await their reply from the provider."""
+
+    registered: bool
+    """Whether the server still holds the registration of an eval's task. False for a task registered beforehand, and for an agent's."""
+
+    @property
+    def standing(self) -> int:
+        """How much the server still holds of it: 2 with anything in progress, 1 with nothing in progress while its eval's registration is still held, and 0 with neither."""
+        if self.in_progress > 0:
+            return 2
+        return 1 if self.registered else 0
 
 
 class Sessions:
@@ -89,7 +108,9 @@ class Sessions:
 
     It is told a call's run and sample, and keeps of them only what `SeenSession` holds. An eval's id and task are held as a digest it is found by, and a session's name as the key the server has for its run, and neither is read out.
 
-    Its memory is bounded: `capacity` rows of each kind, each a fixed number of counts and short checked strings. Where a kind is full, a new session takes the place of one that has had no call, the oldest first, and otherwise of the one longest without a call. So tasks registered and never run don't push out an eval that is running, and neither kind pushes out the other. Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise.
+    Its memory is bounded: `capacity` rows of each kind, each a fixed number of counts and short checked strings. Where a kind is full, a new session takes the place of one with nothing in progress whose registration the server no longer holds, the one longest without a call first, a session that has had no call counted from when it started. Where there is none such, one that is still registered and has nothing in progress makes way, and only where every session has something in progress does the one longest without a call among them. So an eval that finished makes way before one that is setting up, and that before one that is running, and neither kind pushes out the other. Each session that made way is handed over by `taken`, so that what is kept of its samples can go with it.
+
+    Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Making way reads what the server holds now, once for each session kept past `capacity`.
     """
 
     def __init__(
@@ -97,6 +118,7 @@ class Sessions:
         files: Mapping[str, FileTask] | None = None,
         capacity: int = MAX_SESSIONS,
         *,
+        live: Live | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         """Start keeping now, with nothing kept.
@@ -104,9 +126,12 @@ class Sessions:
         Args:
             files: The tasks registered beforehand, by name.
             capacity: The most sessions of each kind held.
+            live: Reads what the server holds now, to tell which sessions have something in progress or are still registered when one must make way. None where nothing is held.
             wall: The wall clock, in seconds since the epoch.
         """
         self._files: Mapping[str, FileTask] = files if files is not None else {}
+        self._live = live
+        self._taken: list[int] = []
         self._wall = wall
         self._since = wall()
         self._capacity = capacity
@@ -180,10 +205,26 @@ class Sessions:
             errors=kept.errors + (mark == "errors"),
             samples_seen=kept.samples_seen + new_sample,
         )
-        # the one longest without a call is at the front
+        # so that the newest is the one just counted
         self._kept[kind].move_to_end(key)
         self._make_way(kind)
         return kept.number
+
+    def sample_made_way(self, number: int) -> None:
+        """Note that a row of one of a session's samples made way for others, so that its count of them may no longer be exact.
+
+        Args:
+            number: The session's number.
+        """
+        for key, seen in self._kept["eval"].items():
+            if seen.number == number:
+                self._kept["eval"][key] = replace(seen, recounted=True)
+                return
+
+    def taken(self) -> list[int]:
+        """The number of each session that made way since this was last asked, each handed over once."""
+        taken, self._taken = self._taken, []
+        return taken
 
     def number_of(self, run: str | None, sample: InspectSample | None) -> int | None:
         """The number of the session a call is of, if it is kept: nothing is made, counted or renewed."""
@@ -194,18 +235,41 @@ class Sessions:
         return kept.number if kept is not None else None
 
     def read(
-        self, kept: Sequence[KeptTask] = (), awaiting_reply: Sequence[str] = ()
+        self,
+        kept: Sequence[KeptTask] = (),
+        awaiting_reply: Sequence[AwaitingReply] = (),
     ) -> list[SessionRow]:
         """The sessions held, the one that started latest first, each as it is now.
 
         Args:
             kept: The tasks evals registered that the server holds now, from which an eval's session takes its samples in progress, and how many samples and epochs its task has. Those are kept with the session, so that they still read once the registration is gone.
-            awaiting_reply: The run of each call no eval names that awaits its reply from the provider.
+            awaiting_reply: Each call that awaits its reply from the provider.
         """
+        rows = [
+            *self._rows("eval", kept, awaiting_reply),
+            *self._rows("agent", kept, awaiting_reply),
+        ]
+        return sorted(rows, key=lambda row: row.seen.number, reverse=True)
+
+    def _rows(
+        self,
+        kind: SessionKind,
+        kept: Sequence[KeptTask],
+        awaiting_reply: Sequence[AwaitingReply],
+    ) -> list[SessionRow]:
+        waiting = Counter(
+            found
+            for found in (self._find(run, sample) for run, sample in awaiting_reply)
+            if found is not None
+        )
+        if kind == "agent":
+            return [
+                SessionRow(seen, waiting[kind, key], registered=False)
+                for key, seen in self._kept[kind].items()
+            ]
         registered = {_eval_key(task.eval_id, task.task): task for task in kept}
-        waiting = Counter(awaiting_reply)
         rows: list[SessionRow] = []
-        for key, seen in list(self._kept["eval"].items()):
+        for key, seen in list(self._kept[kind].items()):
             task = registered.get(key)
             if task is not None:
                 seen = replace(
@@ -213,22 +277,19 @@ class Sessions:
                     samples=len(task.registered.sample_ids),
                     epochs=task.registered.registration.epochs,
                 )
-                self._kept["eval"][key] = seen
+                self._kept[kind][key] = seen
             if seen.from_file:
-                in_progress = None
+                in_progress = waiting[kind, key]
             else:
                 in_progress = task.registered.in_progress if task is not None else 0
-            rows.append(SessionRow(seen, in_progress))
-        rows.extend(
-            SessionRow(seen, waiting[key]) for key, seen in self._kept["agent"].items()
-        )
-        return sorted(rows, key=lambda row: row.seen.number, reverse=True)
+            rows.append(SessionRow(seen, in_progress, registered=task is not None))
+        return rows
 
     def find(
         self,
         number: int,
         kept: Sequence[KeptTask] = (),
-        awaiting_reply: Sequence[str] = (),
+        awaiting_reply: Sequence[AwaitingReply] = (),
     ) -> SessionRow | None:
         """The session of a number as it is now, or None if it isn't held."""
         for row in self.read(kept, awaiting_reply):
@@ -303,6 +364,7 @@ class Sessions:
             terminated=0,
             errors=0,
             samples_seen=0,
+            recounted=False,
             samples=None,
             epochs=None,
         )
@@ -317,18 +379,27 @@ class Sessions:
         while len(kept) > self._capacity:
             # the newest is the one just kept or counted, and stays
             newest = next(reversed(kept))
-            unused = next(
-                (
-                    key
-                    for key, seen in kept.items()
-                    if seen.calls == 0 and key != newest
-                ),
-                None,
+            held, awaiting_reply = self._live() if self._live is not None else ((), ())
+            rows = [
+                (key, row)
+                for key, row in zip(
+                    list(kept), self._rows(kind, held, awaiting_reply), strict=True
+                )
+                if key != newest
+            ]
+            key, row = min(
+                rows,
+                key=lambda found: (found[1].standing, _last_active(found[1].seen)),
             )
-            if unused is not None:
-                del kept[unused]
-            else:
-                kept.popitem(last=False)
+            del kept[key]
+            self._taken.append(row.seen.number)
+
+
+def _last_active(seen: SeenSession) -> tuple[float, int]:
+    # one that has had no call is counted from when it started; the number
+    # tells apart two of the same moment, the earlier session first
+    at = seen.last_call if seen.last_call is not None else seen.started
+    return at, seen.number
 
 
 def _eval_key(eval_id: str, task: str) -> str:
