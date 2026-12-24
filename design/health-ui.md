@@ -43,7 +43,7 @@ Where the app's code lives and how the server ships and serves the built files i
 | Design element | ts-mono component | Path under `ts-mono/` |
 |---|---|---|
 | Cards with a header | `Card`, `CardHeader`, `CardBody` | `packages/react/src/components/Card.tsx` |
-| Window choice (15m, 1h, 6h, 24h), All / Changed, All / Active | `SegmentedControl` | `packages/react/src/components/SegmentedControl.tsx` |
+| Window choice (15m, 1h, 6h, 24h), All / Changed | `SegmentedControl` | `packages/react/src/components/SegmentedControl.tsx` |
 | Judging bar, connections bar | `ProgressBar` (`min`, `max`, `value`, `label`, `width`), or a plain styled bar | `packages/react/src/components/ProgressBar.tsx` |
 | Key and value cards on Configuration | `MetaDataGrid` | `packages/inspect-components/src/content/MetaDataGrid.tsx` |
 | Loading, empty and error states | `AsyncGate`, `NoContentsPanel`, `NonIdealState`, `ErrorPanel`, `LoadingBar` | `packages/react/src/components/` |
@@ -100,7 +100,7 @@ A full-width amber band directly under the header, with a warning icon, one line
 
 One slim row on a light background with a top border.
 
-- **Left:** the count of the grid in view, and nothing else: "212 sessions"; "Showing 40 of 500 calls" with a link to clear the column filters, while a filter hides some; "Latest 500 of 1,912 calls" where the server has had more than it keeps; "Latest 50 of this session's 58 calls" on a session's page; "6 of 40 sample runs" on an eval's session where the server says how many it is to make; "First 32 of 40 steps" on a call's page. A hover tip says why the server keeps fewer. The Sessions list's All / Active choice sits before the count. Overview and Configuration leave it empty.
+- **Left:** the count of the grid in view, and nothing else: "212 sessions"; "Showing 40 of 500 calls" with a link to clear the column filters, while a filter hides some; "Latest 500 of 1,912 calls" where the server has had more than it keeps; "Latest 50 of this session's 58 calls" on a session's page; "6 of 40 sample runs" on an eval's session where the server says how many it is to make; "First 32 of 40 steps" on a call's page. A hover tip says why the server keeps fewer. It holds no control of its own: what a list shows is chosen in its columns' filters. Overview and Configuration leave it empty.
 - **Right:** the server's host name and listen address in monospace, the uptime as "Up 3d 4h", and the status chip. In a narrow window the host and address give way first, then the uptime.
 
 The status chip is the only signal of how the server is. It is green "Serving" when `GET /health` answers 200, red "Out of service" when it answers 503 (the record log has failed under `record_log_fallback: fail_closed`), and red "Unreachable" when the page can't read the server: at once where the status can't be read, and for anything else on screen once its update has failed twice in a row, so that one failed update among several doesn't turn the chip red and green again. There is no band and no other message for a failed update; a list keeps its rows, dimmed, and tells a screen reader they may be out of date. A change of the chip is announced to screen readers.
@@ -452,6 +452,7 @@ One list that fills the window, one row for each session, the one that started l
 | Column | Shows |
 |---|---|
 | Name | An eval: the task it runs, or "task not shown" where the server left the name out. An agent: "session" or "opening" and 8 hex digits, as "opening:997d1260" |
+| State | `active`, after a green dot, where something of it is in progress now; `idle` otherwise |
 | Type | `eval` or `agent` |
 | Eval | The eval's id; "id not shown" where the server left it out; a dash for an agent |
 | Samples | How many samples the eval's task has; a dash for an agent |
@@ -461,7 +462,7 @@ One list that fills the window, one row for each session, the one that started l
 | Started | When the eval registered its task, or the agent's first call ended |
 | Last active | When a call of it last ended; a dash before the first |
 
-A control in the footer, before the count, shows all the sessions, where it starts, or only the active ones: those with something in progress now. Every column sorts and filters, as on every list.
+The list shows every session. To see only the active ones, those with something in progress now, filter the State column, which offers `active` and `idle` to pick from. Every column sorts and filters, as on every list.
 
 **What is listed.** Every session the server has seen since it started, of those it still holds. An eval is listed from the moment it registers its task, before any call. An agent is listed from the first of its calls to end. A task of the tasks folder is listed only once an eval runs it: the eval registers nothing for it, so its session begins at the first call of it to end.
 
