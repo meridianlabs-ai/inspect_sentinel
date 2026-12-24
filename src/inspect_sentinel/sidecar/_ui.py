@@ -25,6 +25,7 @@ from ._ui_api import (
     api_routes,
     read_calls,
     read_decisions,
+    read_ended,
     read_endpoint_calls,
     read_in_flight,
     read_model_roles,
@@ -44,6 +45,7 @@ from ._ui_auth import (
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
 from ._ui_details import monitor_rows
+from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, ConfigurationResponse
 from ._ui_monitors import MonitorCounts
@@ -233,6 +235,9 @@ def ui_app(
     # and each sample's and session's totals, as its calls end
     seen = RunTotals()
     handler.keep_runs(seen)
+    # and the calls that ended latest
+    ended = EndedCalls()
+    handler.keep_ended(ended)
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
     handler.count_monitors(monitors)
@@ -267,6 +272,7 @@ def ui_app(
                 lambda: read_recent(recent),
                 lambda: read_tasks(handler),
                 lambda: read_runs(seen),
+                lambda: read_ended(ended),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
                 lambda: read_endpoint_calls(endpoints, configuration.process.started),

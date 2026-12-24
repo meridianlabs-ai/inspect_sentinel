@@ -653,6 +653,98 @@ class RunsResponse(BaseModel):
     """The rows held, the one whose call ended latest first, `capacity` at most."""
 
 
+class EndedCall(BaseModel):
+    """One row of the Calls page: an agent model call that ended. It says whose call it was, how far it got and what it came to, and holds nothing the call held: no message, model name, tool call or its id, explanation, header, token or exception, and neither a sample's uuid nor the name a caller gave a session."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """Its number among the calls that ended since the server began keeping them, from 1: what tells one row from another."""
+
+    ended: AwareDatetime
+    """When the call ended."""
+
+    named_by: Literal["eval", "header", "opening"] | None
+    """What tells its sample or session apart, as on the Samples and sessions page. None for a call refused before the server could tell whose it was."""
+
+    session: str | None
+    """For a session's call, the 8 hex digits that tell the session apart; never its name. None otherwise."""
+
+    eval_id: str | None
+    """For a sample's call, the eval's id. None otherwise, and where the id doesn't look like one."""
+
+    task: str | None
+    """For a sample's call, the task's name. None otherwise, and where the name doesn't look like a task's name."""
+
+    sample_id: str | None
+    """For a sample's call, the sample's id in the dataset, a number as its digits. None otherwise, and where the id doesn't look like one."""
+
+    epoch: int | None
+    """For a sample's call, the sample's epoch. None otherwise."""
+
+    attempt: int | None
+    """For a sample's call, the number of the attempt at the sample the call was made in. None otherwise."""
+
+    stage: Literal["model_input", "model_output", "tool_call", "tool_result"] | None
+    """The stage of the last step of the call the sentinel began. None for a call it began no step of, as one refused as busy."""
+
+    outcome: Literal["proceed", "reject", "terminate"] | None
+    """What the call came to, where it was decided. None for a call that was not judged."""
+
+    reason: (
+        Literal[
+            "unreadable",
+            "unregistered",
+            "judging_timeout",
+            "client_timeout",
+            "error",
+            "provider_error",
+            "cut_off",
+            "replaced_attempt",
+            "cancelled",
+            "result_under_review",
+            "expired",
+            "busy",
+            "completed",
+            "terminated",
+            "other",
+        ]
+        | None
+    )
+    """Why a call that wasn't decided was not judged, in the server's own words for it, or `other`. None for a decided call."""
+
+    mark: Literal["terminate", "errors", "reject"] | None
+    """What the Calls chart counted the call under, where it counted it under more than the calls: one at most, `terminate` before `errors` before `reject`. A reply that went on with one of its tool calls rejected has the outcome `proceed` and the mark `reject`."""
+
+    judging_time: float | None
+    """How long the sentinel spent judging the call, in seconds. None for a call whose judging time the Calls chart doesn't count: one not judged, or decided with no step of it judged."""
+
+    call_id: str | None
+    """The id the record log's entries name the call by: its `request_id` for an eval's call, otherwise its `exchange`. None where it doesn't look like an id."""
+
+
+class EndedCallsResponse(BaseModel):
+    """The agent model calls that ended latest, as the Calls page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping them, as it started its UI."""
+
+    capacity: int
+    """The most calls the server holds. An older one makes way for each new one."""
+
+    total: int
+    """How many calls have ended since the server began keeping them, those no longer held among them."""
+
+    calls: list[EndedCall]
+    """The calls held, the one that ended latest first, `capacity` at most."""
+
+
 class ModelUse(BaseModel):
     """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
 
@@ -775,6 +867,7 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/decisions/recent": RecentEventsResponse,
     "/tasks": TasksResponse,
     "/runs": RunsResponse,
+    "/calls/recent": EndedCallsResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
     "/endpoints": EndpointsResponse,

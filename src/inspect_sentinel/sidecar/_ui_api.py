@@ -10,6 +10,7 @@ from starlette.routing import Route
 from ._handler import Handler
 from ._ui_calls import WINDOWS, CallCounts, percentile
 from ._ui_decisions import DecisionCounts
+from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import (
     API_PREFIX,
@@ -18,6 +19,8 @@ from ._ui_models import (
     CallsResponse,
     ConfigurationResponse,
     DecisionsResponse,
+    EndedCall,
+    EndedCallsResponse,
     EndpointsResponse,
     EndpointUse,
     ErrorResponse,
@@ -180,6 +183,34 @@ def read_runs(totals: RunTotals) -> RunsResponse:
     )
 
 
+def read_ended(calls: EndedCalls) -> EndedCallsResponse:
+    return EndedCallsResponse(
+        since=datetime.fromtimestamp(calls.since, timezone.utc),
+        capacity=calls.capacity,
+        total=calls.total,
+        calls=[
+            EndedCall(
+                number=call.number,
+                ended=datetime.fromtimestamp(call.ended, timezone.utc),
+                named_by=call.name.named_by if call.name is not None else None,
+                session=call.name.session if call.name is not None else None,
+                eval_id=call.name.eval_id if call.name is not None else None,
+                task=call.name.task if call.name is not None else None,
+                sample_id=call.name.sample_id if call.name is not None else None,
+                epoch=call.name.epoch if call.name is not None else None,
+                attempt=call.attempt,
+                stage=call.stage,
+                outcome=call.outcome,
+                reason=call.reason,
+                mark=call.mark,
+                judging_time=call.judging_time,
+                call_id=call.call_id,
+            )
+            for call in calls.read()
+        ],
+    )
+
+
 def read_tasks(
     handler: Handler, wall: Callable[[], float] = time.time
 ) -> TasksResponse:
@@ -311,6 +342,7 @@ def api_routes(
     recent: Callable[[], RecentEventsResponse],
     tasks: Callable[[], TasksResponse],
     runs: Callable[[], RunsResponse],
+    ended: Callable[[], EndedCallsResponse],
     monitors: Callable[[], MonitorsResponse],
     model_roles: Callable[[], ModelRolesResponse],
     endpoints: Callable[[], EndpointsResponse],
@@ -365,6 +397,12 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_ended(request: Request) -> JSONResponse:
+        return JSONResponse(
+            ended().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     async def get_runs(request: Request) -> JSONResponse:
         return JSONResponse(
             runs().model_dump(mode="json"),
@@ -398,6 +436,7 @@ def api_routes(
         Route(f"{API_PREFIX}/decisions/recent", get_recent, methods=["GET"]),
         Route(f"{API_PREFIX}/tasks", get_tasks, methods=["GET"]),
         Route(f"{API_PREFIX}/runs", get_runs, methods=["GET"]),
+        Route(f"{API_PREFIX}/calls/recent", get_ended, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
         Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
         Route(f"{API_PREFIX}/endpoints", get_endpoints, methods=["GET"]),

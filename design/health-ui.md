@@ -18,7 +18,7 @@ The UI takes no actions. Nothing on these two pages changes the server.
 
 ## Out of scope
 
-Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Tasks page, without its detail page (see "Tasks"), and the Samples and sessions page, without its detail page and with fewer columns (see "Samples and sessions"). The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
+Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Tasks page, without its detail page (see "Tasks"), the Samples and sessions page, without its detail page and with fewer columns (see "Samples and sessions"), and the Calls page, of calls that ended only and with fewer columns (see "Calls"). So what is left of the reference unbuilt is the three detail pages. The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
 
 ## Reference material
 
@@ -528,6 +528,59 @@ The page reads `GET /api/runs`. Like every route here, it is served only on the 
 
 **Memory and cost.** At most 500 rows, each a fixed number of counts and a few short checked strings; the one longest without a call makes way for a new one, and all are lost when the server stops. A sample's uuid or a session's key is held with its row to find it by, and never read out. Counting a call is one lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Reading walks the 500 rows and touches nothing the server judges from: it renews no run and keeps none alive. A server with no `--ui-port` keeps nothing.
 
+## Calls
+
+The page answers: what were the last calls through this server, and what did each come to? It lists the agent model calls that ended latest, newest first: the calls the Overview's Calls chart counts, one row each. Its tab reads "Calls" and sits after Overview, as in the reference. It was added last, in a narrower form than first drawn: it lists calls that have ended and none still in progress, the rows link nowhere, as there is no call detail page, and four columns are left out (below).
+
+One card with one table, and a control in its header that shows all the calls held, or only those the chart marks as rejects, as terminates or as errors, each choice with its count.
+
+| Column | Shows |
+|---|---|
+| Ended | When the call ended, as a day and a clock time, with the year in a hover tip |
+| Sample / session | Whose call it was, as the Samples and sessions page names it; a dash for a call refused before the server could tell |
+| Client | `eval` for a sample's call, `agent` for a session's; a dash where neither is known |
+| Attempt | For a sample's call, the number of the attempt at the sample it was made in; otherwise a dash |
+| Stage | The stage of the last step of the call the sentinel began: `model_input`, `tool_result`, `model_output` or `tool_call`; a dash for a call it began no step of |
+| Outcome | `proceed`, `reject` or `terminate` for a decided call, with the chart's mark before it where the chart marks the call; for one that was not judged, "not judged" and why, in the server's own word for it |
+| Judging | How long the sentinel spent judging the call; a dash where the chart counts none |
+| Call | The id the record log names the call by, where a person looks for the rest |
+
+Under the table the page says how many calls it holds of how many have ended, where older ones have made way. With none, it says that no call has ended since the server started.
+
+A reply that went on with one of its tool calls rejected has the outcome `proceed` and the chart's reject mark, as the chart counts it; the Decisions page lists the rejected tool call itself.
+
+**Left out of the first drawing.** "Received", "Model", "Try", "State" and "Tokens".
+
+- *State*, and with it every call in progress. The drawing lists a call from the moment it arrives and follows it through `judging` and `awaiting_reply`. The server knows a call in progress only in the state it judges from, at many points of its handling of a request; a call's end is the one place every call passes exactly once, where the chart already counts it. So the page is fed from there, each row is a call that ended, and "Received" became "Ended". The Overview's in-flight strip says how many calls are in progress now.
+- *Model*. The model's name is read from the request the agent's side sends, so it is text the monitored side can choose. For a sample's call the eval's checked header carries Inspect's own name for the model, which could be shown under a shape check; that is left for a later change.
+- *Try*. The server numbers the tries of every call in one sequence, to order them, and doesn't keep which try of its own call each was.
+- *Tokens*. What the provider billed for a call is written to the record log and not passed to the page; left for a later change.
+
+### The recent calls route
+
+The page reads `GET /api/calls/recent`. Like every route here, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, read afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query. (`GET /api/calls` is the chart's.)
+
+**Shape.** `since`, when keeping began; `capacity`, the most calls held, 500; `total`, how many calls have ended since; and `calls`, the latest first, each with:
+
+| Field | What it is |
+|---|---|
+| `number` | The call's number among those that ended since keeping began, from 1: what tells one row from another. |
+| `ended` | When it ended, in UTC. |
+| `named_by`, `session`, `eval_id`, `task`, `sample_id`, `epoch` | Whose call it was, exactly as the runs route gives them, made by the same code under the same checks. All `null` for a call refused before the server could tell whose it was. |
+| `attempt` | For a sample's call, the number of the attempt it was made in. |
+| `stage` | The stage of the last step of the call the sentinel began, or `null`. |
+| `outcome` | `proceed`, `reject` or `terminate`, or `null` for a call that was not judged. |
+| `reason` | For a call that was not judged, why: one of the server's own fixed words for it (`busy`, `error`, `judging_timeout`, `client_timeout`, `provider_error`, `cut_off`, `unreadable`, `unregistered`, `replaced_attempt`, `cancelled`, `result_under_review`, `expired`, `completed`, `terminated`), or `other` for anything else. `null` for a decided call. |
+| `mark` | `terminate`, `errors`, `reject` or `null`: what the Calls chart counted the call under, worked out by the one function the chart and the runs route use, so the three can't disagree. |
+| `judging_time` | Seconds the sentinel spent judging the call, where the chart counts its judging time; otherwise `null`. |
+| `call_id` | The call's `request_id` for an eval's call, otherwise the proxy's id for the exchange; `null` where it is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. |
+
+**When a call is kept.** As it ends, where it is counted for the Calls chart, and only there: so `total` grows with the chart's calls, and a call in progress is in neither. A call that claims a sample and whose header fails its check is listed as no one's.
+
+**Never sent.** Anything a call held: a message, the model's name, a tool's name, a tool call, its arguments, its result or its id; an explanation, what an agent was told, an exception's message; a header, a URL. A sample's uuid, an attempt's id, a session's name, an eval's token. Every string in a row is either one of a fixed set of the server's own words, or passed a shape check that prose can't pass, or is hex digits of a digest.
+
+**Memory and cost.** At most 500 rows of a few short checked strings and numbers, an older one making way for each new one, all lost when the server stops. Keeping a call is one append as it ends, with nothing awaited and no lock, and nothing in it can raise. Reading copies the 500 rows and touches nothing the server judges from. A server with no `--ui-port` keeps nothing.
+
 ## Configuration
 
 The page shows the configuration the server is running with: every setting, its value, and where the value came from. Nothing here changes while the server runs.
@@ -734,7 +787,7 @@ The in-flight counts, the `max_agent_calls` limit, the calls, terminates, reject
 ## Open questions
 
 1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
-2. **Tabs in the first build.** Settled: only the pages that are built are shown: Overview and Configuration, and Decisions, Tasks and Samples & sessions since each was added.
+2. **Tabs in the first build.** Settled: only the pages that are built are shown: Overview and Configuration, and Decisions, Tasks, Samples & sessions and Calls since each was added. They stand in the reference's order: Overview, Calls, Samples & sessions, Decisions, Tasks, Configuration.
 3. **Refresh interval.** Settled: every 5 seconds while Live, for the status and each page's data.
 4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
 5. **`busy` as an error.** Settled: it is counted as an error, because it is the server refusing work.

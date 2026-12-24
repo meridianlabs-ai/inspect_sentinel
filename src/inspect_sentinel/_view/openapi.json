@@ -169,6 +169,23 @@
         }
       }
     },
+    "/api/calls/recent": {
+      "get": {
+        "operationId": "calls/recent",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndedCallsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/monitors": {
       "get": {
         "operationId": "monitors",
@@ -492,6 +509,255 @@
           "stages"
         ],
         "title": "DecisionsResponse",
+        "type": "object"
+      },
+      "EndedCall": {
+        "additionalProperties": false,
+        "description": "One row of the Calls page: an agent model call that ended. It says whose call it was, how far it got and what it came to, and holds nothing the call held: no message, model name, tool call or its id, explanation, header, token or exception, and neither a sample's uuid nor the name a caller gave a session.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "ended": {
+            "format": "date-time",
+            "title": "Ended",
+            "type": "string"
+          },
+          "named_by": {
+            "anyOf": [
+              {
+                "enum": [
+                  "eval",
+                  "header",
+                  "opening"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Named By"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "eval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eval Id"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "sample_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Id"
+          },
+          "epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epoch"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "model_input",
+                  "model_output",
+                  "tool_call",
+                  "tool_result"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "enum": [
+                  "proceed",
+                  "reject",
+                  "terminate"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "unreadable",
+                  "unregistered",
+                  "judging_timeout",
+                  "client_timeout",
+                  "error",
+                  "provider_error",
+                  "cut_off",
+                  "replaced_attempt",
+                  "cancelled",
+                  "result_under_review",
+                  "expired",
+                  "busy",
+                  "completed",
+                  "terminated",
+                  "other"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "enum": [
+                  "terminate",
+                  "errors",
+                  "reject"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mark"
+          },
+          "judging_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging Time"
+          },
+          "call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Id"
+          }
+        },
+        "required": [
+          "number",
+          "ended",
+          "named_by",
+          "session",
+          "eval_id",
+          "task",
+          "sample_id",
+          "epoch",
+          "attempt",
+          "stage",
+          "outcome",
+          "reason",
+          "mark",
+          "judging_time",
+          "call_id"
+        ],
+        "title": "EndedCall",
+        "type": "object"
+      },
+      "EndedCallsResponse": {
+        "additionalProperties": false,
+        "description": "The agent model calls that ended latest, as the Calls page lists them.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "capacity": {
+            "title": "Capacity",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/EndedCall"
+            },
+            "title": "Calls",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "capacity",
+          "total",
+          "calls"
+        ],
+        "title": "EndedCallsResponse",
         "type": "object"
       },
       "EndpointInfo": {
