@@ -235,6 +235,7 @@ _READ_BY_THE_UI = frozenset(
         "count_calls",
         "count_decisions",
         "count_monitors",
+        "keep_recent",
         "watched_stages",
     }
 )

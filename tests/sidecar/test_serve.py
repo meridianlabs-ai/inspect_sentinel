@@ -84,6 +84,8 @@ class _Lines(logging.Handler):
         ("GET", "/api/calls?window=24h", 200, False),
         ("GET", "/api/calls?window=2h", 400, True),
         ("GET", "/api/calls", 401, True),
+        ("GET", "/api/decisions", 200, False),
+        ("GET", "/api/decisions/recent", 200, False),
         ("GET", "/api/monitors", 200, False),
         ("GET", "/api/monitors?x=1", 200, False),
         ("GET", "/api/monitors", 401, True),

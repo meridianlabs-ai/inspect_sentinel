@@ -187,6 +187,7 @@ from ._state import (
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
 from ._ui_monitors import CountingRecorder, MonitorCounts
+from ._ui_recent import RecentEvents
 from ._wire import (
     GEMINI_FORMATS,
     Amendment,
@@ -743,6 +744,7 @@ class Handler:
         self._calls: CallCounts | None = None
         self._monitors: MonitorCounts | None = None
         self._decisions: DecisionCounts | None = None
+        self._recent: RecentEvents | None = None
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._judging_timeout = judging_timeout
@@ -1010,6 +1012,21 @@ class Handler:
             raise ValueError("The handler already counts its decisions.")
         self._decisions = counts
 
+    def keep_recent(self, events: RecentEvents) -> None:
+        """Keep in `events` each step the sentinel rejects or ends its run at, and each call it fails to judge, from now on, for the health UI. Called once, as the UI is built; a handler with no UI keeps nothing.
+
+        A step is kept where it is counted for `count_decisions`, and a call where it is counted for `count_calls`, as it ends.
+
+        Args:
+            events: Where to keep them.
+
+        Raises:
+            ValueError: If the handler already keeps them.
+        """
+        if self._recent is not None:
+            raise ValueError("The handler already keeps its recent events.")
+        self._recent = events
+
     async def request(self, request: Request) -> Answer:
         """Judge a request before the proxy sends it.
 
@@ -1093,7 +1110,11 @@ class Handler:
             # a record log; counting the call as it ends needs only to be told.
             if self._entries is not None:
                 attempt.where = where
-            if self._entries is not None or self._calls is not None:
+            if (
+                self._entries is not None
+                or self._calls is not None
+                or self._recent is not None
+            ):
                 attempt.on_settled = self._log_settled
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
@@ -3709,6 +3730,14 @@ class Handler:
             self._log_stage(where, outcome)
             if self._decisions is not None:
                 self._decisions.judged(outcome.stage, outcome.action, took)
+            if self._recent is not None:
+                self._recent.decided(
+                    outcome.stage,
+                    outcome.action,
+                    took,
+                    where.generate_id,
+                    held.recorder.records[recorded:],
+                )
         held.exchange.judged.append(
             Judged(
                 stage(step),
@@ -4010,6 +4039,8 @@ class Handler:
                 _judged_for(outcome, tried, tried.judging_time),
                 rejected=_rejected_a_step(tried),
             )
+        if call and self._recent is not None and outcome is None:
+            self._recent.not_judged(unjudged, where.generate_id)
         if self._entries is None:
             return
         # A request refused as busy reached no stage, as an eval's attempt
@@ -4056,6 +4087,10 @@ class Handler:
                 rejected=_rejected_a_step(attempt.tried),
             )
         where = attempt.where
+        if self._recent is not None and attempt.outcome is None:
+            self._recent.not_judged(
+                attempt.reason, where.generate_id if where is not None else None
+            )
         if self._entries is None or where is None:
             return
         self._log_unjudged_steps(where, attempt.tried)

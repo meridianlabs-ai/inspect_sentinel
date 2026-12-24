@@ -118,6 +118,23 @@
         }
       }
     },
+    "/api/decisions/recent": {
+      "get": {
+        "operationId": "decisions/recent",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecentEventsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/monitors": {
       "get": {
         "operationId": "monitors",
@@ -985,6 +1002,33 @@
         "title": "MonitorInfo",
         "type": "object"
       },
+      "MonitorScoreInfo": {
+        "additionalProperties": false,
+        "description": "What one monitor scored a step the sentinel rejected or ended its run at.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          }
+        },
+        "required": [
+          "path",
+          "score"
+        ],
+        "title": "MonitorScoreInfo",
+        "type": "object"
+      },
       "MonitorsResponse": {
         "additionalProperties": false,
         "description": "How each monitor of the running sentinel has fared since the server began counting, as the Overview page's Monitors table shows it: counts only, naming no call, run or eval, and holding no explanation, exception message or score of any one call.",
@@ -1059,6 +1103,150 @@
           "command_line"
         ],
         "title": "ProcessInfo",
+        "type": "object"
+      },
+      "RecentEvent": {
+        "additionalProperties": false,
+        "description": "One row of the Decisions page: a step the sentinel rejected or ended its run at, or a call it failed to judge. It says what happened and holds nothing that was said: no message, tool call or its id, explanation, metadata or exception, and no eval, task or sample.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "reject",
+              "terminate",
+              "error"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "model_input",
+                  "model_output",
+                  "tool_call",
+                  "tool_result"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "error",
+                  "judging_timeout",
+                  "busy"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/MonitorScoreInfo"
+            },
+            "title": "Monitors",
+            "type": "array"
+          },
+          "judging_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging Time"
+          },
+          "call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Id"
+          }
+        },
+        "required": [
+          "number",
+          "at",
+          "kind",
+          "stage",
+          "reason",
+          "decided_by",
+          "monitors",
+          "judging_time",
+          "call_id"
+        ],
+        "title": "RecentEvent",
+        "type": "object"
+      },
+      "RecentEventsResponse": {
+        "additionalProperties": false,
+        "description": "The latest steps the running sentinel rejected or ended its run at, and the latest calls it failed to judge, as the Decisions page lists them.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "capacity": {
+            "title": "Capacity",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/RecentEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "capacity",
+          "total",
+          "events"
+        ],
+        "title": "RecentEventsResponse",
         "type": "object"
       },
       "SentinelChildrenInfo": {

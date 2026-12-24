@@ -26,12 +26,16 @@ from ._ui_models import (
     ModelUse,
     MonitorFailureInfo,
     MonitorInfo,
+    MonitorScoreInfo,
     MonitorsResponse,
+    RecentEvent,
+    RecentEventsResponse,
     StageDecisions,
     StatusResponse,
     Window,
 )
 from ._ui_monitors import MonitorCounts
+from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts, Used
 
 
@@ -112,6 +116,31 @@ def read_decisions(counts: DecisionCounts) -> DecisionsResponse:
                 judging_p95=percentile(counted.judging, 0.95),
             )
             for counted in counts.read()
+        ],
+    )
+
+
+def read_recent(events: RecentEvents) -> RecentEventsResponse:
+    return RecentEventsResponse(
+        since=datetime.fromtimestamp(events.since, timezone.utc),
+        capacity=events.capacity,
+        total=events.total,
+        events=[
+            RecentEvent(
+                number=event.number,
+                at=datetime.fromtimestamp(event.at, timezone.utc),
+                kind=event.kind,
+                stage=event.stage,
+                reason=event.reason,
+                decided_by=event.decided_by,
+                monitors=[
+                    MonitorScoreInfo(path=monitor.path, score=monitor.score)
+                    for monitor in event.monitors
+                ],
+                judging_time=event.judging_time,
+                call_id=event.call_id,
+            )
+            for event in events.read()
         ],
     )
 
@@ -218,6 +247,7 @@ def api_routes(
     in_flight: Callable[[], InFlightResponse],
     calls: Callable[[Window], CallsResponse],
     decisions: Callable[[], DecisionsResponse],
+    recent: Callable[[], RecentEventsResponse],
     monitors: Callable[[], MonitorsResponse],
     model_roles: Callable[[], ModelRolesResponse],
     endpoints: Callable[[], EndpointsResponse],
@@ -260,6 +290,12 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_recent(request: Request) -> JSONResponse:
+        return JSONResponse(
+            recent().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     async def get_monitors(request: Request) -> JSONResponse:
         return JSONResponse(
             monitors().model_dump(mode="json"),
@@ -284,6 +320,7 @@ def api_routes(
         Route(f"{API_PREFIX}/in-flight", get_in_flight, methods=["GET"]),
         Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
         Route(f"{API_PREFIX}/decisions", get_decisions, methods=["GET"]),
+        Route(f"{API_PREFIX}/decisions/recent", get_recent, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
         Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
         Route(f"{API_PREFIX}/endpoints", get_endpoints, methods=["GET"]),

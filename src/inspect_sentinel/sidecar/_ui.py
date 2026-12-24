@@ -29,6 +29,7 @@ from ._ui_api import (
     read_in_flight,
     read_model_roles,
     read_monitors,
+    read_recent,
     read_status,
 )
 from ._ui_auth import (
@@ -44,6 +45,7 @@ from ._ui_details import monitor_rows
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, ConfigurationResponse
 from ._ui_monitors import MonitorCounts
+from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
@@ -222,6 +224,9 @@ def ui_app(
     # each stage the sentinel watches
     decisions = DecisionCounts(handler.watched_stages)
     handler.count_decisions(decisions)
+    # and the latest it rejected, ended its run at, or failed to judge
+    recent = RecentEvents()
+    handler.keep_recent(recent)
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
     handler.count_monitors(monitors)
@@ -253,6 +258,7 @@ def ui_app(
                 lambda: read_in_flight(handler),
                 lambda window: read_calls(counts, window),
                 lambda: read_decisions(decisions),
+                lambda: read_recent(recent),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
                 lambda: read_endpoint_calls(endpoints, configuration.process.started),
