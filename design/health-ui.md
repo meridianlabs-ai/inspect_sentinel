@@ -204,7 +204,7 @@ A card with one table, one row per monitor instance in the running sentinel and 
 
 These figures are since the server started. They do not follow the chart's window.
 
-A sentinel with no monitors shows no table, and a line that says so and that its protocols decide by themselves, pointing at Decisions.
+A sentinel with no monitors shows no table, and a line that says so.
 
 ### 6. Model roles
 
@@ -279,7 +279,7 @@ This settles open question 4. The 15m window's buckets are 15 seconds rather tha
 
 **Shape.** `window`, `bucket_seconds`, `since`, the window's totals `calls`, `terminate`, `reject` and `errors` (the sum of its buckets', for the card's title and the legend buttons), its `judged`, `judging_p50` and `judging_p95` (see "Judging time" below), and `buckets`, each with its `start` in UTC, the same four counts, and its own `judged`, `judging_p50` and `judging_p95`.
 
-**Since the server started.** The counts are kept in memory from when the UI's listener is built, as the server starts, and are lost when it stops. `since` says when counting began. A bucket that ends before it holds zeros that mean nothing, and the one it falls in is counted only from it; the app should draw the time before `since` as no data, not as a line at zero.
+**Since the server started.** The page says so in a hover tip on each table card's title, not in a line of text; the header shows the uptime. The counts are kept in memory from when the UI's listener is built, as the server starts, and are lost when it stops. `since` says when counting began. A bucket that ends before it holds zeros that mean nothing, and the one it falls in is counted only from it; the app should draw the time before `since` as no data, not as a line at zero.
 
 **Memory and cost.** The server keeps the counts in buckets of 15 seconds, 5,760 of them for 24 hours, in a ring: five fixed arrays of 5,760 eight-byte integers (the four counts, and which 15 seconds each slot holds now), 230,400 bytes, and the judging-time bins below, 62 four-byte counts for each slot, 1,428,480 bytes: 1,658,880 bytes in all, set aside when counting starts. A slot more than a day old is reused by the next call to land in it, so the memory never grows, however busy the server is. A window's buckets are added up from these when asked. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, so it cannot fail, hold up the call, or change how it ends; it is not wrapped in a handler of its own, as nothing in it can raise. A server with no `--ui-port` has no recorder and counts nothing.
 
