@@ -87,6 +87,7 @@ class EndedCalls:
         session_of: Callable[[str | None, InspectSample | None], int | None]
         | None = None,
         wall: Callable[[], float] = time.time,
+        since: float | None = None,
     ) -> None:
         """Start keeping now, with nothing kept.
 
@@ -94,10 +95,11 @@ class EndedCalls:
             capacity: The most calls held.
             session_of: Gives the number of the session a call's run and sample are of, where it is kept, or None to keep no call's session. It is asked as the call is kept, after the call was counted under its session, so the session is there to find.
             wall: The wall clock, in seconds since the epoch.
+            since: When keeping began, where the caller read the clock itself so that all it keeps began at one instant; None to read it now.
         """
         self._session_of = session_of
         self._wall = wall
-        self._since = wall()
+        self._since = wall() if since is None else since
         self._kept: deque[EndedCall] = deque(maxlen=capacity)
         self._capacity = capacity
         self._total = 0
