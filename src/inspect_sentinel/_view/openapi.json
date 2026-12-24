@@ -191,6 +191,84 @@
         }
       }
     },
+    "/api/sample": {
+      "get": {
+        "operationId": "sample",
+        "parameters": [
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The sample's number, as `/session` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SampleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/call": {
+      "get": {
+        "operationId": "call",
+        "parameters": [
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The call's number, as `/calls/recent` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/calls/recent": {
       "get": {
         "operationId": "calls/recent",
@@ -262,6 +340,122 @@
   },
   "components": {
     "schemas": {
+      "CallResponse": {
+        "additionalProperties": false,
+        "description": "One call that ended, with its steps, as the call's page shows it.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "call": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EndedCall"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/CallStep"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "steps_begun": {
+            "title": "Steps Begun",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "since",
+          "call",
+          "steps",
+          "steps_begun"
+        ],
+        "title": "CallResponse",
+        "type": "object"
+      },
+      "CallStep": {
+        "additionalProperties": false,
+        "description": "One step of a call, on the call's page: what the sentinel decided of it, who decided, and what each monitor scored it. It holds nothing that was said: no message, tool call or its id, name or arguments, explanation, reference, metadata or exception.",
+        "properties": {
+          "stage": {
+            "enum": [
+              "model_input",
+              "model_output",
+              "tool_call",
+              "tool_result"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "judged": {
+            "title": "Judged",
+            "type": "boolean"
+          },
+          "action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "proceed",
+                  "modify",
+                  "reject",
+                  "terminate"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/MonitorScoreInfo"
+            },
+            "title": "Monitors",
+            "type": "array"
+          },
+          "judging_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging Time"
+          }
+        },
+        "required": [
+          "stage",
+          "judged",
+          "action",
+          "decided_by",
+          "monitors",
+          "judging_time"
+        ],
+        "title": "CallStep",
+        "type": "object"
+      },
       "CallsBucket": {
         "additionalProperties": false,
         "description": "The calls that ended in one bucket of time.",
@@ -592,6 +786,17 @@
             ],
             "title": "Session Number"
           },
+          "sample_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Number"
+          },
           "eval_id": {
             "anyOf": [
               {
@@ -753,6 +958,7 @@
           "named_by",
           "session",
           "session_number",
+          "sample_number",
           "eval_id",
           "task",
           "sample_id",
@@ -1561,6 +1767,17 @@
               }
             ],
             "title": "Call Id"
+          },
+          "call_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Number"
           }
         },
         "required": [
@@ -1572,7 +1789,8 @@
           "decided_by",
           "monitors",
           "judging_time",
-          "call_id"
+          "call_id",
+          "call_number"
         ],
         "title": "RecentEvent",
         "type": "object"
@@ -1609,6 +1827,52 @@
           "events"
         ],
         "title": "RecentEventsResponse",
+        "type": "object"
+      },
+      "SampleResponse": {
+        "additionalProperties": false,
+        "description": "One sample of an eval, with its session and the calls its page lists.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "sample": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SeenSample"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/EndedCall"
+            },
+            "title": "Calls",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "sample",
+          "session",
+          "calls"
+        ],
+        "title": "SampleResponse",
         "type": "object"
       },
       "SeenSample": {

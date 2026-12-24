@@ -254,6 +254,18 @@ class SeenSamples:
         """The samples held, the one whose call ended latest first."""
         return list(reversed(self._kept.values()))
 
+    def number_of(self, sample: InspectSample) -> int | None:
+        """The number of a sample's row, or None where it isn't kept."""
+        kept = self._kept.get(f"sample:{sample.sample_uuid}")
+        return kept.number if kept is not None else None
+
+    def find(self, number: int) -> SeenSample | None:
+        """The sample of a number, or None where none of that number is held."""
+        for seen in self._kept.values():
+            if seen.number == number:
+                return seen
+        return None
+
     def of_session(self, session: int) -> list[SeenSample]:
         """The samples held of one session, the one whose first call ended latest first."""
         return sorted(

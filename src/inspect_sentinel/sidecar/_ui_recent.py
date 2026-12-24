@@ -85,6 +85,36 @@ def plain_id(id: str | None) -> str | None:
     return id
 
 
+def step_reports(
+    action: str | None, records: Sequence[Record]
+) -> tuple[str | None, tuple[MonitorScore, ...]]:
+    """What the health UI keeps of what was recorded while a step was judged: who decided it, and what each monitor scored it. Nothing a report said is kept: no explanation, reference or metadata.
+
+    Args:
+        action: The action of the step's decision, or None where no protocol decided.
+        records: What the runner recorded while the step was judged.
+
+    Returns:
+        The path of the first protocol that returned a decision of `action`, or its name for the sentinel's top protocol, which has no path, and None where none did; and the monitors that reported, in the order they reported, `MAX_MONITORS` at most.
+    """
+    decided_by: str | None = None
+    monitors: list[MonitorScore] = []
+    for record in records:
+        if record.kind != "record" or not isinstance(record.detail, Reported):
+            continue
+        report = record.detail.report
+        if isinstance(report, Decision):
+            if decided_by is None and action is not None and report.action == action:
+                # the sentinel's top protocol has no path, so its name
+                decided_by = _cut(record.path or record.detail.name)
+        elif len(monitors) < MAX_MONITORS:
+            score = peak(report)
+            monitors.append(
+                MonitorScore(_cut(record.path), score if math.isfinite(score) else None)
+            )
+    return decided_by, tuple(monitors)
+
+
 class RecentEvents:
     """The latest steps the running sentinel rejected or ended its run at, and the latest calls it failed to judge, for the health UI's Decisions page.
 
@@ -136,7 +166,7 @@ class RecentEvents:
         judging_time: float,
         call_id: str | None,
         records: Sequence[Record],
-    ) -> None:
+    ) -> int | None:
         """Keep a step the sentinel judged, if it rejected it or ended its run at it.
 
         Args:
@@ -145,30 +175,17 @@ class RecentEvents:
             judging_time: How long the sentinel took to judge the step, in seconds.
             call_id: The id the record log names the step's call by, where it is known.
             records: What the runner recorded while the step was judged.
+
+        Returns:
+            The number of the event kept, or None where none was.
         """
         if action == "reject":
             kind: EventKind = "reject"
         elif action == "terminate":
             kind = "terminate"
         else:
-            return
-        decided_by: str | None = None
-        monitors: list[MonitorScore] = []
-        for record in records:
-            if record.kind != "record" or not isinstance(record.detail, Reported):
-                continue
-            report = record.detail.report
-            if isinstance(report, Decision):
-                if decided_by is None and report.action == action:
-                    # the sentinel's top protocol has no path, so its name
-                    decided_by = _cut(record.path or record.detail.name)
-            elif len(monitors) < MAX_MONITORS:
-                score = peak(report)
-                monitors.append(
-                    MonitorScore(
-                        _cut(record.path), score if math.isfinite(score) else None
-                    )
-                )
+            return None
+        decided_by, monitors = step_reports(action, records)
         self._total += 1
         self._decisions.append(
             RecentEvent(
@@ -178,18 +195,22 @@ class RecentEvents:
                 stage=stage,
                 reason=None,
                 decided_by=decided_by,
-                monitors=tuple(monitors),
+                monitors=monitors,
                 judging_time=judging_time,
                 call_id=plain_id(call_id),
             )
         )
+        return self._total
 
-    def not_judged(self, reason: str | None, call_id: str | None) -> None:
+    def not_judged(self, reason: str | None, call_id: str | None) -> int | None:
         """Keep a call that ended without being judged, if the failure was the sentinel's own, as the Calls chart counts an error: not judged for `error`, `judging_timeout` or `busy`.
 
         Args:
             reason: Why the call wasn't judged.
             call_id: The id the record log names the call by, where it is known.
+
+        Returns:
+            The number of the event kept, or None where none was.
         """
         kept: ErrorReason
         if reason == "error":
@@ -199,7 +220,7 @@ class RecentEvents:
         elif reason == "busy":
             kept = "busy"
         else:
-            return
+            return None
         self._total += 1
         self._errors.append(
             RecentEvent(
@@ -214,6 +235,7 @@ class RecentEvents:
                 call_id=plain_id(call_id),
             )
         )
+        return self._total
 
     def read(self) -> list[RecentEvent]:
         """The events held, the latest first."""

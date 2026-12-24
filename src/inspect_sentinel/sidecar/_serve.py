@@ -1345,6 +1345,8 @@ _UI_POLLED = frozenset(
         API_PREFIX + "/decisions/recent",
         API_PREFIX + "/sessions",
         API_PREFIX + "/session",
+        API_PREFIX + "/sample",
+        API_PREFIX + "/call",
         API_PREFIX + "/calls/recent",
         API_PREFIX + "/monitors",
         API_PREFIX + "/model-roles",

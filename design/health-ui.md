@@ -18,7 +18,7 @@ The UI takes no actions. Nothing on these two pages changes the server.
 
 ## Out of scope
 
-Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Calls page, of calls that ended only and with fewer columns (see "Calls"), and the Sessions page with a page for each session, which took the place of the reference's Samples & sessions and Tasks tabs (see "Sessions"). So what is left of the reference unbuilt is the sample page and the call page. The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
+Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Calls page, of calls that ended only and with fewer columns (see "Calls"), and the Sessions page with a page for each session, which took the place of the reference's Samples & sessions and Tasks tabs (see "Sessions"). The sample page and the call page followed, each in a narrower form than first drawn (see "One sample" and "One call"). The header shows the reference's tabs. See "Open questions" for what to do with them in the first build.
 
 ## Reference material
 
@@ -406,6 +406,8 @@ Under the table the page says how many events it holds of how many there have be
 
 The explanation of a decision, the message to the agent, a tool call's arguments and an exception's message are in the record log and never here: the page says where to look, and the record log is where to read.
 
+A row opens its call's page (see "One call") once the call has ended and while the server holds it: the event carries the call's number then (`call_number`, below). A step's event is kept as the step is judged, before its call ends, so its row opens nothing until then, and nothing again once the call has made way.
+
 The Calls chart's marks do not link here yet. The chart counts calls and this page lists steps, so the two don't add up to each other: a call refused because a sentinel had already ended its run is a terminate mark on the chart and no row here, as no step of it was judged, and a reply with two tool calls rejected is one reject mark and two rows.
 
 ### The recent decisions route
@@ -425,6 +427,8 @@ The Decisions page reads `GET /api/decisions/recent`. Like the decisions route, 
 | `monitors` | The monitors that reported on the step, in the order they reported, each with its `path` and `score`: its `suspicion`, and a structured one's highest dimension, as the Monitors table reads it. 20 at most. |
 | `judging_time` | How long the sentinel took to judge the step, in seconds, as the Decisions table's percentiles measure it; `null` for an error. |
 | `call_id` | The id the record log's entries name the step's call by: their `request_id`, the eval's `x-irid`, for a call an eval names, and otherwise their `exchange`, the proxy's id for it. `null` where it doesn't look like an id (see "Never kept"), and for an eval's call that ended not judged on a server that writes no record log, which keeps a call's place in the log only to write one. |
+
+`call_number` is the number of the event's call among the calls that ended, which its page is addressed by; `null` while the call hasn't ended and where the server no longer holds it. The server finds it from the calls it holds, each of which keeps the numbers of its own events (32 at most); which call an event is of is noted as a call is kept and dropped as it makes way, so reading the events looks each up and works nothing out.
 
 **Where the events come from.** A step is kept in the very place it is counted for the Decisions table, and an error in the place a call is counted for the Calls chart, as it ends. A step the sentinel let go on, changed or not, is counted and not kept, so a sentinel that changes every step can't push the rejects out.
 
@@ -459,9 +463,21 @@ A control in the bar shows all the sessions, where it starts, or only the active
 - An eval's page lists its samples that have had a call end, the one that started latest first: the sample's id, its epoch, the number of the latest attempt at it, its calls, rejects, terminates and errors, its judging time added up, when its first call ended and when its last did, and its state (`open`; `terminated` while the latest call to end was ended by the sentinel; `finished` once the eval ended the sample). A sample is one row whatever attempts are made at it.
 - An agent's page lists its calls that ended, newest first, in the Calls page's columns.
 
-A sample's row and a call's row open nothing yet: the sample page and the call page are the next step.
+A sample's row opens the sample's page, and a call's row the call's page (see "One sample" and "One call").
 
 **A session not held any more.** A session's page is addressed by the number the server gave the session (below). Where the server holds no session of that number, because it made way for newer ones, the page says that the session is not held any more, with a way back to the list. That is a page, not an error. A server that starts again numbers from 1 again. So every answer that gives or reads a number sends `since`, and it is the same instant in all of them: the sessions list, the calls that ended, the recent decisions, and the answer for one session. The app keeps the `since` of the lists it last read, which are where a number on screen came from. An answer for one number that comes from a server that began at another time is shown as not held: a page left open across a restart never shows another session under the old number. Once any list is read from the new server, the app takes its `since` and drops what it held of single numbers, so the rows of the new lists open the new server's pages. An address opened afresh after a restart, or gone back to once the app has read a list of the new server, shows whatever the new server gave that number, and the header's "Started" then shows a time after the restart.
+
+### One sample
+
+A sample's row on an eval's page opens the sample's own page: a short header over one list.
+
+The header has the way back to the eval's session, by its name, or to the list of sessions where the server no longer holds the session; the sample's id; and its epoch, the latest attempt at it, its state, its calls, rejects, terminates and errors, its judging time added up, and when its first call and its last ended, each as its row on the session's page has it.
+
+The list is the sample's calls that ended, every attempt together, newest first, in the Calls page's columns without Type and Session, which would say the same of every row. Each row opens the call's page. Where the server holds fewer of the sample's calls than the sample has had, the page says how many it still holds.
+
+The page is addressed by the number the server gave the sample's row, as a session's is by its session's, and reads `GET /api/sample?number=N`, under the rules of the session route: one `number` of 1 to 12 digits and at least 1, anything else 400; a number the server holds no sample of answered 200 with `sample` null and no rows, which the page shows as a sample not held any more. A sample whose row made way and then had another call is a new row with a new number, so a link kept from before leads to that page.
+
+**Shape of `/api/sample`.** `since`, as the sessions list's; `sample`, as a session's page gives it, or `null`; `session`, the eval's session as the list gives it, or `null` where the server no longer holds it; and `calls`, each exactly as the recent calls route gives it. It sends nothing the session's page and the Calls page don't.
 
 ### The sessions routes
 
@@ -488,7 +504,7 @@ The list reads `GET /api/sessions`, which takes no query. A session's page reads
 | `started` | When the server first saw it, in UTC. |
 | `last_call` | When a call of it last ended, in UTC; `null` before the first. |
 
-**Shape of `/api/session`.** `since`, as the list's; `session`, the session as above, or `null`; `samples`, for an eval; and `calls`, for an agent, each row exactly as the recent calls route gives it. A sample has `number` (what tells one row from another), `sample_id` (`null` where it doesn't pass the check an eval's id does), `epoch`, `attempt`, `calls`, `rejected`, `terminated`, `errors`, `judging_time` (seconds, added up over the calls judged), `first_call`, `last_call` and `state`.
+**Shape of `/api/session`.** `since`, as the list's; `session`, the session as above, or `null`; `samples`, for an eval; and `calls`, for an agent, each row exactly as the recent calls route gives it. A sample has `number` (what tells one row from another, and what its page is addressed by), `sample_id` (`null` where it doesn't pass the check an eval's id does), `epoch`, `attempt`, `calls`, `rejected`, `terminated`, `errors`, `judging_time` (seconds, added up over the calls judged), `first_call`, `last_call` and `state`.
 
 **When a call is counted.** As it ends, where it is counted for the Calls chart, so the pages and the chart agree. A call refused before the server could tell whose it was, as one it couldn't read or one whose header failed its check, is in the chart and in no session. An eval's session is only ever counted from a call whose `x-inspect-context` passed its check. A sample's `state` follows the calls of its latest attempt.
 
@@ -506,7 +522,7 @@ Counting a call is a lookup and a few additions, with nothing awaited and no loc
 
 ## Calls
 
-The page answers: what were the last calls through this server, and what did each come to? It lists the agent model calls that ended latest, newest first: the calls the Overview's Calls chart counts, one row each. Its tab reads "Calls" and sits after Overview, as in the reference. It is in a narrower form than first drawn: it lists calls that have ended and none still in progress, the rows open nothing, as there is no call page yet, and four columns are left out (below).
+The page answers: what were the last calls through this server, and what did each come to? It lists the agent model calls that ended latest, newest first: the calls the Overview's Calls chart counts, one row each. Its tab reads "Calls" and sits after Overview, as in the reference. It is in a narrower form than first drawn: it lists calls that have ended and none still in progress, and four columns are left out (below). A row opens the call's own page (see "One call").
 
 One list that fills the window. Every column sorts and filters; "Counted as" is how to see only the rejects, the terminates or the errors.
 
@@ -546,6 +562,7 @@ The page reads `GET /api/calls/recent`. Like every route here, it is served only
 | `ended` | When it ended, in UTC. |
 | `named_by`, `session`, `eval_id`, `task`, `sample_id`, `epoch` | Whose call it was, made by the same code and under the same checks as a session's own fields. All `null` for a call refused before the server could tell whose it was. |
 | `session_number` | The number of the call's session, which its page is addressed by; `null` for a call that was nobody's, and where the server no longer held the session as the call ended. |
+| `sample_number` | For a sample's call, the number of the sample's row, which its page is addressed by; `null` for any other call, and where the server didn't hold the row as the call ended. |
 | `attempt` | For a sample's call, the number of the attempt it was made in. |
 | `stage` | The stage of the last step of the call the sentinel began, or `null`. |
 | `outcome` | `proceed`, `reject` or `terminate`, or `null` for a call that was not judged. |
@@ -761,6 +778,50 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 - The sentinel's configuration tree, as the record log's `start` entry records it.
 - Model roles and the shared generate settings.
 - Endpoints as the `start` entry records them: URL as written, methods, timeout, retry limit, header names.
+
+## One call
+
+The page answers, of one call: whose was it, and why was it judged as it was? It is where the call's row on the Calls page and its rows on the Decisions page meet. It is opened from a call's row wherever one is listed: the Calls page, an agent's session, a sample, and a Decisions row whose call the server holds.
+
+A short header over one list. The header says whose the call was (the type, the session with a link to its page, and for a sample's call the sample with a link to its page and the attempt), when it ended, the stage of the last step the sentinel began, its outcome, why it wasn't judged where it wasn't, what the Calls chart counted it as, its judging time, and the id the record log names it by.
+
+The list is each step of the call the sentinel judged, in the order it judged them, the steps that went on as well as the one that stopped the call:
+
+| Column | Shows |
+|---|---|
+| Step | Its place in the list, from 1 |
+| Stage | The step's stage |
+| Decision | `proceed`, `modify`, `reject` or `terminate`; "no decision" where the sentinel judged the step and no protocol decided; "not judged" where it began the step and the call ended first |
+| Decided by | The protocol that first returned the decision, as the Decisions page names it |
+| Monitors | Each monitor that reported on the step, with its score |
+| Judging time | How long the sentinel took to judge the step |
+
+Steps the sentinel began and didn't judge are listed after those it judged: the server knows that it began them, and not where among the others.
+
+The page shows what was decided and never what was said. What was said is in the record log, found by the call's id.
+
+**Left out of the first drawing.** The conversation, the tool calls and their arguments, each monitor's explanation, the message to the agent, the model and the tokens. All of them are what the monitored side said or can choose, or are in the record log; the page is for seeing how a call was judged without reading it.
+
+### The call route
+
+The page reads `GET /api/call?number=N`, served under the rules of every route here and asked for as a session is: one `number` of 1 to 12 digits and at least 1, anything else 400. The number is the call's among those that ended, as the recent calls route gives it. A number the server holds no call of, as one that made way, is answered 200 with `call` null and no steps, which the page shows as a call not held any more.
+
+**Shape.** `since`, as the sessions list's, so the app can tell a server that started again; `call`, exactly as the recent calls route gives it, or `null`; `steps_begun`, how many steps of the call the sentinel began; and `steps`, each with:
+
+| Field | What it is |
+|---|---|
+| `stage` | The step's stage. |
+| `judged` | Whether the sentinel judged the step. `false` for one it began and didn't judge; the fields below are then `null` or empty. |
+| `action` | `proceed`, `modify`, `reject` or `terminate`: the action of the step's decision, one of the server's own four words. `null` where no protocol decided. |
+| `decided_by` | The protocol that first returned a decision of that action, by its path in the configuration, as a recent event's is. |
+| `monitors` | The monitors that reported on the step, each with its `path` and `score`, as a recent event's are. 20 at most. |
+| `judging_time` | Seconds the sentinel took to judge the step. |
+
+**Where the steps come from.** A step is noted in the very place it is counted for the Decisions table, by the code that makes a Decisions-page event of it, so the two can't disagree. Unlike an event, a step that went on is noted too. The notes are held with the call while it is in progress and moved to its row as it ends, where the Calls chart counts it.
+
+**Never sent.** Anything that was said: a message, a tool call or its id, name or arguments, a tool's result, an explanation or a monitor's reasoning, a reference, metadata, what the agent was told, an exception. A model's name, a header, an environment value, a token, a run's uuid, a file's path, a session's name. Every string in the answer is one of the server's own fixed words, a name from the configuration the operator wrote (a monitor's or a protocol's path, cut to 200 characters), or passed a shape check that prose can't pass.
+
+**Memory and cost.** Steps are kept only for the 500 calls held, and for calls in progress, and only while the UI is served. A try that is discarded because it joined another try's call is no call of its own, and what was noted of its steps is dropped as it is discarded. A call keeps its first 32 steps judged, each with its first 20 monitors, and the numbers of its first 32 Decisions-page events; past those, a step is counted for the Decisions table and not noted, and `steps_begun` says how many there were. A call's notes make way with its row. The steps are most of what the health UI holds: at the very most 500 × 32 × 20 scores, 320,000 small values or some tens of megabytes, and that only if every call held judged 32 steps with 20 monitors reporting on each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. A monitor's path is one string shared by its scores. Noting a step is a few comparisons over what the runner recorded, with nothing awaited and no lock, and nothing in it can raise. Reading a call finds it among the 500.
 
 ### What the server does not hold today
 

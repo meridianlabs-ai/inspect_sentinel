@@ -123,6 +123,7 @@ def test_a_rejected_step_is_kept_with_who_decided_and_what_the_monitors_scored()
                 ],
                 "judging_time": 0.25,
                 "call_id": "call_1",
+                "call_number": None,
             }
         )
     ]
@@ -190,6 +191,7 @@ def test_a_call_the_sentinel_failed_to_judge_is_kept_as_an_error(reason: str) ->
         "monitors": [],
         "judging_time": None,
         "call_id": "call_1",
+        "call_number": None,
     }
 
 
