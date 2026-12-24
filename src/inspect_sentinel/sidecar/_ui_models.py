@@ -530,6 +530,9 @@ class RecentEvent(BaseModel):
     call_id: str | None
     """The id the record log's entries name the step's call by, to find it there: their `request_id` for a call an eval names, and otherwise their `exchange`. None where the server doesn't know it, or it doesn't look like an id: anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. A tool call's own id is never sent: the model or the agent's client writes it."""
 
+    call_number: int | None
+    """The number of the event's call, as `/calls/recent` gives it, for its page. None while the call hasn't ended, and where the server no longer holds it."""
+
 
 class RecentEventsResponse(BaseModel):
     """The latest steps the running sentinel rejected or ended its run at, and the latest calls it failed to judge, as the Decisions page lists them."""
@@ -696,6 +699,9 @@ class EndedCall(BaseModel):
     session_number: int | None
     """The number of the session the call is of, as `/sessions` gives it: an eval's, for a sample's call, or an agent's. None for a call refused before the server could tell whose it was, and where the server no longer held the session as the call ended."""
 
+    sample_number: int | None
+    """For a sample's call, the number of the sample's row as the call ended, as `/session` gives it, for the sample's page. None otherwise. A sample whose row made way and was made again has another number, so an older call's leads to no sample."""
+
     eval_id: str | None
     """For a sample's call, the eval's id. None otherwise, and where the id doesn't look like one."""
 
@@ -787,6 +793,71 @@ class SessionResponse(BaseModel):
 
     calls: list[EndedCall]
     """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty otherwise."""
+
+
+class SampleResponse(BaseModel):
+    """One sample of an eval, with its session and the calls its page lists."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same as the sessions list's. A number read from a server that began at another time is another sample's."""
+
+    sample: SeenSample | None
+    """The sample, or None where the server holds none of that number: one never given, or one that has made way for others."""
+
+    session: SessionInfo | None
+    """The eval's session the sample is of. None with no sample, and where the server no longer holds the session."""
+
+    calls: list[EndedCall]
+    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty with no sample."""
+
+
+class CallStep(BaseModel):
+    """One step of a call, on the call's page: what the sentinel decided of it, who decided, and what each monitor scored it. It holds nothing that was said: no message, tool call or its id, name or arguments, explanation, reference, metadata or exception."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    stage: StageName
+
+    judged: bool
+    """Whether the sentinel judged the step. False for one it began and didn't judge, as where the call ended first; everything below is then None or empty."""
+
+    action: Literal["proceed", "modify", "reject", "terminate"] | None
+    """The action of the step's decision. None for a step not judged, and for one no protocol decided."""
+
+    decided_by: str | None
+    """The path of the first protocol that returned a decision of this action at the step, or its name for the sentinel's top protocol, which has no path. None where no protocol returned one."""
+
+    monitors: list[MonitorScoreInfo]
+    """The monitors that reported on the step, in the order they reported, 20 at most."""
+
+    judging_time: float | None
+    """How long the sentinel took to judge the step, in seconds, any time a person took to answer included. None for a step not judged."""
+
+
+class CallResponse(BaseModel):
+    """One call that ended, with its steps, as the call's page shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same as the sessions list's. A number read from a server that began at another time is another call's."""
+
+    call: EndedCall | None
+    """The call, or None where the server holds none of that number: one never given, or one that has made way for others."""
+
+    steps: list[CallStep]
+    """The steps the sentinel judged of the call, in the order it judged them, and then those it began and didn't judge: 32 in all at most. Empty with no call."""
+
+    steps_begun: int
+    """How many steps the sentinel began of the call, those not sent among them. 0 with no call."""
 
 
 class ModelUse(BaseModel):
@@ -911,6 +982,8 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/decisions/recent": RecentEventsResponse,
     "/sessions": SessionsResponse,
     "/session": SessionResponse,
+    "/sample": SampleResponse,
+    "/call": CallResponse,
     "/calls/recent": EndedCallsResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
@@ -937,6 +1010,24 @@ QUERIES: dict[str, list[dict[str, Any]]] = {
             "in": "query",
             "required": True,
             "description": "The session's number, as `/sessions` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        }
+    ],
+    "/sample": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The sample's number, as `/session` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        }
+    ],
+    "/call": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The call's number, as `/calls/recent` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
             "schema": {"type": "integer", "minimum": 1},
         }
     ],

@@ -1058,7 +1058,7 @@ class Handler:
     def keep_ended(self, calls: EndedCalls) -> None:
         """Keep in `calls` each call that ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI keeps nothing.
 
-        A call is kept where it is counted for `count_calls`, as it ends.
+        A call is kept where it is counted for `count_calls`, as it ends. Each step judged is noted on its call's `Tried` until then, where it is counted for `count_decisions`.
 
         Args:
             calls: Where to keep them.
@@ -3784,13 +3784,24 @@ class Handler:
             self._log_stage(where, outcome)
             if self._decisions is not None:
                 self._decisions.judged(outcome.stage, outcome.action, took)
+            event: int | None = None
             if self._recent is not None:
-                self._recent.decided(
+                event = self._recent.decided(
                     outcome.stage,
                     outcome.action,
                     took,
                     where.generate_id,
                     held.recorder.records[recorded:],
+                )
+            if self._ended is not None:
+                # for the call's own page, kept with the call as it ends
+                self._ended.judged(
+                    held.tried,
+                    outcome.stage,
+                    outcome.action,
+                    took,
+                    held.recorder.records[recorded:],
+                    event,
                 )
         held.exchange.judged.append(
             Judged(
@@ -4093,8 +4104,9 @@ class Handler:
                 _judged_for(outcome, tried, tried.judging_time),
                 rejected=_rejected_a_step(tried),
             )
+        event: int | None = None
         if call and self._recent is not None and outcome is None:
-            self._recent.not_judged(unjudged, where.generate_id)
+            event = self._recent.not_judged(unjudged, where.generate_id)
         if call and self._seen is not None:
             # no eval names it, whatever its header said: a sample is only
             # ever counted from an attempt, whose header passed its check
@@ -4116,7 +4128,10 @@ class Handler:
                 unjudged if outcome is None else None,
                 _judged_for(outcome, tried, tried.judging_time),
                 rejected=_rejected_a_step(tried),
+                event=event,
             )
+        # what the health UI noted of its steps is kept with a call only
+        tried.detail = None
         if self._entries is None:
             return
         # A request refused as busy reached no stage, as an eval's attempt
@@ -4163,8 +4178,9 @@ class Handler:
                 rejected=_rejected_a_step(attempt.tried),
             )
         where = attempt.where
+        event: int | None = None
         if self._recent is not None and attempt.outcome is None:
-            self._recent.not_judged(
+            event = self._recent.not_judged(
                 attempt.reason, where.generate_id if where is not None else None
             )
         if self._seen is not None and where is not None:
@@ -4186,7 +4202,10 @@ class Handler:
                 attempt.reason,
                 _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
                 rejected=_rejected_a_step(attempt.tried),
+                event=event,
             )
+        # what the health UI noted of its steps is kept with a call only
+        attempt.tried.detail = None
         if self._entries is None or where is None:
             return
         self._log_unjudged_steps(where, attempt.tried)

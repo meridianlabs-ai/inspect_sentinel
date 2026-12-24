@@ -121,6 +121,7 @@ def test_a_sessions_call_is_listed_by_what_it_came_to_and_never_its_name() -> No
             named_by="header",
             session=hashlib.sha256(NAME.encode()).hexdigest()[:8],
             session_number=None,
+            sample_number=None,
             eval_id=None,
             task=None,
             sample_id=None,

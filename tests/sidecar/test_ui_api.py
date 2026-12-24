@@ -35,8 +35,10 @@ from inspect_sentinel.sidecar._ui_details import monitor_rows
 from inspect_sentinel.sidecar._ui_models import (
     API_PREFIX,
     ROUTES,
+    CallResponse,
     CallsBucket,
     CallsResponse,
+    CallStep,
     ConfigurationResponse,
     DecisionsResponse,
     EndedCall,
@@ -59,6 +61,7 @@ from inspect_sentinel.sidecar._ui_models import (
     ProcessInfo,
     RecentEvent,
     RecentEventsResponse,
+    SampleResponse,
     SeenSample,
     SentinelChildrenInfo,
     SentinelNodeInfo,
@@ -233,6 +236,7 @@ ENDED = EndedCallsResponse(
             named_by="eval",
             session=None,
             session_number=2,
+            sample_number=7,
             eval_id="eval_789",
             task="philadelphia",
             sample_id="1",
@@ -251,6 +255,7 @@ ENDED = EndedCallsResponse(
             named_by=None,
             session=None,
             session_number=None,
+            sample_number=None,
             eval_id=None,
             task=None,
             sample_id=None,
@@ -332,6 +337,35 @@ ONE_SESSION = SessionResponse(
     ],
     calls=[],
 )
+ONE_SAMPLE = SampleResponse(
+    since=STARTED,
+    sample=ONE_SESSION.samples[0],
+    session=SESSION,
+    calls=[ENDED.calls[0]],
+)
+ONE_CALL = CallResponse(
+    since=STARTED,
+    call=ENDED.calls[0],
+    steps=[
+        CallStep(
+            stage="tool_call",
+            judged=True,
+            action="reject",
+            decided_by="gate",
+            monitors=[MonitorScoreInfo(path="gate/suspicion", score=0.9)],
+            judging_time=0.4,
+        ),
+        CallStep(
+            stage="tool_call",
+            judged=False,
+            action=None,
+            decided_by=None,
+            monitors=[],
+            judging_time=None,
+        ),
+    ],
+    steps_begun=2,
+)
 RECENT = RecentEventsResponse(
     since=STARTED,
     capacity=500,
@@ -347,6 +381,7 @@ RECENT = RecentEventsResponse(
             monitors=[],
             judging_time=None,
             call_id="call_2",
+            call_number=2,
         ),
         RecentEvent(
             number=1,
@@ -358,6 +393,7 @@ RECENT = RecentEventsResponse(
             monitors=[MonitorScoreInfo(path="gate/suspicion", score=0.9)],
             judging_time=0.4,
             call_id="call_1",
+            call_number=None,
         ),
     ],
 )
@@ -480,6 +516,8 @@ def _routes() -> list[Route]:
         lambda: RECENT,
         lambda: SESSIONS,
         lambda number: ONE_SESSION,
+        lambda number: ONE_SAMPLE,
+        lambda number: ONE_CALL,
         lambda: ENDED,
         lambda: MONITORS,
         lambda: MODEL_ROLES,
@@ -516,6 +554,8 @@ def _handler(*, failed: bool) -> Handler:
         ("/decisions/recent", RECENT),
         ("/sessions", SESSIONS),
         ("/session?number=2", ONE_SESSION),
+        ("/sample?number=1", ONE_SAMPLE),
+        ("/call?number=2", ONE_CALL),
         ("/calls/recent", ENDED),
         ("/monitors", MONITORS),
         ("/model-roles", MODEL_ROLES),
@@ -825,6 +865,8 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             lambda: RECENT,
             lambda: SESSIONS,
             lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -888,6 +930,8 @@ async def test_the_calls_route_answers_for_the_window_asked(
             lambda: RECENT,
             lambda: SESSIONS,
             lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -935,6 +979,8 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
             lambda: RECENT,
             lambda: SESSIONS,
             lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -971,6 +1017,8 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             lambda: RECENT,
             lambda: SESSIONS,
             lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -1069,6 +1117,8 @@ async def test_the_decisions_route_answers_counts_and_nothing_else() -> None:
             lambda: RECENT,
             lambda: SESSIONS,
             lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -1130,6 +1180,8 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
             lambda: RECENT,
             lambda: SESSIONS,
             lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: read_monitors(counts),
             lambda: MODEL_ROLES,
@@ -1197,14 +1249,23 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
         ("?number=1&number=1", None),
     ],
 )
-async def test_the_session_route_answers_for_one_whole_number_and_refuses_the_rest(
-    query: str, asked_for: list[int] | None
+@pytest.mark.parametrize("route", ["session", "sample", "call"])
+async def test_a_numbered_route_answers_for_one_whole_number_and_refuses_the_rest(
+    query: str, asked_for: list[int] | None, route: str
 ) -> None:
     asked: list[int] = []
 
     def session(number: int) -> SessionResponse:
         asked.append(number)
         return ONE_SESSION
+
+    def sample(number: int) -> SampleResponse:
+        asked.append(number)
+        return ONE_SAMPLE
+
+    def call(number: int) -> CallResponse:
+        asked.append(number)
+        return ONE_CALL
 
     app = Starlette(
         routes=api_routes(
@@ -1215,7 +1276,9 @@ async def test_the_session_route_answers_for_one_whole_number_and_refuses_the_re
             lambda: DECISIONS,
             lambda: RECENT,
             lambda: SESSIONS,
-            session,
+            session if route == "session" else lambda number: ONE_SESSION,
+            sample if route == "sample" else lambda number: ONE_SAMPLE,
+            call if route == "call" else lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -1225,11 +1288,14 @@ async def test_the_session_route_answers_for_one_whole_number_and_refuses_the_re
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
     ) as client:
-        answered = await client.get(f"{API_PREFIX}/session{query}")
+        answered = await client.get(f"{API_PREFIX}/{route}{query}")
 
     assert answered.headers["cache-control"] == "no-store"
     if asked_for is None:
         assert (answered.status_code, asked) == (400, [])
-        assert ErrorResponse.model_validate(answered.json()).error
+        # the refusal says whose number it is, and repeats nothing it was sent
+        assert (
+            f"a {route}'s number" in ErrorResponse.model_validate(answered.json()).error
+        )
     else:
         assert (answered.status_code, asked) == (200, asked_for)

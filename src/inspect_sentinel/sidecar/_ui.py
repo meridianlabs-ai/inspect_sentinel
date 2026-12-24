@@ -23,6 +23,7 @@ from ._host import SidecarHost
 from ._http import HEALTH_PATH, health_route
 from ._ui_api import (
     api_routes,
+    read_call,
     read_calls,
     read_decisions,
     read_ended,
@@ -31,6 +32,7 @@ from ._ui_api import (
     read_model_roles,
     read_monitors,
     read_recent,
+    read_sample,
     read_session,
     read_sessions,
     read_status,
@@ -241,7 +243,7 @@ def ui_app(
     seen = SeenSamples(sessions=sessions)
     handler.keep_runs(seen)
     # and the calls that ended latest, each with its session's number
-    ended = EndedCalls(session_of=sessions.number_of)
+    ended = EndedCalls(session_of=sessions.number_of, sample_of=seen.number_of)
     handler.keep_ended(ended)
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
@@ -274,9 +276,11 @@ def ui_app(
                 lambda: read_in_flight(handler),
                 lambda window: read_calls(counts, window),
                 lambda: read_decisions(decisions),
-                lambda: read_recent(recent),
+                lambda: read_recent(recent, ended),
                 lambda: read_sessions(handler, sessions),
                 lambda number: read_session(handler, sessions, seen, ended, number),
+                lambda number: read_sample(handler, sessions, seen, ended, number),
+                lambda number: read_call(sessions, ended, number),
                 lambda: read_ended(ended),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),

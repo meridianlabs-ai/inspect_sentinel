@@ -9,7 +9,7 @@ import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
@@ -26,6 +26,9 @@ from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
+
+if TYPE_CHECKING:
+    from ._ui_ended import CallDetail
 
 V = TypeVar("V")
 
@@ -135,6 +138,8 @@ class Tried:
         default_factory=dict[ModelUsed, ModelUsage]
     )
     """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
+    detail: CallDetail | None = None
+    """For the health UI's page of a call, what it keeps of each step judged, from the first step judged until the call ends, when `EndedCalls` takes it. None with no UI, and before a step is judged."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
         """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
