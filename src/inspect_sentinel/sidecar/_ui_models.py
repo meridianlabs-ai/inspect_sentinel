@@ -465,6 +465,72 @@ class DecisionsResponse(BaseModel):
     """Each stage the sentinel watches, in the order a call reaches them, whether or not a step of it has been judged; empty for a sentinel that watches none."""
 
 
+class MonitorScoreInfo(BaseModel):
+    """What one monitor scored a step the sentinel rejected or ended its run at."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    path: str
+    """The monitor instance's path, as the Monitors table and the record log name it."""
+
+    score: float | None
+    """Its score of the step: its `suspicion`, and a structured one's highest dimension. None where it isn't a finite number."""
+
+
+class RecentEvent(BaseModel):
+    """One row of the Decisions page: a step the sentinel rejected or ended its run at, or a call it failed to judge. It says what happened and holds nothing that was said: no message, tool call, explanation, metadata or exception, and no eval, task or sample."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    at: AwareDatetime
+    """When the step was judged, or the call ended."""
+
+    kind: Literal["reject", "terminate", "error"]
+    """`reject` and `terminate` are the action of the sentinel's decision of a step. `error` is a call that ended without being judged, for the sentinel's own reasons."""
+
+    stage: StageName | None
+    """The step's stage. None for an `error`, which is a call's and not a step's."""
+
+    reason: Literal["error", "judging_timeout", "busy"] | None
+    """Why an `error` wasn't judged. None for a decision."""
+
+    decided_by: str | None
+    """The path of the first protocol that returned a decision of this action at the step, or its name for the sentinel's top protocol, which has no path. None for an `error`, and where no protocol returned one, as where an `escalate` nothing handled became the `terminate`."""
+
+    monitors: list[MonitorScoreInfo]
+    """The monitors that reported on the step, in the order they reported, 20 at most. Empty for an `error`."""
+
+    judging_time: float | None
+    """How long the sentinel took to judge the step, in seconds, any time a person took to answer included. None for an `error`."""
+
+    step_id: str | None
+    """The id the record log's entries name the step by, to find it there: the tool call's id at a tool stage, otherwise the call's id. None for an `error` whose call has none."""
+
+
+class RecentEventsResponse(BaseModel):
+    """The latest steps the running sentinel rejected or ended its run at, and the latest calls it failed to judge, as the Decisions page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping them, as it started its UI."""
+
+    capacity: int
+    """The most events the server holds; an older one makes way for each new one."""
+
+    total: int
+    """How many there have been since the server began keeping them, those no longer held among them."""
+
+    events: list[RecentEvent]
+    """The events held, the latest first."""
+
+
 class ModelUse(BaseModel):
     """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
 
@@ -584,6 +650,7 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/in-flight": InFlightResponse,
     "/calls": CallsResponse,
     "/decisions": DecisionsResponse,
+    "/decisions/recent": RecentEventsResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
     "/endpoints": EndpointsResponse,

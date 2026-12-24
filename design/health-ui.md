@@ -18,7 +18,7 @@ The UI takes no actions. Nothing on these two pages changes the server.
 
 ## Out of scope
 
-Four more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Decisions, Tasks, and the call, sample and task detail pages. The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
+Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"). The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
 
 ## Reference material
 
@@ -148,7 +148,7 @@ Three lanes share the chart's x-axis. Each event is a discrete mark at its time.
 - The three marks differ in shape as well as color. Keep that.
 - `terminate` must read as the most severe: it is the reddest mark. Do not give it extra decoration.
 - Other not-judged reasons (`provider_error`, `cut_off`, `client_timeout`, `replaced_attempt`, `cancelled`, `unregistered`, `unreadable` and the rest) are not errors here and are not drawn, unless the sentinel rejected a step of the call before it ended so, which is drawn as a reject.
-- Each mark is a link to the Decisions tab filtered to that event. Until that tab exists, marks are not links.
+- The marks were first drawn as links to the Decisions page filtered to that event. They are not links: the chart counts calls and that page lists steps (see "Decisions").
 
 **Hover**
 
@@ -386,6 +386,51 @@ A call naming an endpoint the host doesn't have raises `unknown_endpoint` and is
 
 **Memory and cost.** Fixed when counting starts: for each endpoint, two counts and 62 eight-byte counts of time, 496 bytes of array. A server with no `--ui-port` counts nothing: the host has nowhere to count and checks only that. Counting a call is at most two readings of the clock, a dictionary lookup and a few integer additions, with nothing awaited and no lock, and nothing in it can raise. What is written to the record log is as it would be without counting. Reading the route reads the percentiles from each row's bins.
 
+## Decisions
+
+The page answers the question a mark on the Calls chart raises: what was it? It lists the latest steps the sentinel rejected or ended its run at, and the latest calls it failed to judge, newest first. It is the one page that shows single events and not counts, so what an event may hold is fixed here.
+
+One card with one table, and a control in its header to show all rows or one kind: reject, terminate or errors, each with its count among the rows held.
+
+| Column | Shows |
+|---|---|
+| Time | When the step was judged or the call ended, as a clock time, with the date in a hover tip |
+| What | The chart's mark and `reject`, `terminate` or `error`; an error also says why: `error`, `judging_timeout` or `busy` |
+| Stage | The step's stage; a dash for an error, which is a call's and not a step's |
+| Decided by | The protocol that first returned the decision; a dash where none did |
+| Monitors | Each monitor that reported on the step, with its score |
+| Judging time | How long the sentinel took to judge the step |
+| Step | The id the record log names the step by, to find the whole of it there |
+
+Under the table the page says how many events it holds of how many there have been, where older ones have made way. With none, it says that the sentinel has rejected nothing, ended no run and failed to judge no call since the server started.
+
+The explanation of a decision, the message to the agent, a tool call's arguments and an exception's message are in the record log and never here: the page says where to look, and the record log is where to read.
+
+The Calls chart's marks do not link here yet. The chart counts calls and this page lists steps, so the two don't add up to each other: a call refused because a sentinel had already ended its run is a terminate mark on the chart and no row here, as no step of it was judged, and a reply with two tool calls rejected is one reject mark and two rows.
+
+### The recent decisions route
+
+The Decisions page reads `GET /api/decisions/recent`. Like the decisions route, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, read afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Shape.** `since`, when keeping began; `capacity`, the most events held, 500; `total`, how many there have been since, those no longer held among them; and `events`, the latest first, each with:
+
+| Field | What it is |
+|---|---|
+| `at` | When the step was judged, or the call ended, in UTC. |
+| `kind` | `reject` or `terminate`, the action of the sentinel's decision of a step, as the Decisions table counts it; or `error`, a call not judged for `error`, `judging_timeout` or `busy`, as the Calls chart counts one. |
+| `stage` | The step's stage; `null` for an error. |
+| `reason` | Why an error wasn't judged; `null` for a decision. |
+| `decided_by` | The path of the first protocol that returned a decision of the step's action, as the record log names it, or its name for the sentinel's top protocol, which has no path. `null` where no protocol returned one, as where an `escalate` nothing handled became the `terminate`, and for an error. |
+| `monitors` | The monitors that reported on the step, in the order they reported, each with its `path` and `score`: its `suspicion`, and a structured one's highest dimension, as the Monitors table reads it. 20 at most. |
+| `judging_time` | How long the sentinel took to judge the step, in seconds, as the Decisions table's percentiles measure it; `null` for an error. |
+| `step_id` | The `step_id` the record log's entries have for the step: the tool call's id at a tool stage, otherwise the call's `x-irid` or, for a call no eval names, the proxy's id for the exchange. `null` for an error whose call has none. |
+
+**Where the events come from.** A step is kept in the very place it is counted for the Decisions table, and an error in the place a call is counted for the Calls chart, as it ends. A step the sentinel let go on, changed or not, is counted and not kept, so a sentinel that changes every step can't push the rejects out.
+
+**Never kept.** No message, tool call or its arguments, explanation, reference, metadata, message to the agent, or exception; no eval, task, sample or session. A monitor's and a protocol's path are the configuration's names, which the Configuration page already shows. The step's id is made by the provider, the eval or the proxy, and is cut to 200 characters, as each path is.
+
+**Memory and cost.** At most 500 events, each of a bounded size, so the memory doesn't grow; they are lost when the server stops. Keeping one is a few comparisons over what the runner recorded of the step, with nothing awaited and no lock, and nothing in it can raise. A server with no `--ui-port` keeps nothing.
+
 ## Configuration
 
 The page shows the configuration the server is running with: every setting, its value, and where the value came from. Nothing here changes while the server runs.
@@ -592,7 +637,7 @@ The in-flight counts, the `max_agent_calls` limit, the calls, terminates, reject
 ## Open questions
 
 1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
-2. **Tabs in the first build.** Settled: only Overview and Configuration are shown, the two pages that are built.
+2. **Tabs in the first build.** Settled: only the pages that are built are shown: Overview and Configuration, and Decisions since it was added.
 3. **Refresh interval.** Settled: every 5 seconds while Live, for the status and each page's data.
 4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
 5. **`busy` as an error.** Settled: it is counted as an error, because it is the server refusing work.
