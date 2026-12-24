@@ -187,6 +187,7 @@ from ._state import (
 )
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
+from ._ui_ended import EndedCalls
 from ._ui_monitors import CountingRecorder, MonitorCounts
 from ._ui_recent import RecentEvents
 from ._ui_runs import RunTotals
@@ -748,6 +749,7 @@ class Handler:
         self._decisions: DecisionCounts | None = None
         self._recent: RecentEvents | None = None
         self._seen: RunTotals | None = None
+        self._ended: EndedCalls | None = None
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._judging_timeout = judging_timeout
@@ -1049,6 +1051,21 @@ class Handler:
             raise ValueError("The handler already keeps its samples and sessions.")
         self._seen = totals
 
+    def keep_ended(self, calls: EndedCalls) -> None:
+        """Keep in `calls` each call that ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI keeps nothing.
+
+        A call is kept where it is counted for `count_calls`, as it ends.
+
+        Args:
+            calls: Where to keep them.
+
+        Raises:
+            ValueError: If the handler already keeps them.
+        """
+        if self._ended is not None:
+            raise ValueError("The handler already keeps the calls that ended.")
+        self._ended = calls
+
     async def request(self, request: Request) -> Answer:
         """Judge a request before the proxy sends it.
 
@@ -1131,13 +1148,18 @@ class Handler:
             # Where it is in the record log is kept with the attempt only for
             # a record log, or to count the call under its sample as it ends;
             # counting it otherwise needs only to be told.
-            if self._entries is not None or self._seen is not None:
+            if (
+                self._entries is not None
+                or self._seen is not None
+                or self._ended is not None
+            ):
                 attempt.where = where
             if (
                 self._entries is not None
                 or self._calls is not None
                 or self._recent is not None
                 or self._seen is not None
+                or self._ended is not None
             ):
                 attempt.on_settled = self._log_settled
             # an attempt that is never judged has records too: none
@@ -4078,6 +4100,17 @@ class Handler:
                 _judged_for(outcome, tried, tried.judging_time),
                 rejected=_rejected_a_step(tried),
             )
+        if call and self._ended is not None:
+            self._ended.ended(
+                where.run,
+                None,
+                where.generate_id,
+                tried,
+                outcome,
+                unjudged if outcome is None else None,
+                _judged_for(outcome, tried, tried.judging_time),
+                rejected=_rejected_a_step(tried),
+            )
         if self._entries is None:
             return
         # A request refused as busy reached no stage, as an eval's attempt
@@ -4132,6 +4165,17 @@ class Handler:
             self._seen.ended(
                 where.run,
                 where.sample,
+                attempt.outcome,
+                attempt.reason,
+                _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
+                rejected=_rejected_a_step(attempt.tried),
+            )
+        if self._ended is not None and where is not None:
+            self._ended.ended(
+                where.run,
+                where.sample,
+                where.generate_id,
+                attempt.tried,
                 attempt.outcome,
                 attempt.reason,
                 _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),

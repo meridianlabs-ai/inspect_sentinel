@@ -190,34 +190,18 @@ class RunTotals:
         return list(reversed(self._kept.values()))
 
     def _new(self, key: str, sample: InspectSample | None) -> SeenRun | None:
-        named_by: NamedBy
-        session: str | None = None
-        if sample is not None:
-            named_by = "eval"
-        else:
-            kind, _, name = key.partition(":")
-            if kind == "header":
-                named_by = "header"
-                session = _digest(name)
-            elif kind == "header-digest":
-                # the SHA-256 of a name too long to keep, so a session reads
-                # alike whichever way its name was kept
-                named_by = "header"
-                session = _digits(name) or _digest(name)
-            elif kind == "opening":
-                named_by = "opening"
-                session = _digits(name) or _digest(name)
-            else:
-                return None
+        name = run_name(key, sample)
+        if name is None:
+            return None
         self._total += 1
         return SeenRun(
             number=self._total,
-            named_by=named_by,
-            session=session,
-            eval_id=plain_id(sample.eval_id) if sample is not None else None,
-            task=task_name(sample.task) if sample is not None else None,
-            sample_id=_sample_id(sample.sample_id) if sample is not None else None,
-            epoch=sample.epoch if sample is not None else None,
+            named_by=name.named_by,
+            session=name.session,
+            eval_id=name.eval_id,
+            task=name.task,
+            sample_id=name.sample_id,
+            epoch=name.epoch,
             attempt=None,
             calls=0,
             rejected=0,
@@ -227,6 +211,62 @@ class RunTotals:
             last_call=self._since,
             state="open",
         )
+
+
+@dataclass(frozen=True)
+class RunName:
+    """What a sample or session is listed by, and nothing a caller chose: a sample's uuid and a session's name are never in it."""
+
+    named_by: NamedBy
+
+    session: str | None
+    """For a session, `SESSION_DIGITS` hex digits cut from a SHA-256 digest; None for a sample."""
+
+    eval_id: str | None
+    """For a sample, the eval's id; None where it doesn't look like an id, and for a session."""
+
+    task: str | None
+    """For a sample, the task's name; None where it doesn't look like a task's name, and for a session."""
+
+    sample_id: str | None
+    """For a sample, its id in the dataset, a number as its digits; None where a string id doesn't look like an id, and for a session."""
+
+    epoch: int | None
+    """For a sample, its epoch; None for a session."""
+
+
+def run_name(run: str | None, sample: InspectSample | None) -> RunName | None:
+    """What a call's sample or session is listed by, or None for a call that is neither's.
+
+    Args:
+        run: The server's key for the call's run, or None where the call ended before it was known.
+        sample: The sample an eval named, from a header that passed its check, or None for a call no eval names. A call with none is only ever a session's, whatever its run is called.
+    """
+    if sample is not None:
+        return RunName(
+            named_by="eval",
+            session=None,
+            eval_id=plain_id(sample.eval_id),
+            task=task_name(sample.task),
+            sample_id=_sample_id(sample.sample_id),
+            epoch=sample.epoch,
+        )
+    if run is None:
+        return None
+    kind, _, name = run.partition(":")
+    if kind == "header":
+        return _session("header", _digest(name))
+    if kind == "header-digest":
+        # the SHA-256 of a name too long to keep, so a session reads alike
+        # whichever way its name was kept
+        return _session("header", _digits(name) or _digest(name))
+    if kind == "opening":
+        return _session("opening", _digits(name) or _digest(name))
+    return None
+
+
+def _session(named_by: NamedBy, session: str) -> RunName:
+    return RunName(named_by, session, None, None, None, None)
 
 
 def _digest(name: str) -> str:
