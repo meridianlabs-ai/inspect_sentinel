@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.5.2](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.5.1...0.5.2) (2026-12-24)
+
+
+### Features
+
+* count a call with a rejected tool call as a reject in the health UI ([#440](https://github.com/meridianlabs-ai/inspect_sentinel/issues/440)) ([64f2f38](https://github.com/meridianlabs-ai/inspect_sentinel/commit/64f2f3844e5b1cfc2a8693969d6e5775e7e8c9ac))
+* count what the sentinel decides at each stage for the health UI ([#439](https://github.com/meridianlabs-ai/inspect_sentinel/issues/439)) ([c9d2616](https://github.com/meridianlabs-ai/inspect_sentinel/commit/c9d2616b24a4a16d8e681d0023135410e3a0d225))
+* Host.classify, a classifier judgement of a step, with the jev_noul and jev_score adapters ([#434](https://github.com/meridianlabs-ai/inspect_sentinel/issues/434)) ([30e2da3](https://github.com/meridianlabs-ai/inspect_sentinel/commit/30e2da387de43b52341385de4bd7b2b1c8cbf55d))
+* judge Gemini model calls, through the sidecar, Envoy and LiteLLM ([#406](https://github.com/meridianlabs-ai/inspect_sentinel/issues/406)) ([e9babd4](https://github.com/meridianlabs-ai/inspect_sentinel/commit/e9babd45a87bd08dbde683a351d485b29c777ed0))
+* **sidecar:** serve a health UI on a port of its own ([#410](https://github.com/meridianlabs-ai/inspect_sentinel/issues/410)) ([05793ab](https://github.com/meridianlabs-ai/inspect_sentinel/commit/05793abd751e9ee3a22eb6a07e6d374aa50b7821))
+* **ui:** endpoints route for the Overview page ([#424](https://github.com/meridianlabs-ai/inspect_sentinel/issues/424)) ([f86019e](https://github.com/meridianlabs-ai/inspect_sentinel/commit/f86019ecc67ef29e1a3395666c47a9221d583e27))
+* **ui:** model roles route for the Overview page ([#423](https://github.com/meridianlabs-ai/inspect_sentinel/issues/423)) ([05a6541](https://github.com/meridianlabs-ai/inspect_sentinel/commit/05a6541d3a48eaf83d0118b4f72d1dcf9b9037e0))
+* **ui:** serve calls per time bucket for the Overview page's chart ([#420](https://github.com/meridianlabs-ai/inspect_sentinel/issues/420)) ([258878a](https://github.com/meridianlabs-ai/inspect_sentinel/commit/258878ac139f608787262b2a6d6d5e8f4735e11b))
+* **ui:** serve judging-time percentiles for the Overview page ([#421](https://github.com/meridianlabs-ai/inspect_sentinel/issues/421)) ([560778f](https://github.com/meridianlabs-ai/inspect_sentinel/commit/560778f6dcdd06d7f1180cf99876b2836a124721))
+* **ui:** serve per-monitor runs, scores and working time for the Overview page ([#422](https://github.com/meridianlabs-ai/inspect_sentinel/issues/422)) ([6cf8966](https://github.com/meridianlabs-ai/inspect_sentinel/commit/6cf8966965c5d386fb0bfa13bb5167ab4a8eb233))
+* **ui:** serve the calls in flight for the Overview page ([#419](https://github.com/meridianlabs-ai/inspect_sentinel/issues/419)) ([ba9f4cd](https://github.com/meridianlabs-ai/inspect_sentinel/commit/ba9f4cd9ce6592ec06ddb6aca27382b5987b42a3))
+* **ui:** serve the process, sentinel, model roles and endpoints for the Configuration page ([#418](https://github.com/meridianlabs-ai/inspect_sentinel/issues/418)) ([b7669c0](https://github.com/meridianlabs-ai/inspect_sentinel/commit/b7669c00649b688017bfe05881fcf45b2565cede))
+* **ui:** serve the server's settings at /api/configuration ([#416](https://github.com/meridianlabs-ai/inspect_sentinel/issues/416)) ([d08dc03](https://github.com/meridianlabs-ai/inspect_sentinel/commit/d08dc030efd8da224971bdf3e7a57274354ce749))
+
+
+### Bug Fixes
+
+* **sidecar:** an Anthropic compaction with tool changes is unreadable ([#449](https://github.com/meridianlabs-ai/inspect_sentinel/issues/449)) ([b51bff9](https://github.com/meridianlabs-ai/inspect_sentinel/commit/b51bff9fee3ba7bded6d503d2e662ccb7cb81c3d))
+* **sidecar:** an Anthropic request's system content that isn't text is unreadable ([#447](https://github.com/meridianlabs-ai/inspect_sentinel/issues/447)) ([bfe2e42](https://github.com/meridianlabs-ai/inspect_sentinel/commit/bfe2e42232afd3d98843018d9ba3e126074e4455))
+
 ## [0.5.1](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.5.0...0.5.1) (2026-12-20)
 
 
