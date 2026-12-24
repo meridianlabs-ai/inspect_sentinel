@@ -1110,7 +1110,11 @@ class Handler:
             # a record log; counting the call as it ends needs only to be told.
             if self._entries is not None:
                 attempt.where = where
-            if self._entries is not None or self._calls is not None:
+            if (
+                self._entries is not None
+                or self._calls is not None
+                or self._recent is not None
+            ):
                 attempt.on_settled = self._log_settled
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
@@ -3731,7 +3735,7 @@ class Handler:
                     outcome.stage,
                     outcome.action,
                     took,
-                    step_id,
+                    where.generate_id,
                     held.recorder.records[recorded:],
                 )
         held.exchange.judged.append(

@@ -1,4 +1,5 @@
 import math
+import re
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -9,11 +10,18 @@ from .._report import Decision, Reported
 from ._host import Record, Stage
 from ._ui_monitors import peak
 
-RECENT: Final = 500
-"""How many events are kept: the latest, an older one making way for each new one."""
+RECENT_DECISIONS: Final = 400
+"""How many rejected or ended steps are kept: the latest, an older one making way for each new one."""
+
+RECENT_ERRORS: Final = 100
+"""How many calls the sentinel failed to judge are kept, apart from the steps, so that a spell of refusing calls as busy can't push the steps out."""
 
 MAX_NAME: Final = 200
-"""The most characters kept of a step's id or of a monitor's or protocol's path, so that the memory stays bounded."""
+"""The most characters kept of a monitor's or protocol's path, so that the memory stays bounded."""
+
+_CALL_ID: Final = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
+# what a call's id looks like when the proxy or an eval made it: a call whose id
+# is anything else is kept without it, as the page shows no text an agent chose
 
 MAX_MONITORS: Final = 20
 """The most monitors' scores kept for one event."""
@@ -39,6 +47,9 @@ class MonitorScore:
 class RecentEvent:
     """One step the sentinel rejected or ended its run at, or one call it failed to judge."""
 
+    number: int
+    """Its number among the events since keeping began, from 1."""
+
     at: float
     """When it was kept, in seconds since the epoch."""
 
@@ -59,36 +70,45 @@ class RecentEvent:
     judging_time: float | None
     """How long the sentinel took to judge the step, in seconds; None for a call it failed to judge."""
 
-    step_id: str | None
-    """The id the record log's entries name the step by: the tool call's at a tool stage, otherwise the call's."""
+    call_id: str | None
+    """The id the record log's entries name the call by, its `request_id` for an eval's call and otherwise its `exchange`; None where it isn't known, or doesn't look like an id."""
 
 
 def _cut(name: str) -> str:
     return name[:MAX_NAME]
 
 
+def _call_id(call_id: str | None) -> str | None:
+    if call_id is None or _CALL_ID.fullmatch(call_id) is None:
+        return None
+    return call_id
+
+
 class RecentEvents:
     """The latest steps the running sentinel rejected or ended its run at, and the latest calls it failed to judge, for the health UI's Decisions page.
 
-    It keeps what happened, never what was said: no message, tool call, explanation, metadata or exception. At most `capacity` events are held, each of a bounded size, so its memory doesn't grow. Keeping one awaits nothing, takes no lock, and can't raise.
+    It keeps what happened, never what was said: no message, tool call or its id, explanation, metadata or exception. At most `capacity` events are held, each of a bounded size, so its memory doesn't grow. Keeping one awaits nothing, takes no lock, and can't raise.
     """
 
     def __init__(
         self,
         *,
-        capacity: int = RECENT,
+        decisions: int = RECENT_DECISIONS,
+        errors: int = RECENT_ERRORS,
         wall: Callable[[], float] = time.time,
     ) -> None:
         """Start keeping now, with nothing kept.
 
         Args:
-            capacity: The most events held.
+            decisions: The most rejected or ended steps held.
+            errors: The most calls the sentinel failed to judge held.
             wall: The wall clock, in seconds since the epoch.
         """
         self._wall = wall
         self._since = wall()
-        self._events: deque[RecentEvent] = deque(maxlen=capacity)
-        self._capacity = capacity
+        self._decisions: deque[RecentEvent] = deque(maxlen=decisions)
+        self._errors: deque[RecentEvent] = deque(maxlen=errors)
+        self._capacity = decisions + errors
         self._total = 0
 
     @property
@@ -111,7 +131,7 @@ class RecentEvents:
         stage: Stage,
         action: str | None,
         judging_time: float,
-        step_id: str,
+        call_id: str | None,
         records: Sequence[Record],
     ) -> None:
         """Keep a step the sentinel judged, if it rejected it or ended its run at it.
@@ -120,7 +140,7 @@ class RecentEvents:
             stage: The step's stage.
             action: The action of its decision, or None where no protocol decided.
             judging_time: How long the sentinel took to judge the step, in seconds.
-            step_id: The id the record log names the step by.
+            call_id: The id the record log names the step's call by, where it is known.
             records: What the runner recorded while the step was judged.
         """
         if action == "reject":
@@ -146,8 +166,10 @@ class RecentEvents:
                         _cut(record.path), score if math.isfinite(score) else None
                     )
                 )
-        self._keep(
+        self._total += 1
+        self._decisions.append(
             RecentEvent(
+                number=self._total,
                 at=self._wall(),
                 kind=kind,
                 stage=stage,
@@ -155,16 +177,16 @@ class RecentEvents:
                 decided_by=decided_by,
                 monitors=tuple(monitors),
                 judging_time=judging_time,
-                step_id=_cut(step_id),
+                call_id=_call_id(call_id),
             )
         )
 
-    def not_judged(self, reason: str | None, step_id: str | None) -> None:
+    def not_judged(self, reason: str | None, call_id: str | None) -> None:
         """Keep a call that ended without being judged, if the failure was the sentinel's own, as the Calls chart counts an error: not judged for `error`, `judging_timeout` or `busy`.
 
         Args:
             reason: Why the call wasn't judged.
-            step_id: The id the record log names the call by, where it is known.
+            call_id: The id the record log names the call by, where it is known.
         """
         kept: ErrorReason
         if reason == "error":
@@ -175,8 +197,10 @@ class RecentEvents:
             kept = "busy"
         else:
             return
-        self._keep(
+        self._total += 1
+        self._errors.append(
             RecentEvent(
+                number=self._total,
                 at=self._wall(),
                 kind="error",
                 stage=None,
@@ -184,14 +208,14 @@ class RecentEvents:
                 decided_by=None,
                 monitors=(),
                 judging_time=None,
-                step_id=_cut(step_id) if step_id is not None else None,
+                call_id=_call_id(call_id),
             )
         )
 
     def read(self) -> list[RecentEvent]:
         """The events held, the latest first."""
-        return list(reversed(self._events))
-
-    def _keep(self, event: RecentEvent) -> None:
-        self._events.append(event)
-        self._total += 1
+        return sorted(
+            [*self._decisions, *self._errors],
+            key=lambda event: event.number,
+            reverse=True,
+        )

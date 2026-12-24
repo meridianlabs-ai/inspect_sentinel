@@ -127,6 +127,7 @@ def read_recent(events: RecentEvents) -> RecentEventsResponse:
         total=events.total,
         events=[
             RecentEvent(
+                number=event.number,
                 at=datetime.fromtimestamp(event.at, timezone.utc),
                 kind=event.kind,
                 stage=event.stage,
@@ -137,7 +138,7 @@ def read_recent(events: RecentEvents) -> RecentEventsResponse:
                     for monitor in event.monitors
                 ],
                 judging_time=event.judging_time,
-                step_id=event.step_id,
+                call_id=event.call_id,
             )
             for event in events.read()
         ],

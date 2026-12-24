@@ -1107,8 +1107,12 @@
       },
       "RecentEvent": {
         "additionalProperties": false,
-        "description": "One row of the Decisions page: a step the sentinel rejected or ended its run at, or a call it failed to judge. It says what happened and holds nothing that was said: no message, tool call, explanation, metadata or exception, and no eval, task or sample.",
+        "description": "One row of the Decisions page: a step the sentinel rejected or ended its run at, or a call it failed to judge. It says what happened and holds nothing that was said: no message, tool call or its id, explanation, metadata or exception, and no eval, task or sample.",
         "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
           "at": {
             "format": "date-time",
             "title": "At",
@@ -1185,7 +1189,7 @@
             ],
             "title": "Judging Time"
           },
-          "step_id": {
+          "call_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -1194,10 +1198,11 @@
                 "type": "null"
               }
             ],
-            "title": "Step Id"
+            "title": "Call Id"
           }
         },
         "required": [
+          "number",
           "at",
           "kind",
           "stage",
@@ -1205,7 +1210,7 @@
           "decided_by",
           "monitors",
           "judging_time",
-          "step_id"
+          "call_id"
         ],
         "title": "RecentEvent",
         "type": "object"

@@ -400,7 +400,7 @@ One card with one table, and a control in its header to show all rows or one kin
 | Decided by | The protocol that first returned the decision; a dash where none did |
 | Monitors | Each monitor that reported on the step, with its score |
 | Judging time | How long the sentinel took to judge the step |
-| Step | The id the record log names the step by, to find the whole of it there |
+| Call | The id the record log names the step's call by, to find the whole of it there |
 
 Under the table the page says how many events it holds of how many there have been, where older ones have made way. With none, it says that the sentinel has rejected nothing, ended no run and failed to judge no call since the server started.
 
@@ -416,6 +416,7 @@ The Decisions page reads `GET /api/decisions/recent`. Like the decisions route, 
 
 | Field | What it is |
 |---|---|
+| `number` | Its number among the events since keeping began, from 1: a later event has a higher one. |
 | `at` | When the step was judged, or the call ended, in UTC. |
 | `kind` | `reject` or `terminate`, the action of the sentinel's decision of a step, as the Decisions table counts it; or `error`, a call not judged for `error`, `judging_timeout` or `busy`, as the Calls chart counts one. |
 | `stage` | The step's stage; `null` for an error. |
@@ -423,13 +424,13 @@ The Decisions page reads `GET /api/decisions/recent`. Like the decisions route, 
 | `decided_by` | The path of the first protocol that returned a decision of the step's action, as the record log names it, or its name for the sentinel's top protocol, which has no path. `null` where no protocol returned one, as where an `escalate` nothing handled became the `terminate`, and for an error. |
 | `monitors` | The monitors that reported on the step, in the order they reported, each with its `path` and `score`: its `suspicion`, and a structured one's highest dimension, as the Monitors table reads it. 20 at most. |
 | `judging_time` | How long the sentinel took to judge the step, in seconds, as the Decisions table's percentiles measure it; `null` for an error. |
-| `step_id` | The `step_id` the record log's entries have for the step: the tool call's id at a tool stage, otherwise the call's `x-irid` or, for a call no eval names, the proxy's id for the exchange. `null` for an error whose call has none. |
+| `call_id` | The id the record log's entries name the step's call by: their `request_id`, the eval's `x-irid`, for a call an eval names, and otherwise their `exchange`, the proxy's id for it. `null` where it doesn't look like an id (see "Never kept"), and for an eval's call that ended not judged on a server that writes no record log, which keeps a call's place in the log only to write one. |
 
 **Where the events come from.** A step is kept in the very place it is counted for the Decisions table, and an error in the place a call is counted for the Calls chart, as it ends. A step the sentinel let go on, changed or not, is counted and not kept, so a sentinel that changes every step can't push the rejects out.
 
-**Never kept.** No message, tool call or its arguments, explanation, reference, metadata, message to the agent, or exception; no eval, task, sample or session. A monitor's and a protocol's path are the configuration's names, which the Configuration page already shows. The step's id is made by the provider, the eval or the proxy, and is cut to 200 characters, as each path is.
+**Never kept.** No message, tool call or its arguments, explanation, reference, metadata, message to the agent, or exception; no eval, task, sample or session. A monitor's and a protocol's path are the configuration's names, which the Configuration page already shows, cut to 200 characters. A tool call's own id is never kept, though the record log names a tool step by it: the model writes it in a reply, and whoever sends a request writes it in the request's history, so it can be any text an agent chooses. The call's id is the eval's, taken only from a header whose signature passed the check, or the proxy's. It is kept only if it is 1 to 128 letters, digits, `_`, `.`, `:` and `-`, as an id either makes is, so that a proxy set up to pass on an id its client sent shows nothing the client wrote in prose.
 
-**Memory and cost.** At most 500 events, each of a bounded size, so the memory doesn't grow; they are lost when the server stops. Keeping one is a few comparisons over what the runner recorded of the step, with nothing awaited and no lock, and nothing in it can raise. A server with no `--ui-port` keeps nothing.
+**Memory and cost.** At most 500 events, each of a bounded size, so the memory doesn't grow; they are lost when the server stops. The steps and the errors are held apart, 400 and 100, each making way only for its own sort: a server refusing call after call as busy adds an error for each, and those can't push the rejects and terminates out. Keeping one is a few comparisons over what the runner recorded of the step, with nothing awaited and no lock, and nothing in it can raise. A server with no `--ui-port` keeps nothing.
 
 ## Configuration
 

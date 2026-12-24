@@ -220,6 +220,7 @@ RECENT = RecentEventsResponse(
     total=3,
     events=[
         RecentEvent(
+            number=3,
             at=STARTED + timedelta(minutes=5),
             kind="error",
             stage=None,
@@ -227,9 +228,10 @@ RECENT = RecentEventsResponse(
             decided_by=None,
             monitors=[],
             judging_time=None,
-            step_id="call_2",
+            call_id="call_2",
         ),
         RecentEvent(
+            number=1,
             at=STARTED + timedelta(minutes=1),
             kind="reject",
             stage="tool_call",
@@ -237,7 +239,7 @@ RECENT = RecentEventsResponse(
             decided_by="gate",
             monitors=[MonitorScoreInfo(path="gate/suspicion", score=0.9)],
             judging_time=0.4,
-            step_id="toolu_1",
+            call_id="call_1",
         ),
     ],
 )

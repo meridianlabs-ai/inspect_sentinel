@@ -480,11 +480,14 @@ class MonitorScoreInfo(BaseModel):
 
 
 class RecentEvent(BaseModel):
-    """One row of the Decisions page: a step the sentinel rejected or ended its run at, or a call it failed to judge. It says what happened and holds nothing that was said: no message, tool call, explanation, metadata or exception, and no eval, task or sample."""
+    """One row of the Decisions page: a step the sentinel rejected or ended its run at, or a call it failed to judge. It says what happened and holds nothing that was said: no message, tool call or its id, explanation, metadata or exception, and no eval, task or sample."""
 
     model_config = ConfigDict(
         extra="forbid", json_schema_serialization_defaults_required=True
     )
+
+    number: int
+    """Its number among the events since the server began keeping them, from 1: a later event has a higher one, and none is given twice while the server runs."""
 
     at: AwareDatetime
     """When the step was judged, or the call ended."""
@@ -507,8 +510,8 @@ class RecentEvent(BaseModel):
     judging_time: float | None
     """How long the sentinel took to judge the step, in seconds, any time a person took to answer included. None for an `error`."""
 
-    step_id: str | None
-    """The id the record log's entries name the step by, to find it there: the tool call's id at a tool stage, otherwise the call's id. None for an `error` whose call has none."""
+    call_id: str | None
+    """The id the record log's entries name the step's call by, to find it there: their `request_id` for a call an eval names, and otherwise their `exchange`. None where the server doesn't know it, or it doesn't look like an id: anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. A tool call's own id is never sent: the model or the agent's client writes it."""
 
 
 class RecentEventsResponse(BaseModel):
@@ -522,13 +525,13 @@ class RecentEventsResponse(BaseModel):
     """When the server began keeping them, as it started its UI."""
 
     capacity: int
-    """The most events the server holds; an older one makes way for each new one."""
+    """The most events the server holds. Steps and errors are held apart, each with its own share, and an older one makes way for each new one of its sort."""
 
     total: int
     """How many there have been since the server began keeping them, those no longer held among them."""
 
     events: list[RecentEvent]
-    """The events held, the latest first."""
+    """The events held, the latest first, `capacity` at most."""
 
 
 class ModelUse(BaseModel):
