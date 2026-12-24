@@ -30,6 +30,7 @@ from ._ui_api import (
     read_model_roles,
     read_monitors,
     read_recent,
+    read_runs,
     read_status,
     read_tasks,
 )
@@ -48,6 +49,7 @@ from ._ui_models import API_PREFIX, ConfigurationResponse
 from ._ui_monitors import MonitorCounts
 from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts
+from ._ui_runs import RunTotals
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
 
@@ -228,6 +230,9 @@ def ui_app(
     # and the latest it rejected, ended its run at, or failed to judge
     recent = RecentEvents()
     handler.keep_recent(recent)
+    # and each sample's and session's totals, as its calls end
+    seen = RunTotals()
+    handler.keep_runs(seen)
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
     handler.count_monitors(monitors)
@@ -261,6 +266,7 @@ def ui_app(
                 lambda: read_decisions(decisions),
                 lambda: read_recent(recent),
                 lambda: read_tasks(handler),
+                lambda: read_runs(seen),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
                 lambda: read_endpoint_calls(endpoints, configuration.process.started),

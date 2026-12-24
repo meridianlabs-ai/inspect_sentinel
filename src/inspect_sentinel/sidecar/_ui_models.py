@@ -580,6 +580,79 @@ class TasksResponse(BaseModel):
     """The tasks, 500 at most: those of the tasks folder first, by name, then those evals registered, the one named latest first."""
 
 
+class SeenRun(BaseModel):
+    """One row of the Samples and sessions page: a sample of an eval, or a session of an agent no eval names, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and neither a sample's uuid nor the name a caller gave a session."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """Its number among the rows made since the server began keeping them, from 1: what tells one row from another."""
+
+    named_by: Literal["eval", "header", "opening"]
+    """What tells it apart. `eval`: an Inspect eval named its sample. `header`: the caller named its session in the server's run header. `opening`: nothing named it, and it is known by how its conversation opens."""
+
+    session: str | None
+    """For a session, 8 hex digits that tell it apart, cut from a SHA-256 digest of the name the caller sent or of how the conversation opens; never the name. None for a sample."""
+
+    eval_id: str | None
+    """For a sample, the eval's id. None for a session, and where the id doesn't look like one."""
+
+    task: str | None
+    """For a sample, the task's name. None for a session, and where the name doesn't look like a task's name."""
+
+    sample_id: str | None
+    """For a sample, its id in the dataset, a number as its digits. None for a session, and where the id doesn't look like one."""
+
+    epoch: int | None
+    """For a sample, its epoch, from 1. None for a session."""
+
+    attempt: int | None
+    """For a sample, the number of the latest attempt at it that a call named. None for a session."""
+
+    calls: int
+    """How many of its calls ended, every attempt at a sample counted together."""
+
+    rejected: int
+    """How many of those the sentinel rejected, or rejected a step of."""
+
+    terminated: int
+    """How many of those ended with the sentinel ending the run, or were refused because it had."""
+
+    errors: int
+    """How many of those the sentinel failed to judge: it raised, ran out of time, or was busy."""
+
+    judging_time: float
+    """How long the sentinel spent judging its calls, in seconds, added up over the calls it judged."""
+
+    last_call: AwareDatetime
+    """When a call of it last ended."""
+
+    state: Literal["open", "terminated", "finished"]
+    """`terminated` while the latest of its calls to end was ended by the sentinel; `finished` once the eval ended the sample; otherwise `open`."""
+
+
+class RunsResponse(BaseModel):
+    """The samples and sessions whose calls ended latest, as the Samples and sessions page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping them, as it started its UI."""
+
+    capacity: int
+    """The most rows the server holds. The one longest without a call makes way for a new one."""
+
+    total: int
+    """How many rows there have been since the server began keeping them, those no longer held among them."""
+
+    runs: list[SeenRun]
+    """The rows held, the one whose call ended latest first, `capacity` at most."""
+
+
 class ModelUse(BaseModel):
     """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
 
@@ -701,6 +774,7 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/decisions": DecisionsResponse,
     "/decisions/recent": RecentEventsResponse,
     "/tasks": TasksResponse,
+    "/runs": RunsResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
     "/endpoints": EndpointsResponse,

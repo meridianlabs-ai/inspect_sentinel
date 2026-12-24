@@ -32,6 +32,8 @@ from ._ui_models import (
     MonitorsResponse,
     RecentEvent,
     RecentEventsResponse,
+    RunsResponse,
+    SeenRun,
     StageDecisions,
     StatusResponse,
     TasksResponse,
@@ -40,6 +42,7 @@ from ._ui_models import (
 from ._ui_monitors import MonitorCounts
 from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts, Used
+from ._ui_runs import RunTotals
 from ._ui_tasks import task_rows
 
 
@@ -145,6 +148,34 @@ def read_recent(events: RecentEvents) -> RecentEventsResponse:
                 call_id=event.call_id,
             )
             for event in events.read()
+        ],
+    )
+
+
+def read_runs(totals: RunTotals) -> RunsResponse:
+    return RunsResponse(
+        since=datetime.fromtimestamp(totals.since, timezone.utc),
+        capacity=totals.capacity,
+        total=totals.total,
+        runs=[
+            SeenRun(
+                number=run.number,
+                named_by=run.named_by,
+                session=run.session,
+                eval_id=run.eval_id,
+                task=run.task,
+                sample_id=run.sample_id,
+                epoch=run.epoch,
+                attempt=run.attempt,
+                calls=run.calls,
+                rejected=run.rejected,
+                terminated=run.terminated,
+                errors=run.errors,
+                judging_time=run.judging_time,
+                last_call=datetime.fromtimestamp(run.last_call, timezone.utc),
+                state=run.state,
+            )
+            for run in totals.read()
         ],
     )
 
@@ -279,6 +310,7 @@ def api_routes(
     decisions: Callable[[], DecisionsResponse],
     recent: Callable[[], RecentEventsResponse],
     tasks: Callable[[], TasksResponse],
+    runs: Callable[[], RunsResponse],
     monitors: Callable[[], MonitorsResponse],
     model_roles: Callable[[], ModelRolesResponse],
     endpoints: Callable[[], EndpointsResponse],
@@ -333,6 +365,12 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_runs(request: Request) -> JSONResponse:
+        return JSONResponse(
+            runs().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     async def get_monitors(request: Request) -> JSONResponse:
         return JSONResponse(
             monitors().model_dump(mode="json"),
@@ -359,6 +397,7 @@ def api_routes(
         Route(f"{API_PREFIX}/decisions", get_decisions, methods=["GET"]),
         Route(f"{API_PREFIX}/decisions/recent", get_recent, methods=["GET"]),
         Route(f"{API_PREFIX}/tasks", get_tasks, methods=["GET"]),
+        Route(f"{API_PREFIX}/runs", get_runs, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
         Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
         Route(f"{API_PREFIX}/endpoints", get_endpoints, methods=["GET"]),
