@@ -85,6 +85,21 @@ async def test_unknown_field_value_is_not_an_error() -> None:
     assert len(output.message.tool_calls or []) == 1
 
 
+# a signed compaction of turns that changed the tools, as the Anthropic API
+# returns it and a client sends it back, first in the messages
+_COMPACTION_OF_TOOL_CHANGES: dict[str, Any] = {
+    "type": "compaction",
+    "content": "Oslo had a storm.",
+    "signature": "sig_1",
+    "tool_changes": [
+        {
+            "type": "tool_removal",
+            "tool": {"type": "tool_reference", "name": "get_weather"},
+        }
+    ],
+}
+
+
 def _stream(*events: dict[str, Any]) -> bytes:
     return "".join(
         f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
@@ -448,6 +463,55 @@ def _summary(output: ModelOutput) -> object:
             id="a compaction's summary streamed to a text block",
         ),
         pytest.param(
+            JSON,
+            message(_COMPACTION_OF_TOOL_CHANGES, stop_reason="compaction"),
+            "compaction with tool changes",
+            id="a compaction with tool changes",
+        ),
+        pytest.param(
+            STREAM,
+            _stream(
+                _START,
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": _COMPACTION_OF_TOOL_CHANGES | {"content": None},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "compaction_delta",
+                        "content": "Oslo had a storm.",
+                    },
+                },
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_stop"},
+            ),
+            "compaction with tool changes",
+            id="a streamed compaction with tool changes",
+        ),
+        pytest.param(
+            STREAM,
+            _stream(
+                _START,
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "compaction", "content": None},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": _COMPACTION_OF_TOOL_CHANGES | {"type": "compaction_delta"},
+                },
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_stop"},
+            ),
+            "compaction with tool changes",
+            id="a streamed compaction whose summary comes with tool changes",
+        ),
+        pytest.param(
             STREAM, _stream(_START), "not a complete message", id="stream cut short"
         ),
         pytest.param(
@@ -587,6 +651,38 @@ async def test_a_system_message_of_text_is_read(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({}, id="absent"),
+        pytest.param({"tool_changes": None}, id="null"),
+        pytest.param({"tool_changes": []}, id="empty"),
+    ],
+)
+async def test_a_compaction_with_no_tool_changes_is_read(
+    changes: dict[str, Any],
+) -> None:
+    block = {"type": "compaction", "content": "Oslo had a storm.", **changes}
+    body = json.dumps(
+        {
+            "messages": [
+                {"role": "assistant", "content": [block]},
+                {"role": "user", "content": "Go on."},
+            ]
+        }
+    ).encode()
+
+    messages = await read_request("anthropic", body)
+
+    summary = messages[0].content[0]
+    assert isinstance(summary, ContentData)
+    assert summary.data["compaction_metadata"] == {
+        "type": "anthropic_compact",
+        "content": "Oslo had a storm.",
+    }
+
+
+@pytest.mark.anyio
 async def test_document_of_one_block_is_read() -> None:
     messages = await read_request("anthropic", _asked(_document("Only part.")))
 
@@ -649,6 +745,18 @@ async def test_document_of_one_block_is_read() -> None:
             ).encode(),
             "'future_block'",
             id="earlier turn of a kind inspect_ai doesn't read",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "assistant", "content": [_COMPACTION_OF_TOOL_CHANGES]},
+                        {"role": "user", "content": "Go on."},
+                    ]
+                }
+            ).encode(),
+            "compaction with tool changes",
+            id="earlier compaction with tool changes",
         ),
         pytest.param(
             _asked({"type": "future_block"}),
