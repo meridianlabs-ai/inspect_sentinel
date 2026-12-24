@@ -47,6 +47,9 @@ class EndedCall:
     name: RunName | None
     """The sample or session it was of; None for a call refused before the server could tell whose it was."""
 
+    session: int | None
+    """The number of the session it was of, as `Sessions` gives it; None for a call that is no session's, and where the session isn't kept."""
+
     attempt: int | None
     """For a sample's call, the number of the attempt at the sample it was made in; None otherwise."""
 
@@ -81,14 +84,18 @@ class EndedCalls:
         self,
         capacity: int = MAX_CALLS,
         *,
+        session_of: Callable[[str | None, InspectSample | None], int | None]
+        | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         """Start keeping now, with nothing kept.
 
         Args:
             capacity: The most calls held.
+            session_of: Gives the number of the session a call's run and sample are of, where it is kept, or None to keep no call's session. It is asked as the call is kept, after the call was counted under its session, so the session is there to find.
             wall: The wall clock, in seconds since the epoch.
         """
+        self._session_of = session_of
         self._wall = wall
         self._since = wall()
         self._kept: deque[EndedCall] = deque(maxlen=capacity)
@@ -142,6 +149,9 @@ class EndedCalls:
                 number=self._total,
                 ended=self._wall(),
                 name=run_name(run, sample),
+                session=self._session_of(run, sample)
+                if self._session_of is not None
+                else None,
                 attempt=sample.attempt_number if sample is not None else None,
                 stage=last,
                 outcome=decided,
@@ -155,6 +165,10 @@ class EndedCalls:
     def read(self) -> list[EndedCall]:
         """The calls held, the one that ended latest first."""
         return list(reversed(self._kept))
+
+    def of_session(self, session: int) -> list[EndedCall]:
+        """The calls held of one session, the one that ended latest first."""
+        return [call for call in reversed(self._kept) if call.session == session]
 
 
 def _outcome(outcome: str | None) -> Outcome | None:

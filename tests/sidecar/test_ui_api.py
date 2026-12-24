@@ -45,8 +45,8 @@ from inspect_sentinel.sidecar._ui_models import (
     EndpointsResponse,
     EndpointUse,
     ErrorResponse,
+    FileTaskInfo,
     GenerateSettingInfo,
-    HeldTask,
     InFlightResponse,
     ModelRoleInfo,
     ModelRolesResponse,
@@ -59,15 +59,16 @@ from inspect_sentinel.sidecar._ui_models import (
     ProcessInfo,
     RecentEvent,
     RecentEventsResponse,
-    RunsResponse,
-    SeenRun,
+    SeenSample,
     SentinelChildrenInfo,
     SentinelNodeInfo,
+    SessionInfo,
+    SessionResponse,
+    SessionsResponse,
     SettingGroup,
     SettingInfo,
     StageDecisions,
     StatusResponse,
-    TasksResponse,
     VersionsInfo,
     Window,
 )
@@ -131,6 +132,7 @@ CONFIGURATION = ConfigurationResponse(
         ),
     ],
     tasks_loaded=4,
+    tasks=[FileTaskInfo(task="audit", samples=1)],
     certificate_expires=STARTED,
     process=ProcessInfo(
         started=STARTED,
@@ -220,31 +222,6 @@ CALLS = CallsResponse(
         ),
     ],
 )
-TASKS = TasksResponse(
-    total=2,
-    tasks=[
-        HeldTask(
-            task="philadelphia",
-            source="eval",
-            eval_id="eval_789",
-            samples=3,
-            epochs=2,
-            runs_in_progress=1,
-            last_used=STARTED + timedelta(minutes=4),
-            expires_in=86400.0,
-        ),
-        HeldTask(
-            task="audit",
-            source="file",
-            eval_id=None,
-            samples=1,
-            epochs=None,
-            runs_in_progress=None,
-            last_used=None,
-            expires_in=None,
-        ),
-    ],
-)
 ENDED = EndedCallsResponse(
     since=STARTED,
     capacity=500,
@@ -255,6 +232,7 @@ ENDED = EndedCallsResponse(
             ended=STARTED + timedelta(minutes=4),
             named_by="eval",
             session=None,
+            session_number=2,
             eval_id="eval_789",
             task="philadelphia",
             sample_id="1",
@@ -272,6 +250,7 @@ ENDED = EndedCallsResponse(
             ended=STARTED + timedelta(minutes=3),
             named_by=None,
             session=None,
+            session_number=None,
             eval_id=None,
             task=None,
             sample_id=None,
@@ -286,17 +265,53 @@ ENDED = EndedCallsResponse(
         ),
     ],
 )
-RUNS = RunsResponse(
+SESSION = SessionInfo(
+    number=2,
+    kind="eval",
+    named_by="eval",
+    session=None,
+    eval_id="eval_789",
+    task="philadelphia",
+    samples=3,
+    samples_seen=1,
+    calls=5,
+    rejected=1,
+    terminated=0,
+    errors=0,
+    in_progress=1,
+    started=STARTED + timedelta(minutes=1),
+    last_call=STARTED + timedelta(minutes=4),
+)
+SESSIONS = SessionsResponse(
     since=STARTED,
-    capacity=500,
+    capacity=250,
     total=2,
-    runs=[
-        SeenRun(
-            number=2,
-            named_by="eval",
-            session=None,
-            eval_id="eval_789",
-            task="philadelphia",
+    sessions=[
+        SESSION,
+        SessionInfo(
+            number=1,
+            kind="agent",
+            named_by="opening",
+            session="0123abcd",
+            eval_id=None,
+            task=None,
+            samples=None,
+            samples_seen=0,
+            calls=2,
+            rejected=0,
+            terminated=1,
+            errors=0,
+            in_progress=0,
+            started=STARTED,
+            last_call=STARTED + timedelta(minutes=1),
+        ),
+    ],
+)
+ONE_SESSION = SessionResponse(
+    session=SESSION,
+    samples=[
+        SeenSample(
+            number=1,
             sample_id="1",
             epoch=2,
             attempt=1,
@@ -305,27 +320,12 @@ RUNS = RunsResponse(
             terminated=0,
             errors=0,
             judging_time=3.5,
+            first_call=STARTED + timedelta(minutes=2),
             last_call=STARTED + timedelta(minutes=4),
             state="open",
-        ),
-        SeenRun(
-            number=1,
-            named_by="opening",
-            session="0123abcd",
-            eval_id=None,
-            task=None,
-            sample_id=None,
-            epoch=None,
-            attempt=None,
-            calls=2,
-            rejected=0,
-            terminated=1,
-            errors=0,
-            judging_time=0.25,
-            last_call=STARTED + timedelta(minutes=1),
-            state="terminated",
-        ),
+        )
     ],
+    calls=[],
 )
 RECENT = RecentEventsResponse(
     since=STARTED,
@@ -473,8 +473,8 @@ def _routes() -> list[Route]:
         lambda window: CALLS.model_copy(update={"window": window}),
         lambda: DECISIONS,
         lambda: RECENT,
-        lambda: TASKS,
-        lambda: RUNS,
+        lambda: SESSIONS,
+        lambda number: ONE_SESSION,
         lambda: ENDED,
         lambda: MONITORS,
         lambda: MODEL_ROLES,
@@ -509,8 +509,8 @@ def _handler(*, failed: bool) -> Handler:
         ("/calls", CALLS),
         ("/decisions", DECISIONS),
         ("/decisions/recent", RECENT),
-        ("/tasks", TASKS),
-        ("/runs", RUNS),
+        ("/sessions", SESSIONS),
+        ("/session?number=2", ONE_SESSION),
         ("/calls/recent", ENDED),
         ("/monitors", MONITORS),
         ("/model-roles", MODEL_ROLES),
@@ -527,7 +527,7 @@ async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) 
     assert answered.status_code == 200
     assert answered.headers["cache-control"] == "no-store"
     assert answered.json() == given.model_dump(mode="json")
-    assert ROUTES[path].model_validate(answered.json()) == given
+    assert ROUTES[path.partition("?")[0]].model_validate(answered.json()) == given
 
 
 def test_every_route_in_the_document_is_served_and_no_other() -> None:
@@ -818,8 +818,8 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             lambda window: CALLS,
             lambda: DECISIONS,
             lambda: RECENT,
-            lambda: TASKS,
-            lambda: RUNS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -881,8 +881,8 @@ async def test_the_calls_route_answers_for_the_window_asked(
             calls,
             lambda: DECISIONS,
             lambda: RECENT,
-            lambda: TASKS,
-            lambda: RUNS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -928,8 +928,8 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
             calls,
             lambda: DECISIONS,
             lambda: RECENT,
-            lambda: TASKS,
-            lambda: RUNS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -964,8 +964,8 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             lambda window: read_calls(counts, window),
             lambda: DECISIONS,
             lambda: RECENT,
-            lambda: TASKS,
-            lambda: RUNS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -1062,8 +1062,8 @@ async def test_the_decisions_route_answers_counts_and_nothing_else() -> None:
             lambda window: CALLS,
             lambda: read_decisions(counts),
             lambda: RECENT,
-            lambda: TASKS,
-            lambda: RUNS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
             lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
@@ -1123,8 +1123,8 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
             lambda window: CALLS,
             lambda: DECISIONS,
             lambda: RECENT,
-            lambda: TASKS,
-            lambda: RUNS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
             lambda: ENDED,
             lambda: read_monitors(counts),
             lambda: MODEL_ROLES,
@@ -1170,3 +1170,61 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
     assert set(row["last_failure"]) == {"exception", "at"}
     assert row["last_failure"]["exception"] == "ValueError"
     assert "secret" not in answered.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query", "asked_for"),
+    [
+        ("?number=7", [7]),
+        ("?number=007", [7]),
+        ("?other=1&number=12", [12]),
+        ("", None),
+        ("?number=", None),
+        ("?number=0", None),
+        ("?number=-1", None),
+        ("?number=1.0", None),
+        ("?number=+1", None),
+        ("?number=%201", None),
+        ("?number=seven", None),
+        ("?number=٧", None),
+        ("?number=" + "9" * 13, None),
+        ("?number=1&number=1", None),
+    ],
+)
+async def test_the_session_route_answers_for_one_whole_number_and_refuses_the_rest(
+    query: str, asked_for: list[int] | None
+) -> None:
+    asked: list[int] = []
+
+    def session(number: int) -> SessionResponse:
+        asked.append(number)
+        return ONE_SESSION
+
+    app = Starlette(
+        routes=api_routes(
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: IN_FLIGHT,
+            lambda window: CALLS,
+            lambda: DECISIONS,
+            lambda: RECENT,
+            lambda: SESSIONS,
+            session,
+            lambda: ENDED,
+            lambda: MONITORS,
+            lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}/session{query}")
+
+    assert answered.headers["cache-control"] == "no-store"
+    if asked_for is None:
+        assert (answered.status_code, asked) == (400, [])
+        assert ErrorResponse.model_validate(answered.json()).error
+    else:
+        assert (answered.status_code, asked) == (200, asked_for)

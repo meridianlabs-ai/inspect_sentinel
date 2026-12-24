@@ -503,7 +503,9 @@ def test_no_token_file_content_or_secret_is_ever_sent(
     tasks.mkdir()
     (tasks / "weather.yaml").write_text(
         "tasks:\n"
-        "  - task: a-task-in-a-file\n    samples: [{sample_id: 1, sample_input: Hi.}]\n"
+        "  - task: a-task-in-a-file\n"
+        "    task_description: task-description-marker\n"
+        "    samples: [{sample_id: sample-id-marker, sample_input: sample-input-marker}]\n"
     )
     generate = tmp_path / "generate.yaml"
     generate.write_text(
@@ -558,6 +560,7 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         # the settings for every judge model that are limits, and header names
         '"timeout","value":61',
         "x-every",
+        '"tasks":[{"task":"a-task-in-a-file","samples":1}]',
     ):
         assert shown in answered
     pem = [
@@ -578,7 +581,10 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         "cli-role-marker",
         "cli-equals-marker",
         "x-cli",
-        "a-task-in-a-file",
+        # of a task registered beforehand, only its name and a count are sent
+        "task-description-marker",
+        "sample-id-marker",
+        "sample-input-marker",
         *pem,
     ):
         assert secret not in answered

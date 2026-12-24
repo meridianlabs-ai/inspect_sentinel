@@ -893,6 +893,10 @@ class State(Protocol):
         """Each task an eval registered that is kept now, in no order. Asking renews none of them. Synchronous, so that they are read in one step."""
         ...
 
+    def held_agent_runs(self) -> list[str]:
+        """The run of each request no eval names that is kept until its reply is handed over, a run once for each such request, in no order. Asking renews none of them. Synchronous, so that they are read in one step."""
+        ...
+
     async def recorder(self, id: str) -> ListRecorder:
         """Where what is recorded for a request and its reply is kept, made new if none is kept."""
         ...
@@ -1086,6 +1090,9 @@ class MemoryState:
 
     def held_count(self) -> int:
         return self._held.count()
+
+    def held_agent_runs(self) -> list[str]:
+        return [held.run for held in self._held.values() if not held.named]
 
     def kept_tasks(self) -> list[KeptTask]:
         self._expire_tasks()
@@ -1390,6 +1397,11 @@ class _Expiring(Generic[V]):
     def count(self) -> int:
         self.sweep()
         return len(self._kept)
+
+    def values(self) -> list[V]:
+        # what is kept now, without counting as a use
+        self.sweep()
+        return [value for _, value in self._kept.values()]
 
     def sweep(self) -> None:
         now = time.monotonic()

@@ -67,6 +67,7 @@ NOT_SERVED = b"This address is not served."
 CONFIGURATION = ConfigurationResponse(
     groups=[],
     tasks_loaded=None,
+    tasks=[],
     certificate_expires=None,
     process=ProcessInfo(
         started=STARTED,
@@ -89,8 +90,8 @@ API = [
     "/api/calls",
     "/api/decisions",
     "/api/decisions/recent",
-    "/api/tasks",
-    "/api/runs",
+    "/api/sessions",
+    "/api/session?number=1",
     "/api/calls/recent",
     "/api/monitors",
     "/api/model-roles",
@@ -708,8 +709,7 @@ _PATHS = [
     ("GET", "/api/calls"),
     ("GET", "/api/decisions"),
     ("GET", "/api/decisions/recent"),
-    ("GET", "/api/tasks"),
-    ("GET", "/api/runs"),
+    ("GET", "/api/sessions"),
     ("GET", "/api/calls/recent"),
     ("GET", "/api/monitors"),
     ("GET", "/api/model-roles"),

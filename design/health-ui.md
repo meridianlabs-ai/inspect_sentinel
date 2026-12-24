@@ -18,7 +18,7 @@ The UI takes no actions. Nothing on these two pages changes the server.
 
 ## Out of scope
 
-Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Tasks page, without its detail page (see "Tasks"), the Samples and sessions page, without its detail page and with fewer columns (see "Samples and sessions"), and the Calls page, of calls that ended only and with fewer columns (see "Calls"). So what is left of the reference unbuilt is the three detail pages. The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
+Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Calls page, of calls that ended only and with fewer columns (see "Calls"), and the Sessions page with a page for each session, which took the place of the reference's Samples & sessions and Tasks tabs (see "Sessions"). So what is left of the reference unbuilt is the sample page and the call page. The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
 
 ## Reference material
 
@@ -432,116 +432,92 @@ The Decisions page reads `GET /api/decisions/recent`. Like the decisions route, 
 
 **Memory and cost.** At most 500 events, each of a bounded size, so the memory doesn't grow; they are lost when the server stops. The steps and the errors are held apart, 400 and 100, each making way only for its own sort: a server refusing call after call as busy adds an error for each, and those can't push the rejects and terminates out. Keeping one is a few comparisons over what the runner recorded of the step, with nothing awaited and no lock, and nothing in it can raise. A server with no `--ui-port` keeps nothing.
 
-## Tasks
+## Sessions
 
-The page answers: which tasks does this server hold, and are they in use? It lists every task the server holds now, whether a file of its tasks folder registered it beforehand or an eval registered it as it started. It was added after the Decisions page, in a narrower form than first drawn: the rows link nowhere, as there is no task detail page, and no column can be filtered.
+The page answers: who is this server judging calls for, and how is each going? It lists sessions. A **session** is an eval running one task, or an agent no eval names; its type is `eval` or `agent`. Its tab reads "Sessions" and sits after Overview. It took the place of two earlier pages: "Tasks", which listed the tasks the server held, and "Samples & sessions", which listed samples and agents' sessions side by side. The tasks an operator registers beforehand, in the tasks folder, moved to the Configuration page.
 
-One card with one table.
-
-| Column | Shows |
-|---|---|
-| Task | The task's name; "name not shown" for an eval's task whose name doesn't look like one |
-| Source | `file` for a task of the tasks folder, `eval` for one an eval registered |
-| Eval | The id of the eval that registered the task; a dash for a file's task |
-| Samples | How many samples the task has |
-| Epochs | How many epochs the eval runs each sample; a dash for a file's task |
-| Runs in progress | How many runs of the task's samples the server counts as in progress; a dash for a file's task |
-| Last used | When the task was last named, as a day and a clock time, with the year in a hover tip; a dash for a file's task |
-| Expires in | How long the server keeps the registration if nothing names the task again; a dash for a file's task, which is never dropped; "held" while a call waiting for a person keeps it |
-
-Under the table the page says how many tasks are shown of how many are held, where there are more than it lists. With none, it says that the server holds no task: none was registered beforehand and no eval has registered one. An eval's id the server left out reads "id not shown".
-
-The first drawing had a "File / eval" column that named the tasks file each file's task came from. The server reads the folder as it starts and keeps the tasks by name, not by file, so there is no file to show; the Configuration page shows the folder's path.
-
-### The tasks route
-
-The Tasks page reads `GET /api/tasks`. Like every route here, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, read afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
-
-**Shape.** `total`, how many tasks the server holds; and `tasks`, 500 at most: the folder's tasks first, by name, then the evals' tasks, the one named latest first. The folder's come first because the operator chose how many there are, while anything that reaches the endpoint for evals can register a task: listed last, registrations can never push the operator's own tasks off the page. Each has:
-
-| Field | What it is |
-|---|---|
-| `task` | The task's name. A file's task: its first 200 characters at most. An eval's task: `null` where the name is anything but 1 to 128 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`, or reads as a file's path: it starts or ends with `/`, or has `//` or a `..` part. |
-| `source` | `file` or `eval`. |
-| `eval_id` | The id of the eval that registered it; `null` for a file's task, and where the id is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. |
-| `samples` | How many samples a file's task lists, or how many the eval said it runs, with any a sample's own registration added since. |
-| `epochs` | How many epochs the eval runs each sample; `null` for a file's task. |
-| `runs_in_progress` | The runs of the task's samples that completed a sample's registration or made a request and haven't ended, as the server counts them to know when to free a sample's facts. A run of a sample registered without naming its run isn't counted, as nothing says when it ends. `null` for a file's task, whose runs the server doesn't count. |
-| `last_used` | When the task was last named, in UTC: registered, looked up for a request or a sample's registration, or let go by a call that had waited for a person's answer. `null` for a file's task. |
-| `expires_in` | How many seconds the registration is kept if nothing names the task again. `null` for a file's task, and while a call waiting for a person's answer keeps the registration past its expiry. |
-
-One task registered by two evals is two rows, as the server keeps one registration for each.
-
-**Never sent.** A task's description and metadata; a sample's id, description, input and metadata; an eval's token; a run's uuid; the path of a tasks file. These are what a sentinel is told of a task, or what proves an eval is itself, and the page has no use for them. The task's name and the eval's id are sent. Whoever runs the eval or writes the tasks file chooses them, and the agent being monitored does not. But the server takes a first registration from anything that can reach its endpoint for evals, so what an eval registered is shown only if it looks like what it should be: a name that looks like a task's name, as inspect_ai names one, and an id that looks like an id. Anything else is left out and the row says so, so that a registration can't put prose on the screen. A file's task is the operator's own, and its name is only cut.
-
-**Memory and cost.** Nothing new is kept: the route reads what the server holds to judge requests. Reading it renews no registration, so a page left open keeps no task alive, and it waits for nothing. A row is a few counts the server already keeps, none of them worked out by walking a task's samples or runs, and there are 500 at most. Each read does look once at every registration the server keeps, 1000 at most by default, to drop the expired and sort the rest.
-
-## Samples and sessions
-
-The page answers: whose calls is this server judging, and how is each one going? It lists the samples of evals and the sessions of agents no eval names, each with what its calls came to. Its tab reads "Samples & sessions" and sits between Decisions and Tasks. It was added after the Tasks page, in a narrower form than first drawn: the rows link nowhere, as there is no sample detail page, no column can be filtered, and three columns are left out (below).
-
-One card with one table, the one whose call ended latest first.
+One list that fills the window, one row for each session, the one that started latest first. That order never changes for the sessions held, so rows don't move as the page updates.
 
 | Column | Shows |
 |---|---|
-| Sample / session | A sample: its task, its id and its epoch, as "weather_report · 4 · epoch 1", a part reading "not shown" where the server left it out. A session: "session" or "opening" and 8 hex digits, as "opening:997d1260" |
-| Client | `eval` for a sample, `agent` for a session |
-| Eval | The id of the sample's eval; a dash for a session; "id not shown" where the server left it out |
-| Attempt | The number of the latest attempt at the sample; a dash for a session |
+| Name | An eval: the task it runs, or "task not shown" where the server left the name out. An agent: "session" or "opening" and 8 hex digits, as "opening:997d1260" |
+| Type | `eval` or `agent` |
+| Eval | The eval's id; "id not shown" where the server left it out; a dash for an agent |
+| Samples | How many samples the eval's task has; a dash for an agent |
 | Calls | How many of its calls ended |
-| Rejected | How many of those the sentinel rejected, or rejected a step of |
-| Errors | How many of those the sentinel failed to judge |
-| Judging | How long the sentinel spent judging its calls, added up |
-| Last call | When a call of it last ended, as a day and a clock time, with the year in a hover tip |
-| State | `open`; `terminated` while the latest call to end was ended by the sentinel; `finished` once the eval ended the sample |
+| Rejects, Terminates, Errors | How many of those the sentinel rejected or rejected a step of; ended the sample or session at; failed to judge. A call is counted in one of the three at most, by the Calls chart's rule |
+| In progress | An eval: the runs of its samples in progress now. An agent: its calls waiting for the model's reply now. A dash for an eval running a task of the tasks folder, whose runs the server doesn't count |
+| Started | When the eval registered its task, or the agent's first call ended |
+| Last active | When a call of it last ended; a dash before the first |
 
-Under the table the page says how many are listed of how many there have been, where the server has let older ones go. With none, it says that no call has ended yet.
+A control in the bar shows all the sessions, where it starts, or only the active ones: those with something in progress now. Every column sorts and filters, as on every list.
 
-**What a row is.** A sample is one row whatever attempts are made at it: a retry adds to the same totals, and the row shows the latest attempt's number. A session is what the server takes for one run of an agent: the name its caller sent in the run header (`agent_session_header`), or, with no such header, how its conversation opens, so that conversations that open alike are one row.
+**What is listed.** Every session the server has seen since it started, of those it still holds. An eval is listed from the moment it registers its task, before any call. An agent is listed from the first of its calls to end. A task of the tasks folder is listed only once an eval runs it: the eval registers nothing for it, so its session begins at the first call of it to end.
 
-**Left out of the first drawing.** "Conversations", "In a row" and "Tokens". The server holds the first two only in the state it judges requests from, which is renewed as it is read; the page is fed instead from counts kept as each call ends, as the Calls chart is, so that reading it can change nothing the server does. What the provider billed for a session's own calls isn't added up anywhere today. The drawing's "Rejected" is kept, and "Errors" is added, as the Overview counts both.
+**Opening a session.** A row opens the session's own page: a short header (the name, the type, the eval's id, and the counts and times of its row), over one list.
 
-### The runs route
+- An eval's page lists its samples that have had a call end, the one that started latest first: the sample's id, its epoch, the number of the latest attempt at it, its calls, rejects, terminates and errors, its judging time added up, when its first call ended and when its last did, and its state (`open`; `terminated` while the latest call to end was ended by the sentinel; `finished` once the eval ended the sample). A sample is one row whatever attempts are made at it.
+- An agent's page lists its calls that ended, newest first, in the Calls page's columns.
 
-The page reads `GET /api/runs`. Like every route here, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, read afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+A sample's row and a call's row open nothing yet: the sample page and the call page are the next step.
 
-**Shape.** `since`, when keeping began; `capacity`, the most rows held, 500; `total`, how many rows there have been since; and `runs`, the one whose call ended latest first, each with:
+**A session not held any more.** A session's page is addressed by the number the server gave the session (below). Where the server holds no session of that number, because it made way for newer ones or the server has restarted, the page says that the session is not held any more, with a way back to the list. That is a page, not an error.
+
+### The sessions routes
+
+The list reads `GET /api/sessions`, which takes no query. A session's page reads `GET /api/session?number=N`. Like every route here, each is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, read afresh on each request, and a `GET` that answers 200 is kept out of the access log.
+
+**A session's number.** The server numbers sessions from 1 as it first sees each, and never uses a number twice while it runs. The number is all a page's address and the session route's query hold: never a session's name, a digest, a run's uuid, an eval's id or a token. `number` must be given once, as 1 to 12 digits and at least 1; anything else is answered 400. A number the server holds no session of is answered 200 with `session` null and no rows.
+
+**Shape of `/api/sessions`.** `since`, when keeping began; `capacity`, the most sessions held of each type, 250; `total`, how many sessions there have been since; and `sessions`, the one that started latest first, each with:
 
 | Field | What it is |
 |---|---|
-| `number` | The row's number among those made since keeping began, from 1: what tells one row from another. |
-| `named_by` | `eval`, `header` or `opening`: an eval named its sample, the caller named its session in the run header, or nothing named it and it is known by how its conversation opens. |
-| `session` | For a session, 8 hex digits cut from a SHA-256 digest: of the name the caller sent, or of how the conversation opens. `null` for a sample. |
-| `eval_id` | For a sample, the eval's id; `null` where it is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. |
-| `task` | For a sample, the task's name; `null` where it doesn't pass the check the tasks route makes of a registered name. |
-| `sample_id` | For a sample, its id in the dataset, a number as its digits; `null` where it doesn't pass the check an eval's id does. |
-| `epoch`, `attempt` | For a sample, its epoch and the number of the latest attempt a call named. |
-| `calls` | How many of its calls ended. |
-| `rejected`, `terminated`, `errors` | How many of those the sentinel rejected or rejected a step of; ended the run at, or refused because it had; failed to judge, as it raised, ran out of time or was busy. A call is counted in one of the three at most, by the Calls chart's own rule: `terminated` before `errors` before `rejected`. |
-| `judging_time` | Seconds the sentinel spent judging its calls, added up over those it judged. |
-| `last_call` | When a call of it last ended, in UTC. |
-| `state` | `open`, `terminated` or `finished`. |
+| `number` | The session's number. |
+| `kind` | `eval` or `agent`. |
+| `named_by` | `eval`; or, for an agent, `header` where its caller named it in the run header (`agent_session_header`), `opening` where nothing named it and it is known by how its conversation opens. |
+| `session` | For an agent, 8 hex digits cut from a SHA-256 digest: of the name the caller sent, or of how the conversation opens. `null` for an eval. |
+| `eval_id` | For an eval, its id; `null` where it is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. |
+| `task` | For an eval, the task's name. A registered task's: `null` where it is anything but 1 to 128 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`, or reads as a file's path (it starts or ends with `/`, or has `//` or a `..` part). A task of the tasks folder is the operator's own, and its name is only cut to 200 characters. |
+| `samples` | For an eval, how many samples its task has, as last known: from the registration while the server keeps it, or from the tasks folder. `null` for an agent. |
+| `samples_seen` | For an eval, how many of its samples have had a call end. |
+| `calls`, `rejected`, `terminated`, `errors` | How many of its calls ended, and how many of those the Calls chart counted as each. |
+| `in_progress` | For an eval, the runs of its samples that completed a sample's registration or made a request and haven't ended, as the server counts them to know when to free a sample's facts; 0 once the registration is no longer kept; `null` for a task of the tasks folder, whose runs the server doesn't count. For an agent, how many of its calls are waiting for the model's reply now. |
+| `started` | When the server first saw it, in UTC. |
+| `last_call` | When a call of it last ended, in UTC; `null` before the first. |
 
-**When a call is counted.** As it ends, where it is counted for the Calls chart, so the two agree. A sample or session with a call in progress and none ended has no row yet. A call refused before the server could tell whose it was, as one it couldn't read or one whose header failed its check, is in the chart and in no row. A sample is only ever counted from a call whose `x-inspect-context` passed its check: a call that claims a sample and fails it is never listed under that sample. A sample's `state` follows the calls of its latest attempt: a call of an earlier attempt that ends late is counted and doesn't change it.
+**Shape of `/api/session`.** `session`, the session as above, or `null`; `samples`, for an eval; and `calls`, for an agent, each row exactly as the recent calls route gives it. A sample has `number` (what tells one row from another), `sample_id` (`null` where it doesn't pass the check an eval's id does), `epoch`, `attempt`, `calls`, `rejected`, `terminated`, `errors`, `judging_time` (seconds, added up over the calls judged), `first_call`, `last_call` and `state`.
 
-**Never sent.** Anything a call held: a message, a tool call, its arguments or result; a sample's input, description or metadata; the sentinel's store; what an agent was told; an exception. A sample's uuid and an attempt's id. An eval's token. The name a caller sent in the run header: an agent's own harness often sets it, so it can be any text the agent chooses, and the page shows 8 digits of its digest in its place. How a conversation opens is likewise the agent's and the user's text, and only 8 digits of the digest the server already knows the run by are sent; nobody can write prose in hex digits. The task's name, the sample's id and the eval's id come from a header whose signature passed its check, so whoever holds the eval's token chose them, not the agent. But the server takes an eval's first registration, token and all, from anything that can reach its endpoint for evals, so each is sent only where it looks like what it should be, as on the Tasks page, and the row says "not shown" otherwise.
+**When a call is counted.** As it ends, where it is counted for the Calls chart, so the pages and the chart agree. A call refused before the server could tell whose it was, as one it couldn't read or one whose header failed its check, is in the chart and in no session. An eval's session is only ever counted from a call whose `x-inspect-context` passed its check. A sample's `state` follows the calls of its latest attempt.
 
-**Memory and cost.** At most 500 rows, each a fixed number of counts and a few short checked strings; the one longest without a call makes way for a new one, and all are lost when the server stops. A sample's uuid or a session's key is held with its row to find it by, and never read out. Counting a call is one lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Reading walks the 500 rows and touches nothing the server judges from: it renews no run and keeps none alive. A server with no `--ui-port` keeps nothing.
+**Never sent.** Anything a call held: a message, a tool call, its arguments or result; a sample's input, description or metadata; the sentinel's store; what an agent was told; an exception. A sample's uuid and an attempt's id. An eval's token. The name a caller sent in the run header: an agent's own harness often sets it, so it can be any text the agent chooses, and the page shows 8 digits of its digest in its place. How a conversation opens is likewise the agent's and the user's text, and only 8 digits of the digest the server already knows the run by are sent; nobody can write prose in hex digits. The task's name, the sample's id and the eval's id come from a registration or from a header whose signature passed its check, so whoever holds the eval's token chose them, not the agent. But the server takes an eval's first registration, token and all, from anything that can reach its endpoint for evals, so each is sent only where it looks like what it should be, and the row says "not shown" otherwise.
+
+**Memory and cost.** All of it is bounded and lost when the server stops; a server with no `--ui-port` keeps nothing.
+
+- *Sessions*: 250 evals and 250 agents at most, each a fixed number of counts and a few short checked strings. Evals and agents have a share each, so a server with many short agent sessions still lists its evals, and the other way round. When a share is full, a session that never made a call makes way first, the oldest of them (and never the one just added); with none of those, the one longest without a call. A session that makes way and then calls again is a new session, with a new number. The key a session is found by (a digest of its eval and task, or the agent's run key) is held with it and never read out.
+- *Samples*: the latest 500 of all sessions together, the one longest without a call making way. So an eval's page lists the samples of it among those 500, and the session's own `samples_seen` says how many there have been.
+- *Calls*: the latest 500 to end, of all sessions together, as the Calls page lists them. So an agent's page lists the calls of it among those 500, and the session's own `calls` says how many there have been.
+
+Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Reading the list walks the sessions and the registrations the server keeps, renews none and keeps none alive. Reading a session walks the 500 samples or the 500 calls for the ones that are its own.
+
+**Left out of the first drawing.** "Conversations", "In a row" and "Tokens" of a session; "Model", "Try" and "Tokens" of a call. The server holds the first two only in the state it judges requests from, which is renewed as it is read; the pages are fed instead from counts kept as each call ends, so that reading them can change nothing the server does.
 
 ## Calls
 
-The page answers: what were the last calls through this server, and what did each come to? It lists the agent model calls that ended latest, newest first: the calls the Overview's Calls chart counts, one row each. Its tab reads "Calls" and sits after Overview, as in the reference. It was added last, in a narrower form than first drawn: it lists calls that have ended and none still in progress, the rows link nowhere, as there is no call detail page, and four columns are left out (below).
+The page answers: what were the last calls through this server, and what did each come to? It lists the agent model calls that ended latest, newest first: the calls the Overview's Calls chart counts, one row each. Its tab reads "Calls" and sits after Overview, as in the reference. It is in a narrower form than first drawn: it lists calls that have ended and none still in progress, the rows open nothing, as there is no call page yet, and four columns are left out (below).
 
-One card with one table, and a control in its header that shows all the calls held, or only those the chart marks as rejects, as terminates or as errors, each choice with its count.
+One list that fills the window. Every column sorts and filters; "Counted as" is how to see only the rejects, the terminates or the errors.
 
 | Column | Shows |
 |---|---|
 | Ended | When the call ended, as a day and a clock time, with the year in a hover tip |
-| Sample / session | Whose call it was, as the Samples and sessions page names it; a dash for a call refused before the server could tell |
-| Client | `eval` for a sample's call, `agent` for a session's; a dash where neither is known |
+| Type | `eval` for a call of an eval's sample, `agent` for an agent's; a dash where neither is known |
+| Session | Whose call it was: an eval's as its task, the sample's id and its epoch, "weather_report · 4 · epoch 1"; an agent's as the Sessions page names it. It links to the session's page where the server still held the session as the call ended. A dash for a call refused before the server could tell whose it was |
 | Attempt | For a sample's call, the number of the attempt at the sample it was made in; otherwise a dash |
 | Stage | The stage of the last step of the call the sentinel began: `model_input`, `tool_result`, `model_output` or `tool_call`; a dash for a call it began no step of |
-| Outcome | `proceed`, `reject` or `terminate` for a decided call, with the chart's mark before it where the chart marks the call; for one that was not judged, "not judged" and why, in the server's own word for it |
+| Outcome | `proceed`, `reject` or `terminate` for a decided call; "not judged" otherwise |
+| Reason | Why a call was not judged, in the server's own word for it |
+| Counted as | What the Calls chart counts the call as, with the chart's mark: `reject`, `terminate` or `error`; a dash where the chart marks nothing |
 | Judging | How long the sentinel spent judging the call; a dash where the chart counts none |
 | Call | The id the record log names the call by, where a person looks for the rest |
 
@@ -566,12 +542,13 @@ The page reads `GET /api/calls/recent`. Like every route here, it is served only
 |---|---|
 | `number` | The call's number among those that ended since keeping began, from 1: what tells one row from another. |
 | `ended` | When it ended, in UTC. |
-| `named_by`, `session`, `eval_id`, `task`, `sample_id`, `epoch` | Whose call it was, exactly as the runs route gives them, made by the same code under the same checks. All `null` for a call refused before the server could tell whose it was. |
+| `named_by`, `session`, `eval_id`, `task`, `sample_id`, `epoch` | Whose call it was, made by the same code and under the same checks as a session's own fields. All `null` for a call refused before the server could tell whose it was. |
+| `session_number` | The number of the call's session, which its page is addressed by; `null` for a call that was nobody's, and where the server no longer held the session as the call ended. |
 | `attempt` | For a sample's call, the number of the attempt it was made in. |
 | `stage` | The stage of the last step of the call the sentinel began, or `null`. |
 | `outcome` | `proceed`, `reject` or `terminate`, or `null` for a call that was not judged. |
 | `reason` | For a call that was not judged, why: one of the server's own fixed words for it (`busy`, `error`, `judging_timeout`, `client_timeout`, `provider_error`, `cut_off`, `unreadable`, `unregistered`, `replaced_attempt`, `cancelled`, `result_under_review`, `expired`, `completed`, `terminated`), or `other` for anything else. `null` for a decided call. |
-| `mark` | `terminate`, `errors`, `reject` or `null`: what the Calls chart counted the call under, worked out by the one function the chart and the runs route use, so the three can't disagree. |
+| `mark` | `terminate`, `errors`, `reject` or `null`: what the Calls chart counted the call under, worked out by the one function the chart and the sessions use, so the three can't disagree. |
 | `judging_time` | Seconds the sentinel spent judging the call, where the chart counts its judging time; otherwise `null`. |
 | `call_id` | The call's `request_id` for an eval's call, otherwise the proxy's id for the exchange; `null` where it is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. |
 
@@ -621,13 +598,13 @@ The grouping is the design's own; the documentation lists options in one flat ta
 
 - Columns keep the same widths in every group, so values line up down the whole card.
 - The Files group shows absolute paths, as configured: a link, such as a mounted secret's, is shown as itself and not as the file it points to.
-- The `tasks` row shows a count ("4 tasks") after the path. It does not yet link to the Tasks tab.
+- The `tasks` row shows a count ("4 tasks") after the path. The tasks themselves are in the right column's Tasks card.
 - The `tls.cert` row shows the expiry date after the path, in amber when it is within 30 days.
 - Long values wrap inside the Value column; they do not widen the table.
 
 ### Right column
 
-Four cards, stacked, all using the same two-column key and value layout with one label width, so labels and values line up from card to card.
+Five cards, stacked, all using the same two-column key and value layout with one label width, so labels and values line up from card to card.
 
 **Process**
 
@@ -640,6 +617,10 @@ The running sentinel as a tree: each protocol and monitor by instance name, with
 **Model roles**
 
 Each role and the model it resolves to, then the `generate_config` settings that apply to every judge model.
+
+**Tasks**
+
+The tasks registered beforehand, in the files of the server's tasks folder: each task's name and how many samples it lists, by name. A task an eval registers as it starts is not here; it is a session, on the Sessions page. With no task the card says "none".
 
 **Endpoints**
 
@@ -685,7 +666,7 @@ A setting given under a deprecated name (`release`, `run_header`, `run_expiry`, 
 
 ### The right column's data
 
-The four cards of the right column read the same `GET /api/configuration`, which carries them as fields beside `groups`. They are built once, with the settings.
+The five cards of the right column read the same `GET /api/configuration`, which carries them as fields beside `groups`. They are built once, with the settings.
 
 The rule is that the page shows no more than the record log's `start` entry already writes, plus the facts of the process. So the sentinel, the model roles and the endpoints are read from the very fields the `start` entry is made of, whether or not the server writes a record log.
 
@@ -693,6 +674,7 @@ The rule is that the page shows no more than the record log's `start` entry alre
 - `sentinel`: the top layer of the sentinel, each node with its instance name (its key in a mapping, otherwise its registry name without the package), its registry name as the `start` entry writes it, its `version` where that isn't 0, and its `params` as the `start` entry writes them. A protocol's nested monitors and protocols are under `children`, by the parameter that holds them, in the nesting the `start` entry has. Each node also has its `kind`, monitor or protocol, and the `stages` it watches, which the `start` entry doesn't hold: the server reads them from the running instances. Params are not redacted: the documentation tells operators not to pass a secret as a param, and the eval log records them too.
 - `model_roles`: each role and the model it resolves to, exactly what the `start` entry's `model_roles` holds. Null for a host other than the server's own, whose roles aren't known. A role's own `config` is never sent.
 - `generate_config`: the settings for every judge model. The `start` entry doesn't write these at all, so this is the one addition, and it is held to settings that can't be a secret: the connection, retry and time limits (`max_connections`, `adaptive_connections`, `max_retries`, `timeout`, `attempt_timeout`, `stream_idle_timeout`) are sent with their values; `extra_headers` is sent as the names of its headers, never their values; any other key is sent by name only, with `withheld` true. The server takes no other key today, so that rule is for a setting it takes later. Null for a host other than the server's own.
+- `tasks`: the tasks of the tasks folder, by name, the first 500: `task`, the name, cut to 200 characters, and `samples`, how many samples the file lists. A file's task is the operator's own, so its name is sent as written. Nothing else of a task is sent: no description, no sample's id, input or metadata, and not the file's path; the server keeps the tasks by name, not by file, and the Settings card shows the folder's path. `tasks_loaded` says how many there are where there are more than 500. This is the one field of the right column the `start` entry doesn't hold: it writes the tasks' names, and not their sample counts.
 - `endpoints`: each endpoint as the `start` entry writes it: its URL as written, with `${NAME}` unreplaced, its methods, timeout, retry limit, whether it is idempotent, and the names of its headers. Empty when there are none, and the app omits the card. A URL can't carry a user and password: the server refuses one at start. A key written directly in a URL, as in `?api_key=...`, is shown, as the record log writes it; the documentation says to put a key in a header or behind `${NAME}`, never directly in a URL.
 
 **The command line** is the command as click names it, such as `sentinel serve`, then each argument as given. Two options can hold free-form settings, and so a header or a key: `--model-role` in its mapping form, `ROLE={model: ..., config: ...}`, and `--generate-config` given anything but the path of a file. Their value is replaced by `…`, whether it is the next argument or after `=`. A plain `ROLE=MODEL` and a file's path are shown. The shell has already replaced any environment variable it was given, so no other value can be told from a secret either; every other option takes a path, a name, a number or a choice.
@@ -787,7 +769,7 @@ The in-flight counts, the `max_agent_calls` limit, the calls, terminates, reject
 ## Open questions
 
 1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
-2. **Tabs in the first build.** Settled: only the pages that are built are shown: Overview and Configuration, and Decisions, Tasks, Samples & sessions and Calls since each was added. They stand in the reference's order: Overview, Calls, Samples & sessions, Decisions, Tasks, Configuration.
+2. **Tabs in the first build.** Settled: only the pages that are built are shown. They stand in this order: Overview, Sessions, Calls, Decisions, Configuration.
 3. **Refresh interval.** Settled: every 5 seconds while Live, for the status and each page's data.
 4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
 5. **`busy` as an error.** Settled: it is counted as an error, because it is the server refusing work.
