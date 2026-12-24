@@ -18,7 +18,7 @@ The UI takes no actions. Nothing on these two pages changes the server.
 
 ## Out of scope
 
-Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"). The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
+Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so was the Tasks page, without its detail page (see "Tasks"). The header shows their tabs in the reference. See "Open questions" for what to do with them in the first build.
 
 ## Reference material
 
@@ -432,6 +432,50 @@ The Decisions page reads `GET /api/decisions/recent`. Like the decisions route, 
 
 **Memory and cost.** At most 500 events, each of a bounded size, so the memory doesn't grow; they are lost when the server stops. The steps and the errors are held apart, 400 and 100, each making way only for its own sort: a server refusing call after call as busy adds an error for each, and those can't push the rejects and terminates out. Keeping one is a few comparisons over what the runner recorded of the step, with nothing awaited and no lock, and nothing in it can raise. A server with no `--ui-port` keeps nothing.
 
+## Tasks
+
+The page answers: which tasks does this server hold, and are they in use? It lists every task the server holds now, whether a file of its tasks folder registered it beforehand or an eval registered it as it started. It was added after the Decisions page, in a narrower form than first drawn: the rows link nowhere, as there is no task detail page, and no column can be filtered.
+
+One card with one table.
+
+| Column | Shows |
+|---|---|
+| Task | The task's name; "name not shown" for an eval's task whose name doesn't look like one |
+| Source | `file` for a task of the tasks folder, `eval` for one an eval registered |
+| Eval | The id of the eval that registered the task; a dash for a file's task |
+| Samples | How many samples the task has |
+| Epochs | How many epochs the eval runs each sample; a dash for a file's task |
+| Runs in progress | How many runs of the task's samples the server counts as in progress; a dash for a file's task |
+| Last used | When the task was last named, as a clock time, with the date where it wasn't today; a dash for a file's task |
+| Expires | How long the server keeps the registration if nothing names the task again; a dash for a file's task, which is never dropped; "held" while a call waiting for a person keeps it |
+
+Under the table the page says how many tasks are shown of how many are held, where there are more than it lists. With none, it says that the server holds no task: none is in its tasks folder and no eval has registered one.
+
+The first drawing had a "File / eval" column that named the tasks file each file's task came from. The server reads the folder as it starts and keeps the tasks by name, not by file, so there is no file to show; the Configuration page shows the folder's path.
+
+### The tasks route
+
+The Tasks page reads `GET /api/tasks`. Like every route here, it is served only on the UI's port, under the same sign-in and `Host` rules, with `cache-control: no-store`, read afresh on each request, and a `GET` that answers 200 is kept out of the access log. It takes no query.
+
+**Shape.** `total`, how many tasks the server holds; and `tasks`, 500 at most: the evals' tasks first, the one named latest first, then the folder's tasks by name. Each has:
+
+| Field | What it is |
+|---|---|
+| `task` | The task's name. A file's task: its first 200 characters at most. An eval's task: `null` where the name is anything but 1 to 200 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`. |
+| `source` | `file` or `eval`. |
+| `eval_id` | The id of the eval that registered it; `null` for a file's task, and where the id is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. |
+| `samples` | How many samples a file's task lists, or how many the eval said it runs, with any a sample's own registration added since. |
+| `epochs` | How many epochs the eval runs each sample; `null` for a file's task. |
+| `runs_in_progress` | The runs of the task's samples that completed a sample's registration or made a request and haven't ended, as the server counts them to know when to free a sample's facts. A run of a sample registered without naming its run isn't counted, as nothing says when it ends. `null` for a file's task, whose runs the server doesn't count. |
+| `last_used` | When the task was last named, in UTC: registered, or looked up for a request or a sample's registration. `null` for a file's task. |
+| `expires_in` | How many seconds the registration is kept if nothing names the task again. `null` for a file's task, and while a call waiting for a person's answer keeps the registration past its expiry. |
+
+One task registered by two evals is two rows, as the server keeps one registration for each.
+
+**Never sent.** A task's description and metadata; a sample's id, description, input and metadata; an eval's token; a run's uuid; the path of a tasks file. These are what a sentinel is told of a task, or what proves an eval is itself, and the page has no use for them. The task's name and the eval's id are sent. Whoever runs the eval or writes the tasks file chooses them, and the agent being monitored does not. But the server takes a first registration from anything that can reach its endpoint for evals, so what an eval registered is shown only if it looks like what it should be: a name that looks like a task's name, as inspect_ai names one, and an id that looks like an id. Anything else is left out and the row says so, so that a registration can't put prose on the screen. A file's task is the operator's own, and its name is only cut.
+
+**Memory and cost.** Nothing new is kept: the route reads what the server holds to judge requests. Reading it renews no registration, so a page left open keeps no task alive, and it waits for nothing. A row is a few counts, and there are 500 at most.
+
 ## Configuration
 
 The page shows the configuration the server is running with: every setting, its value, and where the value came from. Nothing here changes while the server runs.
@@ -472,7 +516,7 @@ The grouping is the design's own; the documentation lists options in one flat ta
 
 - Columns keep the same widths in every group, so values line up down the whole card.
 - The Files group shows absolute paths, as configured: a link, such as a mounted secret's, is shown as itself and not as the file it points to.
-- The `tasks` row shows a count ("4 tasks") after the path. It links to the Tasks tab once that exists.
+- The `tasks` row shows a count ("4 tasks") after the path. It does not yet link to the Tasks tab.
 - The `tls.cert` row shows the expiry date after the path, in amber when it is within 30 days.
 - Long values wrap inside the Value column; they do not widen the table.
 
@@ -633,12 +677,12 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 The server keeps detailed state per sample, session and call, but it keeps no aggregates and no history beyond the calls chart's, the monitors', the model roles' and the endpoints' counts. Everything the pages show is held now.
 
-The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each watched stage's steps by decision and p50 and p95 judging time of a step, since the server started (see "The decisions route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), each endpoint's calls, errors and p50 and p95 call time, since the server started (see "The endpoints route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
+The in-flight counts, the `max_agent_calls` limit, the calls, terminates, rejects and errors, and the p50 and p95 judging time, per time bucket and over each window, since the server started (see "The calls route"), each watched stage's steps by decision and p50 and p95 judging time of a step, since the server started (see "The decisions route"), each monitor's runs, reports, abstentions, failures, cancellations, p50 and p95 working time, mean score, score histogram and last failure, since the server started (see "The monitors route"), each judge model role's calls, failures, billed tokens and calls in flight against its pool's limit, since the server started (see "The model roles route"), each endpoint's calls, errors and p50 and p95 call time, since the server started (see "The endpoints route"), the tasks held, by name and counts (see "The tasks route"), the settings with their sources and defaults (see "The settings route"), the sentinel configuration and the endpoints are available now.
 
 ## Open questions
 
 1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
-2. **Tabs in the first build.** Settled: only the pages that are built are shown: Overview and Configuration, and Decisions since it was added.
+2. **Tabs in the first build.** Settled: only the pages that are built are shown: Overview and Configuration, and Decisions and Tasks since each was added.
 3. **Refresh interval.** Settled: every 5 seconds while Live, for the status and each page's data.
 4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
 5. **`busy` as an error.** Settled: it is counted as an error, because it is the server refusing work.

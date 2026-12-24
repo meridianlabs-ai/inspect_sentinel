@@ -1,3 +1,4 @@
+import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import get_args
@@ -20,6 +21,7 @@ from ._ui_models import (
     EndpointsResponse,
     EndpointUse,
     ErrorResponse,
+    HeldTask,
     InFlightResponse,
     ModelRolesResponse,
     ModelRoleUse,
@@ -32,11 +34,13 @@ from ._ui_models import (
     RecentEventsResponse,
     StageDecisions,
     StatusResponse,
+    TasksResponse,
     Window,
 )
 from ._ui_monitors import MonitorCounts
 from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts, Used
+from ._ui_tasks import task_rows
 
 
 def read_status(
@@ -145,6 +149,32 @@ def read_recent(events: RecentEvents) -> RecentEventsResponse:
     )
 
 
+def read_tasks(
+    handler: Handler, wall: Callable[[], float] = time.time
+) -> TasksResponse:
+    files, kept = handler.held_tasks()
+    total, rows = task_rows(files, kept)
+    now = wall()
+    return TasksResponse(
+        total=total,
+        tasks=[
+            HeldTask(
+                task=row.task,
+                source=row.source,
+                eval_id=row.eval_id,
+                samples=row.samples,
+                epochs=row.epochs,
+                runs_in_progress=row.runs_in_progress,
+                last_used=datetime.fromtimestamp(now - row.idle, timezone.utc)
+                if row.idle is not None
+                else None,
+                expires_in=row.expires_in,
+            )
+            for row in rows
+        ],
+    )
+
+
 def read_monitors(counts: MonitorCounts) -> MonitorsResponse:
     monitors: list[MonitorInfo] = []
     for counted in counts.read():
@@ -248,6 +278,7 @@ def api_routes(
     calls: Callable[[Window], CallsResponse],
     decisions: Callable[[], DecisionsResponse],
     recent: Callable[[], RecentEventsResponse],
+    tasks: Callable[[], TasksResponse],
     monitors: Callable[[], MonitorsResponse],
     model_roles: Callable[[], ModelRolesResponse],
     endpoints: Callable[[], EndpointsResponse],
@@ -296,6 +327,12 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
+    async def get_tasks(request: Request) -> JSONResponse:
+        return JSONResponse(
+            tasks().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
     async def get_monitors(request: Request) -> JSONResponse:
         return JSONResponse(
             monitors().model_dump(mode="json"),
@@ -321,6 +358,7 @@ def api_routes(
         Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
         Route(f"{API_PREFIX}/decisions", get_decisions, methods=["GET"]),
         Route(f"{API_PREFIX}/decisions/recent", get_recent, methods=["GET"]),
+        Route(f"{API_PREFIX}/tasks", get_tasks, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
         Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),
         Route(f"{API_PREFIX}/endpoints", get_endpoints, methods=["GET"]),

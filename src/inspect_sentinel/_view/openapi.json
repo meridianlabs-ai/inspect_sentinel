@@ -135,6 +135,23 @@
         }
       }
     },
+    "/api/tasks": {
+      "get": {
+        "operationId": "tasks",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TasksResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/monitors": {
       "get": {
         "operationId": "monitors",
@@ -661,6 +678,103 @@
           "withheld"
         ],
         "title": "GenerateSettingInfo",
+        "type": "object"
+      },
+      "HeldTask": {
+        "additionalProperties": false,
+        "description": "One row of the Tasks page: a task the server holds, by its name and counts. It holds nothing a sentinel is told of the task: no description, sample input, sample id or metadata, and no token, run or file path.",
+        "properties": {
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "source": {
+            "enum": [
+              "file",
+              "eval"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "eval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eval Id"
+          },
+          "samples": {
+            "title": "Samples",
+            "type": "integer"
+          },
+          "epochs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epochs"
+          },
+          "runs_in_progress": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runs In Progress"
+          },
+          "last_used": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used"
+          },
+          "expires_in": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires In"
+          }
+        },
+        "required": [
+          "task",
+          "source",
+          "eval_id",
+          "samples",
+          "epochs",
+          "runs_in_progress",
+          "last_used",
+          "expires_in"
+        ],
+        "title": "HeldTask",
         "type": "object"
       },
       "InFlightResponse": {
@@ -1593,6 +1707,29 @@
           "notice"
         ],
         "title": "StatusResponse",
+        "type": "object"
+      },
+      "TasksResponse": {
+        "additionalProperties": false,
+        "description": "The tasks the server holds now, as the Tasks page lists them.",
+        "properties": {
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/HeldTask"
+            },
+            "title": "Tasks",
+            "type": "array"
+          }
+        },
+        "required": [
+          "total",
+          "tasks"
+        ],
+        "title": "TasksResponse",
         "type": "object"
       },
       "VersionsInfo": {
