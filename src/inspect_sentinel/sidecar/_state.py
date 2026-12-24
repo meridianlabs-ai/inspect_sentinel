@@ -837,15 +837,6 @@ class KeptTask:
     task: str
     """The task's name."""
 
-    idle: float
-    """How long ago it was last named, in seconds: registered, looked up for a request, or let go by a call paused for a person."""
-
-    expiry: float
-    """How long it is kept once nothing names it, in seconds."""
-
-    pinned: bool
-    """Whether a call paused for a person keeps it past its expiry."""
-
     registered: RegisteredTask
     """What the registration holds."""
 
@@ -891,6 +882,10 @@ class State(Protocol):
 
     def kept_tasks(self) -> list[KeptTask]:
         """Each task an eval registered that is kept now, in no order. Asking renews none of them. Synchronous, so that they are read in one step."""
+        ...
+
+    def held_calls(self) -> list[tuple[str, InspectSample | None]]:
+        """Each request that is kept until its reply is handed over, in no order: its run, and the sample an eval named, or None for a request no eval names. Asking renews none of them. Synchronous, so that they are read in one step."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -1087,19 +1082,14 @@ class MemoryState:
     def held_count(self) -> int:
         return self._held.count()
 
+    def held_calls(self) -> list[tuple[str, InspectSample | None]]:
+        return [(held.run, held.where.sample) for held in self._held.values()]
+
     def kept_tasks(self) -> list[KeptTask]:
         self._expire_tasks()
-        now = time.monotonic()
         return [
-            KeptTask(
-                eval_id=eval_id,
-                task=task,
-                idle=max(0.0, now - used),
-                expiry=expiry,
-                pinned=(eval_id, task) in self._pinned_tasks,
-                registered=registered,
-            )
-            for (eval_id, task), (used, expiry, registered) in self._tasks.items()
+            KeptTask(eval_id=eval_id, task=task, registered=registered)
+            for (eval_id, task), (_, _, registered) in self._tasks.items()
         ]
 
     async def pin(self, pinned: Pinned) -> None:
@@ -1390,6 +1380,11 @@ class _Expiring(Generic[V]):
     def count(self) -> int:
         self.sweep()
         return len(self._kept)
+
+    def values(self) -> list[V]:
+        # what is kept now, without counting as a use
+        self.sweep()
+        return [value for _, value in self._kept.values()]
 
     def sweep(self) -> None:
         now = time.monotonic()

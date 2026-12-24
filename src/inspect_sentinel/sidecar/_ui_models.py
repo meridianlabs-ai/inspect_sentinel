@@ -304,6 +304,20 @@ class EndpointInfo(BaseModel):
     """The names of the headers it sends, never their values."""
 
 
+class FileTaskInfo(BaseModel):
+    """A task registered beforehand, in a file of the server's tasks folder: its name and how many samples it lists. It holds nothing else of the task: no description, sample input, sample id or metadata, and not the file's path."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    task: str
+    """The task's name, as the tasks file gave it, its first 200 characters at most."""
+
+    samples: int
+    """How many samples the task lists."""
+
+
 class ConfigurationResponse(BaseModel):
     """The settings the server runs with, which don't change while it runs."""
 
@@ -316,6 +330,9 @@ class ConfigurationResponse(BaseModel):
 
     tasks_loaded: int | None
     """How many tasks were registered beforehand, which the `tasks` row counts, or None where there is no tasks folder and none were given."""
+
+    tasks: list[FileTaskInfo]
+    """The tasks registered beforehand, by name, the first 500 of them: `tasks_loaded` says how many there are."""
 
     certificate_expires: AwareDatetime | None
     """When the certificate in `tls.cert`, or one in its chain, expires, or None without TLS."""
@@ -522,7 +539,7 @@ class RecentEventsResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping them, as it started its UI."""
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions, calls that ended and recent decisions and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
 
     capacity: int
     """The most events the server holds. Steps and errors are held apart, each with its own share, and an older one makes way for each new one of its sort."""
@@ -534,85 +551,106 @@ class RecentEventsResponse(BaseModel):
     """The events held, the latest first, `capacity` at most."""
 
 
-class HeldTask(BaseModel):
-    """One row of the Tasks page: a task the server holds, by its name and counts. It holds nothing a sentinel is told of the task: no description, sample input, sample id or metadata, and no token, run or file path."""
-
-    model_config = ConfigDict(
-        extra="forbid", json_schema_serialization_defaults_required=True
-    )
-
-    task: str | None
-    """The task's name. A `file` task's is as the tasks file gave it, its first 200 characters at most. An `eval` task's is as the eval's registration gave it, and None where it doesn't look like a name: anything but 1 to 200 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`."""
-
-    source: Literal["file", "eval"]
-    """`file` for a task registered beforehand, in a file of the server's tasks folder. `eval` for one an eval registered as it started."""
-
-    eval_id: str | None
-    """The id of the eval that registered the task. None for a `file` task, and where the id doesn't look like one: anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`."""
-
-    samples: int
-    """How many samples the task has: those a `file` task lists, or those the eval said it runs, with any a sample's own registration added since."""
-
-    epochs: int | None
-    """How many epochs the eval runs each sample. None for a `file` task, which doesn't say."""
-
-    runs_in_progress: int | None
-    """How many runs of the task's samples the server counts as in progress now: those that completed a sample's registration or made a request, and haven't ended. A run of a sample registered without naming its run isn't counted. None for a `file` task, whose runs the server doesn't count."""
-
-    last_used: AwareDatetime | None
-    """When the task was last named: registered, looked up for a request or a sample's registration, or let go by a call that had waited for a person's answer. None for a `file` task."""
-
-    expires_in: float | None
-    """How long the server keeps the registration if nothing names the task again, in seconds, counted down from when it was last named. None for a `file` task, which is never dropped, and while a call waiting for a person's answer keeps the registration."""
-
-
-class TasksResponse(BaseModel):
-    """The tasks the server holds now, as the Tasks page lists them."""
-
-    model_config = ConfigDict(
-        extra="forbid", json_schema_serialization_defaults_required=True
-    )
-
-    total: int
-    """How many tasks the server holds, those past the 500 listed among them."""
-
-    tasks: list[HeldTask]
-    """The tasks, 500 at most: those of the tasks folder first, by name, then those evals registered, the one named latest first."""
-
-
-class SeenRun(BaseModel):
-    """One row of the Samples and sessions page: a sample of an eval, or a session of an agent no eval names, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and neither a sample's uuid nor the name a caller gave a session."""
+class SessionInfo(BaseModel):
+    """One row of the Sessions page: an eval running a task, or an agent no eval names, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and neither a sample's uuid nor the name a caller gave a session."""
 
     model_config = ConfigDict(
         extra="forbid", json_schema_serialization_defaults_required=True
     )
 
     number: int
-    """Its number among the rows made since the server began keeping them, from 1: what tells one row from another."""
+    """Its number among the sessions since the server began keeping them, from 1: what its page is asked for by. None is given twice while the server runs, and a later session has a higher one. A server that starts again numbers from 1 again, which the response's `since` tells apart."""
+
+    kind: Literal["eval", "agent"]
+    """`eval`: an Inspect eval running a task, every sample of it together. `agent`: an agent no eval names, calling by itself."""
 
     named_by: Literal["eval", "header", "opening"]
-    """What tells it apart. `eval`: an Inspect eval named its sample. `header`: the caller named its session in the server's run header. `opening`: nothing named it, and it is known by how its conversation opens."""
+    """What tells it apart. `eval`: an Inspect eval named its samples. `header`: the caller named its session in the server's run header. `opening`: nothing named it, and it is known by how its conversation opens."""
 
     session: str | None
-    """For a session, 8 hex digits that tell it apart, cut from a SHA-256 digest of the name the caller sent or of how the conversation opens; never the name. None for a sample."""
+    """For an `agent`, 8 hex digits that tell it apart, cut from a SHA-256 digest of the name the caller sent or of how the conversation opens; never the name. None for an `eval`."""
 
     eval_id: str | None
-    """For a sample, the eval's id. None for a session, and where the id doesn't look like one."""
+    """For an `eval`, the eval's id. None for an `agent`, and where the id doesn't look like one: anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`."""
 
     task: str | None
-    """For a sample, the task's name. None for a session, and where the name doesn't look like a task's name."""
+    """For an `eval`, the task's name. None for an `agent`, and where the name doesn't look like a task's name: anything but 1 to 128 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`, or one that reads as a file's path."""
 
-    sample_id: str | None
-    """For a sample, its id in the dataset, a number as its digits. None for a session, and where the id doesn't look like one."""
+    samples: int | None
+    """For an `eval`, how many samples its task has: those the eval said it runs, with any a sample's own registration added since, as last read while the server held the registration, or those a task registered beforehand lists. None until it is read, and for an `agent`."""
 
-    epoch: int | None
-    """For a sample, its epoch, from 1. None for a session."""
+    samples_seen: int
+    """For an `eval`, how many runs of its samples had a call end, a sample once for each epoch of it; where `recounted`, that many at most. 0 for an `agent`."""
 
-    attempt: int | None
-    """For a sample, the number of the latest attempt at it that a call named. None for a session."""
+    recounted: bool
+    """Whether `samples_seen` may count a run twice: so once a row of one of the session's samples has made way for others, after which a run that calls again is counted again. False for an `agent`."""
+
+    sample_runs: int | None
+    """For an `eval`, how many runs of its samples there are to be: its samples times its epochs. None where the server can't say: for a task registered beforehand, which doesn't say its epochs; until the registration is read; and for an `agent`."""
 
     calls: int
-    """How many of its calls ended, every attempt at a sample counted together."""
+    """How many of its calls ended."""
+
+    rejected: int
+    """How many of those the sentinel rejected, or rejected a step of, and that aren't counted in `terminated` or `errors`: a call is counted in one of the three at most, as the Calls chart counts it."""
+
+    terminated: int
+    """How many of those ended with the sentinel ending the run, or were refused because it had."""
+
+    errors: int
+    """How many of those the sentinel failed to judge: it raised, ran out of time, or was busy."""
+
+    in_progress: int
+    """What it has in progress now. For an `eval`, the runs of its samples the server counts as in progress: those that completed a sample's registration or made a request, and haven't ended; 0 once the server no longer holds the registration. For an `eval` of a task registered beforehand, whose runs the server doesn't count, and for an `agent`: how many of its calls await their reply from the provider."""
+
+    started: AwareDatetime
+    """When the server first kept it: as its eval registered the task, or as the first of its calls ended."""
+
+    last_call: AwareDatetime | None
+    """When a call of it last ended. None while none has."""
+
+
+class SessionsResponse(BaseModel):
+    """The sessions the running sentinel has judged calls for, as the Sessions page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions, calls that ended and recent decisions and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
+
+    capacity: int
+    """The most sessions of each kind the server holds. An `eval` makes way only for an `eval`, and an `agent` only for an `agent`: one with nothing in progress whose registration the server no longer holds, the one longest without a call first; where there is none such, one still registered with nothing in progress; and only then one with something in progress."""
+
+    total: int
+    """How many sessions there have been since the server began keeping them, those no longer held among them."""
+
+    sessions: list[SessionInfo]
+    """The sessions held, the one that started latest first."""
+
+
+class SeenSample(BaseModel):
+    """One row of an eval's session page: a sample, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and not the sample's uuid."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """Its number among the samples since the server began keeping them, from 1: what tells one row from another."""
+
+    sample_id: str | None
+    """Its id in the dataset, a number as its digits. None where the id doesn't look like one."""
+
+    epoch: int
+    """Its epoch, from 1."""
+
+    attempt: int
+    """The number of the latest attempt at it that a call named."""
+
+    calls: int
+    """How many of its calls ended, every attempt at it counted together."""
 
     rejected: int
     """How many of those the sentinel rejected, or rejected a step of, and that aren't counted in `terminated` or `errors`: a call is counted in one of the three at most, as the Calls chart counts it."""
@@ -626,31 +664,14 @@ class SeenRun(BaseModel):
     judging_time: float
     """How long the sentinel spent judging its calls, in seconds, added up over the calls it judged."""
 
+    first_call: AwareDatetime
+    """When the first of its calls to be counted ended."""
+
     last_call: AwareDatetime
     """When a call of it last ended."""
 
     state: Literal["open", "terminated", "finished"]
     """`terminated` while the latest of its calls to end was ended by the sentinel; `finished` once the eval ended the sample; otherwise `open`."""
-
-
-class RunsResponse(BaseModel):
-    """The samples and sessions whose calls ended latest, as the Samples and sessions page lists them."""
-
-    model_config = ConfigDict(
-        extra="forbid", json_schema_serialization_defaults_required=True
-    )
-
-    since: AwareDatetime
-    """When the server began keeping them, as it started its UI."""
-
-    capacity: int
-    """The most rows the server holds. The one longest without a call makes way for a new one."""
-
-    total: int
-    """How many rows there have been since the server began keeping them, those no longer held among them."""
-
-    runs: list[SeenRun]
-    """The rows held, the one whose call ended latest first, `capacity` at most."""
 
 
 class EndedCall(BaseModel):
@@ -667,10 +688,13 @@ class EndedCall(BaseModel):
     """When the call ended."""
 
     named_by: Literal["eval", "header", "opening"] | None
-    """What tells its sample or session apart, as on the Samples and sessions page. None for a call refused before the server could tell whose it was."""
+    """What tells its sample or session apart, as on the Sessions page. None for a call refused before the server could tell whose it was."""
 
     session: str | None
     """For a session's call, the 8 hex digits that tell the session apart; never its name. None otherwise."""
+
+    session_number: int | None
+    """The number of the session the call is of, as `/sessions` gives it: an eval's, for a sample's call, or an agent's. None for a call refused before the server could tell whose it was, and where the server no longer held the session as the call ended."""
 
     eval_id: str | None
     """For a sample's call, the eval's id. None otherwise, and where the id doesn't look like one."""
@@ -733,7 +757,7 @@ class EndedCallsResponse(BaseModel):
     )
 
     since: AwareDatetime
-    """When the server began keeping them, as it started its UI."""
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions, calls that ended and recent decisions and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
 
     capacity: int
     """The most calls the server holds. An older one makes way for each new one."""
@@ -743,6 +767,26 @@ class EndedCallsResponse(BaseModel):
 
     calls: list[EndedCall]
     """The calls held, the one that ended latest first, `capacity` at most."""
+
+
+class SessionResponse(BaseModel):
+    """One session, with the rows its page lists: an eval's samples, or an agent's calls."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers. A number read from a server that began at another time is another session's."""
+
+    session: SessionInfo | None
+    """The session, or None where the server holds none of that number: one never given, or one that has made way for others."""
+
+    samples: list[SeenSample]
+    """For an `eval`, its samples among those the server holds, the one whose first call ended latest first: the server holds the samples whose calls ended latest, 500 of all sessions' together. Empty otherwise."""
+
+    calls: list[EndedCall]
+    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty otherwise."""
 
 
 class ModelUse(BaseModel):
@@ -865,8 +909,8 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/calls": CallsResponse,
     "/decisions": DecisionsResponse,
     "/decisions/recent": RecentEventsResponse,
-    "/tasks": TasksResponse,
-    "/runs": RunsResponse,
+    "/sessions": SessionsResponse,
+    "/session": SessionResponse,
     "/calls/recent": EndedCallsResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
@@ -885,6 +929,15 @@ QUERIES: dict[str, list[dict[str, Any]]] = {
                 "enum": list(get_args(Window)),
                 "default": DEFAULT_WINDOW,
             },
+        }
+    ],
+    "/session": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The session's number, as `/sessions` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
         }
     ],
 }

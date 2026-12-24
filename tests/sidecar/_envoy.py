@@ -238,6 +238,8 @@ _READ_BY_THE_UI = frozenset(
         "keep_recent",
         "keep_runs",
         "keep_ended",
+        "held_tasks",
+        "calls_awaiting_reply",
         "watched_stages",
     }
 )

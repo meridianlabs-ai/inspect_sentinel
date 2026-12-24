@@ -22,11 +22,13 @@ from ._ui_details import (
 )
 from ._ui_models import (
     ConfigurationResponse,
+    FileTaskInfo,
     SettingGroup,
     SettingInfo,
     SettingSource,
     SettingValue,
 )
+from ._ui_tasks import file_task_rows
 
 SETTING_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Files", ("sentinel", "tasks", "tls.cert", "tls.key", "tls.client_ca")),
@@ -249,6 +251,10 @@ def read_settings(
     return ConfigurationResponse(
         groups=groups,
         tasks_loaded=len(tasks) if values["tasks"] is not None or tasks else None,
+        tasks=[
+            FileTaskInfo(task=row.task, samples=row.samples)
+            for row in file_task_rows(handler.held_tasks()[0])
+        ],
         certificate_expires=tls.cert_expires if tls is not None else None,
         process=read_process(handler, start, started, given.command_line),
         sentinel=read_sentinel(handler, start),

@@ -4,21 +4,18 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 from .._context import InspectSample
-from ._ui_calls import call_mark
+from ._ui_calls import CallMark, call_mark
 from ._ui_recent import plain_id
 from ._ui_tasks import task_name
 
 MAX_RUNS: Final = 500
-"""How many samples and sessions are kept: those whose calls ended latest, the one longest without a call making way for each new one."""
+"""How many samples are kept: those whose calls ended latest, the one longest without a call making way for each new one."""
 
 SESSION_DIGITS: Final = 8
 """How many hex digits a session is told apart by."""
-
-_SESSION_KEYS: Final = ("header:", "header-digest:", "opening:")
-# how the server's key for a run no eval names begins
 
 _HEX: Final = re.compile(r"[0-9a-f]+", re.ASCII)
 
@@ -30,34 +27,32 @@ RunState = Literal["open", "terminated", "finished"]
 
 
 @dataclass(frozen=True)
-class SeenRun:
-    """One sample of an eval, or one session of an agent no eval names, by the calls of it that ended: counts and times, and nothing any call held."""
+class SeenSample:
+    """One sample of an eval, by the calls of it that ended: counts and times, and nothing any call held."""
 
     number: int
-    """Its number among the samples and sessions kept since keeping began, from 1."""
+    """Its number among the samples kept since keeping began, from 1."""
 
-    named_by: NamedBy
-
-    session: str | None
-    """For a session: `SESSION_DIGITS` hex digits that tell it apart, cut from a SHA-256 digest. Of the name the caller sent in the run header, or of how the conversation opens. Never the name itself. None for a sample."""
+    session: int | None
+    """The number of the eval's session the sample is of, as `Sessions` gives it; None where there are no sessions."""
 
     eval_id: str | None
-    """For a sample, the eval's id; None where it doesn't look like an id, and for a session."""
+    """The eval's id; None where it doesn't look like an id."""
 
     task: str | None
-    """For a sample, the task's name; None where it doesn't look like a task's name, and for a session."""
+    """The task's name; None where it doesn't look like a task's name."""
 
     sample_id: str | None
-    """For a sample, its id in the dataset, a number as its digits; None where a string id doesn't look like an id, and for a session."""
+    """Its id in the dataset, a number as its digits; None where a string id doesn't look like an id."""
 
-    epoch: int | None
-    """For a sample, its epoch, from 1; None for a session."""
+    epoch: int
+    """Its epoch, from 1."""
 
-    attempt: int | None
-    """For a sample, the number of the latest attempt at it that a call named; None for a session."""
+    attempt: int
+    """The number of the latest attempt at it that a call named."""
 
     calls: int
-    """How many of its calls ended, every attempt at a sample counted together."""
+    """How many of its calls ended, every attempt at it counted together."""
 
     rejected: int
     """How many of those the sentinel rejected, or rejected a step of, and that aren't counted in `terminated` or `errors`: a call is counted in one of the three at most, as the Calls chart counts it."""
@@ -71,38 +66,71 @@ class SeenRun:
     judging_time: float
     """How long the sentinel spent judging its calls, in seconds, added up over the calls it judged."""
 
+    first_call: float
+    """When the first of its calls to be counted ended, in seconds since the epoch."""
+
     last_call: float
     """When a call of it last ended, in seconds since the epoch."""
 
     state: RunState
 
 
-class RunTotals:
-    """The samples and sessions whose calls ended latest, each with its totals, for the health UI's Samples and sessions page.
+class SessionTotals(Protocol):
+    """Where each call is counted under its session, as `SeenSamples` is told of it."""
 
-    A sample or session is kept from the first of its calls to end, and its totals are added to as each later one ends, where the call is counted for the health UI's Calls chart. So one with a call in progress and none ended isn't kept yet, and a call refused before the server could tell whose it was is in no one's totals.
+    def registered(self, eval_id: str, task: str) -> None:
+        """Keep the session of an eval that registered a task."""
+        ...
 
-    It is told a call's run and sample, and keeps of them only what `SeenRun` holds. A sample's uuid and a session's name are held as the key it is found by, and never read out.
+    def ended(
+        self,
+        run: str | None,
+        sample: InspectSample | None,
+        mark: CallMark | None,
+        *,
+        new_sample: bool = False,
+    ) -> int | None:
+        """Count a call that ended in its session's totals, and give the session's number."""
+        ...
 
-    Its memory is bounded: `capacity` rows of a fixed number of counts and short checked strings, the one longest without a call making way for a new one. Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise.
+    def sample_made_way(self, number: int) -> None:
+        """Note that a row of one of a session's samples made way for others."""
+        ...
+
+    def taken(self) -> list[int]:
+        """The number of each session that made way since this was last asked."""
+        ...
+
+
+class SeenSamples:
+    """The samples whose calls ended latest, each with its totals, and each call counted under its session, for the health UI's Sessions page and its session pages.
+
+    A sample is kept from the first of its calls to end, and its totals are added to as each later one ends, where the call is counted for the health UI's Calls chart. So one with a call in progress and none ended isn't kept yet. Every call that ends is passed on to `sessions`, whether it is a sample's or an agent's that no eval names, and a call refused before the server could tell whose it was is in no one's totals.
+
+    It is told a call's run and sample, and keeps of them only what `SeenSample` holds. A sample's uuid is held as the key it is found by, and never read out.
+
+    Its memory is bounded: `capacity` rows of a fixed number of counts and short checked strings, the one longest without a call making way for a new one. The rows of a session that made way go with it, so that no row is of a session no longer kept, and the session counts its samples from none if it is kept again. Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise.
     """
 
     def __init__(
         self,
         capacity: int = MAX_RUNS,
         *,
+        sessions: SessionTotals | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         """Start keeping now, with nothing kept.
 
         Args:
-            capacity: The most samples and sessions held.
+            capacity: The most samples held.
+            sessions: Where each call is counted under its session too, or None to count none there.
             wall: The wall clock, in seconds since the epoch.
         """
         self._wall = wall
         self._since = wall()
         self._capacity = capacity
-        self._kept: OrderedDict[str, SeenRun] = OrderedDict()
+        self._sessions = sessions
+        self._kept: OrderedDict[str, SeenSample] = OrderedDict()
         self._total = 0
 
     @property
@@ -112,13 +140,24 @@ class RunTotals:
 
     @property
     def capacity(self) -> int:
-        """The most samples and sessions held."""
+        """The most samples held."""
         return self._capacity
 
     @property
     def total(self) -> int:
-        """How many rows have been made since keeping began, those no longer held among them. A sample or session that made way and then had another call is counted again."""
+        """How many rows have been made since keeping began, those no longer held among them. A sample that made way and then had another call is counted again."""
         return self._total
+
+    def registered(self, eval_id: str, task: str) -> None:
+        """Keep the session of an eval that registered a task, where sessions are kept.
+
+        Args:
+            eval_id: The eval's id.
+            task: The task's name.
+        """
+        if self._sessions is not None:
+            self._sessions.registered(eval_id, task)
+            self._drop_taken(self._sessions)
 
     def ended(
         self,
@@ -130,7 +169,7 @@ class RunTotals:
         *,
         rejected: bool = False,
     ) -> None:
-        """Count a call that ended now in its sample's or session's totals.
+        """Count a call that ended now in its sample's totals and its session's.
 
         Args:
             run: The server's key for the call's run, or None where the call ended before it was known.
@@ -140,43 +179,69 @@ class RunTotals:
             judging_time: How long the sentinel spent judging the call, in seconds, for a call it judged.
             rejected: Whether the sentinel decided `reject` of any step of the call.
         """
-        if sample is not None:
-            key = f"sample:{sample.sample_uuid}"
-        elif run is not None and run.startswith(_SESSION_KEYS):
-            key = run
-        else:
+        mark = call_mark(outcome, reason, rejected)
+        key = f"sample:{sample.sample_uuid}" if sample is not None else None
+        kept = self._kept.get(key) if key is not None else None
+        session: int | None = None
+        if self._sessions is not None:
+            session = self._sessions.ended(
+                run, sample, mark, new_sample=key is not None and kept is None
+            )
+            # the call's own session is the newest, and never the one taken
+            self._drop_taken(self._sessions)
+        if sample is None or key is None:
             # a call no eval's checked header names is only ever a session's:
             # never added to a sample's row, whatever its run is called
             return
-        kept = self._kept.get(key)
+        now = self._wall()
         if kept is None:
-            kept = self._new(key, sample)
-            if kept is None:
-                return
-        attempt = kept.attempt
-        if sample is not None:
-            attempt = max(sample.attempt_number, attempt or 0)
+            self._total += 1
+            kept = SeenSample(
+                number=self._total,
+                session=session,
+                eval_id=plain_id(sample.eval_id),
+                task=task_name(sample.task),
+                sample_id=_sample_id(sample.sample_id),
+                epoch=sample.epoch,
+                attempt=sample.attempt_number,
+                calls=0,
+                rejected=0,
+                terminated=0,
+                errors=0,
+                judging_time=0.0,
+                first_call=now,
+                last_call=now,
+                state="open",
+            )
         state: RunState = kept.state
         # an earlier attempt's call that ends late says nothing of the latest
-        if state != "finished" and (
-            sample is None or sample.attempt_number >= (kept.attempt or 0)
-        ):
+        if state != "finished" and sample.attempt_number >= kept.attempt:
             state = "terminated" if outcome == "terminate" else "open"
-        mark = call_mark(outcome, reason, rejected)
         self._kept[key] = replace(
             kept,
-            attempt=attempt,
+            # a session that made way and was kept again has a new number
+            session=session,
+            attempt=max(sample.attempt_number, kept.attempt),
             calls=kept.calls + 1,
             rejected=kept.rejected + (mark == "reject"),
             terminated=kept.terminated + (mark == "terminate"),
             errors=kept.errors + (mark == "errors"),
             judging_time=kept.judging_time + _seconds(judging_time),
-            last_call=self._wall(),
+            last_call=now,
             state=state,
         )
         self._kept.move_to_end(key)
         if len(self._kept) > self._capacity:
-            self._kept.popitem(last=False)
+            _, gone = self._kept.popitem(last=False)
+            if self._sessions is not None and gone.session is not None:
+                self._sessions.sample_made_way(gone.session)
+
+    def _drop_taken(self, sessions: SessionTotals) -> None:
+        taken = set(sessions.taken())
+        if not taken:
+            return
+        for key in [key for key, seen in self._kept.items() if seen.session in taken]:
+            del self._kept[key]
 
     def finished(self, sample_uuid: str) -> None:
         """Mark a sample as one its eval ended, if it is kept. One the sentinel had ended stays `terminated`."""
@@ -185,31 +250,16 @@ class RunTotals:
         if kept is not None and kept.state == "open":
             self._kept[key] = replace(kept, state="finished")
 
-    def read(self) -> list[SeenRun]:
-        """The samples and sessions held, the one whose call ended latest first."""
+    def read(self) -> list[SeenSample]:
+        """The samples held, the one whose call ended latest first."""
         return list(reversed(self._kept.values()))
 
-    def _new(self, key: str, sample: InspectSample | None) -> SeenRun | None:
-        name = run_name(key, sample)
-        if name is None:
-            return None
-        self._total += 1
-        return SeenRun(
-            number=self._total,
-            named_by=name.named_by,
-            session=name.session,
-            eval_id=name.eval_id,
-            task=name.task,
-            sample_id=name.sample_id,
-            epoch=name.epoch,
-            attempt=None,
-            calls=0,
-            rejected=0,
-            terminated=0,
-            errors=0,
-            judging_time=0.0,
-            last_call=self._since,
-            state="open",
+    def of_session(self, session: int) -> list[SeenSample]:
+        """The samples held of one session, the one whose first call ended latest first."""
+        return sorted(
+            (seen for seen in self._kept.values() if seen.session == session),
+            key=lambda seen: seen.number,
+            reverse=True,
         )
 
 

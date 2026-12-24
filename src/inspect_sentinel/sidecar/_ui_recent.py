@@ -97,6 +97,7 @@ class RecentEvents:
         decisions: int = RECENT_DECISIONS,
         errors: int = RECENT_ERRORS,
         wall: Callable[[], float] = time.time,
+        since: float | None = None,
     ) -> None:
         """Start keeping now, with nothing kept.
 
@@ -104,9 +105,10 @@ class RecentEvents:
             decisions: The most rejected or ended steps held.
             errors: The most calls the sentinel failed to judge held.
             wall: The wall clock, in seconds since the epoch.
+            since: When keeping began, where the caller read the clock itself so that all it keeps began at one instant; None to read it now.
         """
         self._wall = wall
-        self._since = wall()
+        self._since = wall() if since is None else since
         self._decisions: deque[RecentEvent] = deque(maxlen=decisions)
         self._errors: deque[RecentEvent] = deque(maxlen=errors)
         self._capacity = decisions + errors

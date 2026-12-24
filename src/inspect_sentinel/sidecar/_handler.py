@@ -190,7 +190,7 @@ from ._ui_decisions import DecisionCounts
 from ._ui_ended import EndedCalls
 from ._ui_monitors import CountingRecorder, MonitorCounts
 from ._ui_recent import RecentEvents
-from ._ui_runs import RunTotals
+from ._ui_runs import SeenSamples
 from ._wire import (
     GEMINI_FORMATS,
     Amendment,
@@ -748,7 +748,7 @@ class Handler:
         self._monitors: MonitorCounts | None = None
         self._decisions: DecisionCounts | None = None
         self._recent: RecentEvents | None = None
-        self._seen: RunTotals | None = None
+        self._seen: SeenSamples | None = None
         self._ended: EndedCalls | None = None
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
@@ -971,6 +971,10 @@ class Handler:
         """The tasks the handler holds now, for the health UI: those registered beforehand, by name, and those evals registered that are still kept. Reading them renews no registration, waits for nothing, and holds up no call."""
         return self._tasks, self._state.kept_tasks()
 
+    def calls_awaiting_reply(self) -> list[tuple[str, InspectSample | None]]:
+        """Each call that awaits its reply from the provider now, for the health UI: its run, and the sample an eval named, or None for a call no eval names. Reading them renews nothing, waits for nothing, and holds up no call."""
+        return self._state.held_calls()
+
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
 
@@ -1036,10 +1040,10 @@ class Handler:
             raise ValueError("The handler already keeps its recent events.")
         self._recent = events
 
-    def keep_runs(self, totals: RunTotals) -> None:
-        """Count in `totals` each call that ends, under its sample or session, from now on, for the health UI. Called once, as the UI is built; a handler with no UI keeps nothing.
+    def keep_runs(self, totals: SeenSamples) -> None:
+        """Count in `totals` each call that ends, under its sample and its session, from now on, for the health UI. Called once, as the UI is built; a handler with no UI keeps nothing.
 
-        A call is counted where it is counted for `count_calls`, as it ends, and a sample is marked as finished when its eval ends it.
+        A call is counted where it is counted for `count_calls`, as it ends. A sample is marked as finished when its eval ends it, and an eval's session is kept from when the eval registers its task.
 
         Args:
             totals: Where to keep them.
@@ -2751,6 +2755,8 @@ class Handler:
                 token=token,
             ),
         )
+        if self._seen is not None:
+            self._seen.registered(eval_id, registration.task)
         return granted
 
     async def complete_registration(

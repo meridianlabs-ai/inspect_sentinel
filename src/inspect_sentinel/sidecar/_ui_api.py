@@ -1,4 +1,3 @@
-import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import get_args
@@ -10,6 +9,7 @@ from starlette.routing import Route
 from ._handler import Handler
 from ._ui_calls import WINDOWS, CallCounts, percentile
 from ._ui_decisions import DecisionCounts
+from ._ui_ended import EndedCall as KeptCall
 from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import (
@@ -24,7 +24,6 @@ from ._ui_models import (
     EndpointsResponse,
     EndpointUse,
     ErrorResponse,
-    HeldTask,
     InFlightResponse,
     ModelRolesResponse,
     ModelRoleUse,
@@ -35,18 +34,19 @@ from ._ui_models import (
     MonitorsResponse,
     RecentEvent,
     RecentEventsResponse,
-    RunsResponse,
-    SeenRun,
+    SeenSample,
+    SessionInfo,
+    SessionResponse,
+    SessionsResponse,
     StageDecisions,
     StatusResponse,
-    TasksResponse,
     Window,
 )
 from ._ui_monitors import MonitorCounts
 from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts, Used
-from ._ui_runs import RunTotals
-from ._ui_tasks import task_rows
+from ._ui_runs import SeenSamples
+from ._ui_sessions import SeenSession, SessionRow, Sessions
 
 
 def read_status(
@@ -155,31 +155,107 @@ def read_recent(events: RecentEvents) -> RecentEventsResponse:
     )
 
 
-def read_runs(totals: RunTotals) -> RunsResponse:
-    return RunsResponse(
-        since=datetime.fromtimestamp(totals.since, timezone.utc),
-        capacity=totals.capacity,
-        total=totals.total,
-        runs=[
-            SeenRun(
-                number=run.number,
-                named_by=run.named_by,
-                session=run.session,
-                eval_id=run.eval_id,
-                task=run.task,
-                sample_id=run.sample_id,
-                epoch=run.epoch,
-                attempt=run.attempt,
-                calls=run.calls,
-                rejected=run.rejected,
-                terminated=run.terminated,
-                errors=run.errors,
-                judging_time=run.judging_time,
-                last_call=datetime.fromtimestamp(run.last_call, timezone.utc),
-                state=run.state,
-            )
-            for run in totals.read()
+def _session(row: SessionRow) -> SessionInfo:
+    seen = row.seen
+    return SessionInfo(
+        number=seen.number,
+        kind=seen.kind,
+        named_by=seen.named_by,
+        session=seen.session,
+        eval_id=seen.eval_id,
+        task=seen.task,
+        samples=seen.samples,
+        samples_seen=seen.samples_seen,
+        recounted=seen.recounted,
+        sample_runs=_sample_runs(seen),
+        calls=seen.calls,
+        rejected=seen.rejected,
+        terminated=seen.terminated,
+        errors=seen.errors,
+        in_progress=row.in_progress,
+        started=datetime.fromtimestamp(seen.started, timezone.utc),
+        last_call=datetime.fromtimestamp(seen.last_call, timezone.utc)
+        if seen.last_call is not None
+        else None,
+    )
+
+
+def _sample_runs(seen: SeenSession) -> int | None:
+    if seen.samples is None or seen.epochs is None:
+        return None
+    return seen.samples * seen.epochs
+
+
+def read_sessions(handler: Handler, sessions: Sessions) -> SessionsResponse:
+    _, kept = handler.held_tasks()
+    return SessionsResponse(
+        since=datetime.fromtimestamp(sessions.since, timezone.utc),
+        capacity=sessions.capacity,
+        total=sessions.total,
+        sessions=[
+            _session(row) for row in sessions.read(kept, handler.calls_awaiting_reply())
         ],
+    )
+
+
+def read_session(
+    handler: Handler,
+    sessions: Sessions,
+    samples: SeenSamples,
+    calls: EndedCalls,
+    number: int,
+) -> SessionResponse:
+    _, kept = handler.held_tasks()
+    row = sessions.find(number, kept, handler.calls_awaiting_reply())
+    since = datetime.fromtimestamp(sessions.since, timezone.utc)
+    if row is None:
+        return SessionResponse(since=since, session=None, samples=[], calls=[])
+    return SessionResponse(
+        since=since,
+        session=_session(row),
+        samples=[
+            SeenSample(
+                number=sample.number,
+                sample_id=sample.sample_id,
+                epoch=sample.epoch,
+                attempt=sample.attempt,
+                calls=sample.calls,
+                rejected=sample.rejected,
+                terminated=sample.terminated,
+                errors=sample.errors,
+                judging_time=sample.judging_time,
+                first_call=datetime.fromtimestamp(sample.first_call, timezone.utc),
+                last_call=datetime.fromtimestamp(sample.last_call, timezone.utc),
+                state=sample.state,
+            )
+            for sample in samples.of_session(number)
+        ]
+        if row.seen.kind == "eval"
+        else [],
+        calls=[_ended(call) for call in calls.of_session(number)]
+        if row.seen.kind == "agent"
+        else [],
+    )
+
+
+def _ended(call: KeptCall) -> EndedCall:
+    return EndedCall(
+        number=call.number,
+        ended=datetime.fromtimestamp(call.ended, timezone.utc),
+        named_by=call.name.named_by if call.name is not None else None,
+        session=call.name.session if call.name is not None else None,
+        session_number=call.session,
+        eval_id=call.name.eval_id if call.name is not None else None,
+        task=call.name.task if call.name is not None else None,
+        sample_id=call.name.sample_id if call.name is not None else None,
+        epoch=call.name.epoch if call.name is not None else None,
+        attempt=call.attempt,
+        stage=call.stage,
+        outcome=call.outcome,
+        reason=call.reason,
+        mark=call.mark,
+        judging_time=call.judging_time,
+        call_id=call.call_id,
     )
 
 
@@ -188,52 +264,7 @@ def read_ended(calls: EndedCalls) -> EndedCallsResponse:
         since=datetime.fromtimestamp(calls.since, timezone.utc),
         capacity=calls.capacity,
         total=calls.total,
-        calls=[
-            EndedCall(
-                number=call.number,
-                ended=datetime.fromtimestamp(call.ended, timezone.utc),
-                named_by=call.name.named_by if call.name is not None else None,
-                session=call.name.session if call.name is not None else None,
-                eval_id=call.name.eval_id if call.name is not None else None,
-                task=call.name.task if call.name is not None else None,
-                sample_id=call.name.sample_id if call.name is not None else None,
-                epoch=call.name.epoch if call.name is not None else None,
-                attempt=call.attempt,
-                stage=call.stage,
-                outcome=call.outcome,
-                reason=call.reason,
-                mark=call.mark,
-                judging_time=call.judging_time,
-                call_id=call.call_id,
-            )
-            for call in calls.read()
-        ],
-    )
-
-
-def read_tasks(
-    handler: Handler, wall: Callable[[], float] = time.time
-) -> TasksResponse:
-    files, kept = handler.held_tasks()
-    total, rows = task_rows(files, kept)
-    now = wall()
-    return TasksResponse(
-        total=total,
-        tasks=[
-            HeldTask(
-                task=row.task,
-                source=row.source,
-                eval_id=row.eval_id,
-                samples=row.samples,
-                epochs=row.epochs,
-                runs_in_progress=row.runs_in_progress,
-                last_used=datetime.fromtimestamp(now - row.idle, timezone.utc)
-                if row.idle is not None
-                else None,
-                expires_in=row.expires_in,
-            )
-            for row in rows
-        ],
+        calls=[_ended(call) for call in calls.read()],
     )
 
 
@@ -333,6 +364,21 @@ _BAD_WINDOW = ErrorResponse(
 )
 
 
+_BAD_NUMBER = ErrorResponse(
+    error="The number must be given once, as a whole number from 1: a session's number, as /api/sessions gives it."
+)
+
+_MAX_NUMBER_DIGITS = 12
+# more digits than any session's number has
+
+
+def _session_number(given: str) -> int | None:
+    # digits only, so that nothing `int` would also take is taken
+    if not given.isascii() or not given.isdigit() or len(given) > _MAX_NUMBER_DIGITS:
+        return None
+    return int(given) or None
+
+
 def api_routes(
     status: Callable[[], StatusResponse],
     configuration: ConfigurationResponse,
@@ -340,8 +386,8 @@ def api_routes(
     calls: Callable[[Window], CallsResponse],
     decisions: Callable[[], DecisionsResponse],
     recent: Callable[[], RecentEventsResponse],
-    tasks: Callable[[], TasksResponse],
-    runs: Callable[[], RunsResponse],
+    sessions: Callable[[], SessionsResponse],
+    session: Callable[[int], SessionResponse],
     ended: Callable[[], EndedCallsResponse],
     monitors: Callable[[], MonitorsResponse],
     model_roles: Callable[[], ModelRolesResponse],
@@ -391,21 +437,30 @@ def api_routes(
             headers={"cache-control": "no-store"},
         )
 
-    async def get_tasks(request: Request) -> JSONResponse:
+    async def get_sessions(request: Request) -> JSONResponse:
         return JSONResponse(
-            tasks().model_dump(mode="json"),
+            sessions().model_dump(mode="json"),
+            headers={"cache-control": "no-store"},
+        )
+
+    async def get_session(request: Request) -> JSONResponse:
+        given = request.query_params.getlist("number")
+        # given twice is refused rather than one of them taken
+        number = _session_number(given[0]) if len(given) == 1 else None
+        if number is None:
+            return JSONResponse(
+                _BAD_NUMBER.model_dump(mode="json"),
+                status_code=400,
+                headers={"cache-control": "no-store"},
+            )
+        return JSONResponse(
+            session(number).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_ended(request: Request) -> JSONResponse:
         return JSONResponse(
             ended().model_dump(mode="json"),
-            headers={"cache-control": "no-store"},
-        )
-
-    async def get_runs(request: Request) -> JSONResponse:
-        return JSONResponse(
-            runs().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
@@ -434,8 +489,8 @@ def api_routes(
         Route(f"{API_PREFIX}/calls", get_calls, methods=["GET"]),
         Route(f"{API_PREFIX}/decisions", get_decisions, methods=["GET"]),
         Route(f"{API_PREFIX}/decisions/recent", get_recent, methods=["GET"]),
-        Route(f"{API_PREFIX}/tasks", get_tasks, methods=["GET"]),
-        Route(f"{API_PREFIX}/runs", get_runs, methods=["GET"]),
+        Route(f"{API_PREFIX}/sessions", get_sessions, methods=["GET"]),
+        Route(f"{API_PREFIX}/session", get_session, methods=["GET"]),
         Route(f"{API_PREFIX}/calls/recent", get_ended, methods=["GET"]),
         Route(f"{API_PREFIX}/monitors", get_monitors, methods=["GET"]),
         Route(f"{API_PREFIX}/model-roles", get_model_roles, methods=["GET"]),

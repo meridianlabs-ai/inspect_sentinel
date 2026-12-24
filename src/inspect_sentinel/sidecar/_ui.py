@@ -1,4 +1,5 @@
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -31,9 +32,9 @@ from ._ui_api import (
     read_model_roles,
     read_monitors,
     read_recent,
-    read_runs,
+    read_session,
+    read_sessions,
     read_status,
-    read_tasks,
 )
 from ._ui_auth import (
     LOGIN_PATH,
@@ -51,7 +52,8 @@ from ._ui_models import API_PREFIX, ConfigurationResponse
 from ._ui_monitors import MonitorCounts
 from ._ui_recent import RecentEvents
 from ._ui_roles import RoleCounts
-from ._ui_runs import RunTotals
+from ._ui_runs import SeenSamples
+from ._ui_sessions import Sessions
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
 
@@ -230,13 +232,22 @@ def ui_app(
     decisions = DecisionCounts(handler.watched_stages)
     handler.count_decisions(decisions)
     # and the latest it rejected, ended its run at, or failed to judge
-    recent = RecentEvents()
+    # all that gives the app numbers began at one instant, which every answer
+    # that gives or reads a number sends, so that the app can tell a server
+    # that started again, whose numbers begin again, by any one of them
+    began = time.time()
+    recent = RecentEvents(since=began)
     handler.keep_recent(recent)
-    # and each sample's and session's totals, as its calls end
-    seen = RunTotals()
+    # and each session's totals and each sample's, as its calls end
+    sessions = Sessions(
+        handler.held_tasks()[0],
+        live=lambda: (handler.held_tasks()[1], handler.calls_awaiting_reply()),
+        since=began,
+    )
+    seen = SeenSamples(sessions=sessions)
     handler.keep_runs(seen)
-    # and the calls that ended latest
-    ended = EndedCalls()
+    # and the calls that ended latest, each with its session's number
+    ended = EndedCalls(session_of=sessions.number_of, since=began)
     handler.keep_ended(ended)
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
@@ -270,8 +281,8 @@ def ui_app(
                 lambda window: read_calls(counts, window),
                 lambda: read_decisions(decisions),
                 lambda: read_recent(recent),
-                lambda: read_tasks(handler),
-                lambda: read_runs(seen),
+                lambda: read_sessions(handler, sessions),
+                lambda number: read_session(handler, sessions, seen, ended, number),
                 lambda: read_ended(ended),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
