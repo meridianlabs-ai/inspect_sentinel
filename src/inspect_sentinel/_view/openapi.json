@@ -152,6 +152,23 @@
         }
       }
     },
+    "/api/runs": {
+      "get": {
+        "operationId": "runs",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/monitors": {
       "get": {
         "operationId": "monitors",
@@ -1361,6 +1378,178 @@
           "events"
         ],
         "title": "RecentEventsResponse",
+        "type": "object"
+      },
+      "RunsResponse": {
+        "additionalProperties": false,
+        "description": "The samples and sessions whose calls ended latest, as the Samples and sessions page lists them.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "capacity": {
+            "title": "Capacity",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/SeenRun"
+            },
+            "title": "Runs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "capacity",
+          "total",
+          "runs"
+        ],
+        "title": "RunsResponse",
+        "type": "object"
+      },
+      "SeenRun": {
+        "additionalProperties": false,
+        "description": "One row of the Samples and sessions page: a sample of an eval, or a session of an agent no eval names, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and neither a sample's uuid nor the name a caller gave a session.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "named_by": {
+            "enum": [
+              "eval",
+              "header",
+              "opening"
+            ],
+            "title": "Named By",
+            "type": "string"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "eval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eval Id"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "sample_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Id"
+          },
+          "epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epoch"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "rejected": {
+            "title": "Rejected",
+            "type": "integer"
+          },
+          "terminated": {
+            "title": "Terminated",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "judging_time": {
+            "title": "Judging Time",
+            "type": "number"
+          },
+          "last_call": {
+            "format": "date-time",
+            "title": "Last Call",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "open",
+              "terminated",
+              "finished"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "named_by",
+          "session",
+          "eval_id",
+          "task",
+          "sample_id",
+          "epoch",
+          "attempt",
+          "calls",
+          "rejected",
+          "terminated",
+          "errors",
+          "judging_time",
+          "last_call",
+          "state"
+        ],
+        "title": "SeenRun",
         "type": "object"
       },
       "SentinelChildrenInfo": {
