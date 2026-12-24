@@ -447,9 +447,9 @@ One card with one table.
 | Epochs | How many epochs the eval runs each sample; a dash for a file's task |
 | Runs in progress | How many runs of the task's samples the server counts as in progress; a dash for a file's task |
 | Last used | When the task was last named, as a day and a clock time, with the year in a hover tip; a dash for a file's task |
-| Expires | How long the server keeps the registration if nothing names the task again; a dash for a file's task, which is never dropped; "held" while a call waiting for a person keeps it |
+| Expires in | How long the server keeps the registration if nothing names the task again; a dash for a file's task, which is never dropped; "held" while a call waiting for a person keeps it |
 
-Under the table the page says how many tasks are shown of how many are held, where there are more than it lists. With none, it says that the server holds no task: none is in its tasks folder and no eval has registered one.
+Under the table the page says how many tasks are shown of how many are held, where there are more than it lists. With none, it says that the server holds no task: none was registered beforehand and no eval has registered one. An eval's id the server left out reads "id not shown".
 
 The first drawing had a "File / eval" column that named the tasks file each file's task came from. The server reads the folder as it starts and keeps the tasks by name, not by file, so there is no file to show; the Configuration page shows the folder's path.
 
