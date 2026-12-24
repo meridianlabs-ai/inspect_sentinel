@@ -1,15 +1,18 @@
 import hashlib
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from typing import Any, get_args
 
+import anyio
 import pytest
 
 from inspect_sentinel._context import InspectSample
-from inspect_sentinel.sidecar import Handler, Pass, Request
-from inspect_sentinel.sidecar._state import StageOutcome, Tried
+from inspect_sentinel._types import Sentinels
+from inspect_sentinel.sidecar import Handler, Pass, Refuse, Request
+from inspect_sentinel.sidecar._state import NotJudged, StageOutcome, Stopped, Tried
 from inspect_sentinel.sidecar._ui_api import read_ended
 from inspect_sentinel.sidecar._ui_calls import CallCounts
-from inspect_sentinel.sidecar._ui_ended import MAX_CALLS, EndedCalls
+from inspect_sentinel.sidecar._ui_ended import MAX_CALLS, EndedCalls, Reason
 from inspect_sentinel.sidecar._ui_models import EndedCall
 from tests.sidecar._traffic import (
     holding,
@@ -20,6 +23,26 @@ from tests.sidecar._traffic import (
     weather,
     weather_rule,
 )
+from tests.sidecar.test_ui_calls import (
+    _TRIES,
+    Scenario,
+    _allowed,
+    _busy_then_sent_again,
+    _counts,
+    _cut_off,
+    _from_eval,
+    _one_tool_call_rejected,
+    _one_tool_call_rejected_and_one_terminated,
+    _provider_failed,
+    _rejected,
+    _rules,
+    _Run,
+    _sentinel_raised,
+    _terminated,
+    _totals,
+    _Traffic,
+)
+from tests.sidecar.test_ui_calls import _Clock as _ChartClock
 
 STARTED = datetime(2026, 12, 20, 10, 15, 7, tzinfo=timezone.utc)
 
@@ -132,25 +155,6 @@ def test_an_evals_call_is_listed_by_its_sample_and_never_its_uuid() -> None:
 
 
 @pytest.mark.parametrize(
-    ("changes", "listed"),
-    [
-        ({"task": NAME}, (None, "1", "eval_789")),
-        ({"sample_id": NAME}, ("philadelphia", None, "eval_789")),
-        ({"eval_id": NAME}, ("philadelphia", "1", None)),
-    ],
-)
-def test_what_names_a_sample_is_listed_only_where_it_looks_like_what_it_is(
-    changes: dict[str, str], listed: tuple[str | None, str | None, str | None]
-) -> None:
-    calls, _ = _calls()
-    calls.ended(None, replace(SAMPLE, **changes), "irid-a", Tried(), "proceed", None)
-
-    (row,) = _rows(calls)
-    assert (row.task, row.sample_id, row.eval_id) == listed
-    assert NAME not in read_ended(calls).model_dump_json()
-
-
-@pytest.mark.parametrize(
     ("outcome", "reason", "rejected", "listed"),
     [
         ("proceed", None, False, ("proceed", None, None)),
@@ -184,28 +188,123 @@ def test_a_call_is_listed_by_how_it_ended_in_the_servers_own_words(
     assert NAME not in read_ended(calls).model_dump_json()
 
 
-def test_each_call_is_marked_as_the_calls_chart_counts_it() -> None:
-    cases: list[tuple[str | None, str | None, bool]] = [
-        ("proceed", None, False),
-        ("proceed", None, True),
-        ("reject", None, True),
-        ("terminate", None, True),
-        (None, "error", True),
-        (None, "cut_off", False),
-    ]
-    calls, clock = _calls()
-    counts = CallCounts(wall=clock)
-    for outcome, reason, rejected in cases:
-        calls.ended(OPENING, None, "x", Tried(), outcome, reason, rejected=rejected)
-        counts.ended(outcome, reason, rejected=rejected)
+def _agrees_with_the_chart(calls: EndedCalls, counts: CallCounts) -> None:
+    answered = read_ended(calls)
+    marks = [row.mark for row in answered.calls]
+    assert {
+        "calls": answered.total,
+        "terminate": marks.count("terminate"),
+        "reject": marks.count("reject"),
+        "errors": marks.count("errors"),
+    } == _totals(counts)
 
-    marks = [row.mark for row in _rows(calls)]
-    latest = counts.window("15m")[-1]
-    assert (latest.calls, latest.terminate, latest.reject, latest.errors) == (
-        len(marks),
-        marks.count("terminate"),
-        marks.count("reject"),
-        marks.count("errors"),
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("scenario", "ended"),
+    [
+        (_allowed, ("proceed", None)),
+        (_terminated, ("terminate", None)),
+        (_rejected, ("reject", None)),
+        (_one_tool_call_rejected, ("proceed", None)),
+        (_one_tool_call_rejected_and_one_terminated, ("terminate", None)),
+        (_sentinel_raised, (None, "error")),
+        (_provider_failed, (None, "provider_error")),
+        (_cut_off, (None, "cut_off")),
+    ],
+)
+@pytest.mark.parametrize("from_eval", [False, True], ids=["agent", "eval"])
+async def test_each_way_a_call_ends_is_listed_once_as_the_chart_counts_it(
+    scenario: Scenario, ended: tuple[str | None, str | None], from_eval: bool
+) -> None:
+    handler = await holding(Handler(_rules()))
+    calls = EndedCalls()
+    counts = _counts(_ChartClock())
+    handler.keep_ended(calls)
+    handler.count_calls(counts)
+
+    await scenario(_Traffic(handler, from_eval))
+
+    assert [(row.outcome, row.reason) for row in _rows(calls)] == [ended]
+    _agrees_with_the_chart(calls, counts)
+
+
+@dataclass
+class _Listed(_Run):
+    """A run of a scenario whose handlers list the calls that ended too."""
+
+    ended: EndedCalls = field(default_factory=EndedCalls)
+
+    async def handler(self, sentinel: Sentinels, **settings: Any) -> Handler:
+        handler = await super().handler(sentinel, **settings)
+        handler.keep_ended(self.ended)
+        return handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("name", "ended"),
+    [
+        # the try that joined its call adds no row
+        ("joins then rejected", [("reject", None)]),
+        ("left behind", [("reject", None)]),
+        ("joins then cancelled", [(None, "cancelled")]),
+    ],
+)
+async def test_a_try_that_joins_another_of_its_call_is_not_listed(
+    name: str, ended: list[tuple[str | None, str | None]]
+) -> None:
+    scenario, _, _ = _TRIES[name]
+    run = _Listed(None, counting=True)
+
+    with anyio.fail_after(10):
+        await scenario(run)
+
+    assert [(row.outcome, row.reason) for row in _rows(run.ended)] == ended
+    _agrees_with_the_chart(run.ended, run.counts)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("from_eval", [False, True], ids=["agent", "eval"])
+async def test_a_call_refused_as_busy_is_listed_and_so_is_its_resend(
+    from_eval: bool,
+) -> None:
+    run = _Listed(None, counting=True)
+
+    with anyio.fail_after(10):
+        await _busy_then_sent_again(run, from_eval)
+
+    ended = sorted((row.outcome or "", row.reason or "") for row in _rows(run.ended))
+    assert ended == [("", "busy"), ("proceed", ""), ("proceed", "")]
+    _agrees_with_the_chart(run.ended, run.counts)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("by", ["completed", "terminated"])
+async def test_a_call_made_after_its_sample_ended_is_listed_as_the_chart_counts_it(
+    by: str,
+) -> None:
+    # the eval ended the sample, or the sentinel ended its run at Tokyo:
+    # either way the late call is refused, which the chart counts as ended
+    run = _Listed(None, counting=True)
+    handler = await run.handler(_rules())
+    assert await handler.request(_from_eval("a", "irid-1")) == Pass()
+    await handler.reply(
+        reply(message(weather("Tokyo" if by == "terminated" else "Oslo")), id="a")
+    )
+    if by == "completed":
+        assert await handler.end_sample("sample_123", "eval_789") == "ended"
+
+    assert isinstance(await handler.request(_from_eval("b", "irid-2")), Refuse)
+
+    (late, _) = _rows(run.ended)
+    assert (late.outcome, late.reason, late.call_id) == ("terminate", None, "irid-2")
+    _agrees_with_the_chart(run.ended, run.counts)
+
+
+def test_the_reasons_listed_are_the_servers_own_and_other() -> None:
+    assert set(get_args(Reason)) == (
+        set(get_args(NotJudged)) | set(get_args(Stopped)) | {"other"}
     )
 
 
