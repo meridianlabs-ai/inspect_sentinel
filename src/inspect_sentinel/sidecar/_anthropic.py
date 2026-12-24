@@ -391,6 +391,19 @@ def _check_blocks(content: object, what: str) -> None:
             raise UnreadableError(
                 f"The {what} holds a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep."
             )
+        # A compaction block's tool changes stand in for the system messages
+        # that added or removed tools in the turns it summarizes. inspect_ai's
+        # Anthropic converter keeps the block's summary and drops them without
+        # an error.
+        changes: object = (
+            cast("dict[str, object]", block).get("tool_changes")
+            if isinstance(block, dict)
+            else getattr(block, "tool_changes", None)
+        )
+        if kind == "compaction" and changes:
+            raise UnreadableError(
+                f"The {what} holds a compaction with tool changes, which would not be read."
+            )
 
 
 def _texts(message: dict[str, Any]) -> list[object]:
@@ -576,6 +589,12 @@ def _stream(body: bytes) -> object:
                         "The reply stream gives a compaction's summary to a block of another kind."
                     )
                 summary = cast("dict[str, Any]", delta)
+                # only the summary's two fields are applied below, so tool
+                # changes given here would reach the client unread
+                if summary.get("tool_changes"):
+                    raise UnreadableError(
+                        "The reply stream holds a compaction with tool changes, which would not be read."
+                    )
             elif delta_kind not in _DELTAS:
                 raise UnreadableError(
                     f"The reply stream holds content of a kind that can't be read: {delta_kind!r}."
