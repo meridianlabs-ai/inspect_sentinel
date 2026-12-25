@@ -408,6 +408,7 @@ One card with one table, and a control in its header to show all rows or one kin
 | Monitors | Each monitor that reported on the step, with its score |
 | Judging time | How long the sentinel took to judge the step |
 | Call | The id the record log names the step's call by, to find the whole of it there |
+| Details | `view` where the row opens its call's page; `not available` where the call is still in progress or the server no longer keeps it |
 
 Under the table the page says how many events it holds of how many there have been, where older ones have made way. With none, it says that the sentinel has rejected nothing, ended no run and failed to judge no call since the server started.
 
