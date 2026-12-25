@@ -12,13 +12,13 @@ The UI takes no actions. Nothing on these two pages changes the server.
 
 ## In scope
 
-- The shared shell: header with tabs, notice band, footer.
+- The shared shell: top bar with the trail and the tabs, notice band, footer.
 - The **Overview** page.
 - The **Configuration** page.
 
 ## Out of scope
 
-Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Calls page, of calls that ended only and with fewer columns (see "Calls"), and the Sessions page with a page for each session, which took the place of the reference's Samples & sessions and Tasks tabs (see "Sessions"). The sample page and the call page followed, each in a narrower form than first drawn (see "One sample" and "One call"). The header shows the reference's tabs. See "Open questions" for what to do with them in the first build.
+Three more tabs and three detail pages are designed but not part of this packet: Calls, Samples & sessions, Tasks, and the call, sample and task detail pages. The Decisions page was added later, in a narrower form than first drawn (see "Decisions"), and so were the Calls page, of calls that ended only and with fewer columns (see "Calls"), and the Sessions page with a page for each session, which took the place of the reference's Samples & sessions and Tasks tabs (see "Sessions"). The sample page and the call page followed, each in a narrower form than first drawn (see "One sample" and "One call"). The top bar shows the reference's tabs. See "Open questions" for what to do with them in the first build.
 
 ## Reference material
 
@@ -43,7 +43,7 @@ Where the app's code lives and how the server ships and serves the built files i
 | Design element | ts-mono component | Path under `ts-mono/` |
 |---|---|---|
 | Cards with a header | `Card`, `CardHeader`, `CardBody` | `packages/react/src/components/Card.tsx` |
-| Window choice (15m, 1h, 6h, 24h), All / Changed, Live / Paused | `SegmentedControl` | `packages/react/src/components/SegmentedControl.tsx` |
+| Window choice (15m, 1h, 6h, 24h), All / Changed | `SegmentedControl` | `packages/react/src/components/SegmentedControl.tsx` |
 | Judging bar, connections bar | `ProgressBar` (`min`, `max`, `value`, `label`, `width`), or a plain styled bar | `packages/react/src/components/ProgressBar.tsx` |
 | Key and value cards on Configuration | `MetaDataGrid` | `packages/inspect-components/src/content/MetaDataGrid.tsx` |
 | Loading, empty and error states | `AsyncGate`, `NoContentsPanel`, `NonIdealState`, `ErrorPanel`, `LoadingBar` | `packages/react/src/components/` |
@@ -73,17 +73,20 @@ Check each component's props in its source before relying on this table.
 
 ## Shell
 
-The shell is the same on every page: a header, an optional notice band, the page content, and a footer. The header and footer stay fixed and the content scrolls between them.
+The shell is the same on every page: a top bar, an optional notice band, the page content, and a footer. The top bar and footer stay fixed and the content scrolls between them.
 
-### Header
+### Top bar
 
 One row on a light background (`--bs-light`) with a bottom border.
 
-- **Left:** a shield icon, "Sentinel", a "›" separator, "Health".
-- **Middle:** the tabs. The current tab has a tinted background and bold text.
-- **Right:** a green "Serving" chip, the uptime as "Up 3d 4h", and the server's host name and listen address in monospace.
+- **Left:** the trail. A shield icon and "Sentinel", then where the page in view is, with a "›" between the parts: "Sentinel › Sessions" on a tab's own page, "Sentinel › Sessions › weather_report › Sample 4 › Call" on a call's. Every part but the last is a link, and "Sentinel" leads to Overview. A call opened from the Calls or the Decisions list is shown under that list ("Sentinel › Calls › Call"); opened from its session or its sample, or at an address opened afresh, it is under its session, and under Calls where the server no longer holds that session. Where a call's page was opened from travels with the navigation in the browser's history entry, never in the address or in storage. A name too long for the window is cut with an ellipsis and shown whole in a hover tip, the parts in the middle first.
+- **Right:** the tabs. The current tab, which is the one the trail starts at, has a tinted background and bold text. In a narrow window the tabs drop to a second line and scroll sideways.
 
-The status chip mirrors `GET /health`: "Serving" when it answers 200, and an out-of-service state when it answers 503 (the record log has failed under `record_log_fallback: fail_closed`). The out-of-service state is not drawn; use the danger color with the text "Out of service".
+The names in the trail are ones the pages already show, from the same answers the pages read: the trail asks the server nothing more.
+
+### Title block
+
+The page of one session, sample or call starts with one row over its list. At the left is its name, large, and directly beneath it one tight line saying what it is: "Eval session" and the eval's id, then "started" and "last active" times; for a sample its epoch, attempt and times; for a call whose it was (the session and the sample as links), the attempt and when it ended. At the right are the headline figures: Calls, Rejects, Terminates and Errors for a session, with State first for a sample; Outcome (with the reason where the call wasn't judged), Judging time, and Counted as only where it differs from the outcome, for a call. A count of rejects, terminates or errors takes the chart's colour only where it is not zero. These pages have no way-back link: the trail leads back.
 
 ### Notice band
 
@@ -97,8 +100,12 @@ A full-width amber band directly under the header, with a warning icon, one line
 
 One slim row on a light background with a top border.
 
-- **Left:** reserved for page-specific details. Overview and Configuration leave it empty. The grid pages will use it for row counts and paging.
-- **Right:** "Updated 2s ago" and a Live / Paused control. Live refreshes the page's data on an interval; Paused stops refreshing and freezes what is shown.
+- **Left:** the count of the grid in view, and nothing else: "212 sessions"; "Showing 40 of 500 calls" with a link to clear the column filters, while a filter hides some; "Latest 500 of 1,912 calls" where the server has had more than it keeps; "Latest 50 of this session's 58 calls" on a session's page; "6 of 40 sample runs" on an eval's session where the server says how many it is to make; "First 32 of 40 steps" on a call's page. A hover tip says why the server keeps fewer. It holds no control of its own: what a list shows is chosen in its columns' filters. Overview and Configuration leave it empty.
+- **Right:** the server's host name and listen address in monospace, the uptime as "Up 3d 4h", and the status chip. In a narrow window the host and address give way first, then the uptime.
+
+The status chip is the only signal of how the server is. It is green "Serving" when `GET /health` answers 200, red "Out of service" when it answers 503 (the record log has failed under `record_log_fallback: fail_closed`), and red "Unreachable" when the page can't read the server: at once where the status can't be read, and for anything else on screen once its update has failed twice in a row, so that one failed update among several doesn't turn the chip red and green again. There is no band and no other message for a failed update; a list keeps its rows, dimmed, and tells a screen reader they may be out of date. A change of the chip is announced to screen readers.
+
+The pages read the server again every 5 seconds. There is no Live / Paused control and no "Updated 2s ago".
 
 ## Overview
 
@@ -279,7 +286,7 @@ This settles open question 4. The 15m window's buckets are 15 seconds rather tha
 
 **Shape.** `window`, `bucket_seconds`, `since`, the window's totals `calls`, `terminate`, `reject` and `errors` (the sum of its buckets', for the card's title and the legend buttons), its `judged`, `judging_p50` and `judging_p95` (see "Judging time" below), and `buckets`, each with its `start` in UTC, the same four counts, and its own `judged`, `judging_p50` and `judging_p95`.
 
-**Since the server started.** The page says so in a hover tip on each table card's title, not in a line of text; the header shows the uptime. The counts are kept in memory from when the UI's listener is built, as the server starts, and are lost when it stops. `since` says when counting began. A bucket that ends before it holds zeros that mean nothing, and the one it falls in is counted only from it; the app should draw the time before `since` as no data, not as a line at zero.
+**Since the server started.** The page says so in a hover tip on each table card's title, not in a line of text; the footer shows the uptime. The counts are kept in memory from when the UI's listener is built, as the server starts, and are lost when it stops. `since` says when counting began. A bucket that ends before it holds zeros that mean nothing, and the one it falls in is counted only from it; the app should draw the time before `since` as no data, not as a line at zero.
 
 **Memory and cost.** The server keeps the counts in buckets of 15 seconds, 5,760 of them for 24 hours, in a ring: five fixed arrays of 5,760 eight-byte integers (the four counts, and which 15 seconds each slot holds now), 230,400 bytes, and the judging-time bins below, 62 four-byte counts for each slot, 1,428,480 bytes: 1,658,880 bytes in all, set aside when counting starts. A slot more than a day old is reused by the next call to land in it, so the memory never grows, however busy the server is. A window's buckets are added up from these when asked. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, so it cannot fail, hold up the call, or change how it ends; it is not wrapped in a handler of its own, as nothing in it can raise. A server with no `--ui-port` has no recorder and counts nothing.
 
@@ -401,6 +408,7 @@ One card with one table, and a control in its header to show all rows or one kin
 | Monitors | Each monitor that reported on the step, with its score |
 | Judging time | How long the sentinel took to judge the step |
 | Call | The id the record log names the step's call by, to find the whole of it there |
+| Details | `view` where the row opens its call's page; `not available` where the call is still in progress or the server no longer keeps it |
 
 Under the table the page says how many events it holds of how many there have been, where older ones have made way. With none, it says that the sentinel has rejected nothing, ended no run and failed to judge no call since the server started.
 
@@ -445,6 +453,7 @@ One list that fills the window, one row for each session, the one that started l
 | Column | Shows |
 |---|---|
 | Name | An eval: the task it runs, or "task not shown" where the server left the name out. An agent: "session" or "opening" and 8 hex digits, as "opening:997d1260" |
+| State | `active`, after a green dot, where something of it is in progress now; `idle` otherwise |
 | Type | `eval` or `agent` |
 | Eval | The eval's id; "id not shown" where the server left it out; a dash for an agent |
 | Samples | How many samples the eval's task has; a dash for an agent |
@@ -454,28 +463,28 @@ One list that fills the window, one row for each session, the one that started l
 | Started | When the eval registered its task, or the agent's first call ended |
 | Last active | When a call of it last ended; a dash before the first |
 
-A control in the bar shows all the sessions, where it starts, or only the active ones: those with something in progress now. Every column sorts and filters, as on every list.
+The list shows every session. To see only the active ones, those with something in progress now, filter the State column, which offers `active` and `idle` to pick from. Every column sorts and filters, as on every list.
 
 **What is listed.** Every session the server has seen since it started, of those it still holds. An eval is listed from the moment it registers its task, before any call. An agent is listed from the first of its calls to end. A task of the tasks folder is listed only once an eval runs it: the eval registers nothing for it, so its session begins at the first call of it to end.
 
-**Opening a session.** A row opens the session's own page: a short header (the name, the type, the eval's id, and the counts and times of its row), over one list. An eval's header says how many runs of its samples have had a call end, "of" how many there are to be where the server sends that total (`sample_runs`, below), and "or fewer" in place of that where the count may hold a run twice (`recounted`).
+**Opening a session.** A row opens the session's own page: a title block (the name; what it is, the eval's id and when it started and was last active; and its calls, rejects, terminates and errors), over one list. For an eval the footer says how many runs of its samples have had a call end, "of" how many there are to be where the server sends that total (`sample_runs`, below): "6 of 40 sample runs". Where older samples have made way it says "Latest 4 of this session's 6 samples", leaving the total out where the count may hold a run twice (`recounted`). What is in progress is not in the title block: the list keeps its In progress column, and on an eval's page a sample still running reads "open", with a green dot, in the State column, which stands second.
 
 - An eval's page lists its samples that have had a call end, the one that started latest first: the sample's id, its epoch, the number of the latest attempt at it, its calls, rejects, terminates and errors, its judging time added up, when its first call ended and when its last did, and its state (`open`; `terminated` while the latest call to end was ended by the sentinel; `finished` once the eval ended the sample). A sample is one row whatever attempts are made at it.
 - An agent's page lists its calls that ended, newest first, in the Calls page's columns.
 
 A sample's row opens the sample's page, and a call's row the call's page (see "One sample" and "One call").
 
-**A session not held any more.** A session's page is addressed by the number the server gave the session (below). Where the server holds no session of that number, because it made way for newer ones, the page says that the session is not held any more, with a way back to the list. That is a page, not an error. A server that starts again numbers from 1 again. So every answer that gives or reads a number sends `since`, and it is the same instant in all of them: the sessions list, the calls that ended, the recent decisions, and the answer for one session. The app keeps the `since` of the lists it last read, which are where a number on screen came from. An answer for one number that comes from a server that began at another time is shown as not held: a page left open across a restart never shows another session under the old number. Once any list is read from the new server, the app takes its `since` and drops what it held of single numbers, so the rows of the new lists open the new server's pages. An address opened afresh after a restart, or gone back to once the app has read a list of the new server, shows whatever the new server gave that number, and the header's "Started" then shows a time after the restart.
+**A session no longer available.** A session's page is addressed by the number the server gave the session (below). Where the server holds no session of that number, because it made way for newer ones, the page says that the session is no longer available; the trail leads back to the list. That is a page, not an error. A server that starts again numbers from 1 again. So every answer that gives or reads a number sends `since`, and it is the same instant in all of them: the sessions list, the calls that ended, the recent decisions, and the answer for one session. The app keeps the `since` of the lists it last read, which are where a number on screen came from. An answer for one number that comes from a server that began at another time is shown as not held: a page left open across a restart never shows another session under the old number. Once any list is read from the new server, the app takes its `since` and drops what it held of single numbers, so the rows of the new lists open the new server's pages. An address opened afresh after a restart, or gone back to once the app has read a list of the new server, shows whatever the new server gave that number, and the header's "Started" then shows a time after the restart.
 
 ### One sample
 
-A sample's row on an eval's page opens the sample's own page: a short header over one list.
+A sample's row on an eval's page opens the sample's own page: a title block over one list.
 
-The header has the way back to the eval's session, by its name, or to the list of sessions where the server no longer holds the session; the sample's id; and its epoch, the latest attempt at it, its state, its calls, rejects, terminates and errors, its judging time added up, and when its first call and its last ended, each as its row on the session's page has it.
+The trail leads back to the eval's session, by its name, or to the list of sessions where the server no longer holds the session. The title block has the sample's id; beneath it its epoch, the latest attempt at it, and when its first call and its last ended; and at the right its state, its calls, rejects, terminates and errors, each as its row on the session's page has it. Its judging time added up stays on that row.
 
 The list is the sample's calls that ended, every attempt together, newest first, in the Calls page's columns without Type and Session, which would say the same of every row. Each row opens the call's page. Where the server holds fewer of the sample's calls than the sample has had, the page says how many it still holds.
 
-The page is addressed by the number the server gave the sample's row, as a session's is by its session's, and reads `GET /api/sample?number=N`, under the rules of the session route: one `number` of 1 to 12 digits and at least 1, anything else 400; a number the server holds no sample of answered 200 with `sample` null and no rows, which the page shows as a sample not held any more. A sample whose row made way and then had another call is a new row with a new number, so a link kept from before leads to that page.
+The page is addressed by the number the server gave the sample's row, as a session's is by its session's, and reads `GET /api/sample?number=N`, under the rules of the session route: one `number` of 1 to 12 digits and at least 1, anything else 400; a number the server holds no sample of answered 200 with `sample` null and no rows, which the page shows as a sample no longer available. A sample whose row made way and then had another call is a new row with a new number, so a link kept from before leads to that page.
 
 **Shape of `/api/sample`.** `since`, as the sessions list's; `sample`, as a session's page gives it, or `null`; `session`, the eval's session as the list gives it, or `null` where the server no longer holds it; and `calls`, each exactly as the recent calls route gives it. It sends nothing the session's page and the Calls page don't.
 
@@ -741,7 +750,7 @@ Use ts-mono's tokens. The reference uses literal hex values that correspond to t
 
 ## Behavior
 
-- **Refresh.** In Live, each page refetches on an interval and "Updated Ns ago" counts up between fetches. Paused stops fetching. The interval is an open question.
+- **Refresh.** Each page refetches every 5 seconds. There is no control to stop it and no age shown; the footer's chip turns red where an update fails.
 - **Window.** Changing the window on the Calls card redraws the chart, the lanes, the judging-time strip and the legend counts. It does not affect the in-flight strip or the three tables.
 - **Loading.** On first load show the shell at once and a loading state in the content area. On refresh, keep the previous data on screen until the new data arrives.
 - **Errors.** If a fetch fails, keep the last data on screen, show how long ago it was fetched, and say the server could not be reached. Do not blank the page.
@@ -783,7 +792,7 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 The page answers, of one call: whose was it, and why was it judged as it was? It is where the call's row on the Calls page and its rows on the Decisions page meet. It is opened from a call's row wherever one is listed: the Calls page, an agent's session, a sample, and a Decisions row whose call the server holds.
 
-A short header over one list. The header says whose the call was (the type, the session with a link to its page, and for a sample's call the sample with a link to its page and the attempt), when it ended, the stage of the last step the sentinel began, its outcome, why it wasn't judged where it wasn't, what the Calls chart counted it as, its judging time, and the id the record log names it by.
+A title block over one list. The title block has the id the record log names the call by; beneath it whose the call was (the type, the session with a link to its page, and for a sample's call the sample with a link to its page and the attempt) and when it ended; and at the right its outcome, with why it wasn't judged where it wasn't, what the Calls chart counted it as where that differs from the outcome, and its judging time. The stage of the last step the sentinel began is the last row of the list. The trail says how the page was reached: under its session and sample, or under Calls or Decisions when opened from that list.
 
 The list is each step of the call the sentinel judged, in the order it judged them, the steps that went on as well as the one that stopped the call:
 
@@ -804,7 +813,7 @@ The page shows what was decided and never what was said. What was said is in the
 
 ### The call route
 
-The page reads `GET /api/call?number=N`, served under the rules of every route here and asked for as a session is: one `number` of 1 to 12 digits and at least 1, anything else 400. The number is the call's among those that ended, as the recent calls route gives it. A number the server holds no call of, as one that made way, is answered 200 with `call` null and no steps, which the page shows as a call not held any more.
+The page reads `GET /api/call?number=N`, served under the rules of every route here and asked for as a session is: one `number` of 1 to 12 digits and at least 1, anything else 400. The number is the call's among those that ended, as the recent calls route gives it. A number the server holds no call of, as one that made way, is answered 200 with `call` null and no steps, which the page shows as a call no longer available.
 
 **Shape.** `since`, as the sessions list's, so the app can tell a server that started again; `call`, exactly as the recent calls route gives it, or `null`; `steps_begun`, how many steps of the call the sentinel began; and `steps`, each with:
 
@@ -833,7 +842,7 @@ The in-flight counts, the `max_agent_calls` limit, the calls, terminates, reject
 
 1. **Route.** Settled 2026-12-20: the UI has a port of its own and is served at its root ([health-ui-plan.md](health-ui-plan.md)).
 2. **Tabs in the first build.** Settled: only the pages that are built are shown. They stand in this order: Overview, Sessions, Calls, Decisions, Configuration.
-3. **Refresh interval.** Settled: every 5 seconds while Live, for the status and each page's data.
+3. **Refresh interval.** Settled: every 5 seconds, for the status and each page's data.
 4. **Bucket size per window.** Decided: 15 seconds for 15m, a minute for 1h, 5 minutes for 6h and 15 minutes for 24h (see "The calls route"). The y-axis label ("/ min") has to follow.
 5. **`busy` as an error.** Settled: it is counted as an error, because it is the server refusing work.
 6. **Notice dismissal.** Settled: a dismissed notice stays hidden until the notice's text changes or the page is reloaded. The app stores nothing.
@@ -845,7 +854,7 @@ The in-flight counts, the `max_agent_calls` limit, the calls, terminates, reject
 - Overview and Configuration match the two reference files at 1360px wide in layout, spacing, type and color, using ts-mono's components and tokens.
 - Both pages work in light and dark themes.
 - Both pages remain usable at phone width: nothing is clipped and nothing forces the page to scroll sideways.
-- The in-flight strip, the chart and the tables update in Live and hold still in Paused.
+- The in-flight strip, the chart and the tables update every 5 seconds.
 - The chart's window choice, legend isolation and hover readout work as described.
 - Terminate, reject and errors are distinguishable without color.
 - Configuration shows every setting with its source, groups them as listed, and the Changed filter shows only non-default settings.
