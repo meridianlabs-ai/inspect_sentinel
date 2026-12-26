@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
+from urllib.parse import urlsplit, urlunsplit
 
 from inspect_ai.model import ChatMessage
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError
@@ -296,8 +297,8 @@ class FileTask(TaskFacts):
         return os.path.basename(self._path) if self._path is not None else None
 
     def read_from(self, path: str | Path) -> None:
-        """Record the tasks file the task was read from."""
-        self._path = os.path.abspath(path)
+        """Record the tasks file the task was read from. For one read from a URL, the URL is recorded without what may hold a credential: a user and password, a query, or a fragment."""
+        self._path = _file_location(path)
 
 
 class TasksFile(BaseModel):
@@ -337,6 +338,16 @@ def read_tasks_folder(folder: str | Path) -> dict[str, FileTask]:
 
 
 _TASKS_FILES = frozenset({".yaml", ".yml", ".json"})
+
+
+def _file_location(path: str | Path) -> str:
+    # a local file's absolute path, or a URL's address and path alone
+    text = str(path)
+    parts = urlsplit(text)
+    if len(parts.scheme) > 1 and "://" in text:
+        host = parts.netloc.rpartition("@")[2]
+        return urlunsplit((parts.scheme, host, parts.path, "", ""))
+    return os.path.abspath(path)
 
 
 def read_tasks_file(path: str | Path) -> dict[str, FileTask]:

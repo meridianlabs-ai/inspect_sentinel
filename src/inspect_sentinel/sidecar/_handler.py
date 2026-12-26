@@ -164,6 +164,7 @@ from ._state import (
     Dropped,
     EndedOn,
     Held,
+    HeldCounts,
     Issued,
     KeptTask,
     Made,
@@ -969,9 +970,9 @@ class Handler:
         """The tasks the handler holds now, for the health UI: those registered beforehand, by name, and those evals registered that are still kept. Reading them renews no registration, waits for nothing, and holds up no call."""
         return self._tasks, self._state.kept_tasks()
 
-    def calls_awaiting_reply(self) -> list[tuple[str, InspectSample | None]]:
-        """Each call that awaits its reply from the provider now, for the health UI: its run, and the sample an eval named, or None for a call no eval names. Reading them renews nothing, waits for nothing, and holds up no call."""
-        return self._state.held_calls()
+    def calls_awaiting_reply(self) -> HeldCounts:
+        """How many calls await their reply from the provider now, for the health UI: by the run of each that no eval names, and by the eval and task of each that one does. Reading them renews nothing, waits for nothing, holds up no call, and takes no longer however many there are."""
+        return self._state.held_counts()
 
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
@@ -2578,13 +2579,13 @@ class Handler:
                 # is remembered as ended, so that a first request arriving
                 # late is refused, and not taken for a run in progress.
                 ended = await self._state.end_unseen_run(run_key, eval_id)
-        if ended and self._seen is not None:
-            self._seen.finished(sample_uuid)
         if ended:
             # A sample a sentinel had ended stays ended by the sentinel, for the calls
             # still to be told.
             kept = await self._state.peek_run(run_key)
             by_sentinel = kept is not None and kept.refusal not in (None, SAMPLE_ENDED)
+            if self._seen is not None:
+                self._seen.finished(sample_uuid, eval_id, by_sentinel=by_sentinel)
             # No one is left to answer the sample's questions, or to resend an answer to
             # one.
             self._stop(

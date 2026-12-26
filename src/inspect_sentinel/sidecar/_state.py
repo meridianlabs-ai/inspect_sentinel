@@ -390,9 +390,12 @@ class Attempt:
 
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
+        replaced = [s for s in self.stages if s.stage in REPLY_STAGES]
         self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
         if self.tried.detail is not None:
-            self.tried.detail.reply_replaced(REPLY_STAGES)
+            self.tried.detail.reply_replaced(
+                REPLY_STAGES, [s.stage for s in replaced if not s.judged]
+            )
 
 
 SAMPLE_ENDED = Refuse(400, "This sample has ended.")
@@ -847,6 +850,20 @@ class KeptTask:
     registered: RegisteredTask
     """What the registration holds."""
 
+    generation: int = 0
+    """Which keeping of the task by its eval this is, a number no other keeping has: it stays the same while the registration is kept, the eval registering the task again included, and one made after the registration expired has another."""
+
+
+@dataclass(frozen=True)
+class HeldCounts:
+    """How many requests are kept until their reply is handed over, by whose they are. Both are the state's own counts, read and not changed."""
+
+    runs: Mapping[str, int]
+    """For the requests no eval names, how many of each run, by the run's key."""
+
+    tasks: Mapping[tuple[str, str], int]
+    """For the requests an eval names, how many of each eval's task, by the eval's id and the task's name."""
+
 
 class State(Protocol):
     """Where the sidecar keeps runs, the requests awaiting a reply, and what was recorded for each request.
@@ -891,8 +908,8 @@ class State(Protocol):
         """Each task an eval registered that is kept now, in no order. Asking renews none of them. Synchronous, so that they are read in one step."""
         ...
 
-    def held_calls(self) -> list[tuple[str, InspectSample | None]]:
-        """Each request that is kept until its reply is handed over, in no order: its run, and the sample an eval named, or None for a request no eval names. Asking renews none of them. Synchronous, so that they are read in one step."""
+    def held_counts(self) -> HeldCounts:
+        """How many requests are kept until their reply is handed over, by the run of each that no eval names and by the eval and task of each that one does. Asking renews none of them and takes no longer however many are kept. Synchronous, so that they are read in one step."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -1041,7 +1058,12 @@ class MemoryState:
         """
         self._run_expiry = expiry
         self._runs = _Expiring[Run](expiry)
-        self._held = _Expiring[Held](expiry)
+        self._held = _Expiring[Held](expiry, dropped=self._held_expired)
+        # whose each held request is, as it was when held, and how many each
+        # has, so that neither is counted by reading every request
+        self._held_of: dict[str, tuple[str, tuple[str, str] | None]] = {}
+        self._held_runs: Counter[str] = Counter()
+        self._held_tasks: Counter[tuple[str, str]] = Counter()
         self._recorders = _Expiring[ListRecorder](expiry)
         # what is left of a run its eval ended: only that it ended
         self._ended = _Expiring[Run](expiry)
@@ -1060,6 +1082,10 @@ class MemoryState:
         # they are swept whole
         self._tasks: dict[tuple[str, str], tuple[float, float, RegisteredTask]] = {}
         self._pinned_tasks: Counter[tuple[str, str]] = Counter()
+        # numbers each keeping of a task, from the first registration of it
+        # until it expires
+        self._task_generations: dict[tuple[str, str], int] = {}
+        self._tasks_kept = itertools.count(1)
         self._tokens = _Expiring[str](expiry)
 
     @property
@@ -1078,10 +1104,40 @@ class MemoryState:
         return run
 
     async def hold(self, id: str, held: Held) -> None:
+        self._uncount_held(id)
         self._held.put(id, held)
+        sample = held.where.sample
+        of = (held.run, (sample.eval_id, sample.task) if sample is not None else None)
+        self._held_of[id] = of
+        if of[1] is None:
+            self._held_runs[of[0]] += 1
+        else:
+            self._held_tasks[of[1]] += 1
 
     async def release(self, id: str) -> Held | None:
-        return self._held.pop(id)
+        held = self._held.pop(id)
+        self._uncount_held(id)
+        return held
+
+    def _uncount_held(self, id: str) -> None:
+        of = self._held_of.pop(id, None)
+        if of is None:
+            return
+        run, task = of
+        if task is None:
+            self._held_runs[run] -= 1
+            if self._held_runs[run] <= 0:
+                del self._held_runs[run]
+        else:
+            self._held_tasks[task] -= 1
+            if self._held_tasks[task] <= 0:
+                del self._held_tasks[task]
+
+    def _held_expired(self, id: str, held: Held) -> None:
+        self._uncount_held(id)
+        # No end of the call takes what the health UI noted of its steps, and
+        # the sample's run keeps the try for as long as the sample is live.
+        held.tried.detail = None
 
     async def peek_held(self, id: str) -> Held | None:
         return self._held.peek(id)
@@ -1089,13 +1145,19 @@ class MemoryState:
     def held_count(self) -> int:
         return self._held.count()
 
-    def held_calls(self) -> list[tuple[str, InspectSample | None]]:
-        return [(held.run, held.where.sample) for held in self._held.values()]
+    def held_counts(self) -> HeldCounts:
+        self._held.sweep()
+        return HeldCounts(runs=self._held_runs, tasks=self._held_tasks)
 
     def kept_tasks(self) -> list[KeptTask]:
         self._expire_tasks()
         return [
-            KeptTask(eval_id=eval_id, task=task, registered=registered)
+            KeptTask(
+                eval_id=eval_id,
+                task=task,
+                registered=registered,
+                generation=self._task_generations[(eval_id, task)],
+            )
             for (eval_id, task), (_, _, registered) in self._tasks.items()
         ]
 
@@ -1151,6 +1213,8 @@ class MemoryState:
             return refused
         if (eval_id, task) not in self._tasks and len(self._tasks) >= limit:
             return "full"
+        if (eval_id, task) not in self._tasks:
+            self._task_generations[(eval_id, task)] = next(self._tasks_kept)
         self._tasks[(eval_id, task)] = (time.monotonic(), expiry, facts)
         if token is not None:
             self._tokens.put(eval_id, token)
@@ -1271,6 +1335,7 @@ class MemoryState:
         for key, (used, expiry, _) in list(self._tasks.items()):
             if now - used >= expiry and key not in self._pinned_tasks:
                 del self._tasks[key]
+                del self._task_generations[key]
 
 
 def _eval_key(id: str, eval_id: str) -> str:

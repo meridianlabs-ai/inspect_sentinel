@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 import time
 from collections import OrderedDict
@@ -107,7 +108,7 @@ class SeenSamples:
 
     A sample is kept from the first of its calls to end, and its totals are added to as each later one ends, where the call is counted for the health UI's Calls chart. So one with a call in progress and none ended isn't kept yet. Every call that ends is passed on to `sessions`, whether it is a sample's or an agent's that no eval names, and a call refused before the server could tell whose it was is in no one's totals.
 
-    It is told a call's run and sample, and keeps of them only what `SeenSample` holds. A sample's uuid is held as the key it is found by, and never read out.
+    It is told a call's run and sample, and keeps of them only what `SeenSample` holds. A sample is found by a digest of its uuid and its eval's id, with one of its task, id and epoch, so that a uuid another eval or another sample uses again is another row; neither is read out.
 
     Its memory is bounded: `capacity` rows of a fixed number of counts and short checked strings, the one longest without a call making way for a new one. The rows of a session that made way go with it, so that no row is of a session no longer kept, and the session counts its samples from none if it is kept again. Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise.
     """
@@ -132,6 +133,9 @@ class SeenSamples:
         self._sessions = sessions
         self._kept: OrderedDict[str, SeenSample] = OrderedDict()
         self._total = 0
+        # the samples an eval ended before any call of theirs was counted, by
+        # the digest of their uuid and eval, the oldest making way
+        self._ended_early: OrderedDict[str, None] = OrderedDict()
 
     @property
     def since(self) -> float:
@@ -180,7 +184,7 @@ class SeenSamples:
             rejected: Whether the sentinel decided `reject` of any step of the call.
         """
         mark = call_mark(outcome, reason, rejected)
-        key = f"sample:{sample.sample_uuid}" if sample is not None else None
+        key = _sample_key(sample) if sample is not None else None
         kept = self._kept.get(key) if key is not None else None
         session: int | None = None
         if self._sessions is not None:
@@ -196,6 +200,10 @@ class SeenSamples:
         now = self._wall()
         if kept is None:
             self._total += 1
+            run_digest = _run_digest(sample)
+            ended_early = run_digest in self._ended_early
+            if ended_early:
+                del self._ended_early[run_digest]
             kept = SeenSample(
                 number=self._total,
                 session=session,
@@ -211,7 +219,7 @@ class SeenSamples:
                 judging_time=0.0,
                 first_call=now,
                 last_call=now,
-                state="open",
+                state="finished" if ended_early else "open",
             )
         state: RunState = kept.state
         # an earlier attempt's call that ends late says nothing of the latest
@@ -243,12 +251,31 @@ class SeenSamples:
         for key in [key for key, seen in self._kept.items() if seen.session in taken]:
             del self._kept[key]
 
-    def finished(self, sample_uuid: str) -> None:
-        """Mark a sample as one its eval ended, if it is kept. One the sentinel had ended stays `terminated`."""
-        key = f"sample:{sample_uuid}"
-        kept = self._kept.get(key)
-        if kept is not None and kept.state == "open":
-            self._kept[key] = replace(kept, state="finished")
+    def finished(
+        self, sample_uuid: str, eval_id: str, *, by_sentinel: bool = False
+    ) -> None:
+        """Mark a sample as one its eval ended. One the sentinel had ended stays `terminated`.
+
+        A sample with no call counted yet has no row. It is remembered as ended, so that the row its first call makes, as a call that was in progress ends, reads `finished` and not as ended by the sentinel.
+
+        Args:
+            sample_uuid: The sample's uuid.
+            eval_id: The eval that ended it.
+            by_sentinel: Whether the sentinel had ended the sample before its eval did.
+        """
+        run = _digest_of(sample_uuid, eval_id)
+        found = False
+        for key, kept in self._kept.items():
+            if key.startswith(run):
+                found = True
+                if kept.state == "open":
+                    self._kept[key] = replace(kept, state="finished")
+        if found or by_sentinel:
+            return
+        self._ended_early[run] = None
+        self._ended_early.move_to_end(run)
+        if len(self._ended_early) > self._capacity:
+            self._ended_early.popitem(last=False)
 
     def read(self) -> list[SeenSample]:
         """The samples held, the one whose call ended latest first."""
@@ -256,7 +283,7 @@ class SeenSamples:
 
     def number_of(self, sample: InspectSample) -> int | None:
         """The number of a sample's row, or None where it isn't kept."""
-        kept = self._kept.get(f"sample:{sample.sample_uuid}")
+        kept = self._kept.get(_sample_key(sample))
         return kept.number if kept is not None else None
 
     def find(self, number: int) -> SeenSample | None:
@@ -332,7 +359,26 @@ def _session(named_by: NamedBy, session: str) -> RunName:
 
 
 def _digest(name: str) -> str:
-    return hashlib.sha256(name.encode()).hexdigest()[:SESSION_DIGITS]
+    return hashlib.sha256(_bytes(name)).hexdigest()[:SESSION_DIGITS]
+
+
+def _bytes(text: str) -> bytes:
+    # of any text JSON can carry, half of a surrogate pair included
+    return text.encode("utf-8", "surrogatepass")
+
+
+def _digest_of(*parts: str | int) -> str:
+    return hashlib.sha256(_bytes(json.dumps(parts))).hexdigest()
+
+
+def _run_digest(sample: InspectSample) -> str:
+    return _digest_of(sample.sample_uuid, sample.eval_id)
+
+
+def _sample_key(sample: InspectSample) -> str:
+    # the run's digest first, so that an eval's ending of the run finds it
+    rest = _digest_of(sample.task, sample.sample_id, sample.epoch)
+    return f"{_run_digest(sample)}:{rest}"
 
 
 def _digits(digest: str) -> str | None:

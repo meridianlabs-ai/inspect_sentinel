@@ -83,6 +83,9 @@ class CallDetail:
     judged: int = 0
     """How many steps were judged, those past `MAX_STEPS` among them."""
 
+    unjudged_replaced: int = 0
+    """How many steps of a reply another took the place of were begun and not judged, which the call's stages no longer hold."""
+
     rejected: int = 0
     """How many steps were rejected, those past `MAX_STEPS` among them and those of a reply another took the place of left out."""
 
@@ -128,11 +131,14 @@ class CallDetail:
             else:
                 self._request_stop = stop
 
-    def reply_replaced(self, stages: frozenset[Stage]) -> None:
+    def reply_replaced(
+        self, stages: frozenset[Stage], unjudged: Sequence[Stage] = ()
+    ) -> None:
         """Take the steps of a reply that another takes the place of out of what the call's row says. They are kept, marked `replaced`, and still count among the steps begun.
 
         Args:
             stages: The stages a reply's steps have.
+            unjudged: The stage of each step of the reply that was begun and not judged, in order, which nothing else keeps once the reply's steps are forgotten.
         """
         self.rejected -= self._reply_rejected
         self._reply_rejected = 0
@@ -141,6 +147,11 @@ class CallDetail:
             replace(step, replaced=True) if step.stage in stages else step
             for step in self.steps
         ]
+        self.unjudged_replaced += len(unjudged)
+        for stage in unjudged[: MAX_STEPS - len(self.steps)]:
+            self.steps.append(
+                CallStep(stage, False, None, None, (), None, replaced=True)
+            )
 
     @property
     def stopped(self) -> tuple[Stage, str | None] | None:
@@ -338,7 +349,9 @@ class EndedCalls:
         steps = list(detail.steps) if detail is not None else []
         # counted here and not from the call's stages, which forget the steps
         # of a reply that another took the place of
-        steps_begun = detail.judged if detail is not None else 0
+        steps_begun = (
+            detail.judged + detail.unjudged_replaced if detail is not None else 0
+        )
         for begun in tried.stages:
             if begun.judged:
                 continue

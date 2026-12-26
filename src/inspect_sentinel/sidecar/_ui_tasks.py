@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 import re
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import Any, Final, cast
 
@@ -64,6 +65,9 @@ def cut(text: str, most: int) -> tuple[str, bool]:
 _UNSHOWN: Final = "[cannot be shown]"
 # in place of a value that has no text either, as one nested too deep to print
 
+MAX_DEPTH: Final = 64
+"""How deep a metadata value may nest and still be shown: a value inside this many lists and mappings is as deep as any is shown, and one that holds a deeper one is shown as `[cannot be shown]`. Well under what the answer's model and a browser's JSON reader take."""
+
 MAX_BROWSER_INT: Final = 2**53 - 1
 """The largest whole number a browser reads exactly. A larger one, or one below its negative, reads there as another number, or as one that is no number at all."""
 
@@ -84,6 +88,10 @@ class _TooLarge(Exception):
     """A metadata value that is larger than is ever shown."""
 
 
+class _TooDeep(Exception):
+    """A metadata value that nests deeper than is ever shown."""
+
+
 class _Budget:
     """How much more of a metadata value is read before it is known to be too large to show. Each value counts 1 and each text its length, which is no more than its JSON takes, so a value of any size costs a bounded amount of work to turn away."""
 
@@ -96,7 +104,7 @@ class _Budget:
             raise _TooLarge
 
 
-def _plain(value: Any, budget: _Budget) -> Any:
+def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
     # a value as JSON and a browser can carry it: a number that isn't finite
     # or is too large for a browser to read exactly, a key that isn't a
     # string, and anything JSON has no form for, as the text Python prints
@@ -119,17 +127,21 @@ def _plain(value: Any, budget: _Budget) -> Any:
     if isinstance(value, float):
         budget.take(1)
         return value if math.isfinite(value) else str(value)
+    if isinstance(value, (Mapping, list, tuple)) and depth >= MAX_DEPTH:
+        raise _TooDeep
     if isinstance(value, Mapping):
         budget.take(1)
         plain: dict[str, Any] = {}
         for key, each in cast(Mapping[object, object], value).items():
             name = key if isinstance(key, str) else str(key)
             budget.take(len(name) + 1)
-            plain[name] = _plain(each, budget)
+            plain[name] = _plain(each, budget, depth + 1)
         return plain
     if isinstance(value, (list, tuple)):
         budget.take(1)
-        return [_plain(each, budget) for each in cast(Sequence[object], value)]
+        return [
+            _plain(each, budget, depth + 1) for each in cast(Sequence[object], value)
+        ]
     text = str(value)
     budget.take(len(text) + 1)
     return text
@@ -154,13 +166,19 @@ def _entry(value: Any, most: int) -> tuple[Any, str] | None:
 def metadata_entries(metadata: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], int]:
     """Metadata as JSON values, each with its key, in the order given, and how many top-level entries it has.
 
-    The entries are given for as long as they fit in `MAX_METADATA` characters as JSON, keys included: the first that doesn't fit, and all after it, are left out, and no more of a value is read than would fit. A value JSON or a browser has no form for is given as the text Python prints it as: a number that isn't finite, as `nan`; a whole number too large for a browser to read exactly; a key that isn't a string, as a date; and whatever else a YAML file can hold.
+    The entries are given for as long as they fit in `MAX_METADATA` characters as JSON, written as a list of pairs of a key and its value: the first that doesn't fit, and all after it, are left out, and no more of a key or a value is read than would fit. A value nested deeper than `MAX_DEPTH` is given as `[cannot be shown]`. A value JSON or a browser has no form for is given as the text Python prints it as: a number that isn't finite, as `nan`; a whole number too large for a browser to read exactly; a key that isn't a string, as a date; and whatever else a YAML file can hold.
     """
     shown: list[tuple[str, Any]] = []
-    left = MAX_METADATA
+    # the list's own brackets
+    left = MAX_METADATA - 2
     for key, value in metadata.items():
         name = str(key)
-        left -= len(json.dumps(name, ensure_ascii=False)) + 1
+        # as JSON a key is no shorter than its text in quotes, so one too
+        # long to fit is turned away before it is written
+        if len(name) + 2 > left:
+            break
+        # the pair's brackets, the comma in it and the one after it
+        left -= len(json.dumps(name, ensure_ascii=False)) + 4
         if left < 0:
             break
         entry = _entry(value, left)
@@ -292,31 +310,51 @@ class FileTasks:
         return task.samples[sample - 1]
 
 
-def _key(eval_id: str, task: str) -> str:
-    # a digest, so that what is held of names an eval chose is of one size
-    return hashlib.sha256(f"{len(eval_id)}:{eval_id}{task}".encode()).hexdigest()
+def name_digest(eval_id: str, task: str) -> str:
+    """A digest of an eval's id and a task's name, so that what is held of names an eval chose is of one size. Nothing JSON can carry makes it raise: an eval may send a name that is no text UTF-8 can write, as half of a surrogate pair."""
+    text = f"{len(eval_id)}:{eval_id}{task}"
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def eval_sample_ids(registered: RegisteredTask) -> list[str | int]:
-    """The samples an eval runs of a task it registered, in the order the page lists them: those its registration named, in its order, and then any a sample's own registration added, by their text."""
-    named = registered.registration.sample_ids
-    added = registered.sample_ids.difference(named)
-    return [*named, *sorted(added, key=lambda id: (isinstance(id, str), str(id)))]
+class KeptDigests:
+    """The digest of each task evals registered that the server holds, worked out once for as long as the task is held: a registration's names may be long, and they are read at every poll."""
+
+    def __init__(self) -> None:
+        self._known: dict[tuple[str, str], str] = {}
+
+    def read(self, kept: Sequence[KeptTask]) -> dict[str, KeptTask]:
+        """Each task the server holds now, by its digest."""
+        known: dict[tuple[str, str], str] = {}
+        held: dict[str, KeptTask] = {}
+        for task in kept:
+            pair = (task.eval_id, task.task)
+            digest = self._known.get(pair) or name_digest(*pair)
+            known[pair] = digest
+            held[digest] = task
+        self._known = known
+        return held
+
+
+def _by_text(ids: set[str | int]) -> list[str | int]:
+    return sorted(ids, key=lambda id: (isinstance(id, str), str(id)))
 
 
 class EvalTasks:
     """Numbers for the tasks evals registered that the server holds, for the health UI's Tasks pages.
 
-    A task is given a number as it is first read, from 1, and keeps it for as long as the server holds its registration, an eval registering it again included. No number is given twice while the server runs: a registration that was found gone at a read and is made again has a new one, while one that expired and was made again between two reads keeps its number. It holds a digest and a number for each task the server holds, and the order of each one's samples once its page was asked for.
+    A task is given a number as it is first read, from 1, and keeps it for as long as the server holds its registration, an eval registering it again included. No number is given twice while the server runs: a registration made again after the last one expired has a new one, whether or not a read came between the two. It holds a digest and a number for each task the server holds, and the order of each one's samples once its page was asked for, which holds no registration in memory.
     """
 
     def __init__(self) -> None:
-        self._numbers: dict[str, int] = {}
+        self._numbers: dict[str, tuple[int, int]] = {}
+        # each task's number, and which keeping of the task it was given to
         self._given = 0
-        self._ids: dict[int, tuple[RegisteredTask, int, list[str | int]]] = {}
+        self._digests = KeptDigests()
+        self._ids: dict[
+            int, tuple[weakref.ReferenceType[RegisteredTask], list[str | int]]
+        ] = {}
         # the samples of each task in the order its page lists them, by the
-        # task's number, with the registration they were read from and how
-        # many samples it had then
+        # task's number, with the registration they were read from
 
     def read(self, kept: Sequence[KeptTask]) -> list[tuple[int, KeptTask]]:
         """The tasks evals registered, each with its number, in the order of their numbers.
@@ -324,15 +362,19 @@ class EvalTasks:
         Args:
             kept: The tasks evals registered that the server holds now.
         """
-        held = {_key(task.eval_id, task.task): task for task in kept}
+        held = self._digests.read(kept)
         for key in [key for key in self._numbers if key not in held]:
-            self._ids.pop(self._numbers.pop(key), None)
-        for key in held:
-            if key not in self._numbers:
-                self._given += 1
-                self._numbers[key] = self._given
+            self._ids.pop(self._numbers.pop(key)[0], None)
+        for key, task in held.items():
+            known = self._numbers.get(key)
+            if known is not None and known[1] == task.generation:
+                continue
+            if known is not None:
+                self._ids.pop(known[0], None)
+            self._given += 1
+            self._numbers[key] = (self._given, task.generation)
         return sorted(
-            ((self._numbers[key], task) for key, task in held.items()),
+            ((self._numbers[key][0], task) for key, task in held.items()),
             key=lambda numbered: numbered[0],
         )
 
@@ -341,24 +383,20 @@ class EvalTasks:
         return next((task for given, task in self.read(kept) if given == number), None)
 
     def sample_ids(self, number: int, registered: RegisteredTask) -> list[str | int]:
-        """The samples an eval runs of a task, in the order the task's page lists them, as `eval_sample_ids` gives them.
+        """The samples an eval runs of a task, in the order the task's page lists them: those its registration named, in its order, each once, and then each a sample's own registration added.
 
-        The list is made once for a registration and kept until the registration gains a sample or another takes its place, so that asking again costs nothing however many samples it names. A registration only ever gains samples.
+        The list is made once for a registration and kept until another takes its place, so that asking again costs nothing however many samples it names. A registration only ever gains samples, and one it gains is put after all that were listed, so a sample keeps its place for as long as the registration is the same. Those gained between two reads are put in the order of their text.
 
         Args:
             number: The task's number.
             registered: The task's registration, as the server holds it now.
         """
         kept = self._ids.get(number)
-        if (
-            kept is None
-            or kept[0] is not registered
-            or kept[1] != len(registered.sample_ids)
-        ):
-            kept = (
-                registered,
-                len(registered.sample_ids),
-                eval_sample_ids(registered),
-            )
-            self._ids[number] = kept
-        return kept[2]
+        ids = kept[1] if kept is not None and kept[0]() is registered else None
+        if ids is None:
+            ids = list(dict.fromkeys(registered.registration.sample_ids))
+        if len(ids) != len(registered.sample_ids):
+            ids = [*ids, *_by_text(registered.sample_ids.difference(ids))]
+        if kept is None or kept[1] is not ids:
+            self._ids[number] = (weakref.ref(registered), ids)
+        return ids

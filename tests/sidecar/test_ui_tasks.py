@@ -1,5 +1,8 @@
+import gc
 import json
+import weakref
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -50,6 +53,7 @@ from inspect_sentinel.sidecar._ui_models import (
     TaskToolInfo,
 )
 from inspect_sentinel.sidecar._ui_tasks import (
+    MAX_DEPTH,
     MAX_INPUT,
     MAX_MESSAGES,
     MAX_METADATA,
@@ -994,3 +998,122 @@ def test_a_samples_input_is_previewed_as_its_first_text(
     given: Any, expected: tuple[str, bool] | None
 ) -> None:
     assert input_preview(_sample("one", sample_input=given)) == expected
+
+
+def test_a_registration_made_again_after_it_expired_has_a_new_number() -> None:
+    evals = EvalTasks()
+    first = _kept("eval-one", "weather", ["a"])
+    evals.read([first])
+    # the eval registers the task again: the same keeping, so the same number
+    again = KeptTask("eval-one", "weather", _kept("eval-one", "weather", []).registered)
+    # the registration expired and was made again, with no read between
+    later = replace(again, generation=1)
+
+    assert [number for number, _ in evals.read([again])] == [1]
+    assert [number for number, _ in evals.read([later])] == [2]
+    assert evals.find(1, [later]) is None
+
+
+def test_a_sample_an_eval_adds_keeps_the_place_it_was_listed_at() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", ["first"])
+    evals.read([kept])
+    kept.registered.sample_ids.add("z")
+    before = evals.sample_ids(1, kept.registered)
+    kept.registered.sample_ids.add("a")
+
+    assert before == ["first", "z"]
+    assert evals.sample_ids(1, kept.registered) == ["first", "z", "a"]
+
+
+def test_a_sample_named_twice_is_listed_and_counted_once() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", ["new", "again", "again"])
+
+    listed = read_tasks(_tasks(), evals, [kept]).tasks[0]
+    page = read_eval_task(evals, [kept], 1).task
+
+    assert page is not None
+    assert [sample.sample_id for sample in page.samples] == ["new", "again"]
+    assert (listed.samples, page.samples_total) == (2, 2)
+
+
+def test_a_registration_another_took_the_place_of_is_not_kept() -> None:
+    evals = EvalTasks()
+    old = _kept("eval-one", "weather", ["a"], held=[_sample("a")])
+    read_eval_task(evals, [old], 1)
+    gone = weakref.ref(old.registered)
+    new = _kept("eval-one", "weather", ["b"])
+    del old
+    # the tasks are listed, and the page of the new one isn't opened
+    read_tasks(_tasks(), evals, [new])
+    gc.collect()
+
+    assert gone() is None
+
+
+def test_a_name_json_can_carry_and_utf8_cannot_is_still_listed() -> None:
+    evals = EvalTasks()
+    kept = _kept("e\ud800", "weather", ["a"])
+
+    listed = read_tasks(_tasks(), evals, [kept]).tasks[0]
+
+    assert (listed.number, listed.task, listed.eval_id) == (1, "weather", None)
+
+
+def test_metadata_fits_the_most_as_the_answer_writes_it() -> None:
+    entries, total = metadata_entries({str(key): 0 for key in range(9000)})
+
+    written = json.dumps(
+        MetadataInfo(entries=entries, total=total).model_dump(mode="json")["entries"],
+        separators=(",", ":"),
+    )
+    assert total == 9000 and 0 < len(entries) < 9000
+    assert len(written) <= MAX_METADATA
+
+
+def test_a_key_too_long_to_show_is_left_out_with_all_after_it() -> None:
+    entries, total = metadata_entries({"x" * (MAX_METADATA + 1): 1, "after": 2})
+
+    assert (entries, total) == ([], 2)
+
+
+@pytest.mark.parametrize("depth", [MAX_DEPTH - 1, MAX_DEPTH + 1, 270, 5000])
+def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None:
+    deep: object = 1
+    for _ in range(depth):
+        deep = [deep]
+    task = _task("deep", metadata={"deep": deep, "after": 1})
+
+    page = read_task(_tasks(task), 1).task
+
+    assert page is not None and page.metadata is not None
+    shown = dict(page.metadata.entries)
+    assert shown["after"] == 1
+    assert (shown["deep"] == "[cannot be shown]") == (depth > MAX_DEPTH)
+    # and the answer is written as JSON
+    json.dumps(page.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize(
+    ("given", "path", "file"),
+    [
+        (
+            "https://user:pass@files.example/suite/test.json?sig=EXAMPLE#part",
+            "https://files.example/suite/test.json",
+            "test.json",
+        ),
+        ("s3://bucket/suite/test.yaml", "s3://bucket/suite/test.yaml", "test.yaml"),
+    ],
+)
+def test_a_tasks_file_read_from_a_url_is_shown_without_what_may_be_a_credential(
+    given: str, path: str, file: str
+) -> None:
+    task = _task("remote")
+    task.read_from(given)
+
+    page = read_task(_tasks(task), 1).task
+    listed = read_tasks(_tasks(task)).tasks[0]
+
+    assert page is not None
+    assert (page.path, page.file, listed.file) == (path, file, file)

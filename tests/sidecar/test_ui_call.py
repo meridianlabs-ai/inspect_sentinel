@@ -15,9 +15,14 @@ from inspect_sentinel._protocols import observe_only
 from inspect_sentinel._report import Decision, Escalations, Observation, Reported
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Monitor, Protocol, Sentinels
-from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Refuse
+from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Pass, Refuse, _state
 from inspect_sentinel.sidecar._host import Record
-from inspect_sentinel.sidecar._state import Attempt, StageOutcome, Tried
+from inspect_sentinel.sidecar._state import (
+    Attempt,
+    MemoryState,
+    StageOutcome,
+    Tried,
+)
 from inspect_sentinel.sidecar._ui_api import (
     read_call,
     read_ended,
@@ -39,6 +44,7 @@ from tests.sidecar._traffic import (
     TOKEN,
     holding,
     inspect_headers,
+    notes_headers_slowly,
     request,
     weather_rule,
 )
@@ -930,3 +936,65 @@ async def test_a_try_set_aside_for_another_of_its_call_keeps_no_steps() -> None:
         if isinstance(tried, Tried) and tried.forgotten
     ]
     assert held and all(tried.detail is None for tried in held)
+
+
+@pytest.mark.anyio
+async def test_a_request_whose_reply_never_came_keeps_no_steps_once_it_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now[0]
+
+    # the state's own clock only: the event loop keeps the real one
+    monkeypatch.setattr(_state, "time", Clock)
+    state = MemoryState(expiry=10)
+    handler = await holding(Handler(notes_headers_slowly([], 0), state=state))
+    _Kept(handler).serve()
+    tries: list[Tried] = []
+    # each later request keeps the sample live, past the expiry of the first
+    for id in ["a", "b", "c"]:
+        sent = replace(request(id), headers=inspect_headers(irid=f"irid-{id}"))
+        assert await handler.request(sent) == Pass()
+        held = await state.peek_held(id)
+        assert held is not None and held.tried.detail is not None
+        tries.append(held.tried)
+        now[0] += 4
+
+    waiting = handler.calls_awaiting_reply()
+    # the first is no longer held, counted, or holding what was noted of it
+    assert await state.peek_held("a") is None
+    assert [tried.detail is None for tried in tries] == [True, False, False]
+    assert dict(waiting.tasks) == {("eval_789", "philadelphia"): 2}
+
+
+def test_a_step_a_replaced_reply_began_and_did_not_judge_is_still_counted() -> None:
+    kept = _Kept()
+    attempt = Attempt("exchange", "eval_789")
+    tried = attempt.tried
+    _begun(tried, "model_input")
+    kept.calls.judged(tried, "model_input", "proceed", 0.1, [])
+    _begun(tried, "model_output")
+    kept.calls.judged(tried, "model_output", "proceed", 0.1, [])
+    # the reply's tool call was being judged as its judging ran out of time
+    _begun(tried, "tool_call", judged=False)
+    attempt.judging_reply()
+    _begun(tried, "model_output")
+    kept.calls.judged(tried, "model_output", "proceed", 0.2, [])
+    _begun(tried, "tool_call")
+    kept.calls.judged(tried, "tool_call", "proceed", 0.2, [])
+    kept.end(tried, "proceed")
+
+    page = kept.call(1)
+
+    assert [(step.stage, step.judged, step.replaced) for step in page.steps] == [
+        ("model_input", True, False),
+        ("model_output", True, True),
+        ("tool_call", False, True),
+        ("model_output", True, False),
+        ("tool_call", True, False),
+    ]
+    assert page.steps_begun == 5

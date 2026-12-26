@@ -1,7 +1,9 @@
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 
@@ -13,7 +15,7 @@ from inspect_sentinel.sidecar._registration import (
     SampleFacts,
     TaskRegistration,
 )
-from inspect_sentinel.sidecar._state import KeptTask
+from inspect_sentinel.sidecar._state import HeldCounts, KeptTask
 from inspect_sentinel.sidecar._ui_api import read_session, read_sessions
 from inspect_sentinel.sidecar._ui_ended import EndedCalls
 from inspect_sentinel.sidecar._ui_models import (
@@ -50,6 +52,11 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.now
+
+
+def _waiting(*runs: str) -> HeldCounts:
+    # that many calls of each agent's run await their reply
+    return HeldCounts(runs={run: runs.count(run) for run in runs}, tasks={})
 
 
 def _sessions(
@@ -151,7 +158,7 @@ def test_an_agents_calls_are_added_up_as_they_end() -> None:
     sessions.ended(OPENING, None, "reject")
 
     (row,) = sessions.read(
-        awaiting_reply=[(OPENING, None), (OPENING, None), ("opening:" + "f" * 16, None)]
+        awaiting_reply=_waiting(OPENING, OPENING, "opening:" + "f" * 16)
     )
     seen = row.seen
     assert (seen.number, seen.kind, seen.named_by, seen.session) == (
@@ -329,7 +336,7 @@ def _kept(eval_id: str, task: str = "philadelphia") -> KeptTask:
 
 def test_an_eval_that_finished_makes_way_before_those_setting_up() -> None:
     registered: list[KeptTask] = []
-    sessions, clock = _sessions(capacity=3, live=lambda: (registered, []))
+    sessions, clock = _sessions(capacity=3, live=lambda: (registered, _waiting()))
     for n in range(3):
         sessions.ended(None, _sample(eval_id=f"done_{n}"), None)
         clock.now += 1
@@ -350,7 +357,7 @@ def test_an_eval_that_finished_makes_way_before_those_setting_up() -> None:
 
 
 def test_one_with_something_in_progress_is_the_last_to_make_way() -> None:
-    waiting = [("opening:" + "a" * 16, None)]
+    waiting = _waiting("opening:" + "a" * 16)
     sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
     for letter in "abc":
         sessions.ended("opening:" + letter * 16, None, None)
@@ -361,7 +368,7 @@ def test_one_with_something_in_progress_is_the_last_to_make_way() -> None:
 
 
 def test_where_each_has_something_in_progress_the_one_idle_longest_makes_way() -> None:
-    waiting = [("opening:" + letter * 16, None) for letter in "abc"]
+    waiting = _waiting(*("opening:" + letter * 16 for letter in "abc"))
     sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
     for letter in "abc":
         sessions.ended("opening:" + letter * 16, None, None)
@@ -642,3 +649,79 @@ def test_an_evals_task_is_named_only_by_a_name_that_looks_like_one(
 def test_a_kind_needs_room_for_one_session() -> None:
     with pytest.raises(ValueError, match="room for one"):
         Sessions(capacity=0)
+
+
+def test_an_eval_id_utf8_cannot_write_is_a_session_like_any_other() -> None:
+    odd = "e\ud800"
+    kept = [_kept(odd)]
+    sessions, _ = _sessions(live=lambda: (kept, _waiting()))
+
+    sessions.registered(odd, "philadelphia")
+    sessions.ended(None, _sample(eval_id=odd), None)
+
+    (row,) = sessions.read(kept)
+    assert (row.seen.eval_id, row.seen.calls, row.registered) == (None, 1, True)
+
+
+def test_making_way_reads_no_call_that_awaits_its_reply() -> None:
+    class Unread(dict[str, int]):
+        def __iter__(self) -> Iterator[str]:
+            raise AssertionError("every call awaiting its reply was read")
+
+        def items(self) -> Any:
+            raise AssertionError("every call awaiting its reply was read")
+
+    waiting = HeldCounts(
+        runs=Unread(
+            {"opening:" + "a" * 16: 1, **{f"opening:{n:016x}": 1 for n in range(999)}}
+        ),
+        tasks={},
+    )
+    sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
+    for letter in "abc":
+        sessions.ended("opening:" + letter * 16, None, None)
+        clock.now += 1
+
+    assert [row.seen.session for row in sessions.read()] == ["c" * 8, "a" * 8]
+
+
+@pytest.mark.anyio
+async def test_the_calls_awaiting_a_reply_are_counted_as_each_begins_and_ends() -> None:
+    handler = await holding(
+        Handler(weather_rule(), tasks={"philadelphia": _file_task("philadelphia", 4)})
+    )
+    await handler.request(request("a"))
+    await handler.request(request("b"))
+    await handler.request(replace(request("c"), headers=inspect_headers()))
+    waiting = handler.calls_awaiting_reply()
+    counted = (dict(waiting.runs), dict(waiting.tasks))
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+    await handler.reply(reply(message(weather("Paris")), id="c"))
+
+    (run,) = counted[0]
+    assert counted == ({run: 2}, {("eval_789", "philadelphia"): 1})
+    assert (dict(waiting.runs), dict(waiting.tasks)) == ({run: 1}, {})
+
+
+@pytest.mark.anyio
+async def test_a_registration_utf8_cannot_write_holds_up_no_call() -> None:
+    handler = await holding(Handler(weather_rule()))
+    sessions = Sessions(
+        handler.held_tasks()[0],
+        1,
+        live=lambda: (handler.held_tasks()[1], handler.calls_awaiting_reply()),
+    )
+    handler.keep_runs(SeenSamples(sessions=sessions))
+    # an id JSON can carry as an escape, which is no text UTF-8 can write
+    odd = json.loads('"e\\ud800"')
+    await handler.keep_eval_token(odd, "another token of the same length")
+    await handler.register_task(odd, _registration("philadelphia", [1]))
+
+    # the one session kept makes way for the next eval's, as its call ends
+    sent = replace(request("a"), headers=inspect_headers())
+    assert await handler.request(sent) == Pass()
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+
+    assert [row.eval_id for row in read_sessions(handler, sessions).sessions] == [
+        "eval_789"
+    ]

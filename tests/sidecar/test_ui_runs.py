@@ -206,7 +206,7 @@ def test_an_earlier_attempts_late_call_does_not_end_the_latest() -> None:
 def test_a_sample_its_eval_ended_is_finished_whatever_ends_after() -> None:
     totals, _ = _totals()
     totals.ended(None, _sample(), "proceed", None)
-    totals.finished("sample_123")
+    totals.finished("sample_123", "eval_789")
     # a call still in progress as the eval ended the sample
     totals.ended(None, _sample(), "terminate", None)
 
@@ -216,9 +216,9 @@ def test_a_sample_its_eval_ended_is_finished_whatever_ends_after() -> None:
 def test_a_sample_the_sentinel_ended_stays_terminated_when_its_eval_ends_it() -> None:
     totals, _ = _totals()
     totals.ended(None, _sample(), "terminate", None)
-    totals.finished("sample_123")
+    totals.finished("sample_123", "eval_789")
     # one no call of which ended is no row, ended or not
-    totals.finished("sample_456")
+    totals.finished("sample_456", "eval_789")
 
     assert [row.state for row in _rows(totals)] == ["terminated"]
 
@@ -284,3 +284,71 @@ def test_a_handler_keeps_its_samples_and_sessions_in_one_place() -> None:
 
     with pytest.raises(ValueError, match="already keeps its samples and sessions"):
         handler.keep_runs(SeenSamples())
+
+
+def test_a_uuid_another_eval_uses_again_is_another_sample() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "proceed", None)
+    other = _sample(eval_id="eval_other", sample_id=2)
+    totals.ended(None, other, "reject", None)
+
+    assert [(row.eval_id, row.sample_id, row.calls) for row in _rows(totals)] == [
+        ("eval_other", "2", 1),
+        ("eval_789", "1", 1),
+    ]
+    assert (totals.number_of(_sample()), totals.number_of(other)) == (1, 2)
+    # and each eval ends its own
+    totals.finished("sample_123", "eval_other")
+    assert [row.state for row in _rows(totals)] == ["finished", "open"]
+
+
+def test_a_sample_ended_before_its_first_call_is_counted_reads_finished() -> None:
+    totals, _ = _totals()
+    totals.finished("sample_123", "eval_789")
+    # the call that was awaiting its reply as the eval ended the sample
+    totals.ended(None, _sample(), "terminate", None)
+    # one the sentinel had ended before its eval did stays the sentinel's
+    totals.finished("sample_456", "eval_789", by_sentinel=True)
+    totals.ended(None, _sample(sample_uuid="sample_456"), "terminate", None)
+
+    assert [row.state for row in _rows(totals)] == ["terminated", "finished"]
+
+
+def test_no_more_samples_ended_early_are_remembered_than_are_kept() -> None:
+    totals, _ = _totals(capacity=2)
+    for uuid in ["a", "b", "c"]:
+        totals.finished(uuid, "eval_789")
+    for uuid in ["a", "b", "c"]:
+        totals.ended(None, _sample(sample_uuid=uuid), "terminate", None)
+        totals.ended(None, _sample(sample_uuid=uuid), "proceed", None)
+
+    # the oldest was forgotten, and its row was made as any other's is
+    assert {row.state for row in _rows(totals)} == {"finished"}
+    assert totals.total == 3
+
+
+@pytest.mark.anyio
+async def test_a_sample_ended_while_its_first_call_awaits_a_reply_is_finished() -> None:
+    handler = await holding(Handler(weather_rule()))
+    totals = SeenSamples()
+    handler.keep_runs(totals)
+    sent = replace(request("a"), headers=inspect_headers())
+    assert await handler.request(sent) == Pass()
+
+    assert await handler.end_sample("sample_123", "eval_789") == "ended"
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+
+    assert [row.state for row in _rows(totals)] == ["finished"]
+
+
+def test_a_name_utf8_cannot_write_is_still_counted() -> None:
+    totals, _ = _totals()
+    odd = _sample(eval_id="e\ud800", task="t\udfff", sample_uuid="s\ud800")
+
+    totals.ended("header:\ud800", None, "proceed", None)
+    totals.ended(None, odd, "proceed", None)
+    totals.finished("s\ud800", "e\ud800")
+
+    assert [(row.eval_id, row.task, row.state) for row in _rows(totals)] == [
+        (None, None, "finished")
+    ]
