@@ -9,7 +9,7 @@ import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
@@ -26,6 +26,9 @@ from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
+
+if TYPE_CHECKING:
+    from ._ui_ended import CallDetail
 
 V = TypeVar("V")
 
@@ -135,6 +138,8 @@ class Tried:
         default_factory=dict[ModelUsed, ModelUsage]
     )
     """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
+    detail: CallDetail | None = None
+    """For the health UI's page of a call, what it keeps of each step judged, from the first step judged until the call ends, when `EndedCalls` takes it. None with no UI, and before a step is judged."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
         """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
@@ -386,6 +391,8 @@ class Attempt:
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
         self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
+        if self.tried.detail is not None:
+            self.tried.detail.reply_replaced(REPLY_STAGES)
 
 
 SAMPLE_ENDED = Refuse(400, "This sample has ended.")
@@ -827,6 +834,20 @@ class Pinned:
     """The proxy's ids for the exchanges of every attempt at the request. Their records are kept, because `request_result` reads them all, including those of tries before the one that asked the person."""
 
 
+@dataclass(frozen=True)
+class KeptTask:
+    """A task an eval registered, as the state keeps it at one moment."""
+
+    eval_id: str
+    """The eval that registered it."""
+
+    task: str
+    """The task's name."""
+
+    registered: RegisteredTask
+    """What the registration holds."""
+
+
 class State(Protocol):
     """Where the sidecar keeps runs, the requests awaiting a reply, and what was recorded for each request.
 
@@ -864,6 +885,14 @@ class State(Protocol):
 
     def held_count(self) -> int:
         """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them. Synchronous, so that it can be read in one step with the handler's own counts."""
+        ...
+
+    def kept_tasks(self) -> list[KeptTask]:
+        """Each task an eval registered that is kept now, in no order. Asking renews none of them. Synchronous, so that they are read in one step."""
+        ...
+
+    def held_calls(self) -> list[tuple[str, InspectSample | None]]:
+        """Each request that is kept until its reply is handed over, in no order: its run, and the sample an eval named, or None for a request no eval names. Asking renews none of them. Synchronous, so that they are read in one step."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -1059,6 +1088,16 @@ class MemoryState:
 
     def held_count(self) -> int:
         return self._held.count()
+
+    def held_calls(self) -> list[tuple[str, InspectSample | None]]:
+        return [(held.run, held.where.sample) for held in self._held.values()]
+
+    def kept_tasks(self) -> list[KeptTask]:
+        self._expire_tasks()
+        return [
+            KeptTask(eval_id=eval_id, task=task, registered=registered)
+            for (eval_id, task), (_, _, registered) in self._tasks.items()
+        ]
 
     async def pin(self, pinned: Pinned) -> None:
         self._runs.pin(pinned.run)
@@ -1348,6 +1387,11 @@ class _Expiring(Generic[V]):
     def count(self) -> int:
         self.sweep()
         return len(self._kept)
+
+    def values(self) -> list[V]:
+        # what is kept now, without counting as a use
+        self.sweep()
+        return [value for _, value in self._kept.values()]
 
     def sweep(self) -> None:
         now = time.monotonic()

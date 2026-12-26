@@ -30,7 +30,7 @@ def score_bin(score: float) -> int:
     return bisect_right(SCORE_EDGES, score)
 
 
-def _peak(observation: Observation) -> float:
+def peak(observation: Observation) -> float:
     # the score a protocol reads of an observation, as `max_suspicion` reads
     # it: the highest dimension of a structured one. Observation's own
     # validation makes it a finite number; one built without it is NaN here,
@@ -187,7 +187,7 @@ class MonitorCounts:
             return
         tally.reported += 1
         self._worked(tally, times)
-        score = _peak(observation)
+        score = peak(observation)
         if math.isnan(score):
             tally.out_of_range += 1
             return

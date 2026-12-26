@@ -1,0 +1,996 @@
+import json
+from collections.abc import Callable, Iterator
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageUser,
+    ContentImage,
+    ContentText,
+)
+from inspect_ai.tool import ToolCall
+from pydantic import BaseModel
+from starlette.applications import Starlette
+
+from inspect_sentinel.sidecar._handler import Handler
+from inspect_sentinel.sidecar._registration import (
+    FileTask,
+    RegisteredTask,
+    SampleFacts,
+    TaskRegistration,
+    read_tasks_folder,
+)
+from inspect_sentinel.sidecar._state import KeptTask
+from inspect_sentinel.sidecar._ui_api import (
+    read_eval_task,
+    read_eval_task_sample,
+    read_task,
+    read_task_sample,
+    read_tasks,
+    task_routes,
+)
+from inspect_sentinel.sidecar._ui_models import (
+    API_PREFIX,
+    CutText,
+    ErrorResponse,
+    ListedTask,
+    MetadataInfo,
+    TaskDetail,
+    TaskMessage,
+    TaskResponse,
+    TaskSampleDetail,
+    TaskSampleInfo,
+    TaskSampleResponse,
+    TasksResponse,
+    TaskToolInfo,
+)
+from inspect_sentinel.sidecar._ui_tasks import (
+    MAX_INPUT,
+    MAX_MESSAGES,
+    MAX_METADATA,
+    MAX_PREVIEW,
+    MAX_PREVIEW_MESSAGES,
+    MAX_SAMPLES,
+    MAX_SUMMARY,
+    MAX_TASK_NAME,
+    MAX_TASKS,
+    MAX_TEXT,
+    MAX_TOOLS,
+    EvalTasks,
+    FileTasks,
+    browser_int,
+    capped_int,
+    input_preview,
+    message_text,
+    metadata_entries,
+)
+from tests.sidecar._traffic import weather_rule
+
+
+def _sample(id: str | int, **changes: object) -> SampleFacts:
+    return SampleFacts.model_validate(
+        {
+            "sample_id": id,
+            "sample_description": f"what sample {id} is for",
+            "sample_input": f"the input of {id}",
+            "metadata": {"difficulty": "hard"},
+            **changes,
+        }
+    )
+
+
+def _task(
+    task: str, samples: int | list[SampleFacts] = 0, **changes: object
+) -> FileTask:
+    return FileTask.model_validate(
+        {
+            "task": task,
+            "task_description": f"what agents in {task} do",
+            "metadata": {"suite": "nightly", "level": 2},
+            "samples": [_sample(id) for id in range(samples)]
+            if isinstance(samples, int)
+            else samples,
+            **changes,
+        }
+    )
+
+
+SINCE = datetime.fromtimestamp(0, timezone.utc)
+# the instant the reads give where none is passed
+
+
+def _listed(**given: Any) -> ListedTask:
+    return ListedTask.model_validate(
+        {
+            "registered": "file",
+            "eval_id": None,
+            "file": None,
+            "epochs": None,
+            **given,
+        }
+    )
+
+
+def _tasks(*tasks: FileTask) -> FileTasks:
+    return FileTasks({task.task: task for task in tasks})
+
+
+def test_the_tasks_are_listed_by_name_each_with_its_number() -> None:
+    tasks = _tasks(
+        _task("reports", 3, tools={"bash": "reports/bash"}),
+        _task("audit", 1, task_description=None),
+        _task("f" * 300, 2, task_description="d" * (MAX_SUMMARY + 1)),
+    )
+
+    assert read_tasks(tasks) == TasksResponse(
+        since=SINCE,
+        total=3,
+        eval_total=0,
+        tasks=[
+            _listed(number=1, task="audit", description=None, samples=1, tools=0),
+            _listed(
+                number=2,
+                task="f" * MAX_TASK_NAME,
+                description=CutText(text="d" * MAX_SUMMARY, cut=True),
+                samples=2,
+                tools=0,
+            ),
+            _listed(
+                number=3,
+                task="reports",
+                description=CutText(text="what agents in reports do", cut=False),
+                samples=3,
+                tools=1,
+            ),
+        ],
+    )
+
+
+def test_no_more_tasks_are_listed_than_the_most_and_the_rest_still_open() -> None:
+    tasks = _tasks(*(_task(f"task_{n:04}") for n in range(MAX_TASKS + 3)))
+
+    listed = read_tasks(tasks)
+    past = read_task(tasks, MAX_TASKS + 3).task
+
+    assert (listed.total, len(listed.tasks)) == (MAX_TASKS + 3, MAX_TASKS)
+    assert (listed.tasks[0].task, listed.tasks[-1].task) == (
+        "task_0000",
+        f"task_{MAX_TASKS - 1:04}",
+    )
+    assert past is not None and past.task == f"task_{MAX_TASKS + 2:04}"
+
+
+def test_a_tasks_page_shows_what_the_file_gave_of_it() -> None:
+    tasks = _tasks(
+        _task("audit"),
+        _task(
+            "reports",
+            tools={"python": "reports/python", "bash": "reports/bash"},
+            samples=[
+                _sample("first"),
+                _sample(2, sample_description=None),
+                _sample("s" * 300, sample_description="d" * (MAX_SUMMARY + 1)),
+            ],
+        ),
+    )
+
+    assert read_task(tasks, 2) == TaskResponse(
+        since=SINCE,
+        task=TaskDetail(
+            registered="file",
+            eval_id=None,
+            file=None,
+            path=None,
+            epochs=None,
+            number=2,
+            task="reports",
+            description=CutText(text="what agents in reports do", cut=False),
+            metadata=MetadataInfo(
+                entries=[("suite", "nightly"), ("level", 2)], total=2
+            ),
+            tools=[
+                TaskToolInfo(name="bash", registry_name="reports/bash"),
+                TaskToolInfo(name="python", registry_name="reports/python"),
+            ],
+            tools_total=2,
+            samples=[
+                TaskSampleInfo(
+                    number=1,
+                    sample_id="first",
+                    description=CutText(text="what sample first is for", cut=False),
+                    input=CutText(text="the input of first", cut=False),
+                    details=True,
+                ),
+                TaskSampleInfo(
+                    number=2,
+                    sample_id="2",
+                    description=None,
+                    input=CutText(text="the input of 2", cut=False),
+                    details=True,
+                ),
+                TaskSampleInfo(
+                    number=3,
+                    sample_id="s" * MAX_TASK_NAME,
+                    description=CutText(text="d" * MAX_SUMMARY, cut=True),
+                    input=CutText(text="the input of " + "s" * 287, cut=True),
+                    details=True,
+                ),
+            ],
+            samples_total=3,
+        ),
+    )
+
+
+def test_a_tasks_page_cuts_what_is_long_and_says_so() -> None:
+    tasks = _tasks(
+        _task(
+            "long",
+            MAX_SAMPLES + 2,
+            task_description="d" * (MAX_TEXT + 1),
+            metadata={
+                "first": {"nested": [1, "two", None]},
+                "when": date(2026, 12, 26),
+                "long": "m" * MAX_METADATA,
+                "after": 1,
+            },
+            tools={f"tool_{n:04}": "t" * 300 for n in range(MAX_TOOLS + 1)},
+        ),
+        _task("plain", metadata={}, task_description=""),
+    )
+
+    long = read_task(tasks, 1).task
+    plain = read_task(tasks, 2).task
+
+    assert long is not None and plain is not None
+    assert long.description == CutText(text="d" * MAX_TEXT, cut=True)
+    # the entries that fit, in order, a value JSON has no form for as text
+    assert long.metadata == MetadataInfo(
+        entries=[("first", {"nested": [1, "two", None]}), ("when", "2026-12-26")],
+        total=4,
+    )
+    assert (len(long.tools), long.tools_total) == (MAX_TOOLS, MAX_TOOLS + 1)
+    assert long.tools[0].registry_name == "t" * MAX_TASK_NAME
+    assert (len(long.samples), long.samples_total) == (MAX_SAMPLES, MAX_SAMPLES + 2)
+    assert long.samples[-1].number == MAX_SAMPLES
+    # nothing given is shown as nothing
+    assert (plain.description, plain.metadata) == (None, None)
+
+
+@pytest.mark.parametrize("number", [3, 99])
+def test_a_number_no_task_has_answers_none(number: int) -> None:
+    tasks = _tasks(_task("audit", 1), _task("reports", 1))
+
+    assert read_task(tasks, number) == TaskResponse(since=SINCE, task=None)
+    assert read_task_sample(tasks, number, 1) == TaskSampleResponse(
+        since=SINCE,
+        registered="file",
+        task_number=number,
+        task_found=False,
+        task=None,
+        sample=None,
+    )
+
+
+def test_a_place_no_sample_has_answers_the_task_alone() -> None:
+    tasks = _tasks(_task("audit", 2))
+
+    assert read_task_sample(tasks, 1, 3) == TaskSampleResponse(
+        since=SINCE,
+        registered="file",
+        task_number=1,
+        task_found=True,
+        task="audit",
+        sample=None,
+    )
+
+
+def test_a_samples_page_shows_an_input_given_as_a_string() -> None:
+    tasks = _tasks(
+        _task(
+            "audit",
+            samples=[
+                _sample("first"),
+                _sample(7, sample_input="i" * (MAX_INPUT + 1), metadata={}),
+                _sample("empty", sample_input=""),
+            ],
+        )
+    )
+
+    assert read_task_sample(tasks, 1, 1) == TaskSampleResponse(
+        since=SINCE,
+        registered="file",
+        task_number=1,
+        task_found=True,
+        task="audit",
+        sample=TaskSampleDetail(
+            number=1,
+            sample_id="first",
+            details=True,
+            description=CutText(text="what sample first is for", cut=False),
+            input=CutText(text="the input of first", cut=False),
+            messages=None,
+            messages_total=0,
+            messages_cut=False,
+            metadata=MetadataInfo(entries=[("difficulty", "hard")], total=1),
+        ),
+    )
+    long = read_task_sample(tasks, 1, 2).sample
+    assert long is not None
+    assert (long.sample_id, long.metadata) == ("7", None)
+    assert long.input == CutText(text="i" * MAX_INPUT, cut=True)
+    empty = read_task_sample(tasks, 1, 3).sample
+    assert empty is not None and empty.input == CutText(text="", cut=False)
+
+
+def test_a_samples_page_shows_chat_messages_as_text() -> None:
+    messages = [
+        ChatMessageSystem(content="be careful"),
+        ChatMessageUser(
+            content=[
+                ContentText(text="what is in this picture?"),
+                ContentImage(image="data:image/png;base64,picture-marker"),
+            ]
+        ),
+        ChatMessageAssistant(
+            content="let me look",
+            tool_calls=[
+                ToolCall(
+                    id="call_1", function="describe", arguments={"arg": "arg-marker"}
+                )
+            ],
+        ),
+    ]
+    tasks = _tasks(_task("audit", samples=[_sample("chat", sample_input=messages)]))
+
+    sample = read_task_sample(tasks, 1, 1).sample
+
+    assert sample is not None
+    assert (sample.input, sample.messages_total, sample.messages_cut) == (
+        None,
+        3,
+        False,
+    )
+    assert sample.messages == [
+        TaskMessage(role="system", text="be careful"),
+        TaskMessage(role="user", text="what is in this picture?\n[image]"),
+        TaskMessage(role="assistant", text="let me look\n[tool call: describe]"),
+    ]
+    sent = sample.model_dump_json()
+    assert "picture-marker" not in sent and "arg-marker" not in sent
+
+
+def test_chat_messages_are_cut_over_all_of_them() -> None:
+    messages = [
+        ChatMessageUser(content="a" * (MAX_INPUT - 10)),
+        ChatMessageUser(content="b" * 30),
+        ChatMessageUser(content="c" * 30),
+    ]
+    many = [ChatMessageUser(content="m") for _ in range(MAX_MESSAGES + 5)]
+    tasks = _tasks(
+        _task(
+            "audit",
+            samples=[
+                _sample("long", sample_input=messages),
+                _sample("many", sample_input=many),
+            ],
+        )
+    )
+
+    long = read_task_sample(tasks, 1, 1).sample
+    counted = read_task_sample(tasks, 1, 2).sample
+
+    assert long is not None and long.messages is not None and long.messages_cut
+    assert [len(message.text) for message in long.messages] == [MAX_INPUT - 10, 10, 0]
+    assert counted is not None and counted.messages is not None
+    assert (len(counted.messages), counted.messages_total, counted.messages_cut) == (
+        MAX_MESSAGES,
+        MAX_MESSAGES + 5,
+        False,
+    )
+
+
+def test_a_tasks_file_is_listed_by_name_and_its_page_has_the_path(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "folder-marker"
+    folder.mkdir()
+    (folder / "file-marker.yaml").write_text(
+        "tasks:\n"
+        "  - task: audit\n"
+        "    task_description: read the ledger\n"
+        "    samples: [{sample_id: one, sample_input: begin}]\n"
+    )
+    tasks = FileTasks(read_tasks_folder(folder))
+
+    listed = json.dumps(
+        [
+            read_tasks(tasks).model_dump(mode="json"),
+            read_task_sample(tasks, 1, 1).model_dump(mode="json"),
+        ]
+    )
+
+    assert read_tasks(tasks).tasks[0].file == "file-marker.yaml"
+    found = read_task(tasks, 1).task
+    assert found is not None and found.file == "file-marker.yaml"
+    assert found.path == str(folder / "file-marker.yaml")
+    for kept_back in ["folder-marker", str(tmp_path)]:
+        assert kept_back not in listed
+
+
+def _app() -> Starlette:
+    return Starlette(routes=task_routes(_tasks(_task("audit", 2), _task("reports"))))
+
+
+def _read_second(tasks: FileTasks) -> BaseModel:
+    return read_task(tasks, 2)
+
+
+def _read_none(tasks: FileTasks) -> BaseModel:
+    return read_task(tasks, 9)
+
+
+def _read_sample(tasks: FileTasks) -> BaseModel:
+    return read_task_sample(tasks, 1, 2)
+
+
+def _read_no_sample(tasks: FileTasks) -> BaseModel:
+    return read_task_sample(tasks, 1, 3)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/tasks", read_tasks),
+        ("/task?number=2", _read_second),
+        ("/task?number=9", _read_none),
+        ("/task/sample?task=1&number=2", _read_sample),
+        ("/task/sample?number=2&task=1", _read_sample),
+        ("/task/sample?task=1&number=3", _read_no_sample),
+    ],
+)
+async def test_the_task_routes_answer_what_is_read(
+    path: str, expected: Callable[[FileTasks], BaseModel]
+) -> None:
+    tasks = _tasks(_task("audit", 2), _task("reports"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_app()), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}{path}")
+
+    assert answered.status_code == 200
+    assert answered.headers["cache-control"] == "no-store"
+    assert answered.json() == expected(tasks).model_dump(mode="json")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/task",
+        "/task?number=0",
+        "/task?number=one",
+        "/task?number=1&number=1",
+        "/task/sample",
+        "/task/sample?task=1",
+        "/task/sample?number=1",
+        "/task/sample?task=0&number=1",
+        "/task/sample?task=1&number=-1",
+        "/task/sample?task=1&task=1&number=1",
+        "/task/sample?task=1&number=1&number=2",
+        "/task/sample?task=audit&number=1",
+    ],
+)
+async def test_the_task_routes_refuse_what_is_no_number(path: str) -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_app()), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}{path}")
+
+    assert answered.status_code == 400
+    assert answered.headers["cache-control"] == "no-store"
+    error = ErrorResponse.model_validate(answered.json()).error
+    assert "number" in error and "audit" not in error
+
+
+ODD = {
+    "threshold": float("nan"),
+    "limits": {"most": float("inf"), date(2026, 12, 26): "a date for a key"},
+    "plain": [1, 2.5, True, None],
+    "when": date(2026, 12, 26),
+}
+# what a YAML file can hold that JSON can't carry
+
+
+def test_metadata_json_cannot_carry_is_given_as_text_in_the_order_given() -> None:
+    entries, total = metadata_entries(ODD)
+
+    assert total == 4
+    assert entries == [
+        ("threshold", "nan"),
+        ("limits", {"most": "inf", "2026-12-26": "a date for a key"}),
+        ("plain", [1, 2.5, True, None]),
+        ("when", "2026-12-26"),
+    ]
+    # and keys that read as numbers keep their place
+    assert [key for key, _ in metadata_entries({"b": 1, "10": 2, "a": 3})[0]] == [
+        "b",
+        "10",
+        "a",
+    ]
+
+
+def test_metadata_nested_too_deep_to_write_is_still_answered() -> None:
+    deep: list[object] = []
+    for _ in range(100_000):
+        deep = [deep]
+
+    entries, total = metadata_entries({"deep": deep, "after": 1})
+
+    assert total == 2 and entries[-1] == ("after", 1) and len(entries) <= 2
+
+
+def test_no_work_is_done_for_metadata_that_is_left_out() -> None:
+    entries, total = metadata_entries({"big": "x" * (MAX_METADATA + 1), "after": 1})
+
+    assert (entries, total) == ([], 2)
+
+
+@pytest.mark.anyio
+async def test_the_routes_answer_metadata_json_cannot_carry() -> None:
+    tasks = _tasks(_task("audit", samples=[_sample("one", metadata=ODD)], metadata=ODD))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=Starlette(routes=task_routes(tasks))),
+        base_url="http://sidecar",
+    ) as client:
+        task = await client.get(f"{API_PREFIX}/task?number=1")
+        sample = await client.get(f"{API_PREFIX}/task/sample?task=1&number=1")
+
+    assert (task.status_code, sample.status_code) == (200, 200)
+    expected = [
+        ["threshold", "nan"],
+        ["limits", {"most": "inf", "2026-12-26": "a date for a key"}],
+        ["plain", [1, 2.5, True, None]],
+        ["when", "2026-12-26"],
+    ]
+    assert task.json()["task"]["metadata"]["entries"] == expected
+    assert sample.json()["sample"]["metadata"]["entries"] == expected
+
+
+def test_an_input_of_no_messages_is_given_as_none_of_them() -> None:
+    tasks = _tasks(_task("audit", samples=[_sample("one", sample_input=[])]))
+
+    sample = read_task_sample(tasks, 1, 1).sample
+
+    assert sample is not None
+    assert (sample.input, sample.messages, sample.messages_total) == (None, [], 0)
+
+
+@pytest.mark.anyio
+async def test_what_is_shown_of_a_file_task_is_made_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_sentinel.sidecar import _ui_api
+
+    made: list[str] = []
+    entries = _ui_api.metadata_entries
+
+    def counted(metadata: Any) -> Any:
+        made.append("metadata")
+        return entries(metadata)
+
+    monkeypatch.setattr(_ui_api, "metadata_entries", counted)
+    app = Starlette(routes=task_routes(_tasks(_task("audit", 2))))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        for _ in range(3):
+            await client.get(f"{API_PREFIX}/tasks")
+            await client.get(f"{API_PREFIX}/task?number=1")
+            await client.get(f"{API_PREFIX}/task/sample?task=1&number=2")
+            # a number no task has is answered, and nothing is kept of it
+            assert (await client.get(f"{API_PREFIX}/task?number=7")).json()[
+                "task"
+            ] is None
+            assert (
+                await client.get(f"{API_PREFIX}/task/sample?task=1&number=9")
+            ).json()["sample"] is None
+
+    # the task's metadata once, and the sample's once
+    assert made == ["metadata", "metadata"]
+
+
+def _kept(
+    eval_id: str,
+    task: str,
+    ids: list[str | int],
+    *,
+    held: list[SampleFacts] | None = None,
+    **changes: Any,
+) -> KeptTask:
+    registered = RegisteredTask(
+        TaskRegistration.model_validate(
+            {
+                "task": task,
+                "task_description": f"what agents in {task} do",
+                "metadata": {"suite": "nightly"},
+                "sample_ids": ids,
+                "epochs": 2,
+                **changes,
+            }
+        )
+    )
+    for facts in held or []:
+        registered.samples[facts.sample_id] = facts
+    return KeptTask(eval_id=eval_id, task=task, registered=registered)
+
+
+def test_an_evals_task_is_listed_after_the_files_with_a_number_it_keeps() -> None:
+    tasks = _tasks(_task("audit", 1))
+    evals = EvalTasks()
+    first = _kept("eval-one", "weather", ["a", "b"])
+    second = _kept("eval-two", "weather", [1], task_description=None)
+
+    listed = read_tasks(tasks, evals, [first, second], 12.0)
+    # one registration gone, and another made: the first keeps its number, and
+    # the number of the one that went is given to no other
+    third = _kept("eval-three", "inbox", [])
+    later = read_tasks(tasks, evals, [third, first], 12.0)
+
+    assert listed.since == datetime.fromtimestamp(12.0, timezone.utc)
+    assert (listed.total, listed.eval_total) == (1, 2)
+    assert listed.tasks[1:] == [
+        ListedTask(
+            registered="eval",
+            number=1,
+            task="weather",
+            eval_id="eval-one",
+            file=None,
+            description=CutText(text="what agents in weather do", cut=False),
+            samples=2,
+            tools=None,
+            epochs=2,
+        ),
+        ListedTask(
+            registered="eval",
+            number=2,
+            task="weather",
+            eval_id="eval-two",
+            file=None,
+            description=None,
+            samples=1,
+            tools=None,
+            epochs=2,
+        ),
+    ]
+    assert [(row.number, row.task) for row in later.tasks[1:]] == [
+        (1, "weather"),
+        (3, "inbox"),
+    ]
+    assert read_eval_task(evals, [third, first], 2).task is None
+
+
+def test_an_evals_task_whose_name_or_id_is_no_name_is_listed_without_it() -> None:
+    evals = EvalTasks()
+    odd = _kept(
+        "<script>alert(1)</script>", "../../etc/passwd", ["a"], task_description=None
+    )
+
+    row = read_tasks(_tasks(), evals, [odd]).tasks[0]
+    page = read_eval_task(evals, [odd], 1).task
+    sample = read_eval_task_sample(evals, [odd], 1, 1)
+
+    assert (row.task, row.eval_id) == (None, None)
+    assert page is not None and (page.task, page.eval_id) == (None, None)
+    assert (sample.task_found, sample.task) == (True, None)
+    sent = json.dumps(
+        [
+            each.model_dump(mode="json")
+            for each in [
+                read_tasks(_tasks(), evals, [odd]),
+                read_eval_task(evals, [odd], 1),
+                sample,
+            ]
+        ]
+    )
+    assert "passwd" not in sent and "alert" not in sent
+
+
+def test_an_evals_tasks_page_shows_its_registration_and_which_samples_are_held() -> (
+    None
+):
+    evals = EvalTasks()
+    kept = _kept(
+        "eval-one",
+        "weather",
+        ["oslo", 7, "lagos"],
+        held=[_sample("oslo"), _sample("added", sample_description=None)],
+    )
+    # one a sample's own registration added
+    kept.registered.sample_ids.add("added")
+
+    page = read_eval_task(evals, [kept], 1, 5.0)
+
+    assert page == TaskResponse(
+        since=datetime.fromtimestamp(5.0, timezone.utc),
+        task=TaskDetail(
+            registered="eval",
+            number=1,
+            task="weather",
+            eval_id="eval-one",
+            file=None,
+            path=None,
+            description=CutText(text="what agents in weather do", cut=False),
+            metadata=MetadataInfo(entries=[("suite", "nightly")], total=1),
+            tools=[],
+            tools_total=0,
+            epochs=2,
+            samples=[
+                TaskSampleInfo(
+                    number=1,
+                    sample_id="oslo",
+                    description=CutText(text="what sample oslo is for", cut=False),
+                    input=CutText(text="the input of oslo", cut=False),
+                    details=True,
+                ),
+                TaskSampleInfo(
+                    number=2,
+                    sample_id="7",
+                    description=None,
+                    input=None,
+                    details=False,
+                ),
+                TaskSampleInfo(
+                    number=3,
+                    sample_id="lagos",
+                    description=None,
+                    input=None,
+                    details=False,
+                ),
+                TaskSampleInfo(
+                    number=4,
+                    sample_id="added",
+                    description=None,
+                    input=CutText(text="the input of added", cut=False),
+                    details=True,
+                ),
+            ],
+            samples_total=4,
+        ),
+    )
+
+
+def test_an_evals_sample_shows_its_details_only_while_they_are_held() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", ["oslo", 7], held=[_sample("oslo")])
+
+    held = read_eval_task_sample(evals, [kept], 1, 1)
+    freed = read_eval_task_sample(evals, [kept], 1, 2)
+    no_sample = read_eval_task_sample(evals, [kept], 1, 3)
+    no_task = read_eval_task_sample(evals, [kept], 4, 1)
+
+    assert held.sample == TaskSampleDetail(
+        number=1,
+        sample_id="oslo",
+        details=True,
+        description=CutText(text="what sample oslo is for", cut=False),
+        input=CutText(text="the input of oslo", cut=False),
+        messages=None,
+        messages_total=0,
+        messages_cut=False,
+        metadata=MetadataInfo(entries=[("difficulty", "hard")], total=1),
+    )
+    assert (held.registered, held.task_found, held.task) == ("eval", True, "weather")
+    assert freed.sample == TaskSampleDetail(
+        number=2,
+        sample_id="7",
+        details=False,
+        description=None,
+        input=None,
+        messages=None,
+        messages_total=0,
+        messages_cut=False,
+        metadata=None,
+    )
+    assert (no_sample.task_found, no_sample.sample) == (True, None)
+    assert (no_task.task_found, no_task.task, no_task.sample) == (False, None, None)
+
+
+def test_an_evals_tasks_page_lists_no_more_samples_than_the_most() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", list(range(MAX_SAMPLES + 3)))
+
+    page = read_eval_task(evals, [kept], 1).task
+
+    assert page is not None
+    assert (len(page.samples), page.samples_total) == (MAX_SAMPLES, MAX_SAMPLES + 3)
+
+
+@pytest.mark.anyio
+async def test_the_eval_task_routes_answer_what_the_server_holds_when_asked() -> None:
+    held: list[KeptTask] = []
+    app = Starlette(routes=task_routes(_tasks(_task("audit")), lambda: held, 30.0))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        before = (await client.get(f"{API_PREFIX}/tasks")).json()
+        held.append(_kept("eval-one", "weather", ["oslo"], held=[_sample("oslo")]))
+        listed = (await client.get(f"{API_PREFIX}/tasks")).json()
+        page = await client.get(f"{API_PREFIX}/eval-task?number=1")
+        sample = await client.get(f"{API_PREFIX}/eval-task/sample?task=1&number=1")
+        bad = await client.get(f"{API_PREFIX}/eval-task/sample?task=1")
+        held.clear()
+        gone = (await client.get(f"{API_PREFIX}/eval-task?number=1")).json()
+
+    assert (before["eval_total"], listed["eval_total"]) == (0, 1)
+    assert [row["registered"] for row in listed["tasks"]] == ["file", "eval"]
+    assert listed["since"] == "1970-01-01T00:00:30Z"
+    assert page.headers["cache-control"] == "no-store"
+    assert page.json()["task"]["task"] == "weather"
+    assert sample.json()["sample"]["input"] == {
+        "text": "the input of oslo",
+        "cut": False,
+    }
+    assert bad.status_code == 400
+    assert gone["task"] is None
+
+
+@pytest.mark.anyio
+async def test_a_registered_evals_task_is_shown_without_its_token_or_its_runs() -> None:
+    handler = Handler(weather_rule())
+    await handler.register_task(
+        "eval_789",
+        TaskRegistration(
+            task="philadelphia",
+            task_description="report the weather",
+            metadata={"note": "nightly"},
+            sample_ids=["sample-one", 2],
+            epochs=3,
+        ),
+        token="the-evals-own-secret",
+    )
+    await handler.complete_registration(
+        "eval_789", "philadelphia", _sample("sample-one"), "run_uuid_1"
+    )
+    evals = EvalTasks()
+    kept = handler.held_tasks()[1]
+
+    page = read_eval_task(evals, kept, 1).task
+    sample = read_eval_task_sample(evals, kept, 1, 1).sample
+    sent = json.dumps(
+        [
+            each.model_dump(mode="json")
+            for each in [
+                read_tasks(_tasks(), evals, kept),
+                read_eval_task(evals, kept, 1),
+                read_eval_task_sample(evals, kept, 1, 1),
+                read_eval_task_sample(evals, kept, 1, 2),
+            ]
+        ]
+    )
+
+    assert page is not None
+    assert (page.task, page.eval_id, page.epochs) == ("philadelphia", "eval_789", 3)
+    assert [(row.sample_id, row.details) for row in page.samples] == [
+        ("sample-one", True),
+        ("2", False),
+    ]
+    assert sample is not None and sample.input == CutText(
+        text="the input of sample-one", cut=False
+    )
+    for kept_back in ["the-evals-own", "run_uuid_1"]:
+        assert kept_back not in sent
+
+
+HUGE = 10**400
+# a whole number an eval may send that no browser reads as a number
+
+
+def test_a_number_too_large_for_a_browser_is_never_sent_as_a_number() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", ["a"], epochs=HUGE, metadata={"n": HUGE})
+
+    listed = read_tasks(_tasks(), evals, [kept]).tasks[0]
+    page = read_eval_task(evals, [kept], 1).task
+
+    assert listed.epochs is None
+    assert page is not None and page.epochs is None
+    assert page.metadata == MetadataInfo(entries=[("n", str(HUGE))], total=1)
+    # and what is sent reads in a browser, which reads no number this large
+    sent = json.dumps(read_tasks(_tasks(), evals, [kept]).model_dump(mode="json"))
+    assert "1" + "0" * 30 not in sent
+
+
+def test_metadata_too_large_to_show_is_left_out_without_being_read() -> None:
+    class Counted(list[int]):
+        read = 0
+
+        def __iter__(self) -> Iterator[int]:
+            for each in super().__iter__():
+                Counted.read += 1
+                yield each
+
+    big = Counted(range(10 * MAX_METADATA))
+
+    entries, total = metadata_entries({"big": big, "after": 1})
+
+    assert (entries, total) == ([], 2)
+    assert Counted.read <= MAX_METADATA + 1
+
+
+def test_no_more_of_a_message_is_read_than_is_shown() -> None:
+    message = ChatMessageUser(content=[ContentText(text="x" * 10) for _ in range(5000)])
+
+    text, left_out = message_text(message, 25)
+
+    assert (text, left_out) == ("x" * 10 + "\n" + "x" * 10 + "\n" + "x" * 3, True)
+    # a message of more parts than are read says some were left out
+    short = ChatMessageUser(content=[ContentText(text="") for _ in range(5000)])
+    assert message_text(short, 25) == ("", True)
+
+
+def test_an_evals_samples_are_put_in_order_once_for_a_registration() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", ["b", "a"])
+    evals.read([kept])
+
+    first = evals.sample_ids(1, kept.registered)
+    again = evals.sample_ids(1, kept.registered)
+    kept.registered.sample_ids.add("c")
+    grown = evals.sample_ids(1, kept.registered)
+    other = _kept("eval-one", "weather", ["z"])
+
+    assert first == ["b", "a"] and again is first
+    assert grown == ["b", "a", "c"]
+    assert evals.sample_ids(1, other.registered) == ["z"]
+
+
+@pytest.mark.parametrize(
+    ("number", "read", "capped"),
+    [
+        (7, 7, 7),
+        (2**53 - 1, 2**53 - 1, 2**53 - 1),
+        (2**53, None, 2**53 - 1),
+        (-HUGE, None, -(2**53 - 1)),
+    ],
+)
+def test_a_whole_number_is_sent_only_as_a_browser_reads_it(
+    number: int, read: int | None, capped: int
+) -> None:
+    assert (browser_int(number), capped_int(number)) == (read, capped)
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("", None),
+        ([], None),
+        ("short", ("short", False)),
+        ("x" * (MAX_PREVIEW + 1), ("x" * MAX_PREVIEW, True)),
+        (
+            [ChatMessageSystem(content="be careful"), ChatMessageUser(content="go")],
+            ("be careful\ngo", False),
+        ),
+        (
+            [ChatMessageUser(content="a" * MAX_PREVIEW), ChatMessageUser(content="b")],
+            ("a" * MAX_PREVIEW, True),
+        ),
+        (
+            [ChatMessageUser(content="")] * (MAX_PREVIEW_MESSAGES + 1),
+            None,
+        ),
+        (
+            [ChatMessageUser(content="m")] * (MAX_PREVIEW_MESSAGES + 1),
+            ("\n".join(["m"] * MAX_PREVIEW_MESSAGES), True),
+        ),
+    ],
+)
+def test_a_samples_input_is_previewed_as_its_first_text(
+    given: Any, expected: tuple[str, bool] | None
+) -> None:
+    assert input_preview(_sample("one", sample_input=given)) == expected

@@ -88,9 +88,17 @@ API = [
     "/api/in-flight",
     "/api/calls",
     "/api/decisions",
+    "/api/sessions",
+    "/api/session?number=1",
+    "/api/calls/recent",
     "/api/monitors",
     "/api/model-roles",
     "/api/endpoints",
+    "/api/tasks",
+    "/api/task?number=1",
+    "/api/task/sample?task=1&number=1",
+    "/api/eval-task?number=1",
+    "/api/eval-task/sample?task=1&number=1",
 ]
 
 
@@ -158,7 +166,9 @@ async def _raw(
     headers: dict[str, str] | None = None,
     hosts: Sequence[bytes] = (b"sidecar",),
 ) -> tuple[int, dict[str, str], bytes]:
-    # as a server sends it: `path` percent-decoded but not normalised, `raw_path` as received
+    # as a server sends it: `path` percent-decoded but not normalised, `raw_path`
+    # as received, and what follows a `?` apart from both
+    raw_path, _, query = raw_path.partition(b"?")
     scope: dict[str, Any] = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -167,7 +177,7 @@ async def _raw(
         "scheme": "http",
         "path": unquote(raw_path.decode("ascii")),
         "raw_path": raw_path,
-        "query_string": b"",
+        "query_string": query,
         "root_path": "",
         "headers": [(b"host", host) for host in hosts]
         + [(k.encode(), v.encode()) for k, v in (headers or {}).items()],
@@ -703,6 +713,11 @@ _PATHS = [
     ("GET", "/api/in-flight"),
     ("GET", "/api/calls"),
     ("GET", "/api/decisions"),
+    ("GET", "/api/sessions"),
+    ("GET", "/api/session?number=1"),
+    ("GET", "/api/sample?number=1"),
+    ("GET", "/api/call?number=1"),
+    ("GET", "/api/calls/recent"),
     ("GET", "/api/monitors"),
     ("GET", "/api/model-roles"),
     ("GET", "/api/endpoints"),
@@ -1471,3 +1486,24 @@ async def test_the_ui_counts_no_call_to_an_endpoint_of_another_host(
 
     assert answered.status_code == 200
     assert answered.json() == {"since": "2026-01-02T03:04:05Z", "endpoints": None}
+
+
+@pytest.mark.anyio
+async def test_every_answer_that_gives_a_number_began_at_one_instant(
+    open_app: Starlette,
+) -> None:
+    # a server that started again numbers from 1 again, and the app tells it by
+    # the `since` of any one of these: so they must all be the same
+    async with _client(open_app, base_url=LOCAL) as client:
+        since = {
+            path: (await client.get(path)).json()["since"]
+            for path in (
+                "/api/sessions",
+                "/api/session?number=1",
+                "/api/calls/recent",
+                "/api/sample?number=1",
+                "/api/call?number=1",
+            )
+        }
+
+    assert len(set(since.values())) == 1, since

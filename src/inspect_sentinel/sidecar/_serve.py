@@ -1341,9 +1341,18 @@ _UI_POLLED = frozenset(
         API_PREFIX + "/status",
         API_PREFIX + "/in-flight",
         API_PREFIX + "/calls",
+        API_PREFIX + "/decisions",
+        API_PREFIX + "/sessions",
+        API_PREFIX + "/session",
+        API_PREFIX + "/sample",
+        API_PREFIX + "/call",
+        API_PREFIX + "/calls/recent",
         API_PREFIX + "/monitors",
         API_PREFIX + "/model-roles",
         API_PREFIX + "/endpoints",
+        API_PREFIX + "/tasks",
+        API_PREFIX + "/eval-task",
+        API_PREFIX + "/eval-task/sample",
     }
 )
 

@@ -252,7 +252,7 @@ def read_settings(
         certificate_expires=tls.cert_expires if tls is not None else None,
         process=read_process(handler, start, started, given.command_line),
         sentinel=read_sentinel(handler, start),
-        model_roles=read_model_roles(start),
+        model_roles=read_model_roles(handler, start),
         generate_config=read_generate_config(handler),
         endpoints=read_endpoints(start),
     )

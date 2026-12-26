@@ -9,6 +9,7 @@ from inspect_ai._util.registry import (
     registry_unqualified_name,
 )
 from inspect_ai.log import SentinelConfig, SentinelEntry
+from inspect_ai.model import GenerateConfig
 
 from .._config import config_name
 from .._decorators import CHILDREN_ATTR, watched_stages
@@ -226,18 +227,33 @@ def _stages(instance: object) -> list[StageName]:
     return [stage for step, stage in _STAGES.items() if step in watched]
 
 
-def read_model_roles(start: Mapping[str, Any]) -> list[ModelRoleInfo] | None:
+def read_model_roles(
+    handler: Handler, start: Mapping[str, Any]
+) -> list[ModelRoleInfo] | None:
     roles: dict[str, str] | None = start["settings"]["model_roles"]
     if roles is None:
         return None
-    return [ModelRoleInfo(role=role, model=model) for role, model in roles.items()]
+    host = handler.host
+    own = host.role_settings if isinstance(host, SidecarHost) else None
+    return [
+        ModelRoleInfo(
+            role=role,
+            model=model,
+            settings=_generate_settings(own[role]) if own is not None else None,
+        )
+        for role, model in roles.items()
+    ]
 
 
 def read_generate_config(handler: Handler) -> list[GenerateSettingInfo] | None:
     host = handler.host
     if not isinstance(host, SidecarHost):
         return None
-    given = host.generate_config.model_dump(mode="json", exclude_none=True)
+    return _generate_settings(host.generate_config)
+
+
+def _generate_settings(config: GenerateConfig) -> list[GenerateSettingInfo]:
+    given = config.model_dump(mode="json", exclude_none=True)
     return [_generate_setting(key, value) for key, value in given.items()]
 
 

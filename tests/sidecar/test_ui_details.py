@@ -100,7 +100,7 @@ def test_the_right_column_is_what_the_start_entry_records(
         "    monitor: mockllm/model\n"
         "    grader:\n"
         "      model: mockllm/other\n"
-        "      config: {timeout: 30}\n"
+        "      config: {timeout: 30, extra_headers: {x-grader: grader-secret}}\n"
         "  generate_config:\n"
         "    adaptive_connections: {max: 50}\n"
         "    max_retries: 3\n"
@@ -167,10 +167,19 @@ def test_the_right_column_is_what_the_start_entry_records(
         entry["params"] for entry in recorded["gate"]["monitors"]
     ]
 
+    # a role's own settings only, with a header by name and never its value
     assert answered["model_roles"] == [
-        {"role": "monitor", "model": "mockllm/model"},
-        {"role": "grader", "model": "mockllm/other"},
+        {"role": "monitor", "model": "mockllm/model", "settings": []},
+        {
+            "role": "grader",
+            "model": "mockllm/other",
+            "settings": [
+                {"key": "timeout", "value": 30, "withheld": False},
+                {"key": "extra_headers", "value": ["x-grader"], "withheld": False},
+            ],
+        },
     ]
+    assert "grader-secret" not in json.dumps(answered)
     assert {role["role"]: role["model"] for role in answered["model_roles"]} == (
         start["settings"]["model_roles"]
     )
@@ -245,7 +254,7 @@ def test_started_from_python_everything_but_the_command_line_is_sent(
             ("weather_rule", "protocol", ["tool_call"]),
         ]
         assert answered["model_roles"] == [
-            {"role": "monitor", "model": "mockllm/model"}
+            {"role": "monitor", "model": "mockllm/model", "settings": []}
         ]
         assert answered["generate_config"] == []
         assert [endpoint["name"] for endpoint in answered["endpoints"]] == [

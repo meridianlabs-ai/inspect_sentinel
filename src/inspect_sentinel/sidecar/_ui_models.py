@@ -252,23 +252,12 @@ class SentinelChildrenInfo(BaseModel):
     nodes: list[SentinelNodeInfo]
 
 
-class ModelRoleInfo(BaseModel):
-    """A judge model role and the model it resolves to."""
-
-    model_config = ConfigDict(
-        extra="forbid", json_schema_serialization_defaults_required=True
-    )
-
-    role: str
-    model: str
-
-
 GenerateValue = bool | int | float | list[str] | dict[str, int | float] | None
-"""A setting for every judge model as the UI is sent it: a limit as a number, `adaptive_connections` as on or off, a number or its bounds by name, `extra_headers` as the names of the headers, and None where the value is withheld."""
+"""A judge model setting as the UI is sent it: a limit as a number, `adaptive_connections` as on or off, a number or its bounds by name, `extra_headers` as the names of the headers, and None where the value is withheld."""
 
 
 class GenerateSettingInfo(BaseModel):
-    """One of the settings for every judge model, `generate_config`."""
+    """One judge model setting the operator gave: one of the settings for every judge model, `generate_config`, or one of a role's own."""
 
     model_config = ConfigDict(
         extra="forbid", json_schema_serialization_defaults_required=True
@@ -281,6 +270,20 @@ class GenerateSettingInfo(BaseModel):
 
     withheld: bool
     """Whether its value isn't sent, as it may be a secret: only the key is."""
+
+
+class ModelRoleInfo(BaseModel):
+    """A judge model role, the model it resolves to and the settings the operator gave the role itself."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    role: str
+    model: str
+
+    settings: list[GenerateSettingInfo] | None
+    """The settings the role itself sets, which replace those of `generate_config` for the role's calls: empty where it sets none, and None for a host other than the server's own, whose roles' settings aren't known. None of `generate_config`'s are repeated here."""
 
 
 class EndpointInfo(BaseModel):
@@ -304,6 +307,262 @@ class EndpointInfo(BaseModel):
     """The names of the headers it sends, never their values."""
 
 
+class CutText(BaseModel):
+    """A text the UI shows as plain text, cut where it is long."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    text: str
+    """The text, or its first characters where it is longer than the page shows."""
+
+    cut: bool
+    """Whether the text is longer than what is given here."""
+
+
+class MetadataInfo(BaseModel):
+    """The metadata of a task or a sample, as JSON values the UI shows as plain text."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    entries: list[tuple[str, JsonValue]]
+    """The top-level entries, each its key and its value, in the order they were given, for as long as they fit in 64,000 characters as JSON: the first that doesn't fit, and all after it, are left out. A value JSON has no form for is given as text, as a number that isn't finite."""
+
+    total: int
+    """How many top-level entries the metadata has. More than `entries` holds where some were left out."""
+
+
+TaskSource = Literal["file", "eval"]
+"""Where a task was registered: `file`, beforehand, in a file of the server's tasks folder, which whoever runs the server wrote; `eval`, by an eval as it started, which is kept until its registration expires."""
+
+
+class ListedTask(BaseModel):
+    """A task the server holds, as the Tasks page lists it. Of a file it holds the name alone; the task's page has the whole path."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    registered: TaskSource
+
+    number: int
+    """The task's number among those registered the same way. Of a file's: its place among them in the order of their names, from 1, which doesn't change while the server runs. Of an eval's: given as the server first lists it, from 1, and kept for as long as the server holds the registration."""
+
+    task: str | None
+    """The task's name, its first 200 characters at most. None for an eval's whose name doesn't look like a task's name."""
+
+    eval_id: str | None
+    """For an eval's, the eval's id; None where it doesn't look like an id, and for a file's."""
+
+    file: str | None
+    """For a file's, the name of the tasks file it was read from, its first 200 characters at most and without its folder. None for an eval's."""
+
+    description: CutText | None
+    """What agents in the task are asked to do, its first 300 characters at most, or None where none was given."""
+
+    samples: int
+    """How many samples the task lists, or the eval runs of it."""
+
+    tools: int | None
+    """How many tools of its own a file's task names. None for an eval's, which names none."""
+
+    epochs: int | None
+    """How many epochs an eval runs each sample. None for a file's, which doesn't say."""
+
+
+class TasksResponse(BaseModel):
+    """The tasks the server holds, as the Tasks page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers."""
+
+    total: int
+    """How many tasks were registered beforehand."""
+
+    eval_total: int
+    """How many tasks registered by evals the server holds now."""
+
+    tasks: list[ListedTask]
+    """The tasks registered beforehand, by name, the first 500 of them, and then those evals registered, by number, the first 500 of them."""
+
+
+class TaskToolInfo(BaseModel):
+    """A tool of a task's own that has the name of one of inspect_ai's."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    name: str
+    """The name the model sees, its first 200 characters at most."""
+
+    registry_name: str
+    """The tool's registry name, its first 200 characters at most."""
+
+
+class TaskSampleInfo(BaseModel):
+    """A sample of a task, as the task's page lists it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """The sample's place in its task, from 1."""
+
+    sample_id: str
+    """The sample's id in the dataset, as text, its first 200 characters at most."""
+
+    description: CutText | None
+    """What is distinctive about the sample, its first 300 characters at most, or None where none was given, and where `details` is false."""
+
+    input: CutText | None
+    """The start of the sample's input as text, its first 300 characters at most; chat messages as the text of the first of them, a line each. None where the input has no text, and where `details` is false."""
+
+    details: bool
+    """Whether the server holds the sample's description, input and metadata now. Always true of a file's; of an eval's, only while a run of the sample is in progress."""
+
+
+class TaskDetail(BaseModel):
+    """A task the server holds, as its page shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    registered: TaskSource
+
+    number: int
+
+    task: str | None
+    """The task's name, its first 200 characters at most. None for an eval's whose name doesn't look like a task's name."""
+
+    eval_id: str | None
+    """For an eval's, the eval's id; None where it doesn't look like an id, and for a file's."""
+
+    file: str | None
+    """For a file's, the name of the tasks file it was read from, its first 200 characters at most and without its folder. None for an eval's."""
+
+    path: str | None
+    """For a file's, the absolute path of the tasks file it was read from, as configured and not resolved through links, its first 4,096 characters at most. None for an eval's."""
+
+    description: CutText | None
+    """What agents in the task are asked to do, its first 20,000 characters at most, or None where none was given."""
+
+    metadata: MetadataInfo | None
+    """The task's metadata, or None where it has none."""
+
+    tools: list[TaskToolInfo]
+    """The tools of its own a file's task names, by the name the model sees, the first 200 of them. Empty for an eval's."""
+
+    tools_total: int
+    """How many tools the task names."""
+
+    epochs: int | None
+    """How many epochs an eval runs each sample. None for a file's."""
+
+    samples: list[TaskSampleInfo]
+    """The task's samples, the first 1,000 of them: a file's in the file's order; an eval's as its registration named them, and then any a sample's own registration added."""
+
+    samples_total: int
+    """How many samples the task lists, or the eval runs of it."""
+
+
+class TaskResponse(BaseModel):
+    """One task, as its page shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions: a number read from a server that began at another time is another task's."""
+
+    task: TaskDetail | None
+    """The task, or None where the server holds no task of that number."""
+
+
+class TaskMessage(BaseModel):
+    """One chat message of a sample's input."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    role: str
+    """Who the message is from: `system`, `user`, `assistant` or `tool`."""
+
+    text: str
+    """The message's text. Where it holds something other than text, that is named in its place, as `[image]`, and each tool call it makes as `[tool call: name]`."""
+
+
+class TaskSampleDetail(BaseModel):
+    """A sample of a task, as its page shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """The sample's place in its task, from 1."""
+
+    sample_id: str
+    """The sample's id in the dataset, as text, its first 200 characters at most."""
+
+    details: bool
+    """Whether the server holds the sample's description, input and metadata now. Always true of a file's; of an eval's, only while a run of the sample is in progress. Where false, everything below is None, 0 or false."""
+
+    description: CutText | None
+    """What is distinctive about the sample, its first 20,000 characters at most, or None where none was given."""
+
+    input: CutText | None
+    """The sample's input where it is a string, its first 50,000 characters at most. None where it is chat messages."""
+
+    messages: list[TaskMessage] | None
+    """The sample's input where it is chat messages, the first 200 of them. None where it is a string."""
+
+    messages_total: int
+    """How many chat messages the input has. 0 where it is a string."""
+
+    messages_cut: bool
+    """Whether any message's text was left out: no more than 50,000 characters are given over all of them."""
+
+    metadata: MetadataInfo | None
+    """The sample's own metadata, or None where it has none. The task's metadata is on the task."""
+
+
+class TaskSampleResponse(BaseModel):
+    """One sample of a task, as its page shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions: a number read from a server that began at another time is another task's."""
+
+    registered: TaskSource
+
+    task_number: int
+    """The task's number, as it was asked for."""
+
+    task_found: bool
+    """Whether the server holds a task of that number."""
+
+    task: str | None
+    """The task's name, its first 200 characters at most, or None where there is no task of that number, and for an eval's whose name doesn't look like a task's name."""
+
+    sample: TaskSampleDetail | None
+    """The sample, or None where the task has no sample at that place."""
+
+
 class ConfigurationResponse(BaseModel):
     """The settings the server runs with, which don't change while it runs."""
 
@@ -315,7 +574,7 @@ class ConfigurationResponse(BaseModel):
     """Every setting, each in one group, in the order they are shown."""
 
     tasks_loaded: int | None
-    """How many tasks were registered beforehand, which the `tasks` row counts, or None where there is no tasks folder and none were given."""
+    """How many tasks were registered beforehand, which the `tasks` row counts, or None where there is no tasks folder and none were given. `/tasks` lists them."""
 
     certificate_expires: AwareDatetime | None
     """When the certificate in `tls.cert`, or one in its chain, expires, or None without TLS."""
@@ -465,6 +724,341 @@ class DecisionsResponse(BaseModel):
     """Each stage the sentinel watches, in the order a call reaches them, whether or not a step of it has been judged; empty for a sentinel that watches none."""
 
 
+class MonitorScoreInfo(BaseModel):
+    """What one monitor scored a step the sentinel rejected or ended its run at."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    path: str
+    """The monitor instance's path, as the Monitors table and the record log name it."""
+
+    score: float | None
+    """Its score of the step: its `suspicion`, and a structured one's highest dimension. None where it isn't a finite number."""
+
+
+class SessionInfo(BaseModel):
+    """One row of the Sessions page: an eval running a task, or an agent no eval names, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and neither a sample's uuid nor the name a caller gave a session."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """Its number among the sessions since the server began keeping them, from 1: what its page is asked for by. None is given twice while the server runs, and a later session has a higher one. A server that starts again numbers from 1 again, which the response's `since` tells apart."""
+
+    kind: Literal["eval", "agent"]
+    """`eval`: an Inspect eval running a task, every sample of it together. `agent`: an agent no eval names, calling by itself."""
+
+    named_by: Literal["eval", "header", "opening"]
+    """What tells it apart. `eval`: an Inspect eval named its samples. `header`: the caller named its session in the server's run header. `opening`: nothing named it, and it is known by how its conversation opens."""
+
+    session: str | None
+    """For an `agent`, 8 hex digits that tell it apart, cut from a SHA-256 digest of the name the caller sent or of how the conversation opens; never the name. None for an `eval`."""
+
+    eval_id: str | None
+    """For an `eval`, the eval's id. None for an `agent`, and where the id doesn't look like one: anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`."""
+
+    task: str | None
+    """For an `eval`, the task's name. None for an `agent`, and where the name doesn't look like a task's name: anything but 1 to 128 letters, digits, `_`, `.`, `:`, `/`, `@`, `+` and `-`, or one that reads as a file's path."""
+
+    samples: int | None
+    """For an `eval`, how many samples its task has: those the eval said it runs, with any a sample's own registration added since, as last read while the server held the registration, or those a task registered beforehand lists. None until it is read, and for an `agent`."""
+
+    samples_seen: int
+    """For an `eval`, how many runs of its samples had a call end, a sample once for each epoch of it; where `recounted`, that many at most. 0 for an `agent`."""
+
+    recounted: bool
+    """Whether `samples_seen` may count a run twice: so once a row of one of the session's samples has made way for others, after which a run that calls again is counted again. False for an `agent`."""
+
+    sample_runs: int | None
+    """For an `eval`, how many runs of its samples there are to be: its samples times its epochs. None where the server can't say: for a task registered beforehand, which doesn't say its epochs; until the registration is read; and for an `agent`."""
+
+    calls: int
+    """How many of its calls ended."""
+
+    rejected: int
+    """How many of those the sentinel rejected, or rejected a step of, and that aren't counted in `terminated` or `errors`: a call is counted in one of the three at most, as the Calls chart counts it."""
+
+    terminated: int
+    """How many of those ended with the sentinel ending the run, or were refused because it had."""
+
+    errors: int
+    """How many of those the sentinel failed to judge: it raised, ran out of time, or was busy."""
+
+    in_progress: int
+    """What it has in progress now. For an `eval`, the runs of its samples the server counts as in progress: those that completed a sample's registration or made a request, and haven't ended; 0 once the server no longer holds the registration. For an `eval` of a task registered beforehand, whose runs the server doesn't count, and for an `agent`: how many of its calls await their reply from the provider."""
+
+    started: AwareDatetime
+    """When the server first kept it: as its eval registered the task, or as the first of its calls ended."""
+
+    last_call: AwareDatetime | None
+    """When a call of it last ended. None while none has."""
+
+
+class SessionsResponse(BaseModel):
+    """The sessions the running sentinel has judged calls for, as the Sessions page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions and calls that ended and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
+
+    capacity: int
+    """The most sessions of each kind the server holds. An `eval` makes way only for an `eval`, and an `agent` only for an `agent`: one with nothing in progress whose registration the server no longer holds, the one longest without a call first; where there is none such, one still registered with nothing in progress; and only then one with something in progress."""
+
+    total: int
+    """How many sessions there have been since the server began keeping them, those no longer held among them."""
+
+    sessions: list[SessionInfo]
+    """The sessions held, the one that started latest first."""
+
+
+class SeenSample(BaseModel):
+    """One row of an eval's session page: a sample, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and not the sample's uuid."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """Its number among the samples since the server began keeping them, from 1: what tells one row from another."""
+
+    sample_id: str | None
+    """Its id in the dataset, a number as its digits. None where the id doesn't look like one."""
+
+    epoch: int
+    """Its epoch, from 1."""
+
+    attempt: int
+    """The number of the latest attempt at it that a call named."""
+
+    calls: int
+    """How many of its calls ended, every attempt at it counted together."""
+
+    rejected: int
+    """How many of those the sentinel rejected, or rejected a step of, and that aren't counted in `terminated` or `errors`: a call is counted in one of the three at most, as the Calls chart counts it."""
+
+    terminated: int
+    """How many of those ended with the sentinel ending the run, or were refused because it had."""
+
+    errors: int
+    """How many of those the sentinel failed to judge: it raised, ran out of time, or was busy."""
+
+    judging_time: float
+    """How long the sentinel spent judging its calls, in seconds, added up over the calls it judged."""
+
+    first_call: AwareDatetime
+    """When the first of its calls to be counted ended."""
+
+    last_call: AwareDatetime
+    """When a call of it last ended."""
+
+    state: Literal["open", "terminated", "finished"]
+    """`terminated` while the latest of its calls to end was ended by the sentinel; `finished` once the eval ended the sample; otherwise `open`."""
+
+
+class EndedCall(BaseModel):
+    """One row of the Calls page: an agent model call that ended. It says whose call it was, how far it got and what it came to, and holds nothing the call held: no message, model name, tool call or its id, explanation, header, token or exception, and neither a sample's uuid nor the name a caller gave a session."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    number: int
+    """Its number among the calls that ended since the server began keeping them, from 1: what tells one row from another."""
+
+    ended: AwareDatetime
+    """When the call ended."""
+
+    named_by: Literal["eval", "header", "opening"] | None
+    """What tells its sample or session apart, as on the Sessions page. None for a call refused before the server could tell whose it was."""
+
+    session: str | None
+    """For a session's call, the 8 hex digits that tell the session apart; never its name. None otherwise."""
+
+    session_number: int | None
+    """The number of the session the call is of, as `/sessions` gives it: an eval's, for a sample's call, or an agent's. None for a call refused before the server could tell whose it was, and where the server no longer held the session as the call ended."""
+
+    sample_number: int | None
+    """For a sample's call, the number of the sample's row as the call ended, as `/session` gives it, for the sample's page. None otherwise. A sample whose row made way and was made again has another number, so an older call's leads to no sample."""
+
+    eval_id: str | None
+    """For a sample's call, the eval's id. None otherwise, and where the id doesn't look like one."""
+
+    task: str | None
+    """For a sample's call, the task's name. None otherwise, and where the name doesn't look like a task's name."""
+
+    sample_id: str | None
+    """For a sample's call, the sample's id in the dataset, a number as its digits. None otherwise, and where the id doesn't look like one."""
+
+    epoch: int | None
+    """For a sample's call, the sample's epoch. None otherwise."""
+
+    attempt: int | None
+    """For a sample's call, the number of the attempt at the sample the call was made in. None otherwise."""
+
+    stage: Literal["model_input", "model_output", "tool_call", "tool_result"] | None
+    """The stage of the last step of the call the sentinel began. None for a call it began no step of, as one refused as busy."""
+
+    outcome: Literal["proceed", "reject", "terminate"] | None
+    """What the call came to, where it was decided. None for a call that was not judged."""
+
+    reason: (
+        Literal[
+            "unreadable",
+            "unregistered",
+            "judging_timeout",
+            "client_timeout",
+            "error",
+            "provider_error",
+            "cut_off",
+            "replaced_attempt",
+            "cancelled",
+            "result_under_review",
+            "expired",
+            "busy",
+            "completed",
+            "terminated",
+            "other",
+        ]
+        | None
+    )
+    """Why a call that wasn't decided was not judged, in the server's own words for it, or `other`. None for a decided call."""
+
+    mark: Literal["terminate", "errors", "reject"] | None
+    """What the Calls chart counted the call under, where it counted it under more than the calls: one at most, `terminate` before `errors` before `reject`. A reply that went on with one of its tool calls rejected has the outcome `proceed` and the mark `reject`."""
+
+    judging_time: float | None
+    """How long the sentinel spent judging the call, in seconds. None for a call whose judging time the Calls chart doesn't count: one not judged, or decided with no step of it judged."""
+
+    call_id: str | None
+    """The id the record log's entries name the call by: its `request_id` for an eval's call, otherwise its `exchange`. None where it doesn't look like an id."""
+
+    rejected_steps: int
+    """How many steps of the call the sentinel rejected, counting any past the 32 the call's page shows."""
+
+    stopped_at: StageName | None
+    """The stage of the first step the sentinel rejected or ended the run at. None for a call with no such step."""
+
+    decided_by: str | None
+    """Who decided the step `stopped_at` names: the path of the first protocol that returned that decision, or its name for the sentinel's top protocol, which has no path. None with no such step, and where no protocol returned it."""
+
+    top_score: float | None
+    """The highest score any monitor gave any step of the call: a monitor's `suspicion`, or a structured one's highest dimension. None where no monitor gave a finite score."""
+
+
+class EndedCallsResponse(BaseModel):
+    """The agent model calls that ended latest, as the Calls page lists them."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions and calls that ended and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
+
+    capacity: int
+    """The most calls the server holds. An older one makes way for each new one."""
+
+    total: int
+    """How many calls have ended since the server began keeping them, those no longer held among them."""
+
+    calls: list[EndedCall]
+    """The calls held, the one that ended latest first, `capacity` at most."""
+
+
+class SessionResponse(BaseModel):
+    """One session, with the rows its page lists: an eval's samples, or an agent's calls."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers. A number read from a server that began at another time is another session's."""
+
+    session: SessionInfo | None
+    """The session, or None where the server holds none of that number: one never given, or one that has made way for others."""
+
+    samples: list[SeenSample]
+    """For an `eval`, its samples among those the server holds, the one whose first call ended latest first: the server holds the samples whose calls ended latest, 500 of all sessions' together. Empty otherwise."""
+
+    calls: list[EndedCall]
+    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty otherwise."""
+
+
+class SampleResponse(BaseModel):
+    """One sample of an eval, with its session and the calls its page lists."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers. A number read from a server that began at another time is another sample's."""
+
+    sample: SeenSample | None
+    """The sample, or None where the server holds none of that number: one never given, or one that has made way for others."""
+
+    session: SessionInfo | None
+    """The eval's session the sample is of. None with no sample, and where the server no longer holds the session."""
+
+    calls: list[EndedCall]
+    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty with no sample."""
+
+
+class CallStep(BaseModel):
+    """One step of a call, on the call's page: what the sentinel decided of it, who decided, and what each monitor scored it. It holds nothing that was said: no message, tool call or its id, name or arguments, explanation, reference, metadata or exception."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    stage: StageName
+
+    judged: bool
+    """Whether the sentinel judged the step. False for one it began and didn't judge, as where the call ended first; everything below is then None or empty."""
+
+    action: Literal["proceed", "modify", "reject", "terminate"] | None
+    """The action of the step's decision. None for a step not judged, and for one no protocol decided."""
+
+    decided_by: str | None
+    """The path of the first protocol that returned a decision of this action at the step, or its name for the sentinel's top protocol, which has no path. None where no protocol returned one."""
+
+    monitors: list[MonitorScoreInfo]
+    """The monitors that reported on the step, in the order they reported, 20 at most."""
+
+    judging_time: float | None
+    """How long the sentinel took to judge the step, in seconds, any time a person took to answer included. None for a step not judged."""
+
+    replaced: bool
+    """Whether the step is of a reply that failed and was asked for again. The later reply's steps took its place: the call's row counts no such step, and neither does the Calls chart."""
+
+
+class CallResponse(BaseModel):
+    """One call that ended, with its steps, as the call's page shows it."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    since: AwareDatetime
+    """When the server began keeping sessions, as it started its UI: the same instant as the `since` of each list that gives numbers. A number read from a server that began at another time is another call's."""
+
+    call: EndedCall | None
+    """The call, or None where the server holds none of that number: one never given, or one that has made way for others."""
+
+    steps: list[CallStep]
+    """The steps the sentinel judged of the call, in the order it judged them, and then those it began and didn't judge: 32 in all at most. Empty with no call."""
+
+    steps_begun: int
+    """How many steps the sentinel began of the call, those not sent among them. 0 with no call."""
+
+
 class ModelUse(BaseModel):
     """The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows."""
 
@@ -584,9 +1178,19 @@ ROUTES: dict[str, type[BaseModel]] = {
     "/in-flight": InFlightResponse,
     "/calls": CallsResponse,
     "/decisions": DecisionsResponse,
+    "/sessions": SessionsResponse,
+    "/session": SessionResponse,
+    "/sample": SampleResponse,
+    "/call": CallResponse,
+    "/calls/recent": EndedCallsResponse,
     "/monitors": MonitorsResponse,
     "/model-roles": ModelRolesResponse,
     "/endpoints": EndpointsResponse,
+    "/tasks": TasksResponse,
+    "/task": TaskResponse,
+    "/task/sample": TaskSampleResponse,
+    "/eval-task": TaskResponse,
+    "/eval-task/sample": TaskSampleResponse,
 }
 
 QUERIES: dict[str, list[dict[str, Any]]] = {
@@ -602,6 +1206,83 @@ QUERIES: dict[str, list[dict[str, Any]]] = {
                 "default": DEFAULT_WINDOW,
             },
         }
+    ],
+    "/session": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The session's number, as `/sessions` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        }
+    ],
+    "/sample": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The sample's number, as `/session` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        }
+    ],
+    "/call": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The call's number, as `/calls/recent` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        }
+    ],
+    "/task": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        }
+    ],
+    "/task/sample": [
+        {
+            "name": "task",
+            "in": "query",
+            "required": True,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        },
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The sample's number, as `/task` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        },
+    ],
+    "/eval-task": [
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        }
+    ],
+    "/eval-task/sample": [
+        {
+            "name": "task",
+            "in": "query",
+            "required": True,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        },
+        {
+            "name": "number",
+            "in": "query",
+            "required": True,
+            "description": "The sample's number, as `/task` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {"type": "integer", "minimum": 1},
+        },
     ],
 }
 """The query parameters a route takes, for the routes that take any."""

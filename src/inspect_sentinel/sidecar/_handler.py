@@ -165,6 +165,7 @@ from ._state import (
     EndedOn,
     Held,
     Issued,
+    KeptTask,
     Made,
     MemoryState,
     NotJudged,
@@ -186,7 +187,9 @@ from ._state import (
 )
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
+from ._ui_ended import EndedCalls
 from ._ui_monitors import CountingRecorder, MonitorCounts
+from ._ui_runs import SeenSamples
 from ._wire import (
     GEMINI_FORMATS,
     Amendment,
@@ -743,6 +746,8 @@ class Handler:
         self._calls: CallCounts | None = None
         self._monitors: MonitorCounts | None = None
         self._decisions: DecisionCounts | None = None
+        self._seen: SeenSamples | None = None
+        self._ended: EndedCalls | None = None
         self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._judging_timeout = judging_timeout
@@ -960,6 +965,14 @@ class Handler:
             max_agent_calls=self._judged_now.limit,
         )
 
+    def held_tasks(self) -> tuple[Mapping[str, FileTask], list[KeptTask]]:
+        """The tasks the handler holds now, for the health UI: those registered beforehand, by name, and those evals registered that are still kept. Reading them renews no registration, waits for nothing, and holds up no call."""
+        return self._tasks, self._state.kept_tasks()
+
+    def calls_awaiting_reply(self) -> list[tuple[str, InspectSample | None]]:
+        """Each call that awaits its reply from the provider now, for the health UI: its run, and the sample an eval named, or None for a call no eval names. Reading them renews nothing, waits for nothing, and holds up no call."""
+        return self._state.held_calls()
+
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
 
@@ -1009,6 +1022,36 @@ class Handler:
         if self._decisions is not None:
             raise ValueError("The handler already counts its decisions.")
         self._decisions = counts
+
+    def keep_runs(self, totals: SeenSamples) -> None:
+        """Count in `totals` each call that ends, under its sample and its session, from now on, for the health UI. Called once, as the UI is built; a handler with no UI keeps nothing.
+
+        A call is counted where it is counted for `count_calls`, as it ends. A sample is marked as finished when its eval ends it, and an eval's session is kept from when the eval registers its task.
+
+        Args:
+            totals: Where to keep them.
+
+        Raises:
+            ValueError: If the handler already keeps them.
+        """
+        if self._seen is not None:
+            raise ValueError("The handler already keeps its samples and sessions.")
+        self._seen = totals
+
+    def keep_ended(self, calls: EndedCalls) -> None:
+        """Keep in `calls` each call that ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI keeps nothing.
+
+        A call is kept where it is counted for `count_calls`, as it ends. Each step judged is noted on its call's `Tried` until then, where it is counted for `count_decisions`.
+
+        Args:
+            calls: Where to keep them.
+
+        Raises:
+            ValueError: If the handler already keeps them.
+        """
+        if self._ended is not None:
+            raise ValueError("The handler already keeps the calls that ended.")
+        self._ended = calls
 
     async def request(self, request: Request) -> Answer:
         """Judge a request before the proxy sends it.
@@ -1090,10 +1133,20 @@ class Handler:
             where.try_id = attempt.tried.number
             tried = attempt.tried
             # Where it is in the record log is kept with the attempt only for
-            # a record log; counting the call as it ends needs only to be told.
-            if self._entries is not None:
+            # a record log, or to count the call under its sample as it ends;
+            # counting it otherwise needs only to be told.
+            if (
+                self._entries is not None
+                or self._seen is not None
+                or self._ended is not None
+            ):
                 attempt.where = where
-            if self._entries is not None or self._calls is not None:
+            if (
+                self._entries is not None
+                or self._calls is not None
+                or self._seen is not None
+                or self._ended is not None
+            ):
                 attempt.on_settled = self._log_settled
             # an attempt that is never judged has records too: none
             await self._state.recorder(request.id)
@@ -2080,8 +2133,10 @@ class Handler:
             attempt.end_logged = True
             if attempt.where is not None:
                 self._log_discarded(attempt.where, judging, into, operation is not None)
-        # nor is it in the sample's totals
+        # nor is it in the sample's totals, nor a call of its own with steps
+        # for the health UI to show: what was noted of its steps goes with it
         judging.attempt.tried.forgotten = True
+        judging.attempt.tried.detail = None
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
 
     def _log_discarded(
@@ -2523,6 +2578,8 @@ class Handler:
                 # is remembered as ended, so that a first request arriving
                 # late is refused, and not taken for a run in progress.
                 ended = await self._state.end_unseen_run(run_key, eval_id)
+        if ended and self._seen is not None:
+            self._seen.finished(sample_uuid)
         if ended:
             # A sample a sentinel had ended stays ended by the sentinel, for the calls
             # still to be told.
@@ -2682,6 +2739,8 @@ class Handler:
                 token=token,
             ),
         )
+        if self._seen is not None:
+            self._seen.registered(eval_id, registration.task)
         return granted
 
     async def complete_registration(
@@ -3709,6 +3768,15 @@ class Handler:
             self._log_stage(where, outcome)
             if self._decisions is not None:
                 self._decisions.judged(outcome.stage, outcome.action, took)
+            if self._ended is not None:
+                # for the call's own page, kept with the call as it ends
+                self._ended.judged(
+                    held.tried,
+                    outcome.stage,
+                    outcome.action,
+                    took,
+                    held.recorder.records[recorded:],
+                )
         held.exchange.judged.append(
             Judged(
                 stage(step),
@@ -4010,6 +4078,30 @@ class Handler:
                 _judged_for(outcome, tried, tried.judging_time),
                 rejected=_rejected_a_step(tried),
             )
+        if call and self._seen is not None:
+            # no eval names it, whatever its header said: a sample is only
+            # ever counted from an attempt, whose header passed its check
+            self._seen.ended(
+                where.run,
+                None,
+                outcome,
+                unjudged if outcome is None else None,
+                _judged_for(outcome, tried, tried.judging_time),
+                rejected=_rejected_a_step(tried),
+            )
+        if call and self._ended is not None:
+            self._ended.ended(
+                where.run,
+                None,
+                where.generate_id,
+                tried,
+                outcome,
+                unjudged if outcome is None else None,
+                _judged_for(outcome, tried, tried.judging_time),
+                rejected=_rejected_a_step(tried),
+            )
+        # what the health UI noted of its steps is kept with a call only
+        tried.detail = None
         if self._entries is None:
             return
         # A request refused as busy reached no stage, as an eval's attempt
@@ -4056,6 +4148,28 @@ class Handler:
                 rejected=_rejected_a_step(attempt.tried),
             )
         where = attempt.where
+        if self._seen is not None and where is not None:
+            self._seen.ended(
+                where.run,
+                where.sample,
+                attempt.outcome,
+                attempt.reason,
+                _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
+                rejected=_rejected_a_step(attempt.tried),
+            )
+        if self._ended is not None and where is not None:
+            self._ended.ended(
+                where.run,
+                where.sample,
+                where.generate_id,
+                attempt.tried,
+                attempt.outcome,
+                attempt.reason,
+                _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
+                rejected=_rejected_a_step(attempt.tried),
+            )
+        # what the health UI noted of its steps is kept with a call only
+        attempt.tried.detail = None
         if self._entries is None or where is None:
             return
         self._log_unjudged_steps(where, attempt.tried)

@@ -256,6 +256,9 @@ class _Role:
     connections: _Connections
     """Its pool's settings."""
 
+    own: GenerateConfig
+    """The operator's settings for the role alone, as given: those of each call and of its pool, with none of `generate_config`'s."""
+
 
 class SidecarHost:
     """What a sentinel in a sidecar may do to the outside world: the sidecar's `HostNative`.
@@ -321,7 +324,9 @@ class SidecarHost:
                     f"The model roles {pool[1]!r} and {name!r} share a connection pool, as their provider has it, and set its connections differently. A pool has one setting: give both roles the same adaptive_connections or max_connections, or set it once in generate_config."
                 )
             number = self._pool_numbers.setdefault(key, len(self._pool_numbers) + 1)
-            self._roles[name] = _Role(model, _call_settings(own), number, connections)
+            self._roles[name] = _Role(
+                model, _call_settings(own), number, connections, own
+            )
         self._endpoints = HostEndpoints(endpoints)
 
     @property
@@ -382,6 +387,13 @@ class SidecarHost:
     def generate_config(self) -> GenerateConfig:
         """The operator's settings for every judge model, as given. A copy."""
         return self._generate_config.model_copy(deep=True)
+
+    @property
+    def role_settings(self) -> dict[str, GenerateConfig]:
+        """The operator's settings for each role alone, as given, in the order the roles were given: what the role itself sets, with none of `generate_config`'s. Copies."""
+        return {
+            name: role.own.model_copy(deep=True) for name, role in self._roles.items()
+        }
 
     @property
     def endpoints(self) -> dict[str, dict[str, Any]]:

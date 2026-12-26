@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
 from inspect_ai.model import ChatMessage
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError
 
 from .._config import parse_config_file
 from .._context import EvalContext, InspectSample
@@ -124,6 +125,11 @@ class RegisteredTask:
         # a set, as a dataset can have many samples, and each is looked up
         self.sample_ids = set(self.registration.sample_ids)
         self.held = _bytes(self.registration)
+
+    @property
+    def in_progress(self) -> int:
+        """How many runs of the task's samples are counted as in progress."""
+        return len(self._sample_of)
 
     def keep_from(self, before: RegisteredTask) -> None:
         """Keep what the registration this one replaces held of the samples this one still names: their facts, their runs in progress, and which were freed or are kept until expiry."""
@@ -277,6 +283,22 @@ class FileTask(TaskFacts):
         description="For a tool of the task's own that has the name of one of inspect_ai's, the tool's registry name, by the name the model sees.",
     )
 
+    _path: str | None = PrivateAttr(default=None)
+
+    @property
+    def path(self) -> str | None:
+        """The absolute path of the tasks file the task was read from, not resolved through links. None for a task that wasn't read from a file."""
+        return self._path
+
+    @property
+    def file(self) -> str | None:
+        """The name of the tasks file the task was read from, without its folder. None for a task that wasn't read from a file."""
+        return os.path.basename(self._path) if self._path is not None else None
+
+    def read_from(self, path: str | Path) -> None:
+        """Record the tasks file the task was read from."""
+        self._path = os.path.abspath(path)
+
 
 class TasksFile(BaseModel):
     """A tasks file: tasks registered with the server beforehand. The tasks folder holds any number of them."""
@@ -341,5 +363,6 @@ def read_tasks_file(path: str | Path) -> dict[str, FileTask]:
             raise ValueError(
                 f"{path}: the task {task.task!r} is named twice. A request names only a task's name, so two tasks can't share one."
             )
+        task.read_from(path)
         tasks[task.task] = task
     return tasks

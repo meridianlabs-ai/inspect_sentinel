@@ -1,4 +1,5 @@
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -23,13 +24,19 @@ from ._host import SidecarHost
 from ._http import HEALTH_PATH, health_route
 from ._ui_api import (
     api_routes,
+    read_call,
     read_calls,
     read_decisions,
+    read_ended,
     read_endpoint_calls,
     read_in_flight,
     read_model_roles,
     read_monitors,
+    read_sample,
+    read_session,
+    read_sessions,
     read_status,
+    task_routes,
 )
 from ._ui_auth import (
     LOGIN_PATH,
@@ -41,10 +48,14 @@ from ._ui_auth import (
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
 from ._ui_details import monitor_rows
+from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, ConfigurationResponse
 from ._ui_monitors import MonitorCounts
 from ._ui_roles import RoleCounts
+from ._ui_runs import SeenSamples
+from ._ui_sessions import Sessions
+from ._ui_tasks import FileTasks
 
 DIST = Path(__file__).parent.parent / "_view" / "dist"
 
@@ -222,6 +233,23 @@ def ui_app(
     # each stage the sentinel watches
     decisions = DecisionCounts(handler.watched_stages)
     handler.count_decisions(decisions)
+    # all that gives the app numbers began at one instant, which every answer
+    # that gives or reads a number sends, so that the app can tell a server
+    # that started again, whose numbers begin again, by any one of them
+    began = time.time()
+    # and each session's totals and each sample's, as its calls end
+    sessions = Sessions(
+        handler.held_tasks()[0],
+        live=lambda: (handler.held_tasks()[1], handler.calls_awaiting_reply()),
+        since=began,
+    )
+    seen = SeenSamples(sessions=sessions)
+    handler.keep_runs(seen)
+    # and the calls that ended latest, each with its session's number
+    ended = EndedCalls(
+        session_of=sessions.number_of, sample_of=seen.number_of, since=began
+    )
+    handler.keep_ended(ended)
     # each monitor instance of the sentinel tree the configuration shows
     monitors = MonitorCounts(monitor_rows(handler))
     handler.count_monitors(monitors)
@@ -253,9 +281,21 @@ def ui_app(
                 lambda: read_in_flight(handler),
                 lambda window: read_calls(counts, window),
                 lambda: read_decisions(decisions),
+                lambda: read_sessions(handler, sessions),
+                lambda number: read_session(handler, sessions, seen, ended, number),
+                lambda number: read_sample(handler, sessions, seen, ended, number),
+                lambda number: read_call(sessions, ended, number),
+                lambda: read_ended(ended),
                 lambda: read_monitors(monitors),
                 lambda: read_model_roles(roles, configuration.process.started),
                 lambda: read_endpoint_calls(endpoints, configuration.process.started),
+            ),
+            # the tasks registered beforehand, which whoever runs the server
+            # wrote, and those evals registered, as they are when asked
+            *task_routes(
+                FileTasks(handler.held_tasks()[0]),
+                lambda: handler.held_tasks()[1],
+                began,
             ),
             Mount("/", app=files),
         ],
