@@ -834,7 +834,7 @@ class SeenSample(BaseModel):
     """Its epoch, from 1."""
 
     attempt: int
-    """The number of the latest attempt at it that a call named."""
+    """The number of the sample's current attempt, as the server holds it; where the server no longer holds the sample's run, the number last read."""
 
     calls: int
     """How many of its calls ended, every attempt at it counted together."""
@@ -945,7 +945,7 @@ class EndedCall(BaseModel):
     """The stage of the step the sentinel ended the run at, or else of the first step it rejected. None for a call with no such step."""
 
     decided_by: str | None
-    """Who decided the step `stopped_at` names: the path of the first protocol that returned that decision, or its name for the sentinel's top protocol, which has no path. None with no such step, and where no protocol returned it."""
+    """Who decided the step `stopped_at` names: the path of the protocol whose decision the sentinel used, or its name for the sentinel's top protocol, which has no path. None with no such step, and where no protocol's decision was used."""
 
     top_score: float | None
     """The highest score any monitor gave any step of the call: a monitor's `suspicion`, or a structured one's highest dimension. None where no monitor gave a finite score."""
@@ -1027,7 +1027,7 @@ class CallStep(BaseModel):
     """The action of the step's decision. None for a step not judged, and for one no protocol decided."""
 
     decided_by: str | None
-    """The path of the first protocol that returned a decision of this action at the step, or its name for the sentinel's top protocol, which has no path. None where no protocol returned one."""
+    """The path of the protocol whose decision the sentinel used at the step, or its name for the sentinel's top protocol, which has no path. None where no protocol's decision was used."""
 
     monitors: list[MonitorScoreInfo]
     """The monitors that reported on the step, in the order they reported, 20 at most."""
