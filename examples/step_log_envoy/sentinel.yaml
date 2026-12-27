@@ -1,0 +1,15 @@
+sentinel:
+  # A monitor can't be a sentinel by itself: observe_only runs it and acts on
+  # nothing. `step_log_monitors` is the package in monitor/, which
+  # sidecar/Dockerfile installs, and inspect_ai finds by its entry point.
+  name: observe_only
+  monitors:
+    - name: step_log_monitors/step_log
+server:
+  # inside the stack, where only Envoy reaches the sidecar
+  host: 0.0.0.0
+  # the endpoints for proxies and for evals; Envoy sends /sentinel/ here
+  port: 8900
+  envoy:
+    # the Envoy shim, which Envoy's ext_proc filter calls over gRPC
+    port: 8902

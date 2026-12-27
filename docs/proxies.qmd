@@ -1,0 +1,348 @@
+---
+title: "Proxies"
+llms-description: "Both proxies judge Anthropic's Messages API and OpenAI's Chat Completions and Responses APIs. Envoy also judges Gemini's generateContent and streamGenerateContent; LiteLLM's own Gemini routes are not judged, and are refused by default, so behind LiteLLM a Gemini model is used through /chat/completions or /v1/messages. Envoy: run the sentinel server with --envoy-port, write Envoy's configuration with python -m inspect_sentinel.sidecar.envoy (for Envoy 1.39.6; routes for the Gemini API, --gemini for its URL, and for Vertex AI only when --vertex names its endpoint; options --port 8080, --sidecar-port 8900, --shim-port 8902, --message-timeout up to and by default 3600 seconds, past which Envoy answers 504, so a person's review of a request is cut off at an hour; --envoy-header for headers the sentinel sees). LiteLLM: pip install inspect_sentinel_litellm, a guardrail entry with mode [pre_call, post_call], default_on, api_base, unreachable_fallback (fail_closed or fail_open), timeout, sidecar_headers, pass_unjudged (LiteLLM call types let through unjudged; any other call the guardrail is shown and doesn't judge is refused, with a 400 on an HTTP route and an error and a closed socket on a websocket route); LiteLLM drops Retry-After on /v1/messages; every call on LiteLLM's /gemini/ or /vertex_ai/ passthrough routes is refused, even when pass_unjudged lets passthrough calls through, except calls for models, token counts, embeddings and cached content, and calls that list, look up or delete files, since LiteLLM never shows the guardrail a reply there. LiteLLM serves some routes without showing a guardrail the request, so limit it to the judged routes with allowed_routes, on each client's key or under general_settings. A table of what Envoy, LiteLLM and an Inspect eval see when the server refuses, doesn't judge in time, or can't be reached, before and after a reply stream starts. --stream-release whole or early, and --keepalive."
+---
+
+## Overview {#overview}
+
+A sentinel server only sees an agent's model calls if a proxy (Envoy or LiteLLM) sits in front of the model provider and sends the calls to the server. The proxy sends the server each request before it goes to the provider, and each reply before it goes back to the agent. Here is how the two proxies compare:
+
+| | Envoy | LiteLLM |
+|---------------|----------------------------|----------------------------|
+| How the proxy reaches the server | Envoy calls a port on the server that speaks Envoy's own protocol, which you open with `--envoy-port` | A guardrail, a package you install into LiteLLM, calls the server |
+| Calls judged | Anthropic's Messages API, OpenAI's Chat Completions and Responses APIs, and Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API and on Vertex AI | Anthropic's Messages API, and OpenAI's Chat Completions and Responses APIs. LiteLLM's own Gemini routes aren't judged: use a Gemini model through `/chat/completions` or `/v1/messages` |
+| Other calls | Token counting is passed on without being judged. Other paths get a 404 | Refused, with a 400 on an HTTP route, unless `pass_unjudged` names the kind of call. LiteLLM serves some routes without showing them to the guardrail, and stops those only with a [route allow-list](#litellm-allowed-routes) |
+| When the server gives no usable answer | The call is refused | The call is refused, or let through if `unreachable_fallback` is `fail_open` |
+
+With either proxy, requests on the path `/sentinel/` also go to the server. That is how a connected [Inspect eval](server.qmd#inspect-eval) reaches the server.
+
+## Envoy {#envoy}
+
+Envoy is an open-source proxy, which you install separately: you need Envoy 1.39.1 or later ([Installing Envoy](https://www.envoyproxy.io/docs/envoy/latest/start/install)). Install the sentinel server with the `envoy` extra:
+
+``` bash
+pip install 'inspect-sentinel[envoy,anthropic,openai,google]'
+```
+
+The `anthropic`, `openai` and `google` extras let the server read each provider's calls. You can leave out the extra of a provider that you don't use.
+
+### Envoy's Configuration {#envoy-configuration}
+
+Inspect Sentinel includes a helper that writes a working Envoy configuration, written for Envoy 1.39.6. Use it to get started, or as a reference for your own configuration:
+
+``` bash
+python -m inspect_sentinel.sidecar.envoy > envoy.yaml
+```
+
+If you write your own configuration, or add the sentinel to an existing one, it needs three kinds of route:
+
+1.  **Model calls, which the sentinel judges.** Anthropic's `/v1/messages`, OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`, and Gemini's `generateContent` and `streamGenerateContent`. Gemini's paths name the model, such as `/v1beta/models/gemini-2.5-flash:generateContent` on the Gemini API and `/v1beta1/projects/<project>/locations/<location>/publishers/google/models/gemini-2.5-flash:generateContent` on Vertex AI, whose routes the helper writes only with `--vertex`. Each goes through Envoy's [external processing filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) (`ext_proc`), which calls the server's `--envoy-port`, then on to the provider. Each route also tells the server which API the request uses, in the `sentinel-format` and `sentinel-provider` gRPC metadata. Copy these from the helper's output.
+2.  **Token counting, which isn't judged.** Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens` and Gemini's `countTokens` go straight to the provider, because they don't generate anything.
+3.  **The sentinel's own endpoint.** `/sentinel/` goes to the server's `--port`, for [Inspect evals](server.qmd#inspect-eval).
+
+The helper answers every other path with a 404.
+
+The `ext_proc` filter also needs settings that differ from Envoy's defaults, because Envoy has to hold a reply while the sentinel judges it:
+
+-   The filter calls the server over HTTP/2.
+-   Request bodies are sent whole, with a message timeout long enough for the sentinel to judge them. Envoy's default is 200 ms.
+-   Reply bodies are sent in `FULL_DUPLEX_STREAMED` mode, with trailers, and the route has no route or idle timeout, so that Envoy can hold a reply for as long as the sentinel takes.
+-   The request size limit matches the server's `--max-body-bytes`. Envoy's default is 1 MiB.
+-   Requests ask the provider for uncompressed replies, which the server can read.
+-   Inspect's headers, `x-inspect-context` and `x-irid`, are removed from requests before they go to the provider.
+-   Requests are refused when the server can't be reached, rather than let through unjudged.
+
+The helper's main options are:
+
+| Option | Default | What it sets |
+|-------------------|-------------------|---------------------------------|
+| `--port` | 8080 | The port Envoy listens on. |
+| `--sidecar-host` | `127.0.0.1` | Where Envoy reaches the sentinel server. |
+| `--sidecar-port` | 8900 | The sentinel server's `--port`, where Envoy forwards requests on `/sentinel/`. |
+| `--shim-port` | 8902 | The port the server opened with `--envoy-port`. Set both to the same number. |
+| `--anthropic`, `--openai`, `--gemini` | The providers' APIs | The URL of each provider's API. `--no-anthropic`, `--no-openai` or `--no-gemini` leaves out that provider's routes. |
+| `--vertex` | none | Vertex AI's endpoint for Gemini models. Without it, Vertex AI's routes are left out. |
+| `--max-body-bytes` | 64 MiB | The largest request Envoy holds. Set it to match the sentinel server's `--max-body-bytes`. |
+| `--message-timeout` | 3600 seconds | How long Envoy waits for the sentinel to judge a request. 3600 is also the maximum. |
+| `--no-eval-endpoint` | off | Leave out the `/sentinel/` route. Use this when the sentinel server serves evals on a separate `--eval-port`. |
+
+Vertex AI's routes are off unless you set `--vertex`, because each Vertex AI deployment has its own project, region, credentials and network. To serve agents that use Vertex AI, set `--vertex` to the endpoint they use, such as `https://us-central1-aiplatform.googleapis.com` for that region. Envoy sends every Vertex AI request to that one endpoint.
+
+Options that start with `--sidecar-` add TLS to Envoy's connections to the sentinel server, and options that start with `--listener-` add TLS to the port Envoy listens on. `python -m inspect_sentinel.sidecar.envoy --help` describes them.
+
+### Starting the Server and Envoy {#envoy-starting}
+
+Each one keeps running, so start them in separate terminals. The server's `--envoy-port` opens the port that Envoy calls, and 8902 is the port that the helper's `envoy.yaml` expects:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml --envoy-port 8902
+```
+
+``` bash
+envoy -c envoy.yaml
+```
+
+Then point the agent at Envoy, which listens on port 8080:
+
+``` bash
+export ANTHROPIC_BASE_URL=http://localhost:8080
+export OPENAI_BASE_URL=http://localhost:8080/v1
+```
+
+A Gemini agent that uses google-genai takes Envoy's address as the `base_url` of its client's `http_options`, for the Gemini API and for Vertex AI alike. A Vertex AI client must also be given its project and location as arguments, as in `genai.Client(vertexai=True, project=..., location=..., http_options=...)`, or an API key. If it takes them from `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` instead, google-genai sends every request to the bare `base_url`, and Envoy answers with a 404. Inspect's Google provider takes them from the environment unless you run it with `-M project=... -M location=...`.
+
+The server judges a Gemini stream only as server-sent events, which is what google-genai asks for (`streamGenerateContent?alt=sse`). A `streamGenerateContent` request without `alt=sse` is refused with a 400 before it reaches Gemini, whatever the sentinel would decide. Without `alt=sse` Gemini answers with a JSON array, which the server doesn't read. A client that reads the array, such as one of Google's generated REST clients, can call `generateContent` instead.
+
+### Envoy's Wait for a Request {#message-timeout}
+
+If the sentinel server takes longer than `--message-timeout` to judge a request, Envoy answers the client with a 504. The sentinel still finishes its decision. Replies have no such limit: Envoy waits for as long as the server holds a reply to judge it.
+
+::: {.callout-note appearance="simple"}
+Whether a connection waits for a person's answer depends on where the question is answered:
+
+-   **In an Inspect eval's own approval prompt,** no connection waits, so Envoy's limit doesn't apply. The eval carries on once the person has answered.
+-   **Through a team's own channel (`human(channel=...)`),** the connection stays open until the person answers. Behind Envoy, a question about a request waits at most an hour (`--message-timeout`). The agent's SDK may give up sooner: Anthropic's and OpenAI's wait 10 minutes by default.
+
+An agent that isn't an Inspect eval has no approval prompt, so without a channel, `human()` rejects the step at once, or ends the session if rejecting isn't offered.
+:::
+
+## LiteLLM {#litellm}
+
+Install the LiteLLM guardrail in the Python environment that LiteLLM runs in, such as its container image. It isn't yet published on PyPI, so install it from the repository:
+
+``` bash
+pip install 'inspect_sentinel_litellm @ git+https://github.com/meridianlabs-ai/inspect_sentinel#subdirectory=src/proxies/litellm'
+```
+
+Add it to LiteLLM's config, alongside your models:
+
+```{.yaml filename="litellm.yaml"}
+model_list:
+  - model_name: claude-sonnet-4-5
+    litellm_params:
+      model: anthropic/claude-sonnet-4-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+guardrails:
+  - guardrail_name: inspect-sentinel
+    litellm_params:
+      guardrail: inspect_sentinel_litellm.LiteLLMGuardrail
+      mode: [pre_call, post_call]
+      default_on: true
+      api_base: http://127.0.0.1:8900
+```
+
+Start the server without `--envoy-port`, and start LiteLLM. Each one keeps running, so start them in separate terminals:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
+```
+
+``` bash
+litellm --config litellm.yaml
+```
+
+Then point the agent at LiteLLM, which listens on its default port, 4000, unless you start it with `--port`:
+
+``` bash
+export ANTHROPIC_BASE_URL=http://localhost:4000
+```
+
+The guardrail has these settings:
+
+| Setting | Default | What it sets |
+|-------------------|-------------------|---------------------------------|
+| `api_base` | *Required* | The server's address. |
+| `mode` | *Required* | Must be `[pre_call, post_call]`, so that the guardrail sees replies as well as requests. |
+| `default_on` | off | `true` has LiteLLM show the guardrail every request that it shows guardrails, without the request or its key naming the guardrail. |
+| `unreachable_fallback` | `fail_closed` | What the guardrail does with a call when it gets no usable answer from the server. `fail_open` lets the call through. |
+| `timeout` | none | How many seconds the guardrail waits for the server's answer. |
+| `sidecar_headers` | none | Request headers that the guardrail passes to the sentinel, as names or as prefixes ending in `*`. |
+| `max_reply_bytes` | 32 MiB | The largest reply that the guardrail holds for the sentinel to judge. |
+| `pass_unjudged` | none | LiteLLM call types that the guardrail lets through without judging them, as a list, such as `aembedding` for `/v1/embeddings`. The guardrail refuses a call of any other type that it doesn't judge. |
+
+`timeout` has no default because a sentinel may wait for a person to answer, which can take a long time. For a streamed reply, the timeout starts once the server has received the whole reply. The guardrail's [README](https://github.com/meridianlabs-ai/inspect_sentinel/blob/main/src/proxies/litellm/README.md) describes the guardrail in full.
+
+### Limits Behind LiteLLM {#litellm-routes}
+
+LiteLLM can serve any provider's model on any of its routes, in that route's format. The guardrail judges calls on the routes for Anthropic's Messages API and OpenAI's Chat Completions and Responses APIs. A Gemini model is judged like any other on those routes. It needs LiteLLM 1.105.0 or later, because earlier releases don't show a guardrail every request it has to judge. It is tested with LiteLLM 1.105.0.
+
+The guardrail refuses a call of any other kind that LiteLLM shows it, such as embeddings, legacy completions on `/v1/completions`, or a provider pass-through route such as `/anthropic/v1/messages`. On an HTTP route, the caller gets a 400 that names the call's LiteLLM call type. On LiteLLM's realtime websocket route there is no 400: LiteLLM accepts the socket, sends an error and closes it. LiteLLM 1.105.x, 1.106.x and 1.108.x up to 1.108.33 do the same for the websocket form of `/v1/responses`. Releases from 1.109.0, through 1.114.1, open that socket without showing the guardrail and show it each turn that asks for a reply as a `/responses` call that didn't come through LiteLLM's own handling of requests; the guardrail refuses such a call, so LiteLLM answers each such turn with an error on the open socket. LiteLLM answers some turns itself, such as a warm-up that asks for no reply, and on some providers connects to the provider when the socket opens, before the first turn is judged; no turn's request reaches the provider. With file uploads let through (`acreate_file` in `pass_unjudged`), LiteLLM shows the guardrail the chat and Responses rows of an uploaded batch file the same way, so the guardrail refuses them. LiteLLM drops each refused row and submits the file with the rows left, refusing the upload only when no row is left. Where it changed the file, its answer to the upload has a `litellm_batch_guardrail` field whose `submitted_records` says how many rows it submitted, so check that against the rows sent. Each of these calls is refused whatever `unreachable_fallback` is set to, and its request doesn't reach a provider. To let a kind of call through, name its call type in `pass_unjudged`, such as `aembedding` for `/v1/embeddings`. The sentinel doesn't judge a call let through this way, and isn't shown its reply. Naming a call type that the guardrail judges, such as `acompletion`, is an error that stops LiteLLM starting. LiteLLM also serves some routes without showing them to the guardrail at all ([Serving Only What the Sentinel Judges](#litellm-allowed-routes)).
+
+Seven things work differently behind LiteLLM:
+
+-   **On `/v1/messages`, LiteLLM drops the `Retry-After` header when the server refuses a call because it is busy.** LiteLLM replaces that route's error headers with its own, so the client's SDK waits for its own backoff time before it sends the request again. `/chat/completions` and `/responses` keep the header.
+-   **The guardrail refuses a request that sets a field LiteLLM uses to rewrite the request**, whatever `unreachable_fallback` is set to. LiteLLM rewrites the request after the sentinel has judged it, so the provider would receive something the sentinel never saw. These fields include `extra_body` sent to LiteLLM, LiteLLM's prompt management fields such as `prompt_id`, and its prompt template fields. Provider SDKs don't send any of them.
+-   **The guardrail refuses a request with a tool that LiteLLM's own MCP gateway would run**, because LiteLLM would then make follow-up model calls that the guardrail never sees.
+-   **The guardrail refuses a request that LiteLLM adds content to after the sentinel has judged it**, such as context retrieved from a vector store the request names, or a skill LiteLLM keeps itself (a `container.skills` id beginning `litellm_skill_`), whatever `unreachable_fallback` is set to. A provider's own skills are judged as usual. The sentinel judges a request once, before it goes to a provider, so what LiteLLM adds later can't be judged.
+-   **The guardrail refuses every call on LiteLLM's passthrough routes to Gemini and Vertex AI**, `/gemini/` and `/vertex_ai/`, except calls known to ask no model for a reply. It does so whatever `unreachable_fallback` is set to, and even when `pass_unjudged` names `pass_through_endpoint` to let passthrough calls through. LiteLLM sends the reply on those routes straight back to the client without showing it to the guardrail, so the sentinel couldn't judge it. The calls let through are those for models, token counts, embeddings and cached content, whatever their HTTP method, since the guardrail isn't shown it, and those that list, look up or delete files. Like any passthrough call, they are refused unless `pass_unjudged` names `pass_through_endpoint`, and then go through without being judged. A file can't be uploaded or registered through these routes, since LiteLLM sends its own key and none of the caller's headers, so those calls are refused whatever `pass_unjudged` says. Everything else on those routes is refused, including Vertex AI's prediction methods, such as `:predict` and `:rawPredict`, which also serve other providers' models, such as Claude. If you embed text with Vertex AI's `:predict`, use LiteLLM's `/embeddings` route instead, and name `aembedding` in `pass_unjudged`. The guardrail's [README](https://github.com/meridianlabs-ai/inspect_sentinel/blob/main/src/proxies/litellm/README.md) lists the paths. LiteLLM runs the guardrail on these routes only if it has `default_on: true`. Send model calls to `/chat/completions` or `/v1/messages` instead.
+-   **LiteLLM's own Gemini routes, `/v1beta/models/<model>:generateContent` and `:streamGenerateContent`, aren't judged.** On those routes LiteLLM rewrites the request after the guardrail has run, so the sentinel would judge something other than what the model receives. The guardrail refuses a call to one with a 400, like any call type it doesn't judge, unless `pass_unjudged` names `agenerate_content` or `agenerate_content_stream`. Use a Gemini model through `/chat/completions` or `/v1/messages`, which are judged.
+-   **The sentinel judges a request as it stands when LiteLLM runs the guardrail.** LiteLLM runs a request's policy pipelines first, then the guardrails outside any pipeline in the order of the `guardrails` list. A guardrail that masks text, such as Presidio, changes what the sentinel sees only if it runs first, and one that runs later changes the request after it was judged. If the sentinel's guardrail is in a pipeline, put the masking guardrail before it in the same pipeline, and give the masking step `on_pass: next` and `pass_data: true`. A step passes with `on_pass: allow` by default, which ends the pipeline before the sentinel runs, and without `pass_data` the next step isn't given the masked text. Otherwise list the sentinel's guardrail last.
+
+Switch the guardrail on for the whole proxy (`default_on`), for a key or team, by the request, or on the model a request asks for. On the image generation, moderation, speech and rerank routes LiteLLM applies a model's guardrails only as it sends the call to the model, so there switch it on in one of the other ways; switched on only for the model, it refuses those calls with an error that names the call type. The sentinel then judges the request once, before LiteLLM tries any model, and the reply LiteLLM sends the client once, whichever model wrote it, through LiteLLM's retries and fallbacks. A guardrail switched on only for a model that a request reaches by a fallback never sees the request, so it refuses that attempt with an error that says how to switch it on. If a later fallback answers, the client gets its reply. If the refused fallback was the last, LiteLLM answers with the error of the model that failed first. This is a limitation: a guardrail switched on only for a model is not enforced on every attempt LiteLLM makes. To enforce the sentinel, switch it on for the whole proxy, for a key or team, or by the request.
+
+Guardrail entries that share a `guardrail_name` are copies of one guardrail to LiteLLM, which, depending on the release, may run a request's hooks on different copies or on every copy: LiteLLM 1.105.0 and 1.113.5 do the first, and 1.108.33, 1.113.6 and 1.114.x the second. A request is still judged once per name, by the first copy whose server answers, and its reply goes to the copy that judged the request. A copy whose server gives no usable answer under `fail_open` leaves the request to the next copy, where LiteLLM runs every copy. Copies should differ only in `api_base`, and should all point at the same server, because the routes for Inspect evals reach only the first copy's server. The guardrail logs a warning for copies that differ in anything else. Two guardrails with different names each judge every call, but on a streamed reply a refusal by one can reach the client from the other as a 503.
+
+### Serving Only What the Sentinel Judges {#litellm-allowed-routes}
+
+LiteLLM serves some routes without showing a guardrail the request, such as the Assistants and threads routes (`/v1/assistants`, `/v1/threads/...`) and the `/azure/...` and `/vllm/...` pass-through routes when the request names one of the proxy's own models. Which routes these are depends on the LiteLLM version. So the guardrail alone can't stop a client that chooses its own route. Envoy's configuration answers every path the sentinel doesn't judge with a 404, apart from token counting. LiteLLM does the same only with one of its two route allow-lists.
+
+**On each key you give a client,** set `allowed_routes` when you make the key with `/key/generate`. Like every virtual key, this needs LiteLLM's database. An entry admits its own path and every path under it:
+
+``` json
+"allowed_routes": ["/v1/chat/completions", "/chat/completions", "/v1/messages", "/v1/responses", "/responses", "/sentinel"]
+```
+
+`/sentinel` is for Inspect evals. Leave it out when none goes through this LiteLLM. LiteLLM answers any other route that takes a key with a 403, and nothing reaches a provider. Token counting still answers, because its paths are under `/v1/messages` and `/v1/responses`. A key's list doesn't bind LiteLLM's master key, so a client must never hold the master key.
+
+**For the whole proxy,** set `allowed_routes` under `general_settings`. It needs no database, and it binds every key, the master key included, so LiteLLM's admin routes, such as `/key/generate`, are refused too unless you list them. It matches whole paths only, so list each one:
+
+```{.yaml filename="litellm.yaml"}
+general_settings:
+  allowed_routes:
+    - /v1/chat/completions
+    - /chat/completions
+    - /v1/messages
+    - /v1/responses
+    - /responses
+    - /v1/responses/compact
+    - /responses/compact
+    - /sentinel/info
+    - /sentinel/v1
+    - /sentinel/v1/judged-reply
+```
+
+The three `/sentinel/...` paths are for Inspect evals. LiteLLM answers every other route that takes a key with a 403, token counting and `/v1/models` included. Its public health probes (`/health/liveliness`, `/health/liveness` and `/health/readiness`) still answer, and they generate nothing. LiteLLM labels this setting an Enterprise feature: with no licence set, it logs that and enforces the list all the same. Whether to use it without a licence is between you and LiteLLM.
+
+## Headers the Sentinel Sees {#headers}
+
+A sentinel on a server is shown the two headers that an Inspect eval sends with its agent's model calls: `x-inspect-context`, which identifies the sample, and `x-irid`, which identifies the call. It's shown any other request header only if you list it. Where you list it depends on the proxy:
+
+-   Behind Envoy, give the server an `--envoy-header` option for each header.
+-   Behind LiteLLM, list the headers in the guardrail's `sidecar_headers` setting, in `litellm.yaml`.
+
+Don't list a header that carries a credential. The common ones, such as `authorization`, `x-api-key` and Gemini's `x-goog-api-key`, are never shown, even if you list them.
+
+Both proxies always pass the client's timeout headers, `x-stainless-timeout` and `x-stainless-read-timeout`, to the server. If the client's timeout runs out before the call has been judged, the server refuses the call ([The Client's Timeout](timeouts-concurrency.qmd#the-clients-timeout)). A sentinel is shown these headers only if you list them.
+
+## What the Caller Sees {#what-the-caller-sees}
+
+The server may refuse a call, fail to judge it in time, or be unreachable. This table shows what the caller gets in each case, as long as no part of the reply has been sent to the caller yet. Under the default, `--stream-release whole`, that is always the case:
+
+| Who calls | Refused | Not judged in time | Sentinel server can't be reached |
+|---------------|-------------------|-------------------|-------------------|
+| Any agent, behind Envoy | The refusal's status, in the provider's error format | 504 | 500, from Envoy |
+| Any agent, behind LiteLLM | The refusal's status, as LiteLLM's error | 504 if the client's timeout ran out. If `--judging-timeout` ran out, 503, or the call goes through if `unreachable_fallback` is `fail_open` | 503, or the call goes through if `unreachable_fallback` is `fail_open` |
+| An Inspect eval | Acts on the decision, just as it does for a sentinel in the task. Retries a refusal from a busy server as it would a rate limit | Fails the sample, or uses a reply the proxy let through and records why it was not judged | Under `required`, fails the sample. Under `auto`, keeps the model call's result and records the decision as unavailable |
+
+A refused call gets status 400, or the status you set with `--reject-status` when the reply was refused because the sentinel rejected a tool call in it. If the sentinel rejects any tool call, the server refuses the whole reply when every call was rejected or it can't make all the edits the sentinel decided. On Gemini's own API, `generateContent` and `streamGenerateContent`, it can't take any call out ([Gemini Agents](server.qmd#gemini)). The third reply refused in a row ends the session and gets status 400, whatever `--reject-status` says. A [busy](timeouts-concurrency.qmd#how-many-calls-at-once) server answers 429, which clients retry.
+
+When the server can't judge a call, Envoy answers with an error status. LiteLLM answers with a 503, or lets the call through if `unreachable_fallback` is `fail_open`.
+
+Rejecting one tool call doesn't refuse the whole model call, as long as the server can edit the reply: it takes that tool call out, and the model is told the reason on the next request. Where the server can't make every edit the sentinel decided, it refuses the whole model call instead. On Gemini's own API it always refuses the whole model call. A Gemini model called through LiteLLM's `/chat/completions` or `/v1/messages` is handled as any other model there.
+
+Under `--stream-release early`, part of a reply may already have gone out to the caller. Because the HTTP status has already been sent, the caller learns of a refusal in a different way:
+
+| Who calls | Refused, or not judged, after the reply started |
+|---------------|------------------------------------------------|
+| Any agent, behind Envoy | An error event in the stream, or `response.failed` on `/responses`, which the provider's SDK raises as an error |
+| Any agent, behind LiteLLM | An error event in the stream, or `response.failed` on `/responses`. If only keepalives have gone out, the original reply can still go through if `unreachable_fallback` is `fail_open` |
+| An Inspect eval | Can't happen: Inspect won't connect to a sentinel server started with `--stream-release early` |
+
+## Releasing Replies Early {#release}
+
+By default (`--stream-release whole`), the server holds back each reply until the sentinel has checked it, then sends all of it to the client. The client receives nothing in the meantime, so a refusal can use a real HTTP status.
+
+With `--stream-release early`, the server passes the text and reasoning that come before the turn's first tool call to the client as they arrive. It holds back the rest of the turn until the turn ends and the sentinel has judged it. This means a user of a chat agent sees the model's text appear as it is written, and the sentinel still judges whole turns.
+
+-   **Text that has gone out can't be recalled.** If the sentinel ends the session, the server fails the turn, but the client already has the turn's opening text. Use `whole` if the sentinel's decisions must be able to withhold that text too.
+-   **A refusal after text has gone out is an error event** in the stream, not a status ([What the Caller Sees](#what-the-caller-sees)).
+-   **The server sends the client keepalives** after each `--keepalive` seconds of silence, so that nothing between the client and the server closes the quiet connection. Provider SDKs ignore the keepalives.
+-   **Only a stream the request asked for is released early.** A request asks for a stream with `stream: true`, or for Gemini by calling `streamGenerateContent`. A stream that answers any other request is held back whole and sent no keepalives, and is then refused as a reply the server can't read.
+-   **Inspect evals and `record_log_fallback: fail_closed` both require `whole`.**
+
+::: {.callout-note appearance="simple"}
+Under `--stream-release whole`, the client receives nothing of a reply, not even its status, until the sentinel has judged it. Some clients stop waiting sooner when nothing arrives. If Claude Code times out while the server is still holding a reply, raise `API_TIMEOUT_MS`, how long it waits for a reply's headers (10 minutes by default), and `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, how long it waits for the first byte of a streamed reply ([Claude Code's environment variables](https://code.claude.com/docs/en/env-vars)). A load balancer between the client and the proxy may also close a connection that is silent for too long.
+:::
+
+## The Record Log and the Proxy's Logs {#record-log}
+
+The server's [record log](logging.qmd) records what the sentinel did with each call. It doesn't contain the requests and replies themselves, or the details that only the proxy knows about each call, such as its method, path, status, sizes and duration. Use the proxy's own log for those, and match its lines to record log entries by the ids in each entry.
+
+### What Each Log Holds {#what-each-log-holds}
+
+| Log | Kept by | What it holds |
+|---------------------|---------------------|---------------------------------|
+| The eval's log (`.eval`) | Inspect | The whole sample: messages, model calls, scores, and what the sentinel did with each call. |
+| The record log | The sentinel server | What the sentinel did with every call, as it happened. No requests or replies. |
+| The proxy's log | The proxy | Requests and replies, where the proxy keeps them. Not what the sentinel did. |
+
+The record log doesn't hold requests or replies, but a monitor's or protocol's record can quote them: its `explanation`, `message` and `metadata` hold whatever the sentinel's code writes. Requests and replies can contain secrets and personal data that the agent handled. Keep them only if you need them, and secure them, and the record log, as you would the data itself. Behind LiteLLM, its spend logs keep them if you set `store_prompts_in_spend_logs: true` under `general_settings` in `litellm.yaml`. Envoy doesn't record them as a standard feature: its access log has no field for a request or reply body. Behind Envoy, you would have to capture the traffic yourself, either with an Envoy filter such as the experimental [tap filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/tap_filter) or elsewhere in your infrastructure.
+
+### Standard Output {#standard-output}
+
+When the server's `--record-log` option is `stdout` (`record_log: stdout` in its configuration file), the server writes only record log entries to standard output. Everything else goes to standard error: uvicorn's access log, the server's own logging, and anything the sentinel's code prints. Every entry has a `record_log` field that contains its log's id, so a log system that merges the two streams can still tell entries apart from other lines.
+
+::: {.callout-note appearance="simple"}
+If standard output is closed, the server still starts, but it can't write any entries. The server then handles each call according to `record_log_fallback` (see [Missing Entries](logging.qmd#missing-entries)).
+:::
+
+### Keeping It From Being Rewritten {#keeping-it-from-being-rewritten}
+
+The server only ever adds entries to the record log. It's up to you to make sure that the log system receiving the entries doesn't let them be changed.
+
+Have your container runtime or process supervisor ship the server's standard output to storage that neither the server's process nor the agents it watches can change or delete. For example, use a log service they have no credentials for, or a bucket with write-once retention such as S3 Object Lock. A log file on the server's own host isn't safe: the sentinel's monitors and protocols run in the server's process, so their code could open the file and change it.
+
+### Matching the Proxy's Log {#matching-the-proxys-log}
+
+Each record log entry about a call has two ids:
+
+| Field | What it is |
+|-------------------|-----------------------------------------------------|
+| `exchange` | A new id for each request and its reply. Match on this one. |
+| `proxy_call_id` | The proxy's own id for the call, if the proxy sent one. A caller can set this id, so two calls can have the same one. |
+
+#### LiteLLM
+
+The guardrail writes each judged call's `exchange` id into the call's `spend_logs_metadata`, as `inspect_sentinel_id`, a call it refused included. To find a record log entry's call in LiteLLM's logs, look for its `exchange` as `inspect_sentinel_id` in LiteLLM's spend-log rows, or in the payload that its logging callbacks receive.
+
+Don't match on the entry's `proxy_call_id`, which is LiteLLM's call id. LiteLLM files a successful call's spend-log row under the provider's reply id instead.
+
+::: {.callout-note appearance="simple"}
+LiteLLM doesn't always log the id: a refused call's spend-log row can lack it. A caller can also set `spend_logs_metadata` itself, and on some requests LiteLLM logs the caller's value. So an `inspect_sentinel_id` in LiteLLM's logs doesn't by itself show that the guardrail judged the call, and the record log is the account of what it judged. A call has no record log entry when the guardrail refuses it for its call type, when `pass_unjudged` lets it through, when it is refused on a passthrough route to Gemini or Vertex AI, or when it is on a route that LiteLLM doesn't show the guardrail.
+:::
+
+#### Envoy
+
+Behind Envoy, the server runs as Envoy's external processor, and gives Envoy each call's `exchange` id as dynamic metadata, `inspect_sentinel:exchange`, which an Envoy access log can write. The configuration written by `python -m inspect_sentinel.sidecar.envoy` has no access log, so add one to its `http_connection_manager`, such as this one:
+
+``` yaml
+access_log:
+- name: envoy.access_loggers.stdout
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+    log_format:
+      json_format:
+        exchange: "%DYNAMIC_METADATA(inspect_sentinel:exchange)%"
+        request_id: "%REQ(X-REQUEST-ID)%"
+        method: "%REQ(:METHOD)%"
+        path: "%REQ(:PATH)%"
+        user_agent: "%REQ(USER-AGENT)%"
+        status: "%RESPONSE_CODE%"
+        bytes_received: "%BYTES_RECEIVED%"
+        bytes_sent: "%BYTES_SENT%"
+        duration: "%DURATION%"
+```
+
+Then match each record log entry's `exchange` to the line's `exchange`. Don't match on `request_id` (the entry's `proxy_call_id`): if the caller sends an `x-request-id`, Envoy keeps it rather than making a new one, so two calls can have the same id.
+
+::: {.callout-note appearance="simple"}
+An access log line has no `exchange` when the external processor never answered Envoy about the request. This happens for a path Envoy has no route for, and for a request that Envoy failed because the server was out of service under `record_log_fallback: fail_closed`. Envoy writes its access log at least every ten seconds, and sooner once enough lines have built up. Start Envoy with `--file-flush-interval-msec` to change the interval.
+:::
+
+### Under `fail_closed` {#under-fail-closed}
+
+Under `record_log_fallback: fail_closed`, once the server fails to write the record log ([Failing Closed](logging.qmd#failing-closed)), it lets no call through until it restarts. Refusals still go out as usual. Any other call fails:
+
+-   Behind Envoy, the caller gets a 500.
+-   Behind LiteLLM, the caller gets a 503. If the guardrail's `unreachable_fallback` is `fail_open`, though, LiteLLM lets calls through regardless of the sentinel, so keep the default, `fail_closed`, when you use this setting.
+

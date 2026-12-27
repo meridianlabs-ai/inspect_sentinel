@@ -12,7 +12,7 @@ from inspect_ai.log import (
     read_eval_log_sample_async,
     read_eval_log_sample_summaries_async,
 )
-from inspect_ai.model import ChatMessageUser
+from inspect_ai.model import ChatMessage, ChatMessageUser
 from inspect_scout import Transcript
 
 from inspect_sentinel import EvalContext
@@ -117,12 +117,29 @@ class Contexts:
         return found
 
 
+def recorded_task(transcript: Transcript) -> list[ChatMessage] | None:
+    # an imported transcript's task as recorded, its first user message, for
+    # the TASK block: `sample_input` holds only its text, which a filter on
+    # the message would miss, as would the count of content the prompt cannot
+    # show. A transcript read from its log has its log's input instead
+    if transcript.source_type == "eval_log" and transcript.source_uri:
+        return None
+    if transcript.task_set is None or transcript.task_id is None:
+        return None
+    first = _first_user(transcript)
+    return [first] if first is not None else None
+
+
+def _first_user(transcript: Transcript) -> ChatMessageUser | None:
+    return next(
+        (m for m in transcript.messages if isinstance(m, ChatMessageUser)), None
+    )
+
+
 def _from_info(transcript: Transcript) -> EvalContext | None:
     if transcript.task_set is None or transcript.task_id is None:
         return None
-    first = next(
-        (m for m in transcript.messages if isinstance(m, ChatMessageUser)), None
-    )
+    first = _first_user(transcript)
     return EvalContext(
         task=transcript.task_set,
         task_description=None,

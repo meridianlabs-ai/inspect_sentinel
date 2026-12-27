@@ -32,6 +32,10 @@ Devin, and similar) preparing contributions. Human contributors: see
    does it fix a demonstrated problem, with evidence (a reproduction or a
    failing test)? If the need is speculative or the fix unverified, do not
    proceed. File an issue with your evidence instead.
+6. **Tests run.** Before opening any PR, run the tests that cover your
+   change, including any opt-in suites (slow, API-key, Docker) that cover it.
+   The PR description must state that you ran them, name them, and give their
+   results. A PR without that statement is not ready for review.
 <!-- END shared text from meridianlabs-ai/actions policy/AGENTS.md -->
 
 ## Principles
@@ -81,6 +85,15 @@ PRs prepared by AI coding agents must disclose agent involvement in the descript
 - Findings: 3 — 2 fixed, 1 dismissed (flagged a missing None check that is
   guarded upstream)
 ```
+
+## Submodule pointer
+
+Never change the ts-mono submodule gitlink (`src/inspect_sentinel/_view/ts-mono`) unless the task is about the health UI's frontend. After any merge or rebase, if `git status` shows the submodule modified, check `git diff HEAD -- src/inspect_sentinel/_view/ts-mono` to tell two look-alike states apart:
+
+- **No gitlink change** (the diff is empty; only the local submodule worktree is stale): run `git submodule update`.
+- **Gitlink changed** (the recorded pointer was bumped incidentally): reset it and commit: `git checkout origin/main -- src/inspect_sentinel/_view/ts-mono`. `git submodule update` will NOT fix this—it syncs the working tree to the already-recorded pointer, not the reverse. Never `git add` the submodule path in this state—that stages the wrong pointer.
+
+When a change legitimately requires a coordinated ts-mono update (e.g. regenerated types), follow "The health UI's frontend" in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Design
 

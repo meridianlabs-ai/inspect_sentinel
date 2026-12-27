@@ -10,7 +10,7 @@ from typing import Any, cast
 from ._exchange import Refuse
 from ._registration import UnregisteredSampleError
 from ._state import NotJudged
-from ._wire import Format, StreamEvent, TooLargeError, UnreadableError
+from ._wire import GEMINI_FORMATS, Format, StreamEvent, TooLargeError, UnreadableError
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +20,14 @@ class UnauthorizedError(Exception):
 
 
 class JudgingTimeoutError(TimeoutError):
-    """The sentinel didn't finish judging a request or a reply within the handler's judging timeout, and was cancelled."""
+    """The sentinel didn't finish judging a request or a reply within the time its model call is given, and was cancelled. The handler's `judging_timeout` limits the judging of one try of the call, and the client's own timeout limits the whole try.
+
+    The handler raises it only when the operator's own setting ran out. Where the client's timeout did, the handler answers with a refusal instead, so that a proxy set to let through what isn't judged can't be made to by a header its client chose, or by a slow provider.
+    """
+
+
+class ClientTimeoutError(JudgingTimeoutError):
+    """The timeout a client's SDK declared for a try ran out before the try's request or reply was judged, so the client has stopped waiting. The handler never raises it to its caller: it answers with a refusal."""
 
 
 def not_judged(ex: Exception) -> NotJudged:
@@ -29,6 +36,8 @@ def not_judged(ex: Exception) -> NotJudged:
         return "unreadable"
     if isinstance(ex, UnregisteredSampleError):
         return "unregistered"
+    if isinstance(ex, ClientTimeoutError):
+        return "client_timeout"
     if isinstance(ex, JudgingTimeoutError):
         return "judging_timeout"
     return "error"
@@ -77,8 +86,36 @@ def bounded(status: int) -> int:
     return status if 400 <= status <= 599 else 500
 
 
+# The canonical status Google's APIs name an error by, for each HTTP status
+# they give it with.
+_GOOGLE_STATUSES = {
+    400: "INVALID_ARGUMENT",
+    401: "UNAUTHENTICATED",
+    403: "PERMISSION_DENIED",
+    404: "NOT_FOUND",
+    409: "ABORTED",
+    429: "RESOURCE_EXHAUSTED",
+    499: "CANCELLED",
+    500: "INTERNAL",
+    501: "UNIMPLEMENTED",
+    503: "UNAVAILABLE",
+    504: "DEADLINE_EXCEEDED",
+}
+
+
+def _google_error(status: int, message: str) -> dict[str, Any]:
+    # as Gemini writes an error, which google-genai raises as a ClientError or
+    # a ServerError by its code
+    named = _GOOGLE_STATUSES.get(
+        status, "INTERNAL" if status >= 500 else "FAILED_PRECONDITION"
+    )
+    return {"error": {"code": status, "message": message, "status": named}}
+
+
 def error_body(format: Format | None, status: int, message: str) -> dict[str, Any]:
     """An error in the provider's own format, as the body of an HTTP error."""
+    if format in GEMINI_FORMATS:
+        return _google_error(status, message)
     if format == "anthropic-messages":
         kind = _ANTHROPIC_ERRORS.get(
             status, "api_error" if status >= 500 else "invalid_request_error"
@@ -107,6 +144,9 @@ def error_event(
     status, message = bounded(refused.status), refused.message
     if format == "anthropic-messages":
         return _written(error_body(format, status, message), event="error")
+    if format in GEMINI_FORMATS:
+        # google-genai raises on a chunk whose first field is `error`
+        return _written(_google_error(status, message))
     code = _openai_code(status)
     error: dict[str, Any] = {
         "message": message,
@@ -144,7 +184,9 @@ def error_event(
 
 def _openai_code(status: int) -> str:
     # what a client tries again after, as for the provider's own errors: a
-    # server error, and not a refusal of what was asked
+    # server error or a rate limit, and not a refusal of what was asked
+    if status == 429:
+        return "rate_limit_exceeded"
     return "server_error" if status >= 500 else "invalid_request_error"
 
 

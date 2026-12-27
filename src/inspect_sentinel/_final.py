@@ -5,12 +5,14 @@ from typing import NamedTuple, NoReturn
 from ._context import Context
 from ._report import Decision, Reported
 from ._step import Step
+from ._times import FunctionTimes
 
 
 class Origin(NamedTuple):
     context: Context
     step: Step
     reported: Reported[Decision]
+    times: FunctionTimes
 
 
 class Final(BaseException):

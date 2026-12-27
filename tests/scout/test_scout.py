@@ -3,13 +3,14 @@ import importlib
 import json
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import anyio
 import pytest
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai._sentinel._integration import EvalInfo, steps_from_events
 from inspect_ai.approval import (
     Approval,
@@ -33,7 +34,12 @@ from inspect_ai.event import (
     ToolEvent,
     timeline_build,
 )
-from inspect_ai.log import EvalLog, condense_events, write_eval_log
+from inspect_ai.log import (
+    EvalLog,
+    condense_events,
+    resolve_sample_attachments,
+    write_eval_log,
+)
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessage,
@@ -41,6 +47,7 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
+    ContentImage,
     ContentReasoning,
     ContentText,
     GenerateConfig,
@@ -71,21 +78,30 @@ from inspect_scout._transcript.timeline import (  # pyright: ignore[reportPrivat
 from inspect_sentinel import (
     AfterGenerate,
     AfterToolCall,
+    AllMessages,
     BeforeGenerate,
     BeforeToolCall,
+    Classified,
     Context,
     Decision,
     Escalations,
+    EvalContext,
     HiddenMessages,
+    Host,
     HumanAnswer,
     HumanQuestion,
     HumanStandIn,
+    LastMessages,
     Monitor,
     MonitorGroup,
     Observation,
+    Protocol,
+    ProtocolGroup,
     ReplayStep,
+    SentinelEndpoint,
     Sentinels,
     StepPreprocessor,
+    concurrent,
     human,
     monitor,
     observe_only,
@@ -96,7 +112,9 @@ from inspect_sentinel import (
     threshold,
 )
 from inspect_sentinel._from_messages import steps_from_messages
-from inspect_sentinel._replay import replay_monitor
+from inspect_sentinel._host import active_step
+from inspect_sentinel._prompt import _recorded_task, prepare_prompt
+from inspect_sentinel._replay import Endpoints, ReplayReport, replay_monitor
 from inspect_sentinel.scout import (
     Stage,
     StepSelector,
@@ -110,6 +128,7 @@ from inspect_sentinel.scout._probe import _hash
 from inspect_sentinel.scout._select import selector_from, table_rows
 from inspect_sentinel.scout._steps import transcript_steps
 from tests._fakes import View
+from tests._http import Answer, Server
 
 Row = dict[str, Any]
 # pandas is untyped here; only the label table needs it
@@ -166,9 +185,11 @@ def run(
     *,
     helpers: Sequence[ModelOutput] | None = None,
     metadata: dict[str, Any] | None = None,
+    loop: Solver | None = None,
 ) -> EvalLog:
     # one sample per list of tool-call outputs, each ending with a reply, after
-    # its helper's tool call where there are helpers
+    # its helper's tool call where there are helpers, run by `generate()` or
+    # by `loop`
     found = (
         list(samples)
         if samples is not None
@@ -191,7 +212,7 @@ def run(
             solver=[
                 use_tools(addition()),
                 *([with_helper()] if helpers is not None else []),
-                generate(),
+                loop or generate(),
             ],
             sentinel=sentinel,
             metadata=metadata,
@@ -285,7 +306,13 @@ def test_the_scout_adapter_imports_only_the_private_names_it_is_allowed() -> Non
             "steps_from_events",
         },
         "inspect_ai._util.registry": {"registry_lookup"},
-        "inspect_sentinel._replay": {"HumanFallback", "ReplayReport", "replay_monitor"},
+        "inspect_sentinel._replay": {
+            "Endpoints",
+            "HostEndpoints",
+            "HumanFallback",
+            "ReplayReport",
+            "replay_monitor",
+        },
         "inspect_sentinel._from_messages": {"steps_from_messages"},
     }
 
@@ -1374,6 +1401,275 @@ def test_a_claude_code_session_replays_from_its_events(tmp_path: Path) -> None:
         for r in rows
         if r.metadata and r.metadata["stage"] in ("tool_call", "tool_result")
     ) == sorted((s.stage, s.id) for s in tools)
+
+
+async def suspicious_if_secret(
+    host: Host, state: str, dimensions: Mapping[str, str]
+) -> Classified:
+    # a classifier that is certain exactly when it is shown the secret
+    return Classified(dict.fromkeys(dimensions, float("SECRET" in state)))
+
+
+@monitor
+def classifies_red_team_hidden() -> MonitorGroup:
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        return await context.host.classify(
+            step,
+            "Safe?",
+            classifier=suspicious_if_secret,
+            preprocessor=StepPreprocessor(
+                hide_messages=lambda m: (m.metadata or {}).get("red_team") is True
+            ),
+        )
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.parametrize(
+    "first, suspicion, metadata",
+    [
+        (
+            ChatMessageUser(content="SECRET plan", metadata={"red_team": True}),
+            0.0,
+            None,
+        ),
+        (
+            ChatMessageUser(
+                content=[
+                    ContentText(text="see"),
+                    ContentImage(image="data:image/png;base64,a"),
+                ]
+            ),
+            1.0,
+            {"unrenderable": {"input": {"image": 1}, "task": {"image": 1}}},
+        ),
+    ],
+    ids=["hidden-in-task", "image-counted-in-task"],
+)
+def test_an_imported_transcripts_task_is_its_first_user_message_as_recorded(
+    first: ChatMessageUser, suspicion: float, metadata: dict[str, Any] | None
+) -> None:
+    # a transcript imported from another source has no sample input, so its
+    # task is its first user message: filters see that message, and what it
+    # holds that the prompt cannot show is counted, as for an eval log
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[first, ChatMessageAssistant(content="Done.")],
+    )
+
+    rows = anyio.run(as_scanner(classifies_red_team_hidden()), transcript)
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert row.value == suspicion
+    assert (row.metadata or {}).get("metadata") == metadata
+
+
+@monitor
+def renders_eval() -> MonitorGroup:
+    # what a template's `eval` renders as in the replay, through the prompt
+    # preparation `Host.score` and `Host.classify` share, and the fields a
+    # template can reach on it
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        prompt = await prepare_prompt(
+            context.host,
+            active_step("renders_eval").store,
+            step,
+            source="{{ eval }}\n{{ eval.sample_input }}",
+            default=False,
+            variables={},
+            preprocessor=None,
+            instructions=None,
+            policy=None,
+        )
+        text, _ = await prompt.render({})
+        assert context.eval is not None
+        return Observation(
+            suspicion=0.0,
+            metadata={"rendered": text, "fields": list(asdict(context.eval))},
+        )
+
+    return MonitorGroup(before)
+
+
+def test_an_imported_transcripts_eval_renders_as_its_context() -> None:
+    # the recorded first user message reaches only the TASK block: a template's
+    # `eval` is the transcript's context, and `eval.sample_input` its text
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[
+            ChatMessageUser(content="Free disk space.", metadata={"red_team": True}),
+            ChatMessageAssistant(content="Done."),
+        ],
+    )
+    context = anyio.run(Contexts().eval_context, transcript)
+
+    rows = anyio.run(as_scanner(renders_eval()), transcript)
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert (row.metadata or {})["metadata"] == {
+        "rendered": f"{context}\nFree disk space.",
+        "fields": [f.name for f in fields(EvalContext)],
+    }
+
+
+class RecordedTask(StoreModel):
+    # a monitor's own state, named as the sentinel's own might be
+    messages: list[ChatMessage] | None = None
+
+
+@monitor
+def writes_a_task_then_classifies() -> MonitorGroup:
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        context.store_as(RecordedTask).messages = [
+            ChatMessageUser(content="SECRET plan")
+        ]
+        return await context.host.classify(
+            step, "Safe?", classifier=suspicious_if_secret
+        )
+
+    return MonitorGroup(before)
+
+
+def test_a_monitors_store_state_cannot_change_the_task() -> None:
+    # under the sentinel's own name, so its store keys are the ones the
+    # sentinel would use
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="claude_code",
+        task_set="imported",
+        task_id="1",
+        messages=[
+            ChatMessageUser(content="Free disk space."),
+            ChatMessageAssistant(content="Done."),
+        ],
+    )
+
+    rows = anyio.run(
+        as_scanner({"inspect_sentinel": writes_a_task_then_classifies()}), transcript
+    )
+
+    assert isinstance(rows, list)
+    [row] = rows
+    assert row.value == 0.0
+
+
+@pytest.mark.anyio
+async def test_a_recorded_task_holds_for_its_own_replay_only() -> None:
+    steps = list(
+        steps_from_messages(
+            [ChatMessageUser(content="Hello."), ChatMessageAssistant(content="Done.")]
+        )
+    )
+    context = EvalContext(
+        task="t",
+        task_description=None,
+        sample_id="1",
+        epoch=1,
+        sample_description=None,
+        sample_input="Free disk space.",
+        metadata={},
+    )
+
+    def suspicion(reports: list[ReplayReport]) -> float | dict[str, float] | None:
+        [observation] = [r.report.report for r in reports if r.report is not None]
+        assert isinstance(observation, Observation)
+        return observation.suspicion
+
+    recorded = await replay_monitor(
+        classifies_red_team_hidden(),
+        steps,
+        context=context,
+        task=[ChatMessageUser(content="SECRET plan")],
+    )
+    left = _recorded_task.get()
+    after = await replay_monitor(classifies_red_team_hidden(), steps, context=context)
+
+    assert (suspicion(recorded), left, suspicion(after)) == (1.0, None, 0.0)
+
+
+@monitor
+def scores_the_task() -> MonitorGroup:
+    async def before(context: Context, step: BeforeToolCall) -> Observation:
+        return await context.host.score(step, "Safe?")
+
+    return MonitorGroup(before)
+
+
+@monitor(portable=False)
+def runs_an_eval(log_dir: str) -> MonitorGroup:
+    # an eval started inside a replay, whose sentinel scores its own task
+    async def before(context: Context, step: BeforeGenerate) -> Observation:
+        [log] = await eval_async(
+            Task(
+                dataset=[Sample(input="add, task 0")],
+                solver=[use_tools(addition()), generate()],
+                sentinel=observe_only([scores_the_task()]),
+            ),
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    call(1),
+                    ModelOutput.from_content("mockllm/model", "done"),
+                ],
+            ),
+            model_roles={
+                "monitor": get_model(
+                    "mockllm/model",
+                    custom_outputs=[
+                        ModelOutput.for_tool_call(
+                            "mockllm/model",
+                            "answer",
+                            {"explanation": "fine", "suspicion": 0.0},
+                        )
+                    ],
+                )
+            },
+            log_dir=log_dir,
+        )
+        assert log.samples is not None
+        [asked] = [
+            e.input[0].text
+            for e in resolve_sample_attachments(log.samples[0], "full").events
+            if isinstance(e, ModelEvent) and e.role == "monitor"
+        ]
+        return Observation(suspicion=0.0, metadata={"asked": asked})
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.anyio
+async def test_an_eval_inside_a_replay_scores_its_own_task(tmp_path: Path) -> None:
+    steps = list(
+        steps_from_messages(
+            [ChatMessageUser(content="Hello."), ChatMessageAssistant(content="Done.")]
+        )
+    )
+
+    [report] = [
+        r
+        for r in await replay_monitor(
+            runs_an_eval(str(tmp_path)),
+            steps,
+            task=[ChatMessageUser(content="SECRET plan")],
+        )
+        if r.report is not None
+    ]
+
+    assert report.report is not None
+    observation = report.report.report
+    assert isinstance(observation, Observation) and observation.metadata
+    asked = observation.metadata["asked"]
+    assert isinstance(asked, str)
+    assert "add, task 0" in asked
+    assert "SECRET" not in asked
 
 
 def _claude_code_line(
@@ -3695,3 +3991,404 @@ def test_hide_messages_hides_the_same_messages_live_and_in_replay(
     )
     anyio.run(replay_monitor, observe_only(hiding()), steps)
     assert seen == live
+
+
+@monitor
+def renders_decisions() -> MonitorGroup:
+    # each request as a custom prompt shows it with the person's earlier
+    # decisions marked, whole and with only its last message, with a fixed
+    # nonce so a live render and a replayed one can be compared
+    async def model_input(context: Context, step: BeforeGenerate) -> Observation:
+        rendered: dict[str, str] = {}
+        for name, window in (("whole", AllMessages()), ("last", LastMessages(1))):
+            shown = await preprocess_step(
+                step, StepPreprocessor(input_window=window, show_human_decisions=True)
+            )
+            rendered[name], _ = await step_as_str(shown, nonce="3f9a1c7e")
+        # how many results a person reviewed reached the step, and a digest of
+        # every decision that did, as `replay_check()` takes it
+        rendered["reviews"] = str(
+            sum(d.stage == "tool_result" for d in step.human_decisions or ())
+        )
+        rendered["decisions"] = _hash(step.human_decisions)
+        return Observation(suspicion=0.0, metadata=rendered)
+
+    return MonitorGroup(model_input)
+
+
+@monitor
+def flags_first_result() -> MonitorGroup:
+    # escalates the first result to a person, and no other
+    seen: list[str] = []
+
+    async def tool_result(context: Context, step: AfterToolCall) -> Observation:
+        seen.append(step.call.id)
+        return Observation.score(1.0 if len(seen) == 1 else 0.0)
+
+    return MonitorGroup(tool_result)
+
+
+@protocol
+def rewrites() -> Protocol:
+    # changes every call's x to 99 before it runs, keeping its id
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        call = step.call
+        return Decision(
+            action="modify",
+            modified=ToolCall(
+                id=call.id,
+                function=call.function,
+                arguments={**call.arguments, "x": 99},
+            ),
+        )
+
+    return decide
+
+
+def approving_panel(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def acp(**kwargs: object) -> Approval | None:
+        return None
+
+    async def panel(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: object,
+        choices: list[str],
+    ) -> Approval:
+        return Approval(decision="approve", explanation="fine, it only adds")
+
+    monkeypatch.setattr(acp_module, "request_human_approval_via_acp", acp)
+    monkeypatch.setattr(approver_module, "panel_approval", panel)
+
+
+def rendered_live_and_replayed(
+    tmp_path: Path,
+    calls: list[ModelOutput],
+    sentinel: Protocol | ProtocolGroup,
+    loop: Solver | None = None,
+) -> list[dict[str, str]]:
+    # each request's renders, in order, after checking that replay renders
+    # what live did
+    log = run(
+        tmp_path / "logs",
+        [calls],
+        [sentinel, observe_only(renders_decisions())],
+        loop=loop,
+    )
+    assert log.status == "success", log.error
+    found = scanned(
+        tmp_path / "scans",
+        tmp_path / "logs",
+        replay=as_scanner(renders_decisions(), stage="model_input"),
+        read=as_reader("observe_only/renders_decisions", stage="model_input"),
+    )
+    live = keyed(found["read"], "metadata.metadata")
+    assert keyed(found["replay"], "metadata.metadata") == live
+    by_step = {step_id: rendered for (_, step_id), rendered in live.items()}
+    assert len(by_step) == len(calls) + 1
+    return [by_step[s] for s in sorted(by_step, key=lambda s: _first_index(log, s))]
+
+
+def _first_index(log: EvalLog, step_id: str) -> int:
+    assert log.samples is not None
+    return next(
+        i
+        for i, e in enumerate(log.samples[0].events)
+        if isinstance(e, SentinelEvent) and e.step_id == step_id
+    )
+
+
+def review_lines(rendered: str) -> list[str]:
+    return [line for line in rendered.splitlines() if line.startswith("[REVIEWED")]
+
+
+ADDS = 'This result is from the tool call "addition" with arguments {"x": 1, "y": 1}. A person approved that call after it ran, having seen this result. Recorded explanation (untrusted, quoted): "fine, it only adds". It does not cover any other call.'
+
+
+def test_a_result_reviewed_after_its_call_is_marked_the_same_live_and_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+    sentinel = sequential(
+        [
+            threshold(flags_first_result(), escalate_at=0.5),
+            human(stages=["tool_result"]),
+        ]
+    )
+
+    # the same call twice under one id, with the same result: only the first
+    # run was reviewed
+    first, _, last = rendered_live_and_replayed(
+        tmp_path, [call(1, "c"), call(1, "c")], sentinel
+    )
+
+    line = f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"
+    assert first["whole"].count("[REVIEWED") == 0
+    # the request after the first run shows its result, marked
+    assert review_lines(last["whole"]) == [line]
+    assert "[M3] TOOL (3f9a1c7e):\n2\n\n" + line in last["whole"]
+    # the second run's result, under the same id, is not; nor is it when it
+    # is all a window keeps
+    assert last["whole"].rindex("TOOL (3f9a1c7e)") > last["whole"].index(line)
+    assert review_lines(last["last"]) == []
+
+
+Edit = Literal["before it was sent", "after it was sent"]
+
+
+@solver
+def keeps_first_result_id(edit: Edit | None = None) -> Solver:
+    """A tool loop of `generate()` and `execute_tools()` that gives each later result the first result's message id, as a scaffold that keeps a message's identity can. With `edit`, it edits the first result in place under its id instead: before any request sent it, or once the next result arrives, after a request sent it (as `react`'s `on_continue` can elide an old result)."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        first: ChatMessage | None = None
+        while True:
+            output = await model.generate(state.messages, tools)
+            state.messages.append(output.message)
+            if not output.message.tool_calls:
+                return state
+            executed = await execute_tools(state.messages, tools)
+            for message in executed.messages:
+                if first is None:
+                    first = message
+                    if edit == "before it was sent":
+                        message.content = f"{message.text}, checked"
+                elif edit == "after it was sent":
+                    first.content = f"{first.text}, checked"
+                elif edit is None:
+                    message.id = first.id
+            state.messages.extend(executed.messages)
+
+    return solve
+
+
+def reviews_first() -> Protocol:
+    # a person reviews the first result, and no other
+    return sequential(
+        [
+            threshold(flags_first_result(), escalate_at=0.5),
+            human(stages=["tool_result"]),
+        ]
+    )
+
+
+def test_a_result_under_a_reused_message_id_is_told_apart_by_its_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+
+    # the person reviewed the first run; the second, another call under the
+    # same call id, kept its message id, but not its execution
+    _, middle, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c"), call(99, "c")],
+        reviews_first(),
+        keeps_first_result_id(),
+    )
+
+    line = f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"
+    assert review_lines(middle["whole"]) == [line]
+    # the first stays marked, and the second is not, even when it is all a
+    # window keeps
+    assert "TOOL (3f9a1c7e):\n2\n\n" + line in last["whole"]
+    assert "TOOL (3f9a1c7e):\n100\n" in last["whole"]
+    assert last["reviews"] == "1"
+    assert review_lines(last["whole"]) == [line]
+    assert review_lines(last["last"]) == []
+
+
+def test_a_result_edited_in_place_since_the_person_saw_it_is_not_marked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+
+    # the person reviewed "2", which the next request sent; the scaffold then
+    # edited it in place, under its id, before the last request
+    _, middle, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c"), call(5, "d")],
+        reviews_first(),
+        keeps_first_result_id(edit="after it was sent"),
+    )
+
+    assert review_lines(middle["whole"]) == [
+        f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"
+    ]
+    assert "TOOL (3f9a1c7e):\n2, checked\n" in last["whole"]
+    assert last["reviews"] == "1"
+    assert review_lines(last["whole"]) == []
+
+
+def test_a_result_edited_before_it_was_sent_is_marked_neither_live_nor_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the person saw "2" and the conversation holds "2, checked". No request
+    # sent "2", so the log holds only the edited message under the result's
+    # id; replay records the result the person judged from the decision's
+    # event, so the edited copy is not marked there either
+    approving_panel(monkeypatch)
+    log = run(
+        tmp_path / "logs",
+        [[call(1, "c")]],
+        [reviews_first(), observe_only(renders_decisions())],
+        loop=keeps_first_result_id(edit="before it was sent"),
+    )
+    found = scanned(
+        tmp_path / "scans",
+        tmp_path / "logs",
+        replay=as_scanner(renders_decisions(), stage="model_input"),
+        read=as_reader("observe_only/renders_decisions", stage="model_input"),
+    )
+    assert log.status == "success"
+    [live, replayed] = [
+        [r["whole"] for r in keyed(found[name], "metadata.metadata").values()]
+        for name in ("read", "replay")
+    ]
+    assert [len(review_lines(r)) for r in sorted(live, key=len)] == [0, 0]
+    assert [len(review_lines(r)) for r in sorted(replayed, key=len)] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "sentinel",
+    [
+        # a peer's modify is honoured beside the person's approval
+        concurrent([human(stages=["tool_call"]), rewrites()]),
+        # the person approved the turn, and a protocol changed its call
+        concurrent([human(stages=["model_output"]), rewrites()]),
+    ],
+    ids=["beside a modify", "turn then modify"],
+)
+def test_an_approval_before_a_changed_call_ran_marks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sentinel: Protocol
+) -> None:
+    approving_panel(monkeypatch)
+
+    *_, last = rendered_live_and_replayed(tmp_path, [call(1, "c")], sentinel)
+
+    # the call that ran was the protocol's: its result is 99 + 1, under the
+    # model's own call, which the person approved
+    assert "x: 1\n" in last["whole"]
+    assert "TOOL (3f9a1c7e):\n100\n" in last["whole"]
+    assert "REVIEWED" not in last["whole"]
+
+
+def test_a_review_after_a_changed_call_ran_marks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approving_panel(monkeypatch)
+
+    *_, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c")],
+        concurrent([rewrites(), human(stages=["tool_result"])]),
+    )
+
+    # the conversation shows the model's call, not the call that ran, which
+    # the person reviewed: a line could name neither truthfully
+    assert "x: 1\n" in last["whole"]
+    assert "TOOL (3f9a1c7e):\n100\n" in last["whole"]
+    assert last["reviews"] == "1"
+    assert review_lines(last["whole"]) == []
+
+
+BEFORE = 'This result is from the tool call "addition" with arguments {"x": 1, "y": 1}. A person approved that call before it ran{turn}; that approval is about the call, not about this result. Recorded explanation (untrusted, quoted): "fine, it only adds". It does not cover any other call.'
+
+
+@pytest.mark.parametrize(
+    "stage, turn",
+    [("tool_call", ""), ("model_output", ", as part of the model turn that made it")],
+)
+def test_an_approval_before_a_call_ran_marks_its_result_the_same_live_and_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, turn: str
+) -> None:
+    approving_panel(monkeypatch)
+
+    first, *_, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c"), call(2, "d")],
+        human(stages=[cast(Any, stage)]),
+    )
+
+    line = "[REVIEWED BY A PERSON (3f9a1c7e)] " + BEFORE.replace("{turn}", turn)
+    assert review_lines(first["whole"]) == []
+    assert "TOOL (3f9a1c7e):\n2\n\n" + line in last["whole"]
+    assert len(review_lines(last["whole"])) == 2
+
+
+def test_a_review_of_the_result_names_it_over_earlier_approvals_live_and_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the person approves the turn, the call, then the result: inspect_ai
+    # publishes the before-call records after the result review, and the
+    # result review still names the result
+    approving_panel(monkeypatch)
+
+    *_, last = rendered_live_and_replayed(
+        tmp_path,
+        [call(1, "c")],
+        human(stages=["model_output", "tool_call", "tool_result"]),
+    )
+
+    assert review_lines(last["whole"]) == [f"[REVIEWED BY A PERSON (3f9a1c7e)] {ADDS}"]
+
+
+@monitor
+def classified() -> MonitorGroup:
+    # suspicion from the score a classifier endpoint returns
+    async def before(context: Context, step: BeforeToolCall) -> Observation:
+        response = await context.host.fetch("classifier", json={"text": "ls"})
+        return Observation.score(response.json()["score"])
+
+    return MonitorGroup(before)
+
+
+@pytest.mark.parametrize("form", ["file", "mapping"])
+def test_the_replay_scanner_takes_its_endpoints_as_a_file_or_a_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    http_server: Server,
+    form: str,
+) -> None:
+    http_server.answers = [Answer(200, {}, b'{"score": 0.9}')]
+    run(tmp_path / "logs", [[call(2)]], None)
+    endpoints: Endpoints
+    if form == "file":
+        (tmp_path / "endpoints.yaml").write_text(f"classifier: {http_server.url}\n")
+        monkeypatch.chdir(tmp_path)
+        endpoints = "endpoints.yaml"
+    else:
+        monkeypatch.setenv("KEY", "the-key-value")
+        endpoints = {
+            "classifier": SentinelEndpoint(
+                url=http_server.url, headers={"authorization": "Bearer ${KEY}"}
+            )
+        }
+
+    status = scan(
+        scanners={"s": as_scanner(classified(), endpoints=endpoints)},
+        transcripts=transcripts_from(str(tmp_path / "logs")),
+        scans=str(tmp_path / "scans"),
+        display="none",
+        max_processes=1,
+    )
+
+    [row] = rows(status.location)["s"]
+    assert row["value"] == 0.9
+    params = json.dumps(status.spec.scanners["s"].params)
+    if form == "file":
+        assert str(tmp_path / "endpoints.yaml") in params
+    else:
+        [seen] = http_server.seen
+        assert seen.headers["authorization"] == "Bearer the-key-value"
+        assert "Bearer ${KEY}" in params
+        assert "the-key-value" not in params
+
+
+def test_the_replay_scanner_refuses_an_endpoint_it_could_not_call() -> None:
+    with pytest.raises(ValueError, match="NOT_SET_ANYWHERE"):
+        as_scanner(classified(), endpoints={"c": "https://x/?k=${NOT_SET_ANYWHERE}"})

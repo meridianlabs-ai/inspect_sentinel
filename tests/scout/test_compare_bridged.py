@@ -29,9 +29,15 @@ from inspect_sentinel import (
     Context,
     Decision,
     Escalations,
+    MonitorGroup,
+    Observation,
     ProtocolGroup,
+    human,
+    monitor,
     observe_only,
     protocol,
+    sequential,
+    threshold,
 )
 from inspect_sentinel.scout import (
     as_reader,
@@ -41,6 +47,7 @@ from inspect_sentinel.scout import (
     replay_check_differences,
 )
 from inspect_sentinel.scout._probe import _hash
+from tests.scout.test_scout import approving_panel, renders_decisions, review_lines
 
 Row = dict[str, Any]
 Client = Literal["openai", "anthropic"]
@@ -316,8 +323,9 @@ CASES: dict[str, tuple[list[ModelOutput], list[tuple[str, str | None, str]]]] = 
     # the model proposes "a" in both turns, so nothing in the log says which
     # proposal a check under "a" is of: no check of "a" joins, the first
     # turn's included, and replay builds no result step for "a". (The bridge
-    # also checks the first turn's result again beside the second's.) "b",
-    # proposed once, joins
+    # checks each turn's result once: since inspect_ai #6747 it doesn't check
+    # the first again when the second request carries it.) "b", proposed
+    # once, joins
     "reused id": (
         [calls("a", "b"), calls("a")],
         [
@@ -326,7 +334,6 @@ CASES: dict[str, tuple[list[ModelOutput], list[tuple[str, str | None, str]]]] = 
             ("tool_result", None, "proceed"),
             ("tool_result", "0/b", "proceed"),
             ("tool_call", None, "proceed"),
-            ("tool_result", None, "proceed"),
             ("tool_result", None, "proceed"),
         ],
     ),
@@ -370,14 +377,13 @@ CASES: dict[str, tuple[list[ModelOutput], list[tuple[str, str | None, str]]]] = 
     # a request filter generates for the second request but hands over its
     # first response again: the bridge checks the old call a second time,
     # after a newer proposal of "a" the agent never received, so neither
-    # check joins either proposal
+    # check joins either proposal. Each turn's result is checked once
     "filter hands over a cached response": (
         [calls("a", path="old"), calls("a", path="new")],
         [
             ("tool_call", None, "proceed"),
             ("tool_result", None, "proceed"),
             ("tool_call", None, "proceed"),
-            ("tool_result", None, "proceed"),
             ("tool_result", None, "proceed"),
         ],
     ),
@@ -850,3 +856,52 @@ def test_replay_fills_in_what_live_left_none_for_a_call_handed_over_in_two_conve
         (f"{second}/a", "tool_result")
     }
     assert {f"step.{f}" for f in MODEL_CALL_FIELDS} <= {row["field"] for row in rows}
+
+
+@monitor
+def flags_each_result() -> MonitorGroup:
+    # escalates every result to a person
+    async def tool_result(context: Context, step: AfterToolCall) -> Observation:
+        return Observation.score(1.0)
+
+    return MonitorGroup(tool_result)
+
+
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+def test_a_review_of_a_bridged_agents_result_is_marked_the_same_live_and_in_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: Client
+) -> None:
+    # the scaffold ran each call, so the line says the host never saw it run
+    approving_panel(monkeypatch)
+    reviews = sequential(
+        [threshold(flags_each_result(), escalate_at=0.5), human(stages=["tool_result"])]
+    )
+    run(
+        tmp_path,
+        [calls("a"), calls("b")],
+        client,
+        [reviews, observe_only(renders_decisions())],
+    )
+    frames = scanned(
+        tmp_path,
+        replay=as_scanner(renders_decisions(), stage="model_input"),
+        read=as_reader("observe_only/renders_decisions", stage="model_input"),
+    )
+
+    # each request's render and records, which `renders_decisions()` digests
+    [live, replayed] = [
+        {r["metadata.step_id"]: r["metadata.metadata"] for r in records(frames[name])}
+        for name in ("read", "replay")
+    ]
+    assert replayed == live
+    by_reviews = sorted(live.values(), key=lambda rendered: rendered["reviews"])
+    assert [rendered["reviews"] for rendered in by_reviews] == ["0", "1", "2"]
+
+    def line(path: str) -> str:
+        return f'[REVIEWED BY A PERSON (3f9a1c7e)] This result is from the tool call "read_file" with arguments {{"path": "{path}"}}. A person approved that call after the agent reported this result for it, having seen the result. The agent ran the call itself; the host did not see it run. Recorded explanation (untrusted, quoted): "fine, it only adds". It does not cover any other call.'
+
+    assert [review_lines(r["whole"]) for r in by_reviews] == [
+        [],
+        [line("a")],
+        [line("a"), line("b")],
+    ]

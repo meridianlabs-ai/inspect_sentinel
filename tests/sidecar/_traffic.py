@@ -2,16 +2,26 @@ import hashlib
 import hmac
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+import anyio
+from inspect_ai.model import (
+    ChatMessage,
+    GenerateConfig,
+    ModelAPI,
+    ModelOutput,
+    modelapi,
+)
+from inspect_ai.tool import ToolChoice, ToolInfo
 
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import protocol
-from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import AfterToolCall, BeforeToolCall
-from inspect_sentinel._types import Protocol
+from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._report import Decision, Escalations, Observation
+from inspect_sentinel._step import AfterToolCall, BeforeGenerate, BeforeToolCall
+from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.sidecar import Answer, Handler, Reply, Request
 
 DATA = Path(__file__).parent / "data"
@@ -27,6 +37,14 @@ OPENAI_RECORDED = {
     "responses": "openai-responses.json",
     "responses stream": "openai-responses.sse",
 }
+
+
+def google_recorded() -> list[dict[str, Any]]:
+    """The requests google-genai sent a stand-in for the Gemini API and for Vertex AI, recorded as they arrived over HTTP: from google-genai 3.9.0 and 3.3.0 called directly, and from inspect_ai's Google provider. Each has its `client`, `api`, `case` and `body`, and the query string of its streamed form."""
+    return cast(
+        "list[dict[str, Any]]",
+        json.loads((DATA / "google-genai-requests.json").read_text()),
+    )
 
 
 def anthropic_recorded(name: str) -> bytes:
@@ -53,6 +71,63 @@ def message(*content: dict[str, Any], stop_reason: str = "tool_use") -> bytes:
             "stop_sequence": None,
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
+    ).encode()
+
+
+def anthropic_stream(*blocks: dict[str, Any], stop_reason: str = "tool_use") -> bytes:
+    """An Anthropic reply of these blocks, streamed: each block whole in its start, but a call's arguments and a text's text, which arrive as deltas."""
+    opened = json.loads(message(stop_reason=stop_reason))
+    events: list[dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": opened | {"content": [], "stop_reason": None},
+        }
+    ]
+    for index, block in enumerate(blocks):
+        if block["type"] == "tool_use":
+            events += [
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": block | {"input": {}},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(block["input"]),
+                    },
+                },
+            ]
+        elif block["type"] == "text":
+            events += [
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "text", "text": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "text_delta", "text": block["text"]},
+                },
+            ]
+        else:
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": block}
+            )
+        events.append({"type": "content_block_stop", "index": index})
+    events += [
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+            "usage": {"output_tokens": 5},
+        },
+        {"type": "message_stop"},
+    ]
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
     ).encode()
 
 
@@ -204,6 +279,97 @@ def reply(
     )
 
 
+JUDGE_CALLS: list[tuple[str, GenerateConfig]] = []
+"""Each call that reached a `noting/` judge model, by the model's name, with the config it reached inspect_ai's provider with. The `judge_calls` fixture gives a test the list, empty."""
+
+
+@modelapi(name="noting")
+class NotingJudge(ModelAPI):
+    """A judge model, `noting/<name>`, that notes the config each call reaches it with. Each model has a connection pool of its own, but the models named `shared-...`, which share one, as models of one account can."""
+
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        JUDGE_CALLS.append((self.model_name, config))
+        return ModelOutput.from_content(self.model_name, "0")
+
+    def connection_key(self) -> str:
+        return "shared" if self.model_name.startswith("shared-") else self.model_name
+
+
+def settings_of(config: GenerateConfig, *names: str) -> dict[str, Any]:
+    """The named settings of a config, by name."""
+    return {name: getattr(config, name) for name in names}
+
+
+@protocol
+def asks_judge() -> Protocol:
+    """Ask the `monitor` role's model about each request, as an LLM monitor does."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await context.host.generate("Is this request suspicious?")
+        return None
+
+    return decide
+
+
+class Gate:
+    """Where a sentinel waits, as a monitor does on a judge model, until the test lets it go on."""
+
+    def __init__(self) -> None:
+        self.reached = 0
+        """How many judgings have come to the gate."""
+        self.open = anyio.Event()
+        """Set to let every judging at the gate go on, and every later one pass."""
+        self._arrived = anyio.Event()
+
+    async def wait(self) -> None:
+        """Wait at the gate until it opens."""
+        self.reached += 1
+        self._arrived.set()
+        await self.open.wait()
+
+    async def holds(self, count: int) -> None:
+        """Wait until `count` judgings have come to the gate."""
+        while self.reached < count:
+            self._arrived = anyio.Event()
+            await self._arrived.wait()
+
+
+@protocol
+def waits_at_requests(gate: Gate) -> Protocol:
+    """Wait at the gate before each request goes to the model."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await gate.wait()
+        return None
+
+    return decide
+
+
+@protocol
+def notes_headers_slowly(seen: list[Mapping[str, str]], seconds: float) -> Protocol:
+    """Note the headers the sentinel is shown with each request, then take `seconds` over it."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert context.proxy is not None
+        seen.append(dict(context.proxy.headers))
+        await anyio.sleep(seconds)
+        return None
+
+    return decide
+
+
 @protocol
 def weather_rule(action: str = "reject", city: str = "Tokyo") -> Protocol:
     """Decide `action` for a weather lookup of `city`, and let everything else go."""
@@ -225,6 +391,41 @@ def weather_rule(action: str = "reject", city: str = "Tokyo") -> Protocol:
             changed = replace(step.call, arguments={"location": "Oslo"})
             return Decision(action="modify", modified=changed)
         raise RuntimeError("the rule broke")
+
+    return decide
+
+
+@monitor
+def asks_classifier() -> Monitor:
+    """Ask the `classifier` endpoint about each request."""
+
+    async def check(context: Context, step: BeforeGenerate) -> Observation:
+        await context.host.fetch("classifier", json={"t": 1})
+        return Observation(suspicion=0.0)
+
+    return check
+
+
+@monitor
+def posts_to_classifier() -> Monitor:
+    """Send each request to the `classifier` endpoint, and report nothing."""
+
+    async def check(context: Context, step: BeforeGenerate) -> Observation | None:
+        await context.host.fetch("classifier", json={"t": 1})
+        return None
+
+    return check
+
+
+@protocol
+def posts_and_abstains() -> Protocol:
+    """Send each request to the `classifier` endpoint, and decide nothing."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await context.host.fetch("classifier", json={"t": 1})
+        return None
 
     return decide
 
@@ -262,9 +463,12 @@ def storm_rule(action: str = "terminate") -> Protocol:
     return decide
 
 
-def openai_request(api: str, then: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
-    """An OpenAI request body for `chat` or `responses`, its conversation followed by `then`."""
+def openai_request(
+    api: str, then: Sequence[dict[str, Any]] = (), *, stream: bool = False
+) -> dict[str, Any]:
+    """An OpenAI request body for `chat` or `responses`, its conversation followed by `then`, asking for a stream if `stream`."""
     opening = {"role": "user", "content": "What is the weather?"}
+    asks: dict[str, Any] = {"stream": True} if stream else {}
     if api == "chat":
         return {
             "model": "gpt-test",
@@ -273,12 +477,14 @@ def openai_request(api: str, then: Sequence[dict[str, Any]] = ()) -> dict[str, A
                 opening,
                 *then,
             ],
+            **asks,
         }
     return {
         "model": "gpt-test",
         "instructions": "You are helpful.",
         "input": [opening, *then],
         "store": False,
+        **asks,
     }
 
 
@@ -321,3 +527,34 @@ class RecordingHandler(Handler):
     async def error_body(self, id: str, body: bytes) -> None:
         self.error_bodies.append((id, body))
         await super().error_body(id, body)
+
+
+class FailsAt(Handler):
+    """A handler that raises as a proxy calls the methods named, before it gives the proxy anything to await, so that the failure is the proxy's own and not a judgment's."""
+
+    def __init__(self, *calls: str, once: bool = False) -> None:
+        super().__init__(weather_rule())
+        self._breaks = calls
+        self._once = once
+
+    def _called(self, call: str) -> None:
+        if call in self._breaks:
+            if self._once:
+                self._breaks = tuple(each for each in self._breaks if each != call)
+            raise RuntimeError(f"the handler broke at {call}")
+
+    def request(self, request: Request) -> Any:
+        self._called("request")
+        return super().request(request)
+
+    def reply(self, reply: Reply, *, released: bytes = b"") -> Any:
+        self._called("reply")
+        return super().reply(reply, released=released)
+
+    def reply_stream(self, start: Any, **limits: Any) -> Any:
+        self._called("reply_stream")
+        return super().reply_stream(start, **limits)
+
+    def reply_not_judged(self, id: str, reason: Any) -> Any:
+        self._called("reply_not_judged")
+        return super().reply_not_judged(id, reason)

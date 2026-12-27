@@ -35,6 +35,11 @@ class Request:
     format: Format | None = None
     """Which API the body is written in, if the proxy said. Without it, the API is worked out from `provider` and the body."""
 
+    proxy_call_id: str | None = None
+    """The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id or Envoy's `x-request-id`, for the record log. The caller may be able to set it, so nothing is told apart by it."""
+    sdk_headers: Mapping[str, str] = field(default_factory=dict[str, str])
+    """The headers of the caller's SDK that say how long it waits and how often it has tried, by lowercase name, where the caller sent them: `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count`. A proxy passes them on whatever its operator lists in `headers`. The sidecar reads the caller's timeout from them, and the sentinel is not shown them. The caller set them, so they are claims."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class Reply:
@@ -79,6 +84,11 @@ def succeeded(status: int) -> bool:
     return 200 <= status < 300
 
 
+def is_event_stream(content_type: str) -> bool:
+    """Whether a `content-type` says the body is an event stream: its media type, the part before any parameter, is `text/event-stream`, in any case."""
+    return content_type.partition(";")[0].strip().lower() == "text/event-stream"
+
+
 @dataclass(frozen=True)
 class Pass:
     """Send it on as it is."""
@@ -101,6 +111,9 @@ class Refuse:
 
     message: str
     """What the client is told. A client that carries on hands this to the model."""
+
+    retry_after: int | None = None
+    """How many seconds the client is asked to wait before it sends the request again, as the `Retry-After` header of the error, or None for a refusal that asks for no retry."""
 
 
 Answer: TypeAlias = Pass | Replace | Refuse

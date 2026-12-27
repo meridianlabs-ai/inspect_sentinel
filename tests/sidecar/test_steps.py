@@ -7,7 +7,17 @@ from typing import Any, cast
 
 import pytest
 from inspect_ai._util.registry import registry_info
-from inspect_ai.tool import Tool, ToolCall, ToolCallContent, ToolCallView, tool
+from inspect_ai.tool import (
+    Tool,
+    ToolCall,
+    ToolCallContent,
+    ToolCallView,
+    ToolDef,
+    bash,
+    tool,
+)
+from inspect_ai.tool._tool_call import substitute_tool_call_content
+from pydantic import JsonValue
 
 from inspect_sentinel import NewSinceLastReport, StepPreprocessor, preprocess_step
 from inspect_sentinel._context import Context
@@ -79,7 +89,7 @@ async def test_request_ended_before_the_model_is_called_is_not_sent(
 
     # an escalate nobody takes ends the run, as at any stage
     assert answer == Refuse(
-        400, "A sentinel ended this run before the model was called."
+        400, "A sentinel ended this session before the model was called."
     )
     with pytest.raises(UnreadableError, match="never shown"):
         await handler.reply(reply(message(weather("Oslo"))))
@@ -92,7 +102,7 @@ async def test_reply_ended_after_the_model_answered_is_not_passed_on() -> None:
 
     answer = await handler.reply(reply(message(weather("Oslo"))))
 
-    assert answer == Refuse(400, "A sentinel ended this run at the model's reply.")
+    assert answer == Refuse(400, "A sentinel ended this session at the model's reply.")
     records = await handler.records("x")
     assert records is not None
     # the run ended before any call in the reply was judged
@@ -608,9 +618,18 @@ async def _view(
 
 @pytest.mark.anyio
 async def test_a_call_to_one_of_inspect_ais_tools_is_given_its_view() -> None:
-    view = await _view(Handler(reports_views()), "bash", {"command": "ls -la"})
+    arguments: dict[str, JsonValue] = {"command": "ls -la"}
+    view = await _view(Handler(reports_views()), "bash", arguments)
 
-    assert view == "```bash\nls -la\n```\n"
+    # The view is the viewer's own: any placeholder in it is left for Inspect.
+    viewer = ToolDef(bash()).viewer
+    assert viewer is not None
+    made = viewer(ToolCall(id="toolu_1", function="bash", arguments=arguments)).call
+    assert made is not None and view == made.content
+    shown = substitute_tool_call_content(
+        ToolCallContent(format="markdown", content=view), arguments
+    ).content
+    assert shown == "```bash\nls -la\n```\n"
 
 
 @pytest.mark.anyio

@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       # The ruff version uv.lock pins, not the newest release.
-      - uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: "3.13"
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -59,17 +59,50 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.14"]
+        # 3.15 is the first Python whose ssl can restrict a server's key
+        # exchange groups (SSLContext.set_groups), which post-quantum-only TLS
+        # on the sidecar's ports relies on
+        python-version: ["3.11", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
           extras: dev
+      # The Envoy tests run Envoy in Docker, and Docker Hub limits how often
+      # a runner may pull from it. So the image is kept in the Actions cache,
+      # and is pulled only when the tests name an image the cache doesn't
+      # hold. Without this step, every Envoy test asks Docker Hub for the
+      # image when the first pull fails.
+      - name: Name the Envoy image the tests run
+        id: envoy
+        run: .venv/bin/python -c 'from tests.sidecar._envoy import IMAGE; print(f"image={IMAGE}")' >> "$GITHUB_OUTPUT"
+      - name: Restore the Envoy image
+        id: envoy-image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/envoy-image.tar
+          key: envoy-image-${{ runner.os }}-${{ runner.arch }}-${{ steps.envoy.outputs.image }}
+      - name: Load the Envoy image
+        env:
+          IMAGE: ${{ steps.envoy.outputs.image }}
+          RESTORED: ${{ steps.envoy-image.outputs.cache-hit }}
+        run: |
+          if [ "$RESTORED" = "true" ]; then
+            docker load --input ~/envoy-image.tar
+            exit
+          fi
+          # Docker Hub first, then Google's mirror of it, which holds the
+          # same image under the same name.
+          docker pull "$IMAGE" || {
+            docker pull "mirror.gcr.io/$IMAGE"
+            docker tag "mirror.gcr.io/$IMAGE" "$IMAGE"
+          }
+          docker save --output ~/envoy-image.tar "$IMAGE"
       - name: Run tests
         run: .venv/bin/pytest
       - name: Minimize uv cache
@@ -78,13 +111,16 @@ jobs:
 
   # The LiteLLM guardrail is a package of its own, which runs in LiteLLM's
   # process and never beside this one, so it is tested and checked in an
-  # environment of its own for each LiteLLM version it supports.
+  # environment of its own with the LiteLLM versions it is tested with: the
+  # lowest it supports, and a newer one, so that a change in LiteLLM shows on
+  # a pull request. Raising either takes a review by hand: see `LITELLM` in the
+  # Makefile.
   litellm-guardrail:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.14"]
-        litellm-version: ["1.83.0", "1.105.0"]
+        litellm-version: ["1.105.0", "1.114.1"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,7 +128,7 @@ jobs:
       # The sidecar, which the tests start, from this repository's environment.
       # No Actions cache: the guardrail's environment below has none, and both
       # calls in a job use the same setup.
-      - uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -100,9 +136,12 @@ jobs:
           actions-cache: none
       # The environment of `make test-litellm` and `make check-litellm`: the
       # guardrail, the matrix LiteLLM and the test tools, with no cooldown, as
-      # the Makefile has it.
+      # the Makefile has it. opentelemetry-api is capped below 1.46, which made
+      # get_logger()'s arguments after the name keyword-only while FastAPI
+      # 0.165.1 passes them by position, so LiteLLM's proxy fails on every
+      # request (#320).
       - name: Install the guardrail's environment
-        uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+        uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: unlocked
           python-version: ${{ matrix.python-version }}
@@ -120,6 +159,7 @@ jobs:
             httpx
             anthropic>=2
             pyright
+            opentelemetry-api<1.46
       - name: Run the guardrail's tests
         working-directory: src/proxies/litellm
         run: |
@@ -146,7 +186,7 @@ jobs:
       # update the file, see publish.yaml. No Actions cache, so that the
       # locked install below, which uses the same setup, matches.
       - name: Install build toolchain
-        uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+        uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: hashed-requirements
           python-version: ${{ matrix.python-version }}
@@ -168,7 +208,7 @@ jobs:
           echo "guardrail=./${guardrail[0]}" >> "$GITHUB_OUTPUT"
       # The project's locked dependencies, not the project itself, then the
       # wheel with --no-deps.
-      - uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -180,10 +220,31 @@ jobs:
         # checkout root.
         run: |
           .venv/bin/python -I -c "import inspect_sentinel, inspect_scout; print('Package imported successfully')"
+      # The wheel must hold the built health UI, and none of the frontend's
+      # source.
+      - name: Verify the wheel holds the built health UI
+        env:
+          WHEEL: ${{ steps.build.outputs.wheel }}
+        run: |
+          .venv/bin/python -I -c '
+          import sys, zipfile
+          index = "inspect_sentinel/_view/dist/index.html"
+          with zipfile.ZipFile(sys.argv[1]) as wheel:
+              names = wheel.namelist()
+              if index not in names:
+                  sys.exit(f"::error::{index} is not in the wheel")
+              first = wheel.read(index).split(b"\n", 1)[0].strip()
+          if first.lower() != b"<!doctype html>":
+              sys.exit(f"::error::{index} is not the built app (first line {first[:80]!r})")
+          source = [name for name in names if "ts-mono" in name]
+          if source:
+              sys.exit(f"::error::the wheel holds ts-mono: {source[:5]}")
+          print("The wheel holds the built health UI")
+          ' "$WHEEL"
       # LiteLLM pinned, as in the litellm-guardrail job: the wheel alone would
       # take the newest release.
       - name: Install the LiteLLM guardrail
-        uses: meridianlabs-ai/actions/install-python-dependencies@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main
+        uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: unlocked
           python-version: ${{ matrix.python-version }}
@@ -200,3 +261,112 @@ jobs:
       - name: Minimize uv cache
         if: ${{ !cancelled() }}
         run: uv cache prune --ci
+
+  # The submodule must point at a commit on ts-mono's main, so that the
+  # frontend a release ships is one ts-mono reviewed and merged.
+  submodule-on-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify submodule commit is on ts-mono main
+        run: |
+          SUBMODULE_SHA=$(git ls-tree HEAD src/inspect_sentinel/_view/ts-mono | awk '{print $3}')
+          echo "Submodule points to: $SUBMODULE_SHA"
+
+          git fetch https://github.com/meridianlabs-ai/ts-mono.git main
+          MAIN_SHA=$(git rev-parse FETCH_HEAD)
+          echo "ts-mono main is at: $MAIN_SHA"
+
+          if git merge-base --is-ancestor "$SUBMODULE_SHA" "$MAIN_SHA"; then
+            echo "✓ Submodule commit is on ts-mono main"
+          else
+            echo "::error::Submodule commit $SUBMODULE_SHA is not on ts-mono main."
+            echo "  Merge the ts-mono pull request first, then point the submodule at"
+            echo "  the merged commit (CONTRIBUTING.md, \"The health UI's frontend\")."
+            exit 1
+          fi
+
+  # The health UI's frontend, built from the submodule: it must pass ts-mono's
+  # checks, its types must match openapi.json, and the build must match the
+  # checked-in dist. The build copies into src/inspect_sentinel/_view/dist
+  # because it finds ts-mono mounted at src/inspect_sentinel/_view/ts-mono.
+  ui-dist-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: src/inspect_sentinel/_view/ts-mono/package.json
+
+      - name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/inspect_sentinel/_view/ts-mono/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: pnpm install --frozen-lockfile
+
+      # Lint, typecheck and format. The build below is plain `vite build` and
+      # does not typecheck.
+      - name: Check
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: pnpm check
+
+      # openapi.json itself is checked against the Python models by
+      # tests/sidecar/test_ui_models.py.
+      - name: Check generated types are in sync with openapi.json
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: |
+          pnpm --filter sentinel types:generate
+          if ! git diff --exit-code -- apps/sentinel/src/types/generated.ts
+          then
+            echo "::error::generated.ts is out of sync with the committed openapi.json."
+            echo "In the submodule, regenerate it and land it in ts-mono first:"
+            echo "  cd src/inspect_sentinel/_view/ts-mono"
+            echo "  pnpm --filter sentinel types:generate"
+            exit 1
+          fi
+
+      # --force: on a Turbo cache hit the build neither runs nor copies.
+      - name: Build
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: pnpm turbo run build --filter=sentinel --force
+
+      # The build copies apps/sentinel/dist into _view/dist only when it finds
+      # this repository, and says nothing when it does not.
+      - name: Check the build was copied into dist
+        working-directory: src/inspect_sentinel/_view/ts-mono
+        run: |
+          if ! diff -r apps/sentinel/dist ../dist
+          then
+            echo "::error::The build was not copied into src/inspect_sentinel/_view/dist."
+            exit 1
+          fi
+
+      # --intent-to-add so that a file the build adds shows in the diff too.
+      - name: Check dist is up-to-date
+        run: |
+          git add --intent-to-add src/inspect_sentinel/_view/dist
+          if ! git diff --exit-code src/inspect_sentinel/_view/dist
+          then
+            echo "::error::dist/ is out of sync with the frontend source."
+            echo ""
+            echo "The build output has changed. Run:"
+            echo "  cd src/inspect_sentinel/_view/ts-mono"
+            echo "  pnpm turbo run build --filter=sentinel --force"
+            echo ""
+            echo "Then commit the updated dist/ directory."
+            exit 1
+          fi

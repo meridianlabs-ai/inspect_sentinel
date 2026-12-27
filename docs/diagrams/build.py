@@ -24,8 +24,9 @@ DIAGRAMS = [
     "sentinel",
     "protocol_tree",
     "concurrent_sequential",
-    "approval_order",
     "replay",
+    "deploy_eval",
+    "deploy_server",
 ]
 
 HERE = Path(__file__).parent

@@ -4,6 +4,7 @@ import functools
 import hashlib
 import json
 import re
+import secrets
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, TypeAlias, cast
@@ -18,8 +19,22 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCall, ToolCallError, ToolChoice, ToolInfo
 from pydantic import JsonValue
 
-Format: TypeAlias = Literal["anthropic-messages", "openai-chat", "openai-responses"]
-"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API."""
+from ._json import ARGUMENTS_DEPTH, MAX_DEPTH, TooDeepError, deeper_than, read_json
+
+Format: TypeAlias = Literal[
+    "anthropic-messages",
+    "openai-chat",
+    "openai-responses",
+    "openai-responses-compact",
+    "google-generate-content",
+    "google-stream-generate-content",
+]
+"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn. `google-generate-content` and `google-stream-generate-content` are Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API or on Vertex AI: one body, answered whole or as a stream. Only the endpoint says which, so a Gemini request is read only where the proxy names its format."""
+
+GEMINI_FORMATS: frozenset[Format] = frozenset(
+    {"google-generate-content", "google-stream-generate-content"}
+)
+"""The formats of Gemini's two endpoints, which take the same body."""
 
 # the line endings an event stream may use. str.splitlines breaks at more,
 # some of which JSON allows unescaped inside a string
@@ -85,11 +100,7 @@ async def read_opening(
     opening: list[Any] = []
     user = False
     for entry in _conversation(request, api):
-        role = (
-            cast("dict[str, Any]", entry).get("role")
-            if isinstance(entry, dict)
-            else None
-        )
+        role = api.role_of(entry)
         if role in ("system", "developer") or (role == "user" and not user):
             opening.append(entry)
             user = user or role == "user"
@@ -152,6 +163,13 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
             raise UnreadableError(
                 f"The {what} holds a call to {call.function} whose arguments can't be read."
             )
+        # the model writes them, as fragments of a stream too, which no body's
+        # depth covers, and they are walked once read, as inspect_ai's viewer
+        # walks them
+        if deeper_than(call.arguments, ARGUMENTS_DEPTH):
+            raise UnreadableError(
+                f"The {what} holds a call to {call.function} whose arguments are nested more than {ARGUMENTS_DEPTH} deep."
+            )
 
 
 async def _read_reply(
@@ -161,11 +179,18 @@ async def _read_reply(
         from . import _anthropic
 
         return await _anthropic.read_reply(content_type, body)
+    if format in GEMINI_FORMATS:
+        from . import _google
+
+        return await _google.read_reply(content_type, body)
     if format is not None or provider == "openai":
         from . import _openai
 
         return await _openai.read_reply(
-            content_type, body, None if format is None else format == "openai-chat"
+            content_type,
+            body,
+            None if format is None else format == "openai-chat",
+            compaction=None if format is None else format == "openai-responses-compact",
         )
     raise UnreadableError(f"There is no reader for provider {provider!r}.")
 
@@ -406,6 +431,55 @@ async def amend_request(
     return Amended(json.dumps(request).encode(), frozenset(restored))
 
 
+def issue_id() -> str:
+    """An id of the sidecar's own for one call of a turn an eval is refused. The eval holds the call under it in place of the model's id, so a later request that holds the id holds that call, whatever else of the conversation the eval changed."""
+    return f"call_sentinel_{secrets.token_hex(12)}"
+
+
+def with_own_ids(
+    provider: str,
+    body: bytes,
+    issued: Mapping[str, str],
+    format: Format | None = None,
+) -> tuple[bytes | None, frozenset[str]]:
+    """A request with the model's own id put back in place of each id the sidecar issued, and the issued ids it held. The request is None if it holds none.
+
+    An eval holds each call of a turn it was refused under an id the sidecar issued, and writes the call and its result under that id. The model's id goes back in each call and each result that names the call, before anything else reads the request, so the provider is sent the id it made. Nothing else in the request is changed, though the body is written out again.
+
+    An id the sidecar didn't issue is left as it is, whatever it looks like: a model may write an id of its own as the sidecar writes one, and its call is a call like any other.
+
+    Args:
+        provider: Whose API the body is written for.
+        body: The request body.
+        issued: The model's own id for each id the sidecar issued.
+        format: Which API the body is written in, if the proxy said.
+    """
+    if not issued:
+        return None, frozenset()
+    request = json_object(body, "request")
+    api = _api(provider, request, format)
+    entries = _conversation(request, api)
+    sent = list(entries)
+    found: set[str] = set()
+    for index, entry in enumerate(entries):
+        named = {
+            *api.call_ids(entry),
+            *(
+                id
+                for element in api.results_in(entry)
+                if (id := api.result_of(element)[0]) is not None
+            ),
+        }
+        held = named & issued.keys()
+        if held:
+            sent[index] = api.renamed(entry, issued)
+            found |= held
+    if not found:
+        return None, frozenset()
+    request[api.conversation] = sent
+    return json.dumps(request).encode(), frozenset(found)
+
+
 def unredacted(
     provider: str,
     body: bytes,
@@ -517,7 +591,7 @@ def _result_as(api: _Api, held: object | None, own: Amendment) -> list[Any]:
     written = api.result_as(held, own.call)
     if written is None:
         raise UnreadableError(
-            "The request holds a call that never ran other than with the rejection this sidecar wrote for it."
+            "The request holds a call that never ran other than with the rejection this sentinel server wrote for it."
         )
     return written
 
@@ -679,7 +753,13 @@ def held_rejections(
             id = said[0]
             if id is None or id not in written:
                 continue
-            if said != _told(api, written[id]):
+            told = _told(api, written[id])
+            if told[0] is None:
+                # The turn was refused in a request written in another API,
+                # and this one can't read the rejection as it was written.
+                # The turn is not told from one whose calls ran.
+                continue
+            if said != told:
                 raise UnreadableError(
                     "The request holds a result for a call of a refused turn, which never ran."
                 )
@@ -743,6 +823,25 @@ def request_format(provider: str, body: bytes, format: Format | None = None) -> 
         UnreadableError: If there is no reader for it.
     """
     return _request_format(provider, json_object(body, "request"), format)
+
+
+def request_stream(body: bytes, format: Format | None = None) -> bool | None:
+    """Whether a request asks for its reply as a stream. A request with no `stream`, or a null one, asks for a whole reply. A Gemini request asks by its endpoint, which its format names, and its body says nothing of it.
+
+    Returns:
+        True for a `stream` of true; False for false, null or none at all; None for a `stream` that is none of the three, such as 0 or `"true"`, which names no mode.
+
+    Raises:
+        UnreadableError: If the body is not a JSON object.
+    """
+    request = json_object(body, "request")
+    if format in GEMINI_FORMATS:
+        return format == "google-stream-generate-content"
+    stream: object = request.get("stream")
+    if stream is None:
+        return False
+    # a bool is an int, so 0 and 1 are told from false and true by type
+    return stream if isinstance(stream, bool) else None
 
 
 def call_texts(
@@ -810,7 +909,7 @@ def entry_digests(
     """A digest of each entry of a request's conversation, as its mark is taken of it.
 
     Returns:
-        One for each entry, or None for an entry that isn't an object or whose content isn't a list of blocks, which nothing is added to.
+        One for each entry, or None for an entry that isn't an object or whose content isn't a list of blocks, which nothing is added to. An entry's blocks are its `content`, or its `parts` on Gemini's API.
     """
     request = json_object(body, "request")
     api = _api(provider, request, format)
@@ -821,14 +920,14 @@ def entry_digests(
             digests.append(None)
             continue
         fields = cast("dict[str, Any]", settled)
-        content = fields.get("content")
+        content = fields.get(api.blocks)
         if not isinstance(content, list):
             digests.append(None)
             continue
         digests.append(
             EntryDigest(
                 _digest(
-                    {key: value for key, value in fields.items() if key != "content"}
+                    {key: value for key, value in fields.items() if key != api.blocks}
                 ),
                 [_digest(block) for block in cast("list[object]", content)],
             )
@@ -852,61 +951,43 @@ def _digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-# inspect_ai's providers write an item's `internal` into its text in this
-# tag, and its readers take every such span out of a text but read only the
-# first. See parse_content_with_internal() in inspect_ai's
-# src/inspect_ai/model/_internal.py.
-_INTERNAL = re.compile(r"<content-internal>.*?</content-internal>", re.DOTALL)
-
-
-def check_internal(texts: Iterable[object], what: str) -> None:
-    """Refuse a body in which inspect_ai's readers would take text out unread.
-
-    Args:
-        texts: The texts of the body that inspect_ai's readers take `<content-internal>` spans out of. Each reader passes its own: the others are read whole, and a span in them is kept.
-        what: `request` or `reply`, for the error.
-
-    Raises:
-        UnreadableError: If one of `texts` holds more than one span, as only the first is read and the others are dropped, while the model is sent them all.
-    """
-    for text in texts:
-        if isinstance(text, str) and len(_INTERNAL.findall(text)) > 1:
-            raise UnreadableError(
-                f"The {what} holds text with more than one <content-internal> span, of which only the first would be read."
-            )
-
-
 def check_internal_kept(
     texts: Iterable[object], messages: Iterable[ChatMessage], what: str
 ) -> None:
-    """Refuse a body whose `<content-internal>` values inspect_ai's readers took out of its texts but kept nowhere.
+    """Refuse a body whose `<content-internal>` values inspect_ai's readers dropped.
 
-    A reader keeps a span's value on the part it reads the text as, but some read no part for a text that holds nothing else, or keep the text and drop the value.
+    inspect_ai's providers write an item's `internal` value into its text as a `<content-internal>` span. A reader takes the span out and keeps its value on a part, or leaves it in a text it reads whole: a part's text, or reasoning or its summary. This checks what the readers read, not how they read it.
 
     Args:
-        texts: The texts the readers take spans out of, as `check_internal` is given them.
+        texts: The texts of the body that inspect_ai's readers take `<content-internal>` spans out of. Each reader passes its own: the others are read whole, and a span in them is kept.
         messages: What the readers read the body as.
         what: `request` or `reply`, for the error.
 
     Raises:
-        UnreadableError: If the value of a span in `texts` is on no part of `messages`.
+        UnreadableError: If a span's value is neither on a part of `messages` nor still in one of their texts.
     """
-    from ._inspect_ai import internal_key, internal_text
+    from ._inspect_ai import internal_key, internal_values
 
     sent = {
-        read[0]
+        value
         for text in texts
-        if isinstance(text, str) and (read := internal_text(text)) is not None
+        if isinstance(text, str)
+        for value in internal_values(text)
     }
     if not sent:
         return
-    kept = {
-        internal_key(part.internal)
-        for message in messages
-        if not isinstance(message.content, str)
-        for part in message.content
-        if getattr(part, "internal", None) is not None
-    }
+    kept: set[str] = set()
+    for message in messages:
+        if isinstance(message.content, str):
+            kept.update(internal_values(message.content))
+            continue
+        for part in message.content:
+            if part.internal is not None:
+                kept.add(internal_key(part.internal))
+            for name in ("text", "reasoning", "summary"):
+                read = getattr(part, name, None)
+                if isinstance(read, str):
+                    kept.update(internal_values(read))
     if sent - kept:
         raise UnreadableError(
             f"The {what} holds a <content-internal> value that would be dropped unread."
@@ -948,7 +1029,9 @@ def _blocks(value: object) -> list[dict[str, Any]]:
 
 def json_object(body: bytes, what: str) -> dict[str, Any]:
     try:
-        parsed: object = json.loads(body)
+        parsed: object = read_json(body)
+    except TooDeepError as ex:
+        raise UnreadableError(f"The {what} body is {ex}.") from ex
     except ValueError as ex:
         raise UnreadableError(f"The {what} body is not JSON.") from ex
     if not isinstance(parsed, dict):
@@ -965,6 +1048,8 @@ class StreamEvent:
     """The event's data, or None if it has none that is a JSON object, as for OpenAI's `[DONE]`."""
     changed: bool = False
     """Whether `data` was changed, so that the event is written out again."""
+    too_deep: bool = False
+    """Whether its data nests too deeply to read, so that `data` is None though it may be a JSON object."""
 
 
 # a line end, kept by the split
@@ -1002,13 +1087,19 @@ def stream_event(lines: list[tuple[str, str]]) -> StreamEvent:
     payload = "\n".join(
         line[5:].lstrip(" ") for line, _ in lines if line.startswith("data:")
     )
+    too_deep = False
     try:
-        data: object = json.loads(payload) if payload else None
+        data: object = read_json(payload) if payload else None
+    except TooDeepError:
+        # not read here, and judged, or skipped, as the SDK reads the stream
+        data, too_deep = None, True
     except ValueError:
         # OpenAI's chat stream ends with an event that is not JSON
         data = None
     return StreamEvent(
-        lines, cast("dict[str, Any]", data) if isinstance(data, dict) else None
+        lines,
+        cast("dict[str, Any]", data) if isinstance(data, dict) else None,
+        too_deep=too_deep,
     )
 
 
@@ -1060,7 +1151,7 @@ def check_found(found: Iterable[str], edits: Edits) -> None:
     missing = edits.targets - set(found)
     if missing:
         raise UnreadableError(
-            f"The reply has no call this sidecar can change with the id {sorted(missing)[0]!r}."
+            f"The reply has no call this sentinel server can change with the id {sorted(missing)[0]!r}."
         )
 
 
@@ -1096,6 +1187,10 @@ async def edit_reply(
         from . import _anthropic
 
         edited = _anthropic.edit_reply(content_type, body, edits)
+    elif format in GEMINI_FORMATS:
+        from . import _google
+
+        edited = _google.edit_reply(content_type, body, edits)
     elif format is not None or provider == "openai":
         from . import _openai
 
@@ -1169,9 +1264,20 @@ def sdk_events(
         raise UnreadableError(
             "The reply stream holds an event that is not JSON."
         ) from ex
+    except RecursionError:
+        # the SDK parses each event with json.loads, which gives up far
+        # deeper than `MAX_DEPTH`
+        raise UnreadableError(
+            f"The reply stream holds an event nested more than {MAX_DEPTH} deep."
+        ) from None
     if not all(isinstance(event, dict) for event in events):
         raise UnreadableError(
             "The reply stream holds an event that is not a JSON object."
+        )
+    # the SDK reads each event as JSON itself, at any depth
+    if any(deeper_than(event) for event in events):
+        raise UnreadableError(
+            f"The reply stream holds an event nested more than {MAX_DEPTH} deep."
         )
     return cast("list[dict[str, Any]]", events)
 
@@ -1204,7 +1310,9 @@ def stream_events(body: bytes) -> Iterator[dict[str, Any]]:
         if not data or data == "[DONE]":
             continue
         try:
-            event: object = json.loads(data)
+            event: object = read_json(data)
+        except TooDeepError as ex:
+            raise UnreadableError(f"The reply stream holds an event {ex}.") from ex
         except ValueError as ex:
             raise UnreadableError(
                 "The reply stream holds an event that is not JSON."
@@ -1214,6 +1322,12 @@ def stream_events(body: bytes) -> Iterator[dict[str, Any]]:
                 "The reply stream holds an event that is not a JSON object."
             )
         yield cast("dict[str, Any]", event)
+
+
+def _role(entry: object) -> object:
+    return (
+        cast("dict[str, Any]", entry).get("role") if isinstance(entry, dict) else None
+    )
 
 
 @dataclass(frozen=True)
@@ -1239,6 +1353,9 @@ class _Api:
     # the results an entry of the conversation holds
     results_in: Callable[[object], list[object]]
     pick: Callable[[list[Any], str], tuple[Any, tuple[Any, ...]]]
+    # an entry with each call and result it holds named by another id, where
+    # one is given for its id
+    renamed: Callable[[object, Mapping[str, str]], object]
     # For an API where inspect_ai writes an eval's copy of some calls, from
     # its message alone, as calls of another kind or name than the model's
     # own: whether a call of the model's is put back in place of such a copy,
@@ -1247,6 +1364,10 @@ class _Api:
     # can't be written as one.
     put_back_from_plain: Callable[[object], bool] | None = None
     result_as: Callable[[object | None, object], list[object] | None] | None = None
+    # the role of an entry of the conversation, as the API reads it
+    role_of: Callable[[object], object] = _role
+    # the field of an entry of the conversation that holds its blocks
+    blocks: str = "content"
 
 
 def _api(provider: str, request: dict[str, Any], format: Format | None) -> _Api:
@@ -1272,6 +1393,7 @@ def _api_of(format: Format) -> _Api:
                 _anthropic.result_of,
                 _anthropic.results_in,
                 _anthropic.pick,
+                _anthropic.renamed,
             )
         case "openai-chat":
             from . import _openai
@@ -1288,8 +1410,9 @@ def _api_of(format: Format) -> _Api:
                 _openai.chat_result_of,
                 _openai.chat_results_in,
                 _openai.chat_pick,
+                _openai.chat_renamed,
             )
-        case "openai-responses":
+        case "openai-responses" | "openai-responses-compact":
             from . import _openai
 
             return _Api(
@@ -1304,8 +1427,28 @@ def _api_of(format: Format) -> _Api:
                 _openai.responses_result_of,
                 _openai.responses_results_in,
                 _openai.responses_pick,
+                _openai.responses_renamed,
                 _openai.responses_put_back_from_plain,
                 _openai.responses_result_as,
+            )
+        case "google-generate-content" | "google-stream-generate-content":
+            from . import _google
+
+            return _Api(
+                "contents",
+                _google.read_request,
+                _google.offered,
+                _google.rejected_turn,
+                _as_sent,
+                _google.turn_at,
+                _google.call_ids,
+                _google.call_of,
+                _google.result_of,
+                _google.results_in,
+                _google.pick,
+                _google.renamed,
+                role_of=_google.role_of,
+                blocks="parts",
             )
 
 
@@ -1328,6 +1471,13 @@ def _request_format(
         return format
     if provider == "anthropic":
         return "anthropic-messages"
+    if provider == "google":
+        # Gemini's two endpoints take the same body, so which one a request
+        # was sent to, and so whether its client reads a stream, is known only
+        # from the proxy
+        raise UnreadableError(
+            "A Gemini request is read only where the proxy names its format, as its body doesn't say whether it was sent to `generateContent` or `streamGenerateContent`."
+        )
     if provider == "openai":
         # the proxy named the provider, and not which of its APIs a request is for
         if "messages" in request:

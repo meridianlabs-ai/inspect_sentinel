@@ -1,13 +1,22 @@
+import base64
 import json
 
 import pytest
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    Content,
+    ContentReasoning,
+    ContentText,
+)
 
 from inspect_sentinel.sidecar import UnreadableError, read_reply, read_request
-from inspect_sentinel.sidecar._wire import stream_events
+from inspect_sentinel.sidecar._wire import check_internal_kept, stream_events
 from tests.sidecar._traffic import (
+    JSON,
     OPENAI_RECORDED,
     STREAM,
     anthropic_recorded,
+    message,
     openai_recorded,
     openai_request,
 )
@@ -95,3 +104,83 @@ async def test_provider_with_no_reader() -> None:
         await read_request("somebody", b"{}")
     with pytest.raises(UnreadableError, match="no reader for provider 'somebody'"):
         await read_reply("somebody", STREAM, b"")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "encoding",
+    [
+        pytest.param("utf-16", id="UTF-16"),
+        pytest.param("utf-32-le", id="UTF-32 with no byte order mark"),
+        pytest.param("utf-8-sig", id="UTF-8 behind a byte order mark"),
+    ],
+)
+async def test_body_is_read_only_as_utf8(encoding: str) -> None:
+    # json.loads reads bytes in each of these, where a reader that takes the
+    # same bytes as UTF-8 reads something else
+    request = json.dumps({"messages": [{"role": "user", "content": "Hello"}]})
+    reply = message({"type": "text", "text": "Hello"}, stop_reason="end_turn").decode()
+
+    with pytest.raises(UnreadableError, match="The request body is not JSON"):
+        await read_request("anthropic", request.encode(encoding))
+    with pytest.raises(UnreadableError, match="The reply body is not JSON"):
+        await read_reply("anthropic", JSON, reply.encode(encoding))
+
+
+@pytest.mark.anyio
+async def test_body_that_is_not_utf8_is_not_read() -> None:
+    # json.loads reads a surrogate that bytes encode, which UTF-8 never holds
+    request = b'{"messages": [{"role": "user", "content": "\xed\xa0\x80"}]}'
+
+    with pytest.raises(UnreadableError, match="The request body is not JSON"):
+        await read_request("anthropic", request)
+
+
+_SPAN = (
+    "<content-internal>"
+    + base64.b64encode(json.dumps({"id": 1}).encode()).decode()
+    + "</content-internal>"
+)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param("Rain.", id="no part"),
+        pytest.param([ContentText(text="Rain.")], id="no value"),
+        pytest.param(
+            [ContentText(text="Rain.", internal={"id": 2})], id="another value"
+        ),
+    ],
+)
+def test_a_value_dropped_is_unreadable(
+    read: str | list[Content],
+) -> None:
+    with pytest.raises(UnreadableError, match="would be dropped unread"):
+        check_internal_kept(
+            [f"Rain.\n{_SPAN}"], [ChatMessageAssistant(content=read)], "request"
+        )
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param([ContentText(text="Rain.", internal={"id": 1})], id="on a part"),
+        pytest.param(
+            [ContentReasoning(reasoning=f"Hmm. {_SPAN}"), ContentText(text="Rain.")],
+            id="in reasoning",
+        ),
+        pytest.param(
+            [
+                ContentReasoning(reasoning="Hmm.", summary=f"Short. {_SPAN}"),
+                ContentText(text="Rain."),
+            ],
+            id="in a reasoning summary",
+        ),
+        pytest.param(f"Rain.\n{_SPAN}", id="in a text read whole"),
+    ],
+)
+def test_a_value_kept_is_read(read: str | list[Content]) -> None:
+    check_internal_kept(
+        [f"Rain.\n{_SPAN}"], [ChatMessageAssistant(content=read)], "request"
+    )

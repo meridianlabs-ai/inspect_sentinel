@@ -1,0 +1,7 @@
+# The sidecar's sentinel. A monitor can't be a sentinel by itself:
+# observe_only runs it and acts on nothing. `step_log_monitors` is the package
+# in monitor/.
+sentinel:
+  name: observe_only
+  monitors:
+    - name: step_log_monitors/step_log

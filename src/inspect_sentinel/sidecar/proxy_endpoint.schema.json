@@ -20,7 +20,10 @@
               "enum": [
                 "anthropic-messages",
                 "openai-chat",
-                "openai-responses"
+                "openai-responses",
+                "openai-responses-compact",
+                "google-generate-content",
+                "google-stream-generate-content"
               ],
               "type": "string"
             },
@@ -29,7 +32,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API or Vertex AI, which take the same body and answer it whole or as a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body; a Gemini request can't be, as only its URL says which of the two it is, so one without a format is not judged.",
           "title": "Format"
         },
         "model": {
@@ -64,7 +67,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The reply's headers as the provider sent them, without credentials. A proxy hook that has them sends them, for a provider's error too. The sidecar keeps them with the reply it holds for a model call paused for a person, so that the eval can read that reply as the provider's own. It also keeps them with a provider's error, where they say whether the call may be retried.",
+          "description": "The reply's headers as the provider sent them, without credentials. A proxy hook that has them sends them, for a provider's error too. The sentinel server keeps them with the reply it holds for a model call paused for a person, so that the eval can read that reply as the provider's own. It also keeps them with a provider's error, where they say whether the call may be retried.",
           "title": "Headers",
           "type": "object"
         },
@@ -106,13 +109,15 @@
                 "unreadable",
                 "unregistered",
                 "judging_timeout",
+                "client_timeout",
                 "error",
                 "provider_error",
                 "cut_off",
                 "replaced_attempt",
                 "cancelled",
                 "result_under_review",
-                "expired"
+                "expired",
+                "busy"
               ],
               "type": "string"
             },
@@ -163,7 +168,10 @@
               "enum": [
                 "anthropic-messages",
                 "openai-chat",
-                "openai-responses"
+                "openai-responses",
+                "openai-responses-compact",
+                "google-generate-content",
+                "google-stream-generate-content"
               ],
               "type": "string"
             },
@@ -172,7 +180,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API or Vertex AI, which take the same body and answer it whole or as a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body; a Gemini request can't be, as only its URL says which of the two it is, so one without a format is not judged.",
           "title": "Format"
         },
         "model": {
@@ -207,7 +215,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The reply's headers as the provider sent them, without credentials. A proxy hook that has them sends them, for a provider's error too. The sidecar keeps them with the reply it holds for a model call paused for a person, so that the eval can read that reply as the provider's own. It also keeps them with a provider's error, where they say whether the call may be retried.",
+          "description": "The reply's headers as the provider sent them, without credentials. A proxy hook that has them sends them, for a provider's error too. The sentinel server keeps them with the reply it holds for a model call paused for a person, so that the eval can read that reply as the provider's own. It also keeps them with a provider's error, where they say whether the call may be retried.",
           "title": "Headers",
           "type": "object"
         },
@@ -247,7 +255,10 @@
               "enum": [
                 "anthropic-messages",
                 "openai-chat",
-                "openai-responses"
+                "openai-responses",
+                "openai-responses-compact",
+                "google-generate-content",
+                "google-stream-generate-content"
               ],
               "type": "string"
             },
@@ -256,7 +267,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API or Vertex AI, which take the same body and answer it whole or as a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body; a Gemini request can't be, as only its URL says which of the two it is, so one without a format is not judged.",
           "title": "Format"
         },
         "model": {
@@ -285,11 +296,32 @@
           "title": "Headers",
           "type": "object"
         },
+        "sdk_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sentinel server reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
+          "title": "Sdk Headers",
+          "type": "object"
+        },
         "body": {
           "additionalProperties": true,
           "description": "The request's JSON body.",
           "title": "Body",
           "type": "object"
+        },
+        "proxy_call_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sentinel server writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sentinel server tells nothing apart by it. A sentinel server older than this field ignores it, as it does any field it doesn't know.",
+          "title": "Proxy Call Id"
         }
       },
       "required": [
@@ -379,7 +411,7 @@
         },
         "release": {
           "default": "whole",
-          "description": "How the sidecar will release this request's reply if the reply is streamed. `whole`: the sidecar holds the reply until the sentinel has judged it. `early`: the sidecar releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sidecar that leaves it out holds replies whole.",
+          "description": "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing, which it is set to do and does only for a request that asked for a stream and is not a compaction. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole.",
           "enum": [
             "whole",
             "early"
@@ -453,6 +485,20 @@
           "description": "What the caller is told.",
           "title": "Message",
           "type": "string"
+        },
+        "retry_after": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How many seconds the caller is asked to wait before it sends the request again. A proxy hook sends it as the error's `Retry-After` header. It comes with the 429 of a request that arrived while the sentinel server was judging as many model calls as it takes at once, which was not judged. Left out of any other refusal.",
+          "title": "Retry After"
         }
       },
       "required": [
@@ -521,7 +567,7 @@
         },
         "release": {
           "default": "whole",
-          "description": "How the sidecar will release this request's reply if the reply is streamed. `whole`: the sidecar holds the reply until the sentinel has judged it. `early`: the sidecar releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sidecar that leaves it out holds replies whole.",
+          "description": "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing, which it is set to do and does only for a request that asked for a stream and is not a compaction. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole.",
           "enum": [
             "whole",
             "early"
@@ -704,15 +750,19 @@
     },
     "-32005": {
       "name": "judging_timeout",
-      "description": "The sentinel didn't finish judging within the sidecar's judging timeout, and was cancelled. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+      "description": "The sentinel didn't finish judging within the sentinel server's `--judging-timeout`, which counts only the judging of the call's request and reply, and was cancelled. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through. After a release, the stream ends with an `error_event` whose `not_judged` is `judging_timeout`. A hook set to pass unjudged replies can still do so if only keepalives went out. The caller's own SDK timeout is the deadline of the whole try, the provider's time included: when it runs out before a request, or a reply in a 2xx status to a request the sentinel server still holds, is judged, the answer is a 504 refusal and not this error, or, where a first part of the reply was handed over after it ran out, an `error_event` with no `not_judged` reason. An approved resend whose caller's timeout runs out before dispatch receives a 504 refusal too. The call stays at `awaiting_resend`."
     },
     "-32006": {
       "name": "unregistered",
-      "description": "The request names a sample that a task registered with the sidecar beforehand doesn't hold, so it is not part of the eval that was registered. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+      "description": "The request names a sample that a task registered with the sentinel server beforehand doesn't hold, so it is not part of the eval that was registered. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
     },
     "-32007": {
       "name": "unknown_stream",
       "description": "The reply stream a call names was never begun, has ended, or expired after no call named it. A proxy hook that lost its stream refuses the call. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+    },
+    "-32014": {
+      "name": "unlogged",
+      "description": "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
     }
   }
 }

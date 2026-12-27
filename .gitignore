@@ -11,6 +11,8 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+# the built health UI is checked in (see .gitattributes)
+!src/inspect_sentinel/_view/dist/
 downloads/
 eggs/
 .eggs/
@@ -222,3 +224,6 @@ benchmarks/replay_trust/results/
 # auto_mode benchmark output (python -m benchmarks.auto_mode): logs, scans,
 # fetched prompts, local cases and reports, which hold the judges' prompts
 benchmarks/auto_mode/out/
+
+# sidecar load test output (python -m benchmarks.sidecar_load)
+benchmarks/sidecar_load/results/

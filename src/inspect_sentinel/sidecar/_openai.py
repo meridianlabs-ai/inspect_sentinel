@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from inspect_ai.model import (
+    ChatCompletionChoice,
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
+    ContentData,
     ModelOutput,
+    ModelUsage,
     messages_from_openai,
     messages_from_openai_responses,
     messages_to_openai,
@@ -18,14 +21,15 @@ from inspect_ai.model import (
     model_output_from_openai_responses,
 )
 
-from ._inspect_ai import internal_text, is_assistant_item, without_reasoning
+from ._exchange import is_event_stream
+from ._inspect_ai import is_assistant_item
+from ._json import read_json
 from ._wire import (
     Edits,
     Spliced,
     StreamEvent,
     UnreadableError,
     check_found,
-    check_internal,
     check_internal_kept,
     json_object,
     sdk_events,
@@ -35,9 +39,17 @@ from ._wire import (
 
 
 async def read_reply(
-    content_type: str, body: bytes, chat: bool | None = None
+    content_type: str,
+    body: bytes,
+    chat: bool | None = None,
+    *,
+    compaction: bool | None = None,
 ) -> ModelOutput:
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
+        if compaction:
+            raise UnreadableError(
+                "The compaction's reply is a stream, which it never is."
+            )
         events = sdk_events(body, "openai")
         if chat is None:
             chat = any(
@@ -46,8 +58,25 @@ async def read_reply(
         if chat:
             _check_choices(events, "delta")
         reply = _chat_stream(events) if chat else _responses_stream(events)
+        if getattr(reply, "object", None) == "response.compaction":
+            raise UnreadableError(
+                "The reply is a compaction, which the request didn't ask for."
+            )
     else:
         parsed = json_object(body, "reply")
+        compacted = parsed.get("object") == "response.compaction"
+        if compaction is None:
+            compaction = compacted and not chat
+        if compaction != compacted:
+            # read as what the request asked for, so that a compaction's
+            # reply is never judged as a turn, or a turn as a compaction
+            raise UnreadableError(
+                "The reply is a compaction, which the request didn't ask for."
+                if compacted
+                else "The compaction's reply is not a compaction."
+            )
+        if compaction:
+            return _compaction(parsed)
         if chat is None:
             kind = parsed.get("object")
             if kind not in ("chat.completion", "response"):
@@ -73,6 +102,7 @@ async def read_reply(
         for item in cast("list[Any]", getattr(reply, "output", None) or []):
             if getattr(item, "type", None) == "function_call":
                 _check_arguments(getattr(item, "arguments", None), "reply")
+
     try:
         # objects, not dicts, so that the converters don't validate them again
         output = await (
@@ -90,6 +120,88 @@ async def read_reply(
     return output
 
 
+def _compaction(reply: dict[str, Any]) -> ModelOutput:
+    # The reply of OpenAI's compaction endpoint, `/v1/responses/compact`: the
+    # conversation's new context, which the client sends on in its next
+    # request. It keeps the user's messages it was sent and gives the rest as
+    # encrypted compaction items, which only OpenAI can read. The model made
+    # only the compaction, so the output is that, held as inspect_ai's OpenAI
+    # provider holds it. A kept message, said before, is no part of it.
+    compactions: list[ContentData] = []
+    for item in cast("list[object]", reply.get("output") or []):
+        entry = cast("dict[str, Any]", item) if isinstance(item, dict) else {}
+        kind = entry.get("type")
+        if kind == "message" and entry.get("role") in ("user", "developer", "system"):
+            continue
+        if kind != "compaction":
+            raise UnreadableError(
+                f"The compaction's reply holds an item of a kind that can't be read: {kind!r}."
+            )
+        compactions.append(_compaction_data(entry))
+    if not compactions:
+        raise UnreadableError("The compaction's reply holds no compaction.")
+    return ModelOutput(
+        model=str(reply.get("model") or ""),
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(content=list(compactions)),
+                stop_reason="stop",
+            )
+        ],
+        usage=_compaction_usage(reply.get("usage")),
+    )
+
+
+def _compaction_usage(usage: object) -> ModelUsage | None:
+    # as inspect_ai reads a Responses reply's usage, from usage built as the
+    # SDK builds a reply it receives
+    from inspect_ai.model._openai_responses import model_usage_from_response_usage
+    from openai._models import construct_type
+    from openai.types.responses import ResponseUsage
+
+    if usage is None:
+        return None
+    if not isinstance(usage, dict) or not _counts(cast("dict[str, Any]", usage)):
+        raise UnreadableError("The compaction's usage can't be read.")
+    try:
+        return model_usage_from_response_usage(
+            cast(
+                ResponseUsage,
+                construct_type(
+                    type_=ResponseUsage, value=cast("dict[str, Any]", usage)
+                ),
+            )
+        )
+    except Exception as ex:
+        # a count that isn't a number fails in many ways
+        raise UnreadableError("The compaction's usage can't be read.") from ex
+
+
+def _counts(usage: dict[str, Any]) -> bool:
+    # whether each count given is a whole number, and not a flag, which
+    # converting would count as one
+    for value in usage.values():
+        if isinstance(value, dict):
+            if not _counts(cast("dict[str, Any]", value)):
+                return False
+        elif value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            return False
+    return True
+
+
+def _compaction_data(item: dict[str, Any]) -> ContentData:
+    # as inspect_ai's OpenAI provider holds a compaction item, and replays it
+    # as the same item, with inspect_ai's own function for it
+    from inspect_ai.model._openai_responses import compaction_from_item
+
+    try:
+        return compaction_from_item(cast(Any, item))
+    except ValueError as ex:
+        raise UnreadableError("The compaction can't be read.") from ex
+
+
 def edit_reply(
     content_type: str, body: bytes, chat: bool | None, edits: Edits
 ) -> bytes:
@@ -98,7 +210,7 @@ def edit_reply(
     Raises:
         UnreadableError: If the reply doesn't hold every call of `edits`, a call to change is not a function call, or an edited Responses stream doesn't hold together.
     """
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
         events = written_events(body)
         if chat is None:
             chat = any(
@@ -148,7 +260,7 @@ def _edit_chat_calls(
             function, dict
         ):
             raise UnreadableError(
-                f"The call {id!r} is not a function call, whose arguments this sidecar can change."
+                f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
             )
         arguments = json.dumps(edits.modified[id].arguments)
         kept.append(
@@ -192,7 +304,7 @@ def _edit_chunks(events: list[StreamEvent], edits: Edits) -> bytes:
     for index, id in ids.items():
         if id in edits.modified and _fragments_kind(events, index) != "function":
             raise UnreadableError(
-                f"The call {id!r} is not a function call, whose arguments this sidecar can change."
+                f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
             )
     check_found(ids.values(), edits)
     started: set[int] = set()
@@ -220,7 +332,11 @@ def _edit_chunks(events: list[StreamEvent], edits: Edits) -> bytes:
                     call["function"] = function
                     if not function:
                         del call["function"]
-                    if set(call) == {"index"}:
+                    # A fragment that held only arguments now says nothing. An
+                    # OpenAI-compatible server may repeat the call's type on
+                    # every fragment, and the SDK reads no fragment of a
+                    # function call that has no function.
+                    if set(call) <= {"index", "type"}:
                         continue
                 started.add(index)
                 kept.append(call)
@@ -294,7 +410,7 @@ def _edit_output(output: list[object], edits: Edits, found: list[str]) -> list[o
             entry = cast("dict[str, Any]", item)
             if entry.get("type") != "function_call":
                 raise UnreadableError(
-                    f"The call {id!r} is not a function call, whose arguments this sidecar can change."
+                    f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
                 )
             found.append(id)
             item = {**entry, "arguments": json.dumps(edits.modified[id].arguments)}
@@ -382,7 +498,7 @@ def _edit_responses_stream(
                 item = cast("dict[str, Any]", item) if isinstance(item, dict) else {}
                 if item.get("type") != "function_call":
                     raise UnreadableError(
-                        f"The call {modified[index]!r} is not a function call, whose arguments this sidecar can change."
+                        f"The call {modified[index]!r} is not a function call, whose arguments this sentinel server can change."
                     )
                 added = kind == "response.output_item.added" and index in deltas
                 data["item"] = {**item, "arguments": "" if added else arguments}
@@ -516,7 +632,7 @@ def _check_streamed_call(
             heard.append(str(data.get(field)))
         else:
             raise UnreadableError(
-                f"The edited reply stream gives a call's details in a {kind!r} event, which this sidecar can't check."
+                f"The edited reply stream gives a call's details in a {kind!r} event, which this sentinel server can't check."
             )
     if not field:
         return
@@ -580,7 +696,6 @@ async def read_chat_request(request: dict[str, Any]) -> list[ChatMessage]:
                 raise UnreadableError(
                     "The request holds an assistant's text and refusal both, of which only the text would be read."
                 )
-    check_internal(texts, "request")
     _check_merged(cast("list[object]", messages))
     try:
         read = await messages_from_openai(cast(Any, messages), _model(request))
@@ -617,15 +732,15 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
         or request.get("conversation") is not None
     ):
         raise UnreadableError(
-            "The request continues a conversation the provider keeps, which this sidecar is not shown."
+            "The request continues a conversation the provider keeps, which this sentinel server is not shown."
         )
     if request.get("prompt") is not None:
         raise UnreadableError(
-            "The request names a prompt the provider keeps, whose text this sidecar is not shown."
+            "The request names a prompt the provider keeps, whose text this sentinel server is not shown."
         )
     if request.get("background"):
         raise UnreadableError(
-            "The request asks for a reply that is fetched later, which this sidecar would not be shown."
+            "The request asks for a reply that is fetched later, which this sentinel server would not be shown."
         )
     entries: object = request.get("input")
     if isinstance(entries, str):
@@ -634,7 +749,6 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
     if not isinstance(entries, list):
         raise UnreadableError("The request has no input.")
     _check_parts(cast("list[object]", entries))
-    _check_duplicates(cast("list[object]", entries))
     texts = [
         text
         for entry in cast("list[object]", entries)
@@ -642,7 +756,6 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
         and cast("dict[str, Any]", entry).get("role") == "assistant"
         for text in _assistant_texts(cast("dict[str, Any]", entry))
     ]
-    check_internal(texts, "request")
     for entry in cast("list[object]", entries):
         if (
             isinstance(entry, dict)
@@ -755,14 +868,42 @@ def chat_call_of(element: object) -> tuple[str | None, object, object, object]:
 
 
 def chat_result_of(element: object) -> tuple[str | None, object]:
+    # The whole message, but for the cache mark inspect_ai's LiteLLM proxy
+    # provider moves. To mark a result, it writes the result's text as one
+    # text part that holds the mark, so such a part is read as its text.
     message = cast("dict[str, Any]", element) if isinstance(element, dict) else {}
     if message.get("role") != "tool":
         return None, None
+    content: object = message.get("content")
+    parts = cast("list[object]", content) if isinstance(content, list) else []
+    if len(parts) == 1 and isinstance(parts[0], dict):
+        part = cast("dict[str, Any]", parts[0])
+        if part.keys() == {"type", "text", "cache_control"} and part["type"] == "text":
+            message = {**message, "content": part["text"]}
     return _id(message, "tool_call_id"), message
 
 
 def chat_results_in(entry: object) -> list[object]:
     return [entry] if chat_result_of(entry)[0] is not None else []
+
+
+def chat_renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # the message with each of its calls, and the call a tool message is the
+    # result of, named by the id it is renamed to
+    if not isinstance(entry, dict):
+        return entry
+    message = dict(cast("dict[str, Any]", entry))
+    if chat_call_ids(message):
+        message["tool_calls"] = [
+            {**cast("dict[str, Any]", call), "id": ids[id]}
+            if (id := _id(call, "id")) is not None and id in ids
+            else call
+            for call in cast("list[object]", message["tool_calls"])
+        ]
+    result = chat_result_of(message)[0]
+    if result is not None and result in ids:
+        message["tool_call_id"] = ids[result]
+    return message
 
 
 def chat_pick(rendered: list[Any], id: str) -> tuple[Any, tuple[Any, ...]]:
@@ -831,6 +972,14 @@ def responses_results_in(entry: object) -> list[object]:
     return [entry] if responses_result_of(entry)[0] is not None else []
 
 
+def responses_renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # a call's item, or its output's, naming the call by the id it is renamed to
+    id = _call_id(entry) or responses_result_of(entry)[0]
+    if id is None or id not in ids:
+        return entry
+    return {**cast("dict[str, Any]", entry), "call_id": ids[id]}
+
+
 def responses_put_back_from_plain(call: object) -> bool:
     """Whether a call of the model's is put back in place of an eval's copy that inspect_ai wrote from its message alone.
 
@@ -872,7 +1021,7 @@ def _parsed(arguments: object) -> object:
     # arguments as JSON says them, so that two writings of the same are equal
     if isinstance(arguments, str):
         try:
-            return json.loads(arguments)
+            return read_json(arguments)
         except ValueError:
             return arguments
     return arguments
@@ -927,15 +1076,14 @@ async def responses_rejected_turn(
 def _chat_texts(message: dict[str, Any]) -> list[object]:
     # The texts inspect_ai's Chat Completions reader takes <content-internal>
     # spans out of: a text part of any message, and an assistant's text given
-    # as a string, once the reasoning in tags is taken out of it, as a span in
-    # the reasoning stays there. Any other message's string is read whole. See
+    # as a string. Any other message's string is read whole. See
     # messages_from_openai() and content_from_openai() in inspect_ai's
     # src/inspect_ai/model/_openai.py.
     content: object = message.get("content")
     if isinstance(content, str):
         if message.get("role") != "assistant":
             return []
-        return [without_reasoning(content)]
+        return [content]
     return [
         cast("dict[str, Any]", part).get("text")
         for part in cast("list[object]", content if isinstance(content, list) else [])
@@ -951,8 +1099,7 @@ def _is_text(part: dict[str, Any]) -> bool:
 
 def _assistant_texts(entry: dict[str, Any]) -> list[object]:
     # the texts of an assistant's item in a Responses request, which
-    # inspect_ai's reader takes <content-internal> spans out of; a refusal is
-    # read whole
+    # inspect_ai's reader takes <content-internal> spans out of
     content: object = entry.get("content")
     if isinstance(content, str):
         return [content]
@@ -1018,53 +1165,6 @@ def _check_arguments(arguments: object, what: str) -> None:
         raise UnreadableError(
             f"The {what} holds a tool call whose arguments aren't a JSON object, which would be read as none."
         )
-
-
-def _check_duplicates(entries: list[object]) -> None:
-    # inspect_ai's Responses reader keeps only the last of an assistant's
-    # texts that carry the same <content-internal> span, as a scaffold can
-    # send one text twice. Two different texts with one span would lose the
-    # first unread. It does so within each run of assistant items, which any
-    # other item ends. See messages_from_responses_input() and
-    # filter_duplicate_assistant_content() in inspect_ai's
-    # src/inspect_ai/agent/_bridge/responses_impl.py.
-    seen: dict[str, str] = {}
-    for entry in entries:
-        if not (
-            isinstance(entry, dict) and is_assistant_item(cast("dict[str, Any]", entry))
-        ):
-            seen = {}
-            continue
-        if cast("dict[str, Any]", entry).get("role") != "assistant":
-            continue
-        content: object = cast("dict[str, Any]", entry).get("content")
-        # each part read as inspect_ai reads it: a refusal is text too
-        texts = (
-            [content]
-            if isinstance(content, str)
-            else [
-                str(
-                    cast("dict[str, Any]", part).get(
-                        "text", cast("dict[str, Any]", part).get("refusal", "")
-                    )
-                )
-                for part in cast("list[object]", content)
-                if isinstance(part, dict)
-            ]
-            if isinstance(content, list)
-            else []
-        )
-        for text in texts:
-            read = internal_text(text)
-            if read is None:
-                continue
-            value, kept = read
-            # compared as inspect_ai compares them: the decoded value, written
-            # its way, and the text it reads
-            if seen.setdefault(value, kept) != kept:
-                raise UnreadableError(
-                    "The request holds two different assistant texts that carry the same <content-internal> value, of which only the last would be read."
-                )
 
 
 def _check_choices(entries: list[dict[str, Any]], part: str) -> None:

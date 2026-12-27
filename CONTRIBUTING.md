@@ -24,6 +24,10 @@ Whatever your path, check for an existing open PR addressing the same
 problem before opening yours: duplicates are closed in favor of the earlier
 PR unless a maintainer has asked for an alternative.
 
+Every PR must state that you ran the tests that cover your change, including
+any opt-in suites (slow, API-key, Docker) that cover it, name them, and give
+their results. A PR without that statement is not ready for review.
+
 Issues a maintainer has labeled `deferred` are decisions not to prioritize
 that work right now. PRs against a deferred issue are closed —
 comment on the issue with new evidence or demand if you think it should be
@@ -84,6 +88,38 @@ pytest tests/path/to/test.py::test_name -v
 The Envoy shim's tests run a real Envoy in Docker, and are skipped where Docker isn't running. To test against another Envoy release, set `SENTINEL_ENVOY_IMAGE`, such as `envoyproxy/envoy:v1.39.1`.
 
 The shim's gRPC code in `src/inspect_sentinel/sidecar/envoy/_proto` is generated from Envoy's protos. Don't edit it: change `scripts/generate_envoy_protos.py`, or the Envoy release it names, and run `make envoy-protos`.
+
+## The health UI's frontend
+
+The health UI (`--ui-port`, described under "The Health UI" in `docs/server.qmd`) is a web app, `apps/sentinel` in [ts-mono](https://github.com/meridianlabs-ai/ts-mono). ts-mono is mounted here as a git submodule at `src/inspect_sentinel/_view/ts-mono`, and the built app is checked in at `src/inspect_sentinel/_view/dist`, as ordinary files.
+
+**Python-only work** needs neither Node nor the submodule: the built app comes with every checkout.
+
+**Frontend work** needs the submodule and its dependencies:
+
+```bash
+git submodule update --init
+cd src/inspect_sentinel/_view/ts-mono
+pnpm install
+```
+
+`git config submodule.recurse true` is recommended, so that `git pull` keeps the submodule's working tree in step. ts-mono's own `CONTRIBUTING.md` covers working in it.
+
+These files are generated, never edited by hand:
+
+| File | Regenerate it with |
+| --- | --- |
+| `src/inspect_sentinel/_view/openapi.json`, the UI's API, from `src/inspect_sentinel/sidecar/_ui_models.py` | `python -m inspect_sentinel.sidecar._ui_models` |
+| `apps/sentinel/src/types/generated.ts` in ts-mono, from `openapi.json` | `pnpm --filter sentinel types:generate`, in the submodule |
+| `src/inspect_sentinel/_view/dist`, the built app | `pnpm turbo run build --filter=sentinel --force`, in the submodule |
+
+`tests/sidecar/test_ui_models.py` fails when `openapi.json` doesn't match the models.
+
+A change that touches both repositories lands in ts-mono first:
+
+1. Here, change the Python side and regenerate `openapi.json`.
+2. In the submodule, on a branch: regenerate `generated.ts`, change the app, run `pnpm check` and `pnpm test`, and open a pull request in ts-mono. Wait for it to merge.
+3. Here, check out the merged commit of ts-mono's `main` in the submodule, rebuild `dist`, and commit the submodule pointer, `openapi.json` and `dist` together. The pointer must be a commit on ts-mono's `main`.
 
 ## Code style
 

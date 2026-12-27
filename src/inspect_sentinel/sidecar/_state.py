@@ -1,23 +1,28 @@
 from __future__ import annotations
 
+import dataclasses
 import hmac
+import itertools
 import json
+import math
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util import Store
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
-from .._context import EvalContext, ProxyContext
+from .._context import EvalContext, InspectSample, ProxyContext
 from ._exchange import Refuse, Request
-from ._host import ListRecorder, ModelUsed, Record
+from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
+from ._load import Budget, CallKey
+from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
@@ -26,6 +31,12 @@ V = TypeVar("V")
 
 MADE_KEPT = 64
 """How many tool calls a conversation keeps what the model was sent for. A call's result is judged without it once it is dropped."""
+
+POOL_CHECK_MIN = 1024
+"""A pool is checked for its size alone only once it holds more than twice the greater of this and the number of messages it held at its last check."""
+
+POOL_ID_SCAN = 4
+"""How many of the pool's latest messages under one id a message is compared with. A message that matches none is added, which is always safe: it costs a copy, never a wrong match."""
 
 RUN_EXPIRY = 24 * 60 * 60
 """How long a run's state is kept once no request has named it, in seconds."""
@@ -40,6 +51,7 @@ NotJudged: TypeAlias = Literal[
     "unreadable",
     "unregistered",
     "judging_timeout",
+    "client_timeout",
     "error",
     "provider_error",
     "cut_off",
@@ -47,16 +59,150 @@ NotJudged: TypeAlias = Literal[
     "cancelled",
     "result_under_review",
     "expired",
+    "busy",
 ]
 """Why a request or its reply was not judged."""
 
 Stopped: TypeAlias = Literal[
-    "replaced_attempt", "sample_ended", "run_ended", "cancelled", "expired"
+    "replaced_attempt", "completed", "terminated", "cancelled", "expired"
 ]
 """Why nobody waits for an attempt at a request any longer: a later attempt at its sample began, the eval ended its sample, a sentinel ended its run, the eval cancelled the request while it was paused for a person, or the request expired. A request expires when it has waited to be resent, or waited for its reply, for as long as the sidecar keeps a run that no request names."""
 
 Outcome: TypeAlias = Literal["proceed", "reject", "terminate"]
 """What an exchange came to."""
+
+
+@dataclass
+class StageOutcome:
+    """What became of one stage of a request an eval names: a step, which the sentinel judged or didn't."""
+
+    stage: Stage
+    """The stage of the step."""
+
+    call: str | None = None
+    """The id of the tool call, at a tool stage."""
+
+    judged: bool = False
+    """Whether the sentinel judged the step. An attempt keeps a step it began with this False until it is judged."""
+
+    reason: str | None = None
+    """Why the step wasn't judged, in what `steps` gives. An attempt doesn't keep it: it is worked out from where the attempt stands, so it can't differ from that."""
+
+    action: str | None = None
+    """The action of the step's decision, where it was judged and a protocol decided."""
+
+    models: list[ModelUsed] = field(default_factory=list[ModelUsed])
+    """The models the step's monitors and protocols called, each once, in the order first called: as many as had been called by the time it is read, whether or not the step was judged. Kept only for a handler that writes a record log, which alone reads it."""
+
+
+REPLY_STAGES = frozenset[Stage]({"model_output", "tool_call"})
+"""The stages of a reply. The others are a request's."""
+
+
+@dataclass
+class Standing:
+    """Where an attempt stands, as far as its steps go. The attempt keeps it up to date as its state changes."""
+
+    unjudged: str | None = None
+    """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `completed` where the eval ended its sample, or `terminated` where a sentinel's `terminate` or three rejected turns in a row had ended its sample or session. Only the stages that weren't judged take it: an attempt whose own `terminate` ended its sample holds `terminated` even where it judged every stage it reached."""
+
+    request_passed: bool = False
+    """Whether the attempt's request was passed on to the provider, so that what it reaches next is its reply."""
+
+    failed: str | None = None
+    """Why the attempt's last exchange with its provider failed, while no reply has been awaited since. A reply that failed is why its stage wasn't judged, whatever closes the attempt afterwards."""
+
+    ended: bool = False
+    """Whether the attempt is decided or not judged, so that it reaches no further step."""
+
+
+@dataclass
+class Tried:
+    """What one attempt at a request reached, for the request's stages and its sample's totals. It holds little, since a sample's run keeps it for longer than the attempt's records are kept. The lists are the attempt's own, so they hold what it has reached by now."""
+
+    stages: list[StageOutcome] = field(default_factory=list[StageOutcome])
+    """Each step the attempt began, in order: judged, or begun and not judged."""
+    reviews: list[Review] = field(default_factory=list[Review])
+    """The record of each question a sentinel asked a person during the attempt."""
+    standing: Standing = field(default_factory=Standing)
+    number: int = 0
+    """Where the attempt comes among the attempts at its request, in the order `State.attempts` lists them. The state gives it as it begins the attempt, so `request_result` and a sample's totals order a request's attempts alike."""
+    forgotten: bool = False
+    """Whether the attempt was taken out of what `request_result` reports for the request, as a try that reattached to a paused model call is."""
+    judging_time: float = 0.0
+    """For a call no eval follows, how long the sentinel took to judge it, in seconds, for the record log. An eval's attempt keeps its own, `Attempt.judging_time`."""
+    judging_usage: dict[ModelUsed, ModelUsage] = field(
+        default_factory=dict[ModelUsed, ModelUsage]
+    )
+    """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
+
+    def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
+        """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
+
+        A step the attempt began and didn't judge wasn't judged for the reason the attempt stands at. Where the attempt began none, the stage it had reached wasn't: its request's, or its reply's once the request was passed on. A step still being judged is left out.
+
+        Args:
+            watched: The stages the sentinel watches. A stage it doesn't has no step.
+        """
+        why = self.standing.unjudged
+        steps = [
+            stage if stage.judged else replace(stage, reason=why)
+            for stage in self.stages
+            if stage.judged or why is not None
+        ]
+        if why is not None and all(stage.judged for stage in self.stages):
+            reached: Stage = (
+                "model_output" if self.standing.request_passed else "model_input"
+            )
+            if reached in watched and not any(
+                stage.stage == reached for stage in self.stages
+            ):
+                steps.append(StageOutcome(reached, reason=why))
+        return steps
+
+
+def reached(
+    tries: Sequence[Tried],
+    reported: Tried,
+    watched: frozenset[Stage],
+    issued: Sequence[Mapping[str, str]] | None = None,
+) -> list[StageOutcome]:
+    """The steps of one request an eval names whose outcome is known, in order.
+
+    A client that sends the request again starts another attempt, and the request is one model call all the same. Its steps are those of the attempt `request_result` reports, as its `state` and its `judgment` are. One thing is carried over from the attempts that began before that one: a tool result is judged once for its conversation, so an attempt that sent it again didn't judge it again, and it stays a step of the request.
+
+    Args:
+        tries: The attempts at the request.
+        reported: The one that is reported.
+        watched: The stages the sentinel watches.
+        issued: For each of `tries`, the id an eval holds a call of that attempt under, by the model's own id, where the sidecar issued one. A step is then named by the id the eval holds its call under.
+    """
+    none: Mapping[str, str] = {}
+    names = list(issued) if issued is not None else [none for _ in tries]
+
+    def held(stage: StageOutcome, own: Mapping[str, str]) -> StageOutcome:
+        if stage.call is None or stage.call not in own:
+            return stage
+        return replace(stage, call=own[stage.call])
+
+    began = {stage.call for stage in reported.stages if stage.stage == "tool_result"}
+    before = {
+        stage.call: held(stage, own)
+        for tried, own in sorted(
+            zip(tries, names, strict=True), key=lambda found: found[0].number
+        )
+        if tried.number < reported.number
+        for stage in tried.stages
+        if stage.judged and stage.stage == "tool_result" and stage.call not in began
+    }
+    own = next(
+        (own for tried, own in zip(tries, names, strict=True) if tried is reported),
+        none,
+    )
+    return [
+        *before.values(),
+        *(held(stage, own) for stage in reported.steps(watched)),
+    ]
 
 
 @dataclass(frozen=True)
@@ -99,6 +245,21 @@ class Attempt:
     judged: Exchange | None = None
     """What was decided during the attempt, for an Inspect eval, from which `request_result` writes its judgment."""
 
+    issued: dict[str, str] = field(default_factory=dict[str, str])
+    """The id the eval holds a call under, for each call of the attempt the sidecar issued an id for, by the model's own id: the calls of a turn the eval is refused in the attempt, and the calls of refused turns that its request held. The eval is told of each such call by the issued id. Kept from the request on, so an attempt whose reply failed has it too."""
+
+    request: str = ""
+    """The eval's id for the request the attempt is at."""
+
+    tried: Tried = field(default_factory=Tried)
+    """What the attempt reached: its steps, its questions and where it stands. `request_result` reads the request's stages from it, and its sample's run keeps it for the totals."""
+
+    request_received: float | None = None
+    """When the proxy handed the sidecar the attempt's request, in seconds since the epoch."""
+
+    reply_received: float | None = None
+    """When the proxy handed the sidecar the attempt's reply, the whole of it for a stream, in seconds since the epoch. None for an attempt whose reply never came whole."""
+
     judging_time: float = 0.0
     """How long the sentinel spent judging the attempt's request and reply, in seconds, while the client waited on the model call."""
 
@@ -106,6 +267,8 @@ class Attempt:
         default_factory=dict[ModelUsed, ModelUsage]
     )
     """What the provider billed for each model the sentinel called while judging the attempt, in the order first billed. A reply from inspect_ai's cache and a call that failed weren't billed, so a model with only those has no entry. Kept for an attempt whose reply never came too, since its request was judged and billed."""
+    reply_usage: ModelUsage | None = None
+    """What the provider billed for the latest reply of the attempt the sidecar read, for the record log: kept as soon as it is read, so that one whose judging then failed or stopped still counts it."""
 
     settled: anyio.Event = field(default_factory=anyio.Event)
     """Set once the attempt is decided or not judged, for a `request_result` that waits."""
@@ -113,22 +276,124 @@ class Attempt:
     stop_cause: Stopped | None = None
     """Why nobody waits for the attempt any longer, once that is the case. After it is set, judging that reaches a question asks nobody. An attempt that is waiting on a person when it is set is stopped with no decision."""
 
-    reviews: list[Review] = field(default_factory=list[Review])
-    """The record of each question that a sentinel asked a person during the attempt, in the order asked."""
-
     review_tries: dict[str, int] = field(default_factory=dict[str, int])
     """For each of `reviews`, by the question's id: the number of the try at which the question was asked, counted from 1. A later try of a paused model call reuses this attempt and adds none, so the try number can't be worked out from the attempt's position among the request's attempts."""
+
+    unshown: list[Review] = field(
+        default_factory=list[Review], repr=False, compare=False
+    )
+    """The questions of the attempt that `request_result` doesn't report: those asked through a team's own channel. They are closed with the attempt, as its own questions are, so the record log never has one open after the call's end."""
+
+    where: Where | None = field(default=None, repr=False, compare=False)
+    """The call, as the record log's entries name it, where the handler writes a record log."""
+
+    on_settled: Callable[[Attempt], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended, and counts the call for the health UI. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
+
+    end_logged: bool = field(default=False, repr=False, compare=False)
+    """Whether the record log has the attempt's `end` entry, which it has once."""
+
+    judgings: int = field(default=0, repr=False, compare=False)
+    """How many judgings of the attempt run now, in this process. Its `end` entry waits for them."""
+
+    paused: bool = field(default=False, repr=False, compare=False)
+    """Whether the attempt is one a person was asked about, the try `request_result` reports for its call whatever tries came after. Kept here for its `end` entry, which may be written once the sample has ended and the handler has let the call go."""
+
+    @property
+    def stages(self) -> list[StageOutcome]:
+        """Each step the attempt began, in order: judged, or begun and not judged."""
+        return self.tried.stages
+
+    @property
+    def reviews(self) -> list[Review]:
+        """The record of each question that a sentinel asked a person during the attempt, in the order asked."""
+        return self.tried.reviews
+
+    def __post_init__(self) -> None:
+        # An attempt built as one that already stands somewhere, as a state
+        # that keeps attempts elsewhere builds one, stands there from the
+        # start: its request was passed on if it has a reply.
+        if self.reply_received is not None:
+            self.tried.standing.request_passed = True
+        self._stand(None)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        # Where the attempt stands is kept beside its steps, in what outlasts
+        # it, and follows its state from here alone. So a step the attempt
+        # didn't judge can't be given a reason other than the attempt's own,
+        # whichever way the attempt came to it.
+        object.__setattr__(self, name, value)
+        if name in _STANDS_BY and "tried" in self.__dict__:
+            self._stand(name)
+
+    def _stand(self, changed: str | None) -> None:
+        standing = self.tried.standing
+        if self.state == "awaiting_reply":
+            standing.request_passed = True
+            standing.failed = None
+            if changed == "state":
+                # the reply now awaited takes the place of one before it
+                self.judging_reply()
+                object.__setattr__(self, "reply_received", None)
+        elif (self.state == "awaiting_resend" and self.reason is not None) or (
+            self.state == "not_judged" and self.reason == "provider_error"
+        ):
+            # The last exchange with the provider failed, so the request had
+            # been passed on. An attempt closed as cut off says neither: its
+            # caller may have gone before the request was.
+            standing.failed = self.reason
+            standing.request_passed = True
+        unjudged = self._unjudged()
+        standing.unjudged = (
+            (standing.failed or unjudged) if unjudged is not None else None
+        )
+        standing.ended = self.state in ("decided", "not_judged")
+
+    def _unjudged(self) -> str | None:
+        if self.state == "not_judged":
+            # A request refused as busy reached no stage: the sentinel was
+            # shown nothing of it, and it was not sent on. It is sent again,
+            # and that try's steps are the call's.
+            return None if self.reason == "busy" else self.reason
+        if self.state == "awaiting_resend":
+            # None unless the last exchange with the provider failed
+            return self.reason
+        if self.state == "decided" and self.outcome == "terminate":
+            # its run was ended, by its own decision or before it was judged
+            ended = self.stop_cause in ("completed", "terminated")
+            return self.stop_cause if ended else "terminated"
+        return None
 
     def decide(self, outcome: Outcome, message: str | None = None) -> None:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
-        self.settled.set()
+        self._settle()
 
     def not_judged(self, reason: NotJudged) -> None:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
+        self._settle()
+
+    def _settle(self) -> None:
+        first = not self.settled.is_set()
         self.settled.set()
+        if first and self.on_settled is not None:
+            self.on_settled(self)
+
+    def judging_reply(self) -> None:
+        """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
+        self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
+
+
+SAMPLE_ENDED = Refuse(400, "This sample has ended.")
+"""What each later request or reply of a sample the eval ended is refused with, where no sentinel had ended it first."""
+
+
+_STANDS_BY = frozenset({"state", "reason", "outcome", "stop_cause"})
+"""The attributes of an `Attempt` that say where it stands."""
 
 
 @dataclass
@@ -156,11 +421,173 @@ class Rejected:
     """Whether the turns are added to the requests that continue from the point. A run no eval names that was ended at the point, but isn't remembered as ended there, may next be sent the same request as a fresh start, so they stop being added. They are kept, so that a client that put a turn back itself is still told from one that ran its calls."""
 
 
+def condense_input(
+    conversation: Conversation, input: Sequence[ChatMessage]
+) -> list[tuple[int, int]]:
+    """Put a request's messages in the conversation's message pool, and return where they are, as inspect_ai's log condenses a model call's input.
+
+    The request is kept as ranges of positions in `Conversation.pool` (`ModelEvent.input_refs` in inspect_ai's log): usually one range, since a request repeats the one before it with messages added. A message shares a pool entry only where it is the same as one of the latest entries under its id, so `resolve_input()` gives back exactly what the model was sent. A message that matches none is added, so the pool can hold a message more than once. One with no id always is: the sidecar's readers give every message an id, so there is no lookup by content, as inspect_ai's pool has.
+
+    Args:
+        conversation: The conversation.
+        input: The messages the request sent the model.
+    """
+    return _ranges([_pooled(conversation, message) for message in input])
+
+
+def resolve_input(
+    conversation: Conversation, refs: Sequence[tuple[int, int]]
+) -> list[ChatMessage]:
+    """The messages a request sent the model, from the refs `condense_input` gave for it."""
+    return [message for start, end in refs for message in conversation.pool[start:end]]
+
+
+def _pooled(conversation: Conversation, message: ChatMessage) -> int:
+    # as inspect_ai's MessagePoolIndex: look in the message's id bucket, by
+    # identity, then by pydantic's cheap ==, confirmed by `_same`. Only the
+    # latest few under the id are looked at, so a client whose messages never
+    # match can't make each lookup scan every copy before it.
+    if message.id is not None:
+        for position in reversed(
+            conversation.pool_ids.get(message.id, ())[-POOL_ID_SCAN:]
+        ):
+            stored = conversation.pool[position]
+            if stored is message or (stored == message and _same(stored, message)):
+                return position
+    conversation.pool.append(message)
+    position = len(conversation.pool) - 1
+    if message.id is not None:
+        conversation.pool_ids.setdefault(message.id, []).append(position)
+    return position
+
+
+def _ranges(positions: Sequence[int]) -> list[tuple[int, int]]:
+    # contiguous positions as (start, end) ranges, end exclusive, as
+    # inspect_ai's log writes `input_refs`
+    ranges: list[tuple[int, int]] = []
+    for position in positions:
+        if ranges and ranges[-1][1] == position:
+            ranges[-1] = (ranges[-1][0], position + 1)
+        else:
+            ranges.append((position, position + 1))
+    return ranges
+
+
+def _same(a: object, b: object) -> bool:
+    # Whether two values serialize to the same JSON. inspect_ai's strict_eq
+    # tells 0 from 0.0 and True from 1, which == conflates, but compares
+    # dicts by lookup, so it takes {"y": 1, "x": 2} for {"x": 2, "y": 1}.
+    # The model was sent the keys in order, so this compares them in order.
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, BaseModel):
+        b = cast(BaseModel, b)
+        # which fields were set decides what exclude_unset writes, and extras
+        # aren't in vars
+        return (
+            a.model_fields_set == b.model_fields_set
+            and _same(vars(a), vars(b))
+            and _same(a.__pydantic_extra__, b.__pydantic_extra__)
+        )
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        return _same(vars(a), vars(b))
+    if isinstance(a, dict):
+        b = cast(dict[object, object], b)
+        a = cast(dict[object, object], a)
+        return len(a) == len(b) and all(
+            _same(ka, kb) and _same(va, vb)
+            for (ka, va), (kb, vb) in zip(a.items(), b.items(), strict=True)
+        )
+    if isinstance(a, list | tuple):
+        b = cast(Sequence[object], b)
+        a = cast(Sequence[object], a)
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, float):
+        b = cast(float, b)
+        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+    return a == b
+
+
+def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -> None:
+    """Keep what each of a turn's tool calls was made from, drop the oldest calls past `kept`, and let go of pool messages no kept call names.
+
+    A call whose id the conversation already holds replaces the earlier call's entry, as when a model uses the same call id every turn. That counts as a dropped call, as eviction does, so the pool is still checked, and the new entry takes its place as the latest, so it isn't the next to be dropped.
+
+    Args:
+        conversation: The conversation.
+        made: What each call of the turn was made from, by call id.
+        kept: How many calls to keep, `MADE_KEPT`.
+    """
+    for call, entry in made.items():
+        if conversation.made.pop(call, None) is not None:
+            conversation.calls_dropped += 1
+        conversation.made[call] = entry
+    while len(conversation.made) > kept:
+        del conversation.made[next(iter(conversation.made))]
+        conversation.calls_dropped += 1
+    _trim_pool(conversation, kept)
+
+
+def _trim_pool(conversation: Conversation, kept: int) -> None:
+    # Drop the pool's messages that no kept call names any more, once the pool
+    # has doubled since it was last checked, or an eighth of `kept` calls have
+    # been dropped or replaced since. A call's request stops being named when
+    # the call is dropped past `MADE_KEPT`. Most of a request's messages are
+    # named by later calls too, but a message read with a made-up id, such as a
+    # Responses `web_search_call` or `code_interpreter_call` without an item id,
+    # is new at every read, so it would otherwise pile up a copy per request.
+    # Counting dropped calls catches a pool that holds few such messages but
+    # large ones, which its size in messages wouldn't, and an eighth keeps a
+    # conversation whose messages never match to about an eighth more than its
+    # kept calls' requests. The kept calls' refs are renumbered to the trimmed
+    # pool.
+    grown = len(conversation.pool) > 2 * max(conversation.pool_checked, POOL_CHECK_MIN)
+    if not grown and conversation.calls_dropped < max(1, kept // 8):
+        return
+    # calls of one turn share one list of refs, read once
+    shared = {
+        id(made.input_refs): made.input_refs for made in conversation.made.values()
+    }
+    used = sorted(
+        {
+            position
+            for refs in shared.values()
+            for start, end in refs
+            for position in range(start, end)
+        }
+    )
+    if len(used) < len(conversation.pool):
+        moved = {old: new for new, old in enumerate(used)}
+        conversation.pool = [conversation.pool[position] for position in used]
+        conversation.pool_ids = {}
+        for position, message in enumerate(conversation.pool):
+            if message.id is not None:
+                conversation.pool_ids.setdefault(message.id, []).append(position)
+        # calls of one turn share their refs, and go on sharing them
+        renumbered: dict[int, list[tuple[int, int]]] = {}
+        for call, made in list(conversation.made.items()):
+            refs = renumbered.get(id(made.input_refs))
+            if refs is None:
+                refs = renumbered[id(made.input_refs)] = _ranges(
+                    [
+                        moved[position]
+                        for start, end in made.input_refs
+                        for position in range(start, end)
+                    ]
+                )
+            conversation.made[call] = replace(made, input_refs=refs)
+    conversation.pool_checked = len(conversation.pool)
+    conversation.calls_dropped = 0
+
+
 @dataclass(frozen=True)
 class Made:
     """What the model was sent for the generate that made a tool call."""
 
-    input: list[ChatMessage]
+    input_refs: list[tuple[int, int]]
+    """What the model was sent, as ranges of positions in `Conversation.pool` (`condense_input`). The call's result step is given it as its `input`."""
     tools: list[ToolInfo]
     tool_choice: ToolChoice
     message_id: str
@@ -201,7 +628,19 @@ class Conversation:
     """The id of every tool call the model made in the conversation. A call is known by its id within its conversation, so these tell a call of its own from another conversation's with the same id."""
 
     made: dict[str, Made] = field(default_factory=dict[str, Made])
-    """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each. The oldest are dropped past `MADE_KEPT`, as each holds what the model was sent, which grows with the conversation."""
+    """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each, as refs into `pool`. The oldest are dropped past `MADE_KEPT`, and `keep_made` then lets go of messages no kept call names."""
+
+    pool: list[ChatMessage] = field(default_factory=list[ChatMessage])
+    """The messages that the requests which made tool calls sent the model, in the order first kept: what `Made.input_refs` name. A message a later request sends again shares its entry, as in inspect_ai's message pool, and one no kept call names any more is dropped (`keep_made`)."""
+
+    pool_ids: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
+    """Positions in `pool`, by message id: where `condense_input` looks for a message already kept."""
+
+    pool_checked: int = 0
+    """How many messages `pool` held when it was last checked for messages no kept call names."""
+
+    calls_dropped: int = 0
+    """How many calls have been dropped from `made`, or replaced in it, since the pool was last checked."""
 
     sent: list[ChatMessage] = field(default_factory=list[ChatMessage])
     """Every message the conversation's requests sent the model, in the order first sent, each once: a step's `history`. Messages a compaction dropped from later requests are kept."""
@@ -216,12 +655,27 @@ class Conversation:
     """For each model, by what a message says (`sent_keys`), the most copies of it that any one of the conversation's requests sent that model. What a question before a generate goes by, since `sent` holds what any model was sent. Like `sent`, it counts a request once it goes to the provider, not when it is judged: one a person approved counts when the eval's resend is passed on."""
 
 
+@dataclass(frozen=True)
+class Issued:
+    """A call of a turn an eval was refused, which the eval holds under an id the sidecar issued."""
+
+    conversation: str
+    """The conversation the model made the call in."""
+    id: str
+    """The model's own id for the call."""
+    written: Amendment
+    """The call and its rejection, as inspect_ai writes them in the format of the request the turn was refused in."""
+
+
 @dataclass
 class Run:
     """What the sidecar keeps for one run."""
 
     store: Store = field(default_factory=Store)
     """The sentinel's store. For a run an eval names, it is the latest attempt's: a new attempt at the sample starts it afresh, as Inspect starts the sample store afresh."""
+
+    requests: dict[str, list[Tried]] = field(default_factory=dict[str, list[Tried]])
+    """For a run an eval names, each request of the latest attempt at the sample, by the eval's id for it, with what each attempt at the request reached, in order. The sample's totals are counted from it, and a new attempt at the sample starts it afresh, as it does the store. It is kept with the run, so the totals outlast the window a request's records are kept for."""
 
     attempt: str = ""
     """For a run an eval names, the attempt at the sample that the store and the run's end are of."""
@@ -231,6 +685,12 @@ class Run:
 
     closed: bool = False
     """Whether the eval ended the sample, once it was scored. No later attempt starts the run again."""
+
+    attempt_closed: bool = False
+    """For a run an eval names, whether the eval closed the attempt as it scored it for the last time: no later request of the attempt is taken or counted. A later attempt at the sample begins open."""
+
+    final_tries: dict[str, Tried] | None = None
+    """For a closed attempt, once nothing of it was still in progress: the try each of its requests is reported by, which its totals stay counted from. None until then."""
 
     conversations: dict[str, Conversation] = field(
         default_factory=dict[str, Conversation]
@@ -262,6 +722,12 @@ class Run:
         default_factory=dict[tuple[str, str], tuple[Format, Amendment]]
     )
     """For a run an eval names, the model's own calls that a decision acted on, by the conversation each was made in and its call id, each in the format its request was written in. The eval holds each with its id and function only, and each later request has the model's own call put back."""
+
+    issued: dict[str, Issued] = field(default_factory=dict[str, Issued])
+    """For a run an eval names, the calls of the turns the eval was refused, by the id the sidecar issued for each. The eval holds each call under that id, and each later request that holds it has the model's own id put back."""
+
+    given_ids: dict[str, str] = field(default_factory=dict[str, str])
+    """For every run, the id the sidecar issued for each call a Gemini model made without one, with the conversation the call was made in. The sentinel and the client know the call by it, a later request's call is looked up in that conversation, and the provider is sent the call without it."""
 
 
 @dataclass(frozen=True)
@@ -295,6 +761,8 @@ class Held:
     model: str
     format: Format
     """The API the request is written in, which later requests of the conversation are too."""
+    stream: bool
+    """Whether the request asked for its reply as a stream, which is how its client reads the reply, whatever the reply's content type says."""
     recorder: ListRecorder
     input: list[ChatMessage]
     """What the model was sent."""
@@ -317,6 +785,16 @@ class Held:
     """For an eval's request, a digest that identifies the request. A request sent again under the same `x-irid` must have the same digest to count as a try of the same model call."""
     message_keys: tuple[str, ...] = ()
     """Each of the request's messages as the model is sent it (`sent_keys`): what a question before a generate compares, and what `Conversation.sent_to` counts once the request goes to the provider."""
+    where: Where = field(default_factory=lambda: Where(""))
+    """The call, as the record log's entries name it. For a model call paused for a person, it moves to each try the proxy passes on."""
+    tried: Tried = field(default_factory=Tried)
+    """The steps the request and its reply reached: the attempt's, for an eval's request, and the exchange's own otherwise, from which the record log's entries for the steps it didn't judge are written."""
+    asked: Format | None = None
+    """The API the proxy said the request is written in, which its reply is read as, whatever the reply's own `format` says: a compaction's reply is read as a compaction only when the request was one."""
+    budget: Budget | None = None
+    """The clock time left to the HTTP try that carried the request, which the judging of its reply is held to. None for a request kept by code that times nothing."""
+    call: CallKey = ()
+    """What tells the request's model call from every other, for the count of the calls being judged at once: a try of the same call has the same."""
 
     @property
     def sent(self) -> int:
@@ -378,6 +856,14 @@ class State(Protocol):
 
     async def release(self, id: str) -> Held | None:
         """The request a reply answers, no longer kept, or None if it isn't."""
+        ...
+
+    async def peek_held(self, id: str) -> Held | None:
+        """The request a reply will answer, still kept, or None if it isn't. Asking doesn't count as the request being named."""
+        ...
+
+    def held_count(self) -> int:
+        """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them. Synchronous, so that it can be read in one step with the handler's own counts."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -469,6 +955,9 @@ class State(Protocol):
             request: The eval's id for the request. A client that retries the request sends it again under the same id.
             exchange: The proxy's id for this attempt's exchange.
             eval_id: The eval the request's header named and proved.
+
+        Returns:
+            The attempt, with `tried.number` greater than that of every attempt the request has had, those no longer kept included, so that it orders the attempts as `attempts` lists them and after any a sample's run still counts.
         """
         ...
 
@@ -530,6 +1019,8 @@ class MemoryState:
         # a request's id outlives its attempts, so the eval can be told they
         # were dropped and not that the request was never seen
         self._dropped = _Expiring[Dropped](expiry, limit=DROPPED_IDS)
+        # numbers the attempts in the order they are begun
+        self._attempts_begun = itertools.count(1)
         self._attempts = _Expiring[list[Attempt]](
             expiry,
             dropped=lambda key, attempts: self._dropped.put(
@@ -563,10 +1054,16 @@ class MemoryState:
     async def release(self, id: str) -> Held | None:
         return self._held.pop(id)
 
+    async def peek_held(self, id: str) -> Held | None:
+        return self._held.peek(id)
+
+    def held_count(self) -> int:
+        return self._held.count()
+
     async def pin(self, pinned: Pinned) -> None:
         self._runs.pin(pinned.run)
         self._tokens.pin(pinned.eval_id)
-        self._attempts.pin(_request_key(pinned.request, pinned.eval_id))
+        self._attempts.pin(_eval_key(pinned.request, pinned.eval_id))
         for exchange in pinned.exchanges:
             self._recorders.pin(exchange)
         self._pinned_tasks[(pinned.eval_id, pinned.task)] += 1
@@ -574,7 +1071,7 @@ class MemoryState:
     async def unpin(self, pinned: Pinned) -> None:
         self._runs.unpin(pinned.run)
         self._tokens.unpin(pinned.eval_id)
-        self._attempts.unpin(_request_key(pinned.request, pinned.eval_id))
+        self._attempts.unpin(_eval_key(pinned.request, pinned.eval_id))
         for exchange in pinned.exchanges:
             self._recorders.unpin(exchange)
         task = (pinned.eval_id, pinned.task)
@@ -653,7 +1150,7 @@ class MemoryState:
         run.closed = True
         if run.refusal is None:
             # held by any request or reply of the run still being judged
-            run.refusal = Refuse(400, "This run has ended.")
+            run.refusal = SAMPLE_ENDED
         if self._ended.get(key) is None:
             self._ended.put(
                 key, Run(refusal=run.refusal, closed=True, eval_id=run.eval_id)
@@ -663,26 +1160,29 @@ class MemoryState:
     async def end_unseen_run(self, key: str, eval_id: str) -> bool:
         if await self.peek_run(key) is not None:
             return False
-        ended = Run(
-            refusal=Refuse(400, "This run has ended."), closed=True, eval_id=eval_id
-        )
+        ended = Run(refusal=SAMPLE_ENDED, closed=True, eval_id=eval_id)
         self._ended.put(key, ended)
         return True
 
     async def attempt(self, request: str, exchange: str, eval_id: str) -> Attempt:
-        key = _request_key(request, eval_id)
+        key = _eval_key(request, eval_id)
         attempts = self._attempts.get(key)
         if attempts is None:
             attempts = list[Attempt]()
             self._attempts.put(key, attempts)
         attempt = Attempt(exchange, eval_id)
+        # Its place among the request's attempts, as `attempts` lists them.
+        # Counted over every attempt this state begins, so that an attempt
+        # begun after the request's earlier ones were forgotten, which its
+        # sample's run still counts, comes after them too.
+        attempt.tried.number = next(self._attempts_begun)
         attempts.append(attempt)
         return attempt
 
     async def forget_attempt(
         self, request: str, eval_id: str, attempt: Attempt
     ) -> None:
-        key = _request_key(request, eval_id)
+        key = _eval_key(request, eval_id)
         attempts = self._attempts.peek(key)
         if attempts is None:
             return
@@ -696,7 +1196,7 @@ class MemoryState:
     async def attempts(
         self, request: str, eval_id: str
     ) -> list[Attempt] | Dropped | None:
-        key = _request_key(request, eval_id)
+        key = _eval_key(request, eval_id)
         attempts = self._attempts.get(key)
         if attempts is not None:
             return attempts
@@ -734,9 +1234,58 @@ class MemoryState:
                 del self._tasks[key]
 
 
-def _request_key(request: str, eval_id: str) -> str:
-    # the eval and the request's id, in a form no two pairs share
-    return json.dumps([eval_id, request])
+def _eval_key(id: str, eval_id: str) -> str:
+    # An ID is scoped to its eval, even if either string contains a separator.
+    return json.dumps([eval_id, id])
+
+
+class RefusedSampleAttempts:
+    """The latest authenticated attempt seen before an eval's sample has a run."""
+
+    def __init__(self, expiry: float) -> None:
+        self._attempts = _Expiring[tuple[int, str]](expiry)
+
+    def remember(self, sample: InspectSample) -> None:
+        """Keep the first ID at the highest number for this eval and sample. Another refusal of that same attempt renews its expiry."""
+        key = _eval_key(sample.sample_uuid, sample.eval_id)
+        previous = self._attempts.peek(key)
+        seen = (sample.attempt_number, sample.attempt)
+        if previous is None or seen == previous or sample.attempt_number > previous[0]:
+            self._attempts.put(key, seen)
+
+    def sweep(self) -> int:
+        """Drop what has expired, for a handler whose requests no longer come here, and return how many attempts are still remembered."""
+        return self._attempts.count()
+
+    def take(self, sample: InspectSample) -> tuple[int, str] | None:
+        """Transfer the remembered ordering to the run when this eval claims it."""
+        return self._attempts.pop(_eval_key(sample.sample_uuid, sample.eval_id))
+
+
+class SampleNumbers:
+    """How many entries of the record log each sample has had, and each run no eval names, so that a reader can tell whose entry is missing. A count is dropped once no entry has been about its sample for as long as a run is kept, so that a long-running sidecar doesn't keep one for every sample it ever saw; a sample written about after that is counted afresh, from 1, and each count says the log's number for the entry it began at."""
+
+    def __init__(self, expiry: float) -> None:
+        self._counts = _Expiring[tuple[int, int]](expiry)
+
+    def next(self, eval_id: str | None, sample: str, sequence: int) -> tuple[int, int]:
+        """Count one more entry about a sample.
+
+        Args:
+            eval_id: The eval that names the sample, or None for a run no eval names.
+            sample: The sample's `sample_uuid`, or the run's key where no eval names it.
+            sequence: The entry's number in the log.
+
+        Returns:
+            The entry's number among the sample's entries in its count, from 1, and the log's number for the entry the count began at.
+        """
+        key = json.dumps([eval_id, sample])
+        counted = self._counts.get(key)
+        number, began = (
+            (1, sequence) if counted is None else (counted[0] + 1, counted[1])
+        )
+        self._counts.put(key, (number, began))
+        return number, began
 
 
 class _Expiring(Generic[V]):
@@ -769,7 +1318,7 @@ class _Expiring(Generic[V]):
                 self.put(key, kept[1])
 
     def get(self, key: str) -> V | None:
-        self._expire()
+        self.sweep()
         kept = self._kept.get(key)
         if kept is None:
             return None
@@ -778,29 +1327,29 @@ class _Expiring(Generic[V]):
 
     def peek(self, key: str) -> V | None:
         # what `get` gives, without counting as a use
-        self._expire()
+        self.sweep()
         kept = self._kept.get(key)
         return kept[1] if kept is not None else None
 
     def put(self, key: str, value: V) -> None:
         # swept here too: what is only ever put, such as a request whose reply
         # never comes, would otherwise be kept for good
-        self._expire()
+        self.sweep()
         self._kept[key] = (time.monotonic(), value)
         self._kept.move_to_end(key)
         if self._limit is not None and len(self._kept) > self._limit:
             self._kept.popitem(last=False)
 
     def pop(self, key: str) -> V | None:
-        self._expire()
+        self.sweep()
         kept = self._kept.pop(key, None)
         return kept[1] if kept is not None else None
 
     def count(self) -> int:
-        self._expire()
+        self.sweep()
         return len(self._kept)
 
-    def _expire(self) -> None:
+    def sweep(self) -> None:
         now = time.monotonic()
         # The loop looks at each entry at most once, because a pinned entry is
         # moved to the back.

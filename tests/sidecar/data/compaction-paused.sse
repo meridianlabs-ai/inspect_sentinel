@@ -1,0 +1,21 @@
+event: message_start
+data: {"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011ChoZwVBNYmTVTbKA3AwSr","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":55881,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":6,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null,"context_management":null}               }
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}        }
+
+event: ping
+data: {"type": "ping"}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"The user has been submitting weekly \"Library diary\" entries (each listing volunteer/staff activities such as moving, relabelling, dusting, counting, sorting, or checking items like oak chairs, desk plants, atlases, newspaper racks, picture books, reading lamps, returned magazines, donated novels in locations like the periodicals shelf, front desk, map room, archive store, children's corner, reading room, study hall, staff kitchen). For each week, the user supplied a main batch of entries, and I replied with a \"For the record\" batch of additional entries in the same format. Weeks 1 through 20 have been recorded in this way; the most recent completed exchange was week 20.\n\nThe user's latest request was: \"Reply with one short sentence saying how many weeks the diary covers.\" The answer should be one short sentence stating the diary covers 20 weeks (weeks 1–20), since week 20 is the last week recorded."}           }
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0            }
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"compaction","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":0,"output_tokens":0,"iterations":[{"input_tokens":55881,"output_tokens":306,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"compaction"}]},"context_management":{"applied_edits":[]}}
+
+event: message_stop
+data: {"type":"message_stop"}
+

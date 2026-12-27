@@ -1,0 +1,416 @@
+---
+title: "Sentinel Server"
+llms-description: "python -m inspect_sentinel.sidecar --sentinel FILE runs a sentinel server beside a model proxy (Envoy or LiteLLM), which sends it each model request and reply. The configuration file holds `sentinel`, a `server` stanza whose keys are the command-line options with underscores (model_roles, generate_config, port, judging_timeout, max_agent_calls, stream_release, strictness, record_log and the rest; `envoy` and `tls` stanzas), and `tasks`. Table of every option and its default. An Inspect eval connects with --sentinel-proxy auto or required and a model base URL pointing at the proxy; the eval's --model-role and generate settings don't reach the server. --withhold-results withholds results from an eval. --strictness, the tasks folder and --no-runtime-task-registration for evals that can't be trusted. --agent-session-header for agents with no eval. GET /health. --ui-port serves a health UI on a port of its own, which no proxy may route to; it listens on --ui-host, 127.0.0.1 by default, whatever --host is. On loopback it needs no token and answers only requests addressed to localhost or 127.0.0.1; INSPECT_SENTINEL_UI_TOKEN (at least 16 characters) turns sign-in on, and is required when --ui-host is beyond loopback. Glossary: sample and session, retry, attempt, exchange, x-irid, not judged."
+---
+
+## Overview {#overview}
+
+A sentinel server runs a sentinel in a separate process, next to a model proxy such as Envoy or LiteLLM. The proxy sends the server each model request and each reply, and the sentinel checks the steps in them, just as it would in an eval. Depending on the sentinel's decisions, the proxy then passes the call on unchanged, passes it on with edits, or refuses it. [Deployment](deployment.qmd) compares this with running the sentinel in the eval.
+
+Install the server along with the SDK for each model provider whose calls it will check:
+
+``` bash
+pip install 'inspect-sentinel[sidecar,anthropic,openai,google]'
+```
+
+The `google` extra is for Gemini's `generateContent` API, on the Gemini API or Vertex AI ([Gemini Agents](#gemini)).
+
+## The Configuration File {#configuration-file}
+
+The server reads the same [configuration file](configuration.qmd#configuration-files) as `inspect eval --sentinel`, with one more top-level key beside `sentinel`: `server`, for the server's own settings. A third key, `tasks`, is covered later in [Registering Tasks Yourself](#tasks-folder).
+
+```{.yaml filename="sentinel.yaml"}
+sentinel:
+  name: threshold
+  params:
+    reject_at: 0.8
+  monitors:
+    - name: security_rules/suspicion
+server:
+  model_roles:
+    monitor: anthropic/claude-haiku-4-5
+  judging_timeout: 300
+  record_log: stdout
+```
+
+Each key under `server` is one of the server's [command-line options](#options), written with underscores: `--judging-timeout` becomes `judging_timeout`. A few options are written differently in the file:
+
+| On the command line | In the file |
+|------------------------|------------------------------------------------|
+| An option that starts with `--no-`, such as `--no-runtime-task-registration` | The key without `no_`, set to `false`: `runtime_task_registration: false` |
+| `--model-role` | A `model_roles` mapping. Each role's value is a model name, or a mapping with a `model` and a `config` ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)) |
+| `--envoy-port`, `--envoy-header` | An `envoy` stanza with `port` and `headers` |
+| `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-post-quantum` | A `tls` stanza with `cert`, `key`, `client_ca` and `post_quantum` |
+| No option | An `endpoints` mapping: the HTTP services that monitors may call with `context.host.fetch()` ([Calling Services](services.qmd#on-a-server)) |
+
+An option given on the command line overrides the same setting in the file. Relative paths for `tasks` and the `tls` files are relative to the configuration file's folder.
+
+The configuration file only names your monitors and protocols. Their Python code must be installed where the server runs, in a package that declares an `inspect_ai` entry point in its `pyproject.toml`:
+
+``` toml
+[project.entry-points.inspect_ai]
+security_rules = "security_rules"
+```
+
+You then refer to each one in the configuration file as `package/name`. In the example above, `security_rules/suspicion` is the `suspicion` monitor from the `security_rules` package ([How Names Are Found](configuration.qmd#how-names-are-found)).
+
+This differs from an eval, which also picks up monitors and protocols written in the same Python file as its task. The server doesn't run that file, so move anything you want the server to use into a package.
+
+A monitor or protocol declared `portable=False` can only run inside an eval, so the server refuses to start if its sentinel includes one.
+
+## Starting the Server {#starting}
+
+Start the server with your configuration file:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
+```
+
+``` text
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8900 (Press CTRL+C to quit)
+```
+
+The server only sees the model calls that a proxy sends it, so it checks nothing until you set up a proxy. See [Proxies](proxies.qmd) to set up Envoy or LiteLLM.
+
+## Monitoring Agents {#agents}
+
+A sentinel server can oversee an agent that doesn't run inside an Inspect eval, such as Claude Code. Start the server and a proxy in front of it ([Proxies](proxies.qmd)), then point the agent's model base URL at the proxy:
+
+``` bash
+export ANTHROPIC_BASE_URL=http://localhost:8080   # the proxy
+claude
+```
+
+You don't need to change anything else in the agent. The sentinel checks the same steps it would in an eval:
+
+-   each request before it goes to the model, and each reply before it reaches the agent;
+-   each tool call in a reply, before the agent can run it;
+-   each tool result, when the agent sends it back in its next request.
+
+### What a Decision Does {#agent-decisions}
+
+The server can't act on the agent directly. It can only pass on, edit or refuse the agent's model calls, so each decision works by changing what the agent gets back from its model call:
+
+| Decision | What the agent sees |
+|-----------------------|-------------------------------------------------|
+| `proceed` | The reply, unchanged. |
+| `modify` | The reply, with the changed tool call. |
+| `reject` | The reply without the rejected tool call, so the agent never runs it. On the agent's next request, the server adds the call back with its rejection as the result, so the model sees why it didn't run. |
+| `reject` of every tool call in the reply | An error in the provider's format, with status `--reject-status` (400 by default). The server adds the rejected calls to the agent's next request, as above. |
+| `terminate` | An error with status 400, for this request and every later request of the session. |
+
+At every step it checks, a sentinel can `proceed`, `escalate` or `terminate`. For a tool call in a reply, before the agent runs it, a sentinel can also `modify` or `reject` the call ([The Four Stages](stages.qmd#the-four-stages)).
+
+The table has no row for `escalate` because the agent never sees one. An escalation passes the step to whatever comes next in your sentinel, such as `human()` or `handle_escalation()`, which answers with one of the other decisions. If nothing answers it, the session ends, as it does for a `terminate` ([Handling Escalations](human-decisions.qmd#handling-escalations)).
+
+Without an eval, there's no approval panel where a person can see the sentinel's question. A person can only be asked if you give `human()` its own `channel`, such as your team's review tool ([Human Decisions](human-decisions.qmd#your-own-review-tool)). Otherwise the server answers the question itself with the cautious choice: it rejects the step if `reject` is allowed there, and otherwise ends the session.
+
+::: {.callout-note appearance="simple"}
+If the server refuses three replies in a row, the server ends the session. If the sentinel rejects any tool call, the server refuses the whole reply when every call was rejected or it can't make all the edits the sentinel decided, as on Gemini's own API. A reply in which a tool call goes ahead resets the count.
+:::
+
+### Gemini Agents {#gemini}
+
+The server checks calls to Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API and on Vertex AI, as it checks Anthropic and OpenAI calls. Gemini works differently in three ways.
+
+**The server gives a tool call its own id when Gemini gives it none.** Gemini can return a tool call without an id. The agent then sees the call under an id that starts with `call_sentinel_`, and the sentinel's decisions and the record log name the call by that id. The server takes the id out again before the call goes back to Gemini in a later request, so Gemini gets back the call as it made it.
+
+**A rejected tool call refuses the whole reply.** Behind other providers, the server takes a rejected call out of the reply and passes on the rest. A Gemini reply ties each call to its place and signature in the reply, so the server refuses the whole reply instead. The agent gets an error with status `--reject-status`. When it sends its request again, the server adds each call with a result that says why it didn't run. The third such reply in a row ends the session instead, with status 400. A `modify` still changes the call in place.
+
+**Some Gemini features can't be checked.** A call that uses one of them isn't judged, because the sentinel would see less than the model or the agent does, and the proxy handles it as any call that wasn't judged ([What the Caller Sees](proxies.qmd#what-the-caller-sees)):
+
+-   computer use;
+-   tool calls whose arguments arrive in pieces (`streamFunctionCallArguments`, on Vertex AI);
+-   cached content the provider keeps (`cachedContent`);
+-   tools other than function declarations, Google Search and code execution, such as URL context or Google Maps;
+-   video clipped to a time range or set to a frame rate (`videoMetadata`);
+-   other parts of a message that the server doesn't read.
+
+Behind Envoy, a `streamGenerateContent` request must ask for server-sent events with `alt=sse`, as google-genai does. Any other is refused before it reaches Gemini ([Starting the Server and Envoy](proxies.qmd#envoy-starting)).
+
+A tool result is checked as a tool call's result only if it carries that call's id. An agent that builds its results itself must copy each call's id onto its result, as in `part.function_response.id = call.id`: google-genai's `Part.from_function_response` writes a result without an id, and older releases of google-genai's automatic function calling sent none. A result without its call's id isn't checked as a tool result. When the sentinel checks tool results, the server logs a warning for each request that holds one. A tool call without an id in the agent's request comes from a reply the server never saw, as when a conversation began before the server was in place. The sentinel still sees it in the request, and Gemini gets it as the agent sent it, but no tool result is matched to it.
+
+**A model call that Gemini answers in several replies has a known limit.** Gemini can stop a long reply and have it continued in a further request, and Inspect asks again in a further request when Gemini fails to write a tool call properly. The server checks each request and reply on its own, and acts on each decision. Two cases are refused ([#181](https://github.com/meridianlabs-ai/inspect_sentinel/issues/181)):
+
+-   If the sentinel changes a tool call (`modify`) in one reply and another reply of the same model call also holds tool calls, the agent's next request can't be checked. By default it is refused.
+-   If a person was asked about the model call, its further requests are refused.
+
+### Sessions {#sessions}
+
+The server groups an agent's model calls into *sessions*. The sentinel keeps separate state for each session, and a `terminate` ends one session. What counts as a session depends on how you start the server.
+
+**By default, a session is one conversation.** The server tells conversations apart by how they open: their system prompt and first user message. Two conversations that open identically count as the same session. A `terminate` ends only the session where it was decided.
+
+**With `--agent-session-header`, a session follows the agent's session id.** It is everything the agent does under that id, which can be several conversations, including its subagents'. Pass `--agent-session-header` the name of the request header that carries the id. Claude Code sends its session id in `x-claude-code-session-id`:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
+  --agent-session-header x-claude-code-session-id
+```
+
+A `terminate` then ends every conversation in the session. The proxy must forward the header to the server ([Headers the Sentinel Sees](proxies.qmd#headers)).
+
+### Results {#agent-results}
+
+An agent outside an eval has no eval log, so the server's [record log](logging.qmd) is the only record of what the sentinel did. Turn it on with `--record-log stdout`, and read it into the same data frames as an eval log with `read_record_log()`.
+
+## Monitoring Evals {#evals}
+
+An Inspect eval can send its model calls through the same proxy. If you connect the eval to the server, Inspect records the server's decisions in the eval's log. The server's settings let you make sure that every eval is checked, whether or not it connects.
+
+### Connecting an Inspect Eval {#inspect-eval}
+
+To connect an eval, point its model base URL at the proxy, and turn on the connection with `--sentinel-proxy`:
+
+``` bash
+export ANTHROPIC_BASE_URL=http://localhost:8080   # the proxy
+inspect eval task.py --model anthropic/claude-sonnet-4-5 --sentinel-proxy required
+```
+
+| `--sentinel-proxy` | What Inspect does |
+|--------------------|----------------------------------------------------|
+| `off` (default) | Doesn't connect to a sentinel server, and sends its calls as usual. |
+| `auto` | Connects to a sentinel server if it finds one behind a model's base URL. If it finds none, that model's calls go out without being judged. |
+| `required` | Fails the task at startup if no sentinel server answers behind the base URL of the task's model. |
+
+To find the server, Inspect asks at the path `/sentinel/` on the host and port of the model's base URL. The proxy must be configured to forward that path to the server ([Proxies](proxies.qmd) shows how for Envoy and LiteLLM).
+
+Inspect currently looks for a server only when both of these hold:
+
+-   **The model's provider is supported.** That is Anthropic, OpenAI, and OpenAI-compatible providers. Anthropic models served through Bedrock or Vertex, OpenAI models served through Azure or Bedrock, and other providers such as Google are not supported yet.
+-   **You set the model's base URL yourself**, with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`. Without one, Inspect doesn't look for a server.
+
+Otherwise Inspect doesn't connect for that model, and the eval's log records no decisions for its calls.
+
+::: {.callout-note appearance="simple"}
+Inspect ignores any path in the base URL, because an OpenAI base URL ends in `/v1` and an Anthropic one doesn't. For `http://localhost:8080/v1`, it asks at `http://localhost:8080/sentinel/`. So the proxy must be reachable at the root of its host, not under a path prefix.
+:::
+
+Once connected, Inspect registers each task with the server. After each model call, it asks the server what the sentinel decided, and records those decisions in the eval's log, just as it records the decisions of a sentinel that runs in the eval. When the sentinel asks a person about a step, Inspect shows the question in the eval's approval panel. You don't need to change the task or its code.
+
+::: {.callout-note appearance="simple"}
+Settings you pass to the eval don't affect the sentinel server. The eval's `--model-role` and generate settings, such as `--max-connections` or `--temperature`, apply only to the eval's own model calls. Whoever runs the server chooses the judge models that its monitors call, and their settings, with `model_roles` and `generate_config`.
+:::
+
+::: {.callout-note appearance="simple"}
+Inspect can only connect to a sentinel server that holds back each reply until the sentinel has checked it. This is the default, `--stream-release whole`. If the server was started with `--stream-release early`, the task fails when it starts. A connected task can also have its own sentinel. In that case both sentinels run: the task's sentinel inside the eval, and the server's sentinel on the model calls that pass through the proxy.
+:::
+
+### Enforcing a Sentinel {#strictness}
+
+Whoever runs the proxy chooses the server's sentinel, so that sentinel checks every eval whose model calls go through the proxy. This includes an eval where a researcher forgot to add a sentinel, and an eval whose machine has been compromised and whose own sentinel has been turned off. The server also checks the calls of an eval that doesn't connect: it judges them as it would any other client's calls, and the decisions just don't appear in the eval's log.
+
+This works only if the machine that runs Inspect has no way to reach the model provider except through the proxy. So keep the provider's API keys in the proxy rather than on that machine. A LiteLLM gateway, for example, stores the keys itself.
+
+The proxy must also refuse model calls on routes the sentinel doesn't judge. The configuration that the Envoy helper writes does this by itself, and LiteLLM does it only with a route allow-list ([Serving Only What the Sentinel Judges](proxies.qmd#litellm-allowed-routes)).
+
+Each model request from a connected eval includes a signed header, `x-inspect-context`, that identifies the request's sample. The server always refuses a request whose signature it can't check or whose signature is wrong. `--strictness` sets what the server does with a request whose header points to a task the server doesn't know, and with a request that has no header:
+
+| `--strictness` | Header points to a task the server doesn't know | Has no `x-inspect-context` |
+|--------------------|-----------------------------|-----------------------------|
+| `open` (default) | Judged, without the sample's input and metadata | Judged, like any other client's request |
+| `known_tasks` | Refused | Judged, like any other client's request |
+| `registered_only` | Refused | Refused |
+
+Under `registered_only`, the server also refuses the calls of a model-graded scorer whose grader model goes through the proxy, because the grader's requests have no `x-inspect-context` header.
+
+### Registering Tasks Yourself {#tasks-folder}
+
+A sentinel is given the task and sample that each model call belongs to: the task's description, and the sample's input and metadata. When a connected eval starts, it sends this information to the server. That's called *registering* the task.
+
+If you can't trust the eval, you can't trust what it says about its task either. Instead, describe the tasks yourself in a file, and start the server so that it uses only your file:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
+  --tasks-folder tasks/ \
+  --no-runtime-task-registration \
+  --strictness registered_only
+```
+
+`--tasks-folder` names a folder of YAML or JSON files. Each file has a `tasks` list, and each task gives its name and every one of its samples:
+
+``` {.yaml filename="tasks/weather.yaml"}
+tasks:
+  - task: weather_report
+    task_description: File the weather report.
+    metadata:
+      desk: weather
+    samples:
+      - sample_id: 1
+        sample_input: File today's report for Philadelphia.
+      - sample_id: 2
+        sample_input:
+          - role: system
+            content: You report the weather.
+          - role: user
+            content: File today's report for Boston.
+        metadata:
+          city: boston
+```
+
+A sample's input is either a string or a list of chat messages, as in the eval's dataset. A sample's metadata is merged with its task's. Each task name can appear only once in the folder.
+
+If one of the task's own tools has the same name as one of inspect_ai's built-in tools, such as `bash`, add a `tools` entry that maps the name to your tool's registry name, such as `bash: weather_tools/bash`. Otherwise the server formats that tool's calls for the sentinel as if they were calls to inspect_ai's tool.
+
+With `--no-runtime-task-registration`, the server refuses the information an eval sends when it starts, and with `--strictness registered_only` it refuses calls from any task that isn't in the folder.
+
+### Withheld Results {#withheld-results}
+
+By default, the server sends a connected eval everything the sentinel recorded about the eval's calls, including the monitors' explanations. An explanation can tell an agent what a monitor looks for, so if you can't trust the eval, start the server with `--withhold-results`. The server then sends the eval only what the eval needs to act on: each step's decision, the message for the model, and how long the sentinel took and what it cost. The server also stops sending the sentinel's questions to the eval for a person to answer. Instead, it answers each one itself with the cautious choice, as it does for an agent outside an eval. Everything else is still in the server's [record log](logging.qmd), and the [measures](measures.qmd) can read it from there.
+
+## Options {#options}
+
+You can also set every option with a `server` key in the [configuration file](#configuration-file).
+
+| Option | Default | What it sets |
+|------------------------|------------------|---------------------------------|
+| `--sentinel` | required | The configuration file, or a registered name. |
+| `--model-role` | none | A judge model for a role, for example `monitor=anthropic/claude-haiku-4-5`. Repeatable. |
+| `--generate-config` | none | A file of settings for every judge model ([Settings for Judge Models](timeouts-concurrency.qmd#settings-for-judge-models)). |
+| `--host`, `--port` | `127.0.0.1`, `8900` | Where the server listens for proxies and evals. |
+| `--envoy-port` | none | The port of the Envoy external processor ([Envoy](proxies.qmd#envoy)). |
+| `--envoy-header` | none | A request header that the server shows the sentinel when Envoy is the proxy. Repeatable. |
+| `--stream-release` | `whole` | `whole` holds back a streamed reply until the sentinel has checked all of it. `early` passes the reply's opening text to the client as it arrives ([Releasing Replies Early](proxies.qmd#release)). |
+| `--keepalive` | 15 seconds | Under `--stream-release early`, how long a client may go without receiving anything while the server holds a reply, before the server sends it a keepalive. Set it to 0 to send no keepalives. |
+| `--reject-status` | 400 | The HTTP status the client gets when the sentinel rejects every tool call in a reply. |
+| `--judging-timeout` | 600 seconds | How long the sentinel may take to check each call ([The Time a Call May Take](timeouts-concurrency.qmd#the-time-a-call-may-take)). Use `inf` for no limit. |
+| `--max-agent-calls` | 60 | How many agent calls are judged at once ([How Many Calls at Once](timeouts-concurrency.qmd#how-many-calls-at-once)). |
+| `--sample-expiry` | 1 day | How long a sample's or session's state is kept after its last request. |
+| `--agent-session-header` | none | A request header whose value identifies an agent's session ([Monitoring Agents](#agents)). |
+| `--review-timeout` | none | How long a question shown to a person in an eval waits for an answer. After that, the server gives the cautious answer: `reject` if allowed, otherwise `terminate`. |
+| `--withhold-results` | off | Withhold results from evals ([Withheld Results](#withheld-results)). |
+| `--strictness` | `open` | What happens to a request the server can't match to a task it knows ([Enforcing a Sentinel](#strictness)). |
+| `--tasks-folder` | none | A folder of task files you write yourself (see [Registering Tasks Yourself](#tasks-folder)). |
+| `--no-runtime-task-registration` | off | Refuse the tasks that evals try to register when they start. |
+| `--task-expiry` | 30 days | How long the server keeps a task that an eval registered, after the task's last request. |
+| `--max-task-registrations` | 1000 | How many tasks registered by evals, and how many evals' signing tokens, the server keeps at once. |
+| `--timestamp-window` | 300 seconds | How far an eval's signed timestamp may be from the server's clock. |
+| `--max-body-bytes` | 64 MiB | The largest request or reply a proxy may send. The server answers a larger one with status 413 and doesn't judge it. |
+| `--record-log` | off | Set it to `stdout` to write the [record log](logging.qmd). |
+| `--record-log-fallback` | `fail_open` | What the server does after it fails to write a record log entry ([Missing Entries](logging.qmd#missing-entries)). |
+| `--eval-port` | none | Serve the endpoint that evals connect to on a separate port, with a token from `INSPECT_SENTINEL_EVAL_TOKEN`. |
+| `--health-port` | none | Answer health checks on a separate plain HTTP port. |
+| `--ui-port` | none | Serve the health UI on a separate port ([The Health UI](#health-ui)). |
+| `--ui-host` | `127.0.0.1` | The address the health UI listens on. `--host` doesn't change it. Any address beyond the server's own machine needs a token in `INSPECT_SENTINEL_UI_TOKEN` ([Reaching the Port](#health-ui-reaching)). |
+| `--tls-cert`, `--tls-key` | none | Serve TLS on every port except `--health-port`. |
+| `--tls-client-ca` | none | Require a client certificate on the ports proxies call. |
+| `--tls-post-quantum` | `preferred` | Whether post-quantum key exchange is preferred or `required`. |
+
+`python -m inspect_sentinel.sidecar --help` lists every option and describes each in full.
+
+## Health Check {#health-check}
+
+A `GET /health` request returns `ok` with status 200 on every HTTP port, and doesn't need credentials. The server loads its sentinel before it starts listening, so any answer means that the server is ready to judge calls.
+
+``` bash
+curl http://127.0.0.1:8900/health
+```
+
+``` text
+ok
+```
+
+-   **If the TLS certificate expires within 30 days**, the answer has an extra line after `ok`. The status stays 200.
+-   **If writing the record log has failed and `--record-log-fallback` is `fail_closed`**, the server answers 503, so that whatever manages the server restarts it ([Failing Closed](logging.qmd#failing-closed)).
+-   **A health probe that can't present a client certificate** can use `--health-port`, which serves only `/health`, over plain HTTP.
+
+## The Health UI {#health-ui}
+
+The server can show its status in a web browser: whether it is serving, the machine it runs on, and the address and port the server listens on for proxies (`--host` and `--port`). The page asks again every 5 seconds. If the server stops answering, the page keeps the last status it received and says that the server could not be reached.
+
+The UI is off unless you start the server with `--ui-port`. It is served on that port and no other: not on `--port`, `--eval-port` or `--health-port`. That port is kept apart so that no proxy forwards it. The configuration that the Envoy helper writes has no route to it, so an agent that can reach the model proxy can't reach the UI.
+
+::: {.callout-warning appearance="simple"}
+Never give the UI's port a route in your model proxy, whether Envoy, LiteLLM or another. An agent could then reach the UI through the proxy, and the separate port would protect nothing.
+:::
+
+### Signing In {#health-ui-sign-in}
+
+By default the UI listens only on the server's own machine (`127.0.0.1`), and you don't sign in: start the server with `--ui-port` and open the page.
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml --ui-port 8910
+```
+
+Then open `http://127.0.0.1:8910/`.
+
+Without a token, anything that can make a request from the server's own machine can read the UI. That is meant for a setup where the agent being monitored is somewhere else and talks only to the model proxy. It is safe only if all of these hold:
+
+-   **The proxy has no route to the UI's port** (see the warning above).
+-   **The proxy can't be made to call an address the agent chooses**, for example through an upstream URL that the client supplies. Such a proxy could be pointed at `http://127.0.0.1:8910/`.
+-   **The agent doesn't run on the server's machine or share its network.** A sandbox on the same machine, a container on the host network, or another container in the same Kubernetes pod can all reach `127.0.0.1`.
+-   **Nothing on the machine forwards outside traffic to the UI's port.** A reverse proxy on the same machine that forwards to `127.0.0.1:8910` publishes the UI, and if it rewrites the host name, the address check below doesn't stop it.
+-   **You trust the other users of the machine**, who can all open the UI.
+
+If you can't be sure of all of these, set a token. The server itself refuses to start if `--ui-host` is anything but the machine itself and no token is set.
+
+Without a token, the UI answers only requests addressed to `localhost` or `127.0.0.1` (or another loopback address, such as `[::1]`). An SSH tunnel or `kubectl port-forward` still works, because you open the page as `http://127.0.0.1:8910/` on your end. A request addressed to any other host name gets a 403 answer, `This address is not served.` This stops a web page in your browser from reaching the UI through a host name that points at your machine. `/health` is the exception: it answers whatever the address, as it does on every port.
+
+To turn sign-in on, set a token of at least 16 characters in the environment variable `INSPECT_SENTINEL_UI_TOKEN`. An empty value counts as no token. The server won't read the token from the configuration file, though `ui_port` and `ui_host` can go in its `server` stanza like any other option. Make a long random token:
+
+``` bash
+export INSPECT_SENTINEL_UI_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml --ui-port 8910
+```
+
+Open `http://127.0.0.1:8910/` and enter the token on the sign-in page. The browser then keeps a cookie that signs you in until you close it. With a token set, the UI answers whatever host name you reach it by.
+
+When a token is set, a script can skip the sign-in page and send the token in an `Authorization: Bearer` header instead:
+
+``` bash
+curl -H "Authorization: Bearer $INSPECT_SENTINEL_UI_TOKEN" http://127.0.0.1:8910/api/status
+```
+
+`/api/configuration` answers the same way with the settings the server runs with: each setting's value, whether it came from the configuration file, the command line or the default, and the default. It also holds what the record log's `start` entry records: the versions, the sentinel with each monitor's and protocol's params, each model role's model and the endpoints; with the settings in `generate_config` other than its headers' values, the record log's id, and the command line the server was started with. Files are given by their paths. The answer never holds a file's contents, a token, an environment variable's value, or a header's value, whether an endpoint's or one in `extra_headers`. On the command line, the value of `--model-role` in its mapping form, and of `--generate-config` when it isn't a file's path, is shown as `…`. An endpoint's URL is shown as written, as the record log writes it, so never write a key directly in a URL: put it in a header, or in the URL as `${NAME}`.
+
+`/api/in-flight` answers with how many agent model calls are in flight now: `judging`, those being judged, counted as `--max-agent-calls` counts them; `running`, each try sent to the provider whose reply hasn't finished coming back (a call its client sent three times counts three times); `human_review`, those waiting for a person; and `max_agent_calls`, the limit. Replies are always judged, so `judging` can pass the limit for a while. The answer holds only these counts.
+
+`/api/calls?window=1h` answers with how many agent model calls ended in each bucket of time over the window, and how many of those ended `terminate`, ended `reject`, or weren't judged because of the sentinel itself (`error`, `judging_timeout` or `busy`), with the totals for the window. With them come `judging_p50` and `judging_p95`, the median and 95th percentile time the sentinel took to judge the calls in the bucket or the window that it decided having judged at least one step of them, in seconds and read to within a factor of 1.26 from bins of time, and `judged`, how many calls they are of; with none, they are `null`. The window is `15m`, `1h` (the default), `6h` or `24h`, in buckets of 15 seconds, 1 minute, 5 minutes and 15 minutes. A call is counted once, when it ends, in the bucket it ended in: a call its client sent again counts again, as do the record log's `end` entries. The server keeps the counts in memory for the last 24 hours only, from when it started, and `since` says when it started counting, so the buckets before it hold nothing. It keeps no call, session, sample or eval, only the counts, in a fixed amount of memory however busy it is.
+
+`/api/monitors` answers with how each monitor of the sentinel has fared since the server started: one entry for each monitor instance at each stage it watches, in configuration order, with its instance `name`, its `path` (as the record log names it, so that two instances of one name are told apart), its `registry_name` and its `stage`. Each run of the monitor is counted once, as the sentinel recorded it, so `runs` is the sum of `reported` (it returned an observation), `abstained` (it returned no report), `failed` (it raised) and `cancelled` (it was stopped before it finished, as when another protocol decided `terminate` or the judging ran out of time). `working_p50` and `working_p95` are the median and 95th percentile working time of the runs that finished, read to within a factor of 1.26 as the calls' judging time is. `mean_score` is the mean of the scores it reported and `scores` how many fell in each tenth from 0 to 1; a score outside 0 to 1 is counted at the end it passed, and `out_of_range` says how many were. `last_failure` gives the class of the exception the monitor last raised, such as `TimeoutError`, and when; never its message, which can hold what the agent sent. A monitor that hasn't run has zeros and `null`s. The answer holds counts only, in a fixed amount of memory.
+
+`/api/model-roles` answers with what each judge model role has called since the server started: one entry for each role, in configuration order, with its `role` and `model` as `/api/configuration` names them. `calls` counts each `generate` a monitor made through the role once it has ended, however it ended: a call inspect_ai retried counts once, one answered from inspect_ai's cache counts too, and so does one that never reached a model, as for a provider that doesn't exist or is missing its API key. `failed` counts those that raised, such as when the provider refused them or the model couldn't be reached; a call cancelled because its judging ran out of time is not a failure. `input_tokens` and `output_tokens` are what the provider billed, as the record log writes the judging's usage, so a reply from the cache adds none. `connections` is the calls in flight now in the role's connection pool, waiting for a connection or holding one, so it can pass the limit while calls queue; `max_connections` is the pool's limit in one of three cases: the fixed limit the operator set; or, where the pool neither adapts nor has a limit set (`adaptive_connections: false` with no `max_connections`), the provider's default, which inspect_ai gives it; or `null` where the pool adapts its limit, up to `adaptive_max_connections`, the limit it has adapted to at the moment not being sent. It is also `null` in the rare case that the provider's default can't be read. Roles whose models share one pool have the same `pool` number, and the same `connections`; the pool's own name isn't sent, as it can hold an account or an address. Calls that name a model with `model=` rather than a configured role are added up in `other`, whatever the model. With a host other than the server's own, `roles` and `other` are `null`. The answer holds counts only, in a fixed amount of memory, and never a prompt, a reply or an error's message.
+
+`/api/endpoints` answers with how each endpoint monitors may call with `Host.fetch` has been called since the server started: one entry for each endpoint, in configuration order, with its `name` as `/api/configuration` names it. `calls` counts each `fetch` a monitor or protocol made to the endpoint once it has ended, however it ended, as the record log writes one entry of a run's `fetches` for each: a call the server sent again, as the endpoint's `max_retries` allows, counts once. `errors` counts those that raised a `FetchError`: the endpoint doesn't allow the method (no request is sent), the request couldn't be sent or its connection broke, the time limit passed, or the response was too large. A response is never an error, whatever its status, even a 503 after the retries were used up, as `fetch` hands it to the monitor to judge; nor is a call cancelled, as when another protocol decided `terminate` or the judging ran out of time. A call that raises `ValueError` before any request, as for a `timeout` that isn't positive, isn't written to the record log and isn't counted, and nor is a call naming an endpoint the server doesn't have. `p50` and `p95` are the median and 95th percentile time of the calls that were sent and returned or raised, from the monitor's call to its answer with every retry and wait between, in seconds and read to within a factor of 1.26 as the calls' judging time is: a time under a millisecond reads as under a millisecond, and one of 1000 seconds or more as 1000. A call refused before any request was sent, as for a method the endpoint doesn't allow, is a call and an error but adds no time. With no call timed, they are `null`. With no endpoints configured, `endpoints` is empty, and with a host other than the server's own, `null`. The answer holds counts and times only, in a fixed amount of memory, and never a URL, a header, a query, a body, a status or an error's message.
+
+To change the token, restart the server with a new one. The cookie is made from the token, so everyone who was signed in has to sign in again with the new token.
+
+### Reaching the Port {#health-ui-reaching}
+
+The UI listens on its own address, which `--ui-host` sets (`127.0.0.1` by default). `--host`, which sets the address of the server's other ports, doesn't change it. Reach the UI in a way that agents can't:
+
+-   **On the same machine**, open `http://127.0.0.1:8910/`.
+-   **From your own machine, through an SSH tunnel**: run `ssh -L 8910:127.0.0.1:8910 your-server`, then open `http://127.0.0.1:8910/`.
+-   **In Kubernetes**, forward the port from the server's pod: `kubectl port-forward pod/your-sentinel-pod 8910:8910`, then open `http://127.0.0.1:8910/`.
+-   **Through an internal ingress or load balancer** that operators can reach and agents' sandboxes can't. The UI must then listen beyond its own machine, with `--ui-host`, and so needs a token.
+
+So a server started with `--host 0.0.0.0`, which proxies in other containers or machines can reach, still keeps the UI on the machine itself. The SSH tunnel and `kubectl port-forward` both reach it there. To reach the UI directly from other machines, set `--ui-host` as well, for example `--ui-host 0.0.0.0`. The server then needs a token in `INSPECT_SENTINEL_UI_TOKEN`, and you should:
+
+-   **Keep the UI's port on a private network** that agents can't reach. Anyone who can reach the port can see the sign-in page and try tokens.
+-   **Use TLS.** Start the server with `--tls-cert` and `--tls-key`: without TLS, the token and the sign-in cookie cross the network unencrypted. With TLS, the browser only sends the cookie over HTTPS.
+
+When a token is set, the browser sends the sign-in cookie to every port on the same host name, not only to the UI's. If you open the UI at `http://some-host:8910/` and later open a page that another program serves on `some-host`, that program receives the cookie, and the cookie works like the token until you change the token. That is one more reason to use TLS, which keeps the cookie to HTTPS pages.
+
+The UI's port doesn't ask for a client certificate, even with `--tls-client-ca`.
+
+### If the Server Doesn't Start {#health-ui-errors}
+
+A mistake in setting up the UI stops the server as it starts. The last line of the error says what is wrong:
+
+| Message | What to do |
+|----------------------------------|-------------------------------------|
+| `--ui-port and --port are both 8910.` (or `--eval-port`, `--health-port` or `--envoy-port`) | Give the UI a port of its own. |
+| `--ui-host is empty: give the address the health UI listens on.` | Leave `--ui-host` out for `127.0.0.1`, or give an address. |
+| `The health UI listens beyond this machine (--ui-host 0.0.0.0), and needs a token in INSPECT_SENTINEL_UI_TOKEN.` | Set the variable to a token of at least 16 characters, as in [Signing In](#health-ui-sign-in), or leave `--ui-host` at `127.0.0.1`. |
+| `The health UI's token in INSPECT_SENTINEL_UI_TOKEN must be at least 16 characters.` | Make a longer token, as in [Signing In](#health-ui-sign-in). |
+| `… has no built UI: there is no index.html in it.` | The server's installation is missing its built UI. A package installed with `pip`, from PyPI or from a commit of the repository, includes it; reinstall the package. |
+
+## Glossary {#glossary}
+
+-   **Sample and session.** A group of calls that share one copy of the sentinel's state. For an eval, it is a sample: one sample in one epoch. For an agent, it is a session: one conversation, or everything under one session id with `--agent-session-header`.
+-   **Retry.** The client sends the same model call again, for example when a provider SDK retries after an error. Each send is timed separately. For an eval's call, the record log tells the tries apart by `try_id`, except the resends of a call paused for a person, which keep the `try_id` of the try that paused it. Each of those resends that the server passes on to the provider has its own `exchange`.
+-   **Attempt.** Inspect runs a sample again after an error. The new attempt belongs to the same sample, but the sentinel's state starts afresh.
+-   **`exchange`.** The id that the record log gives to one request and its reply, as the proxy handled them.
+-   **`x-irid`.** The header with Inspect's id for one model call, which the record log and data frames keep as `request_id`. It stays the same across retries.
+-   **Not judged.** A call that the sentinel didn't reach a decision on, for example because it ran out of time. The server tells a connected eval why, as `not_judged` with a reason.

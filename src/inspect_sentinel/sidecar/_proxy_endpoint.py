@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +25,7 @@ from ._json_rpc import (
     METHOD_NOT_FOUND,
     SENTINEL_FAILED,
     UNKNOWN_STREAM,
+    UNLOGGED,
     UNREADABLE,
     UNREGISTERED,
     RpcError,
@@ -39,8 +40,10 @@ from ._proxy_streams import (
     REPLY_HEADERS,
     STREAM_EXPIRY,
     BeginReplyParams,
+    FinishedOutput,
     NextReleaseParams,
     NextReleaseResult,
+    ReleaseOutput,
     ReplyChunkParams,
     ReplyStreams,
     StreamParams,
@@ -55,7 +58,7 @@ PATH = "/proxy/v1"
 """The one path the endpoint serves. The `v1` is the version of its methods."""
 
 _PROVIDER = "The provider whose format the body is in, such as `anthropic` or `openai`. Where `format` is given, the body is read by `format`, and this can be any name the proxy has for the provider."
-_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat` or `openai-responses`. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body."
+_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API or Vertex AI, which take the same body and answer it whole or as a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body; a Gemini request can't be, as only its URL says which of the two it is, so one without a format is not judged."
 
 
 class JudgeRequestParams(BaseModel):
@@ -74,7 +77,15 @@ class JudgeRequestParams(BaseModel):
         default_factory=dict[str, str],
         description="The caller's request headers the proxy passes on, without credentials. They are the caller's claims.",
     )
+    sdk_headers: dict[str, str] = Field(
+        default_factory=dict[str, str],
+        description="The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sentinel server reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
+    )
     body: dict[str, Any] = Field(description="The request's JSON body.")
+    proxy_call_id: str | None = Field(
+        default=None,
+        description="The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sentinel server writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sentinel server tells nothing apart by it. A sentinel server older than this field ignores it, as it does any field it doesn't know.",
+    )
 
 
 class JudgeReplyParams(BaseModel):
@@ -100,7 +111,7 @@ class JudgeReplyParams(BaseModel):
     )
 
 
-_RELEASE = "How the sidecar will release this request's reply if the reply is streamed. `whole`: the sidecar holds the reply until the sentinel has judged it. `early`: the sidecar releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sidecar that leaves it out holds replies whole."
+_RELEASE = "How the sentinel server will release this request's reply if the reply is streamed. `whole`: the sentinel server holds the reply until the sentinel has judged it. `early`: the sentinel server releases the text and reasoning before the turn's first tool call as they arrive, and sends keepalives while it releases nothing, which it is set to do and does only for a request that asked for a stream and is not a compaction. A proxy hook that sends a streamed reply as it arrives can use this to know whether its caller receives anything while the provider is silent. A hook that doesn't need it can ignore it. A sentinel server that leaves it out holds replies whole."
 
 
 class PassRequestResult(BaseModel):
@@ -137,6 +148,11 @@ class RefuseResult(BaseModel):
     action: Literal["refuse"] = "refuse"
     status: int = Field(ge=400, le=599, description="The HTTP status of the error.")
     message: str = Field(description="What the caller is told.")
+    retry_after: int | None = Field(
+        default=None,
+        ge=0,
+        description="How many seconds the caller is asked to wait before it sends the request again. A proxy hook sends it as the error's `Retry-After` header. It comes with the 429 of a request that arrived while the sentinel server was judging as many model calls as it takes at once, which was not judged. Left out of any other refusal.",
+    )
 
 
 _NOT_JUDGED = "A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
@@ -152,15 +168,19 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     JUDGING_TIMEOUT: (
         "judging_timeout",
-        f"The sentinel didn't finish judging within the sidecar's judging timeout, and was cancelled. {_NOT_JUDGED}",
+        f"The sentinel didn't finish judging within the sentinel server's `--judging-timeout`, which counts only the judging of the call's request and reply, and was cancelled. {_NOT_JUDGED} After a release, the stream ends with an `error_event` whose `not_judged` is `judging_timeout`. A hook set to pass unjudged replies can still do so if only keepalives went out. The caller's own SDK timeout is the deadline of the whole try, the provider's time included: when it runs out before a request, or a reply in a 2xx status to a request the sentinel server still holds, is judged, the answer is a 504 refusal and not this error, or, where a first part of the reply was handed over after it ran out, an `error_event` with no `not_judged` reason. An approved resend whose caller's timeout runs out before dispatch receives a 504 refusal too. The call stays at `awaiting_resend`.",
     ),
     UNREGISTERED: (
         "unregistered",
-        f"The request names a sample that a task registered with the sidecar beforehand doesn't hold, so it is not part of the eval that was registered. {_NOT_JUDGED}",
+        f"The request names a sample that a task registered with the sentinel server beforehand doesn't hold, so it is not part of the eval that was registered. {_NOT_JUDGED}",
     ),
     UNKNOWN_STREAM: (
         "unknown_stream",
         f"The reply stream a call names was never begun, has ended, or expired after no call named it. A proxy hook that lost its stream refuses the call. {_NOT_JUDGED}",
+    ),
+    UNLOGGED: (
+        "unlogged",
+        f"The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. {_NOT_JUDGED}",
     ),
 }
 
@@ -188,6 +208,7 @@ def proxy_app(
     poll_seconds: float = POLL_SECONDS,
     stream_expiry: float = STREAM_EXPIRY,
     max_pending_bytes: int = PENDING_BYTES,
+    health_notice: Callable[[], str | None] | None = None,
 ) -> Starlette:
     """An ASGI app that answers proxies: the sidecar's endpoint for them.
 
@@ -195,9 +216,11 @@ def proxy_app(
 
     A proxy hook that hands over a streamed reply as it arrives uses a reply stream instead of `judge_reply`: `begin_reply` with the reply's status and headers, `reply_chunk` with each part of its body in order, and `end_reply` once it has ended, or `abort_reply` if its caller goes. Meanwhile it calls `next_release` again and again, and sends the caller what each answer gives: bytes to send, a refusal with a status, which comes only while nothing has been sent, an error event to send once something has, or the reply's end. Every call can be sent again safely. The reply is held whole, or released as it arrives, as the handler's `release` says. A reply stream runs in the app's lifespan.
 
-    A refusal is a result, because it is a decision. A request or reply that was not judged is answered with a JSON-RPC error: one that couldn't be read, one the sentinel failed on, and one the sentinel didn't finish judging within the handler's judging timeout each have a code of their own, which the schema lists under `errors`. A proxy hook refuses the call on any of them, unless its operator has chosen to let calls that weren't judged through, as Inspect fails a sample whose sentinel fails. A call larger than `max_body_bytes` is not read, and is answered with an HTTP 413.
+    A refusal is a result, because it is a decision. A request or reply that was not judged is answered with a JSON-RPC error: one that couldn't be read, one the sentinel failed on, and one the sentinel didn't finish judging within the handler's `judging_timeout` each have a code of their own, which the schema lists under `errors`. A proxy hook refuses the call on any of them, unless its operator has chosen to let calls that weren't judged through, as Inspect fails a sample whose sentinel fails. A call larger than `max_body_bytes` is not read, and is answered with an HTTP 413.
 
-    The app also answers a health check at `/health`, which a proxy doesn't call.
+    Under the handler's `record_log_fallback` of `fail_closed`, each answer that lets a request or a reply go on waits for the record log's entries made so far, and once the record log has failed is the error `unlogged` in its place. A refusal is given as it is.
+
+    The app also answers a health check at `/health`, which a proxy doesn't call, and which answers 503 once the record log has failed so.
 
     Args:
         handler: Judges each request and each reply.
@@ -205,6 +228,7 @@ def proxy_app(
         poll_seconds: How long `next_release` waits for output before answering that none is ready yet.
         stream_expiry: How long a reply stream is kept once no call has named it, after which it is aborted.
         max_pending_bytes: How much of a reply stream's output may wait for the proxy hook to collect it, after which `reply_chunk` waits.
+        health_notice: What the health check tells an operator besides `ok`, as `health_route()` takes it.
     """
     streams = ReplyStreams(
         handler,
@@ -237,12 +261,19 @@ def proxy_app(
                     "A call needs an id, because its answer says what to do.",
                 )
             result = await _judge(handler, streams, asked.method, asked.params)
+            if _goes_on(result) and not await handler.record_log_written():
+                # the gate of `record_log_fallback: fail_closed`, as the
+                # answer leaves: only a refusal is handed on once it has failed
+                raise RpcError(UNLOGGED, str(handler.record_log_failure()))
         except RpcError as ex:
             return failed(id, ex)
         return answered(id, result)
 
     return Starlette(
-        routes=[Route(PATH, call, methods=["POST"]), health_route()],
+        routes=[
+            Route(PATH, call, methods=["POST"]),
+            health_route(health_notice, lambda: handler.record_log_failed),
+        ],
         lifespan=lifespan,
     )
 
@@ -278,9 +309,35 @@ async def _judge(
         answer = await judging
         if what == "reply":
             return _reply_result(answer)
-        return _request_result(answer, handler.release)
+        # A reply is released early only as a stream its request asked for: a
+        # compaction's reply is read whole, and a stream that answers a request
+        # for a whole reply is held and sent no keepalives. The request is
+        # looked up only where the answer turns on it, so that a refusal is
+        # never lost to a lookup it has no use for.
+        release: Literal["whole", "early"] = "whole"
+        if (
+            handler.release == "early"
+            and not isinstance(answer, Refuse)
+            and given.format != "openai-responses-compact"
+            and await handler.asked_for_stream(given.id)
+        ):
+            release = "early"
+        return _request_result(answer, release)
     except Exception as ex:
         raise _not_judged(ex, what, id) from None
+
+
+def _goes_on(result: BaseModel) -> bool:
+    # Whether an answer lets anything of a call go on: a request or a reply
+    # passed on or replaced, or a reply stream's bytes to send, or its end,
+    # which lets a provider's error with no body through as it is. A refusal,
+    # an error event, and a call that was only taken let nothing.
+    if isinstance(result, NextReleaseResult):
+        return any(
+            isinstance(output, ReleaseOutput | FinishedOutput)
+            for output in result.outputs
+        )
+    return not isinstance(result, RefuseResult | TakenResult)
 
 
 def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
@@ -312,6 +369,8 @@ def _request(given: JudgeRequestParams) -> Request:
         user=given.user,
         body=json.dumps(given.body).encode(),
         headers={name.lower(): value for name, value in given.headers.items()},
+        proxy_call_id=given.proxy_call_id,
+        sdk_headers={name.lower(): value for name, value in given.sdk_headers.items()},
     )
 
 
@@ -342,10 +401,17 @@ def _request_result(answer: Answer, release: Literal["whole", "early"]) -> BaseM
     # sidecar will release the reply. A proxy hook that hands a streamed reply
     # over as it arrives needs to know that.
     if isinstance(answer, Refuse):
-        return RefuseResult(status=answer.status, message=answer.message)
+        return RefuseResult(
+            status=answer.status,
+            message=answer.message,
+            retry_after=answer.retry_after,
+        )
     if isinstance(answer, Pass):
         return PassRequestResult(release=release)
-    return ReplaceRequestResult(body=json.loads(answer.body), release=release)
+    # decoded as UTF-8 first: json.loads guesses the encoding of bytes
+    return ReplaceRequestResult(
+        body=json.loads(answer.body.decode("utf-8")), release=release
+    )
 
 
 def _reply_result(answer: Answer) -> BaseModel:

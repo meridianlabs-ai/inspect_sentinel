@@ -8,18 +8,22 @@ from dataclasses import dataclass, field
 from inspect_ai.scorer import Reference
 
 from ._report import Decision, Reported, origin, with_origin
+from ._times import FunctionRun, Wait, clock
 
 
 @dataclass(eq=False)
 class Invocation:
-    # one call of one protocol function during a step, under the call that ran
-    # it; the functions of a group, and repeat calls at one path, are told apart
+    # one call of one monitor or protocol function during a step, under the
+    # call that ran it; the functions of a group, and repeat calls at one path,
+    # are told apart
     parent: Invocation | None
     function: str
     # the instance path the function runs at, which a host reads to tell which
     # instance is asking it, as the replay host does for human()
     path: str
     decided: Reported[Decision] | None = None
+    # when the function ran, and when it waited for a person
+    run: FunctionRun = field(default_factory=FunctionRun)
     # run when the function returns or decides final, not when it raises or
     # is cancelled: state it only means to keep once it has reported
     on_success: list[Callable[[], None]] = field(
@@ -53,6 +57,22 @@ def running(node: Invocation) -> Generator[None]:
         yield
     finally:
         _current.reset(token)
+        node.run.end()
+
+
+@contextmanager
+def recording_wait() -> Generator[None]:
+    # a wait for a person comes off the working time of the function that
+    # asked and of those it ran inside, and not off one that ran beside it
+    node = current_invocation()
+    start = clock()
+    try:
+        yield
+    finally:
+        wait = Wait(start, clock())
+        while node is not None:
+            node.run.waits.append(wait)
+            node = node.parent
 
 
 def stamped(decision: Decision, node: Invocation) -> Decision:

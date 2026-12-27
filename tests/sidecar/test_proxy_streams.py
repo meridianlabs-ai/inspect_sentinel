@@ -115,10 +115,10 @@ async def test_a_reply_handed_over_as_it_arrives_comes_to_what_judge_reply_does(
     release: str, action: str, city: str
 ) -> None:
     whole = Handler(weather_rule(action, city))
-    await whole.request(request())
+    await whole.request(request(stream=True))
     expected = await whole.reply(reply(_BODY, content_type=STREAM))
     handler = Handler(weather_rule(action, city), release=release)  # type: ignore[arg-type]
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -168,7 +168,7 @@ def waits_for(go: anyio.Event, asked: anyio.Event) -> Protocol:
 async def test_text_is_released_to_the_proxy_hook_before_the_turn_is_judged() -> None:
     go, asked = anyio.Event(), anyio.Event()
     handler = Handler(waits_for(go, asked), release="early")
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -194,7 +194,7 @@ async def test_text_is_released_to_the_proxy_hook_before_the_turn_is_judged() ->
 @pytest.mark.anyio
 async def test_every_call_can_be_sent_again() -> None:
     handler = Handler(weather_rule("reject", "Cairo"))
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -240,7 +240,7 @@ async def test_a_stream_never_begun_is_unknown() -> None:
 @pytest.mark.anyio
 async def test_a_wait_with_nothing_ready_is_not_the_end() -> None:
     handler = Handler(weather_rule())
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     async with _serving(handler, poll_seconds=0.01) as client:
         await _call(client, "begin_reply", **_begun())
@@ -252,7 +252,7 @@ async def test_a_wait_with_nothing_ready_is_not_the_end() -> None:
 @pytest.mark.anyio
 async def test_a_reply_that_cant_be_judged_is_an_error_asked_again_and_again() -> None:
     handler = await holding(Handler(weather_rule()))
-    await handler.request(request(sample="sample_123"))
+    await handler.request(request(sample="sample_123", stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -268,7 +268,7 @@ async def test_a_reply_that_cant_be_judged_is_an_error_asked_again_and_again() -
 @pytest.mark.anyio
 async def test_an_aborted_stream_is_recorded_as_cut_off_and_let_go_of() -> None:
     handler = await holding(Handler(weather_rule()))
-    await handler.request(request(sample="sample_123"))
+    await handler.request(request(sample="sample_123", stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -287,7 +287,7 @@ async def test_an_aborted_stream_is_recorded_as_cut_off_and_let_go_of() -> None:
 @pytest.mark.anyio
 async def test_a_stream_its_proxy_hook_forgot_expires() -> None:
     handler = await holding(Handler(weather_rule()))
-    await handler.request(request(sample="sample_123"))
+    await handler.request(request(sample="sample_123", stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler, stream_expiry=0.05) as client:
@@ -378,7 +378,7 @@ async def test_an_abort_lets_go_of_a_stream_waiting_for_room() -> None:
 @pytest.mark.anyio
 async def test_a_stream_is_let_go_of_as_soon_as_its_end_is_acknowledged() -> None:
     handler = Handler(weather_rule("reject", "Cairo"))
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler, poll_seconds=30) as client:
@@ -400,7 +400,7 @@ async def test_a_proxy_hook_is_given_keepalives_only_if_it_can_send_them(
     carried: bool,
 ) -> None:
     handler = Handler(slowly(0.2, "proceed"), release="early", keepalive=0.02)
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -462,7 +462,7 @@ async def test_a_chunk_sent_again_while_it_waits_is_taken_only_once_it_is_in() -
 @pytest.mark.anyio
 async def test_an_error_event_for_a_turn_not_judged_says_why() -> None:
     handler = Handler(fails_after(0.2), release="early", keepalive=0.02)
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -477,7 +477,7 @@ async def test_an_error_event_for_a_turn_not_judged_says_why() -> None:
 @pytest.mark.anyio
 async def test_a_replys_headers_reach_the_handler_as_it_begins() -> None:
     handler = RecordingHandler(weather_rule())
-    await handler.request(request())
+    await handler.request(request(stream=True))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -507,7 +507,7 @@ async def test_a_reply_stream_begun_and_aborted_with_nothing_fed_is_recorded_as_
     # say that no reply will come. That happens when its caller goes away
     # before the provider answers.
     handler = await holding(Handler(weather_rule(), release=release))
-    await handler.request(request(sample="sample_123"))
+    await handler.request(request(sample="sample_123", stream=content_type == STREAM))
 
     with anyio.fail_after(10):
         async with _serving(handler) as client:
@@ -535,7 +535,7 @@ async def test_an_error_received_whole_is_kept_though_its_reply_stream_is_then_a
     # error to `judge_reply`, and aborts the stream afterwards.
     handler = RecordingHandler(weather_rule(), release=release)
     await holding(handler)
-    await handler.request(request(sample="sample_123"))
+    await handler.request(request(sample="sample_123", stream=True))
     error = b'{"type":"error","error":{"type":"overloaded_error"}}'
 
     with anyio.fail_after(10):

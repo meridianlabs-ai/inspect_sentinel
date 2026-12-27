@@ -1,6 +1,6 @@
 ---
 title: Reference
-description: Python API reference for the inspect_sentinel package.
+llms-description: Python API reference for the inspect_sentinel package.
 reference: inspect_sentinel
 ---
 
@@ -78,9 +78,20 @@ A `Step` here is the payload a monitor or protocol receives, and `Context` is wh
 ### ProxyContext
 ### InspectSample
 ### Host
+### HostResponse
+### FetchError
+### SentinelEndpoint
 ### HumanAnswer
 ### HumanQuestion
 ### HumanChannel
+
+## Classifiers
+
+What `Host.classify()` calls: an adapter that sends a step to one classifier and returns its answer. The adapters for TypeSafe Jev, `jev_noul` and `jev_score`, are in [`inspect_sentinel.classifiers`](classifiers.qmd).
+
+### Classifier
+### Classified
+### CannotAssess
 
 ## Helpers for rules
 
@@ -93,7 +104,7 @@ Pure functions for rules that check tool calls, and builders of steps for testin
 
 ## Replay
 
-Running a sentinel over steps rebuilt from stored transcripts is done through Inspect Scout: `as_scanner()`, `as_reader()`, `compare_decisions()`, `replay_check()` and `replay_check_differences()` are in `inspect_sentinel.scout`, with `StepTable` and `StepSelector`, the types `as_scanner(steps=)` takes; see [Replay](../replay.qmd). A stand-in for the person `human()` asks has this type, and is handed a `ReplayStep`. A sentinel's configuration and the stages it watches are in [`inspect_sentinel.config`](config.qmd).
+Running a sentinel over steps rebuilt from stored transcripts is done through Inspect Scout: `as_scanner()`, `as_reader()`, `compare_decisions()`, `replay_check()` and `replay_check_differences()` are in `inspect_sentinel.scout`, with `StepTable` and `StepSelector`, the types `as_scanner(steps=)` takes; see [Replay](../replay.qmd). A stand-in for the person `human()` asks has this type, and is handed a `ReplayStep`. A sentinel's configuration and the stages it watches are in [`inspect_sentinel.config`](config.qmd). What a sentinel did, added up over many logs, is in [`inspect_sentinel.analysis`](analysis.qmd).
 
 ### HumanStandIn
 

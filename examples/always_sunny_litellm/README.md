@@ -58,7 +58,7 @@ To try a rule of your own, edit `rule/weather_rules/__init__.py` and `sentinel.y
 You need a model proxy that hands its traffic to a sidecar. For LiteLLM that is the `LiteLLMGuardrail` guardrail, as `litellm.yaml` sets it up. You also need this package with the sidecar's extras:
 
 ```bash
-pip install "inspect_sentinel[sidecar,anthropic] @ git+https://github.com/meridianlabs-ai/inspect_sentinel"
+pip install "inspect_sentinel[server,anthropic] @ git+https://github.com/meridianlabs-ai/inspect_sentinel"
 ```
 
 The `anthropic` extra is for reading Anthropic's traffic. For an OpenAI model, install `openai` in its place. Then install the example's rule, from this directory:

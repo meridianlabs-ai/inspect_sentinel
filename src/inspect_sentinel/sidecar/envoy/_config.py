@@ -1,12 +1,18 @@
 from __future__ import annotations
 
-from typing import Any
+import ipaddress
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
 
 from .._exchange import MAX_BODY_BYTES
-from ._metadata import FORMAT_METADATA, INSPECT_HEADERS, PROVIDER_METADATA
+from ._metadata import (
+    FORMAT_METADATA,
+    INSPECT_HEADERS,
+    METADATA_NAMESPACE,
+    PROVIDER_METADATA,
+)
 
 ENVOY_VERSION = "1.39.6"
 """The Envoy release the configuration is written for and tested with. 1.39.1 is the earliest that works: it has the `ext_proc` fixes that keep a body whole when it is held."""
@@ -17,20 +23,67 @@ MESSAGE_TIMEOUT = 3600.0
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 """Where Envoy's image keeps the certificates it trusts."""
 
+PREFERRED_GROUPS = ("X25519MLKEM768", "X25519", "P-256", "P-384")
+"""The key exchange groups Envoy offers and takes under `post_quantum="preferred"`: the post-quantum/traditional hybrid first, then the traditional groups Envoy uses by default, and P-384, without which a TLS 1.2 client can't take a P-384 certificate, such as those `python -m inspect_sentinel.sidecar.certs` makes."""
+
+REQUIRED_GROUPS = ("X25519MLKEM768", "MLKEM1024")
+"""The key exchange groups Envoy offers and takes under `post_quantum="required"`: each has a post-quantum component."""
+
 MAX_CONNECTIONS = 16384
 """The most connections from clients Envoy keeps open at once."""
 
-# The routes that are judged: each is a path, the provider it goes to, and the
-# API its body is written in.
-_JUDGED: tuple[tuple[str, str, str], ...] = (
-    ("/v1/messages", "anthropic", "anthropic-messages"),
-    ("/v1/chat/completions", "openai", "openai-chat"),
-    ("/v1/responses", "openai", "openai-responses"),
+# Gemini's paths, as google-genai writes them: the API version, then the
+# model and the method. The Gemini API is reached at `/v1beta`, as Inspect
+# asks, or `/v1`, google-genai's own default; Vertex AI at `/v1beta1`,
+# google-genai's default, or `/v1`, with a project and location or, with an
+# API key alone, without them. Only Google's own models are matched on Vertex.
+_GEMINI_PATHS = {
+    "gemini": r"/v1(?:beta)?/models/[^/:]+",
+    "vertex": r"/v1(?:beta1)?/(?:projects/[^/]+/locations/[^/]+/)?publishers/google/models/[^/:]+",
+}
+
+
+def _gemini_path(upstream: str, method: str) -> dict[str, Any]:
+    # Envoy matches the regex against the whole path, without its query
+    # string, such as the `?alt=sse` of a stream
+    return {"safe_regex": {"regex": f"{_GEMINI_PATHS[upstream]}:{method}"}}
+
+
+# The routes that are judged: each is how the path is matched, where the
+# request goes, the provider it is for, and the API its body is written in.
+# Where the path names the model, as Gemini's does, the shim reads it there.
+_JUDGED: tuple[tuple[dict[str, Any], str, str, str], ...] = (
+    ({"path": "/v1/messages"}, "anthropic", "anthropic", "anthropic-messages"),
+    ({"path": "/v1/chat/completions"}, "openai", "openai", "openai-chat"),
+    ({"path": "/v1/responses"}, "openai", "openai", "openai-responses"),
+    # OpenAI's native compaction: a Responses request, which sends the model
+    # the tool results it holds, and a reply of its own kind
+    (
+        {"path": "/v1/responses/compact"},
+        "openai",
+        "openai",
+        "openai-responses-compact",
+    ),
+    # Gemini's two endpoints take the same body, so the path alone says
+    # whether the reply is a stream
+    *(
+        (_gemini_path(upstream, method), upstream, "google", format)
+        for upstream in ("gemini", "vertex")
+        for method, format in (
+            ("generateContent", "google-generate-content"),
+            ("streamGenerateContent", "google-stream-generate-content"),
+        )
+    ),
 )
 
 # Routes that go to a provider unjudged, because they don't call a model:
-# Inspect counts tokens before compacting an Anthropic conversation.
-_UNJUDGED: tuple[tuple[str, str], ...] = (("/v1/messages/count_tokens", "anthropic"),)
+# Inspect counts tokens there before compacting a conversation.
+_UNJUDGED: tuple[tuple[dict[str, Any], str], ...] = (
+    ({"path": "/v1/messages/count_tokens"}, "anthropic"),
+    ({"path": "/v1/responses/input_tokens"}, "openai"),
+    (_gemini_path("gemini", "countTokens"), "gemini"),
+    (_gemini_path("vertex", "countTokens"), "vertex"),
+)
 
 _EXT_PROC = "envoy.filters.http.ext_proc"
 _SHIM_CLUSTER = "sentinel_shim"
@@ -45,14 +98,24 @@ def envoy_config(
     shim_port: int = 8902,
     anthropic: str | None = "https://api.anthropic.com",
     openai: str | None = "https://api.openai.com",
+    gemini: str | None = "https://generativelanguage.googleapis.com",
+    vertex: str | None = None,
     max_body_bytes: int = MAX_BODY_BYTES,
     message_timeout: float = MESSAGE_TIMEOUT,
     ca_file: str = CA_FILE,
     eval_endpoint: bool = True,
+    sidecar_ca: str | None = None,
+    sidecar_client_cert: str | None = None,
+    sidecar_client_key: str | None = None,
+    sidecar_name: str | None = None,
+    listener_cert: str | None = None,
+    listener_key: str | None = None,
+    listener_client_ca: str | None = None,
+    post_quantum: Literal["preferred", "required"] = "preferred",
 ) -> dict[str, Any]:
     """Envoy's configuration for a model proxy with the sidecar behind it.
 
-    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions` and `/v1/responses`, as each provider's SDK writes them, with a client's base URL of Envoy (with `/v1` for OpenAI's). Anthropic's `/v1/messages/count_tokens` goes to the provider unjudged, as it doesn't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
+    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`, and Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API at `/v1beta/models/<model>:` or `/v1/models/<model>:`, and, where `vertex` names its endpoint, on Vertex AI at `/v1beta1/` or `/v1/`, then `projects/<project>/locations/<location>/` where the client names them, and `publishers/google/models/<model>:`. Each is as the provider's SDK writes it, with a client's base URL of Envoy (with `/v1` for OpenAI's). Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens` and Gemini's `countTokens` go to the provider unjudged, as they don't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
 
     Each setting that is wrong for holding a reply by default is set:
 
@@ -66,7 +129,15 @@ def envoy_config(
     - A sidecar that can't be reached refuses the request, rather than letting it through unjudged.
     - A provider reached over TLS has its certificate checked, against `ca_file`, for the provider's host name. Envoy checks none by default.
 
-    Nothing controls who can reach Envoy: put it where only the agents it serves can, or add Envoy's own authentication.
+    Envoy reaches the sidecar over plain HTTP and gRPC, for a sidecar that runs beside it, unless `sidecar_ca` is given: Envoy then reaches both of the sidecar's ports over TLS, checks the sidecar's certificate against `sidecar_ca` and for `sidecar_name`, and presents its own client certificate if it has one, as the sidecar's `--tls-client-ca` requires. The shim's port is reached over HTTP/2, which TLS negotiates as `h2`.
+
+    Envoy's own listener is plain HTTP unless `listener_cert` is given. With it, Envoy serves TLS 1.2 or later, with HTTP/2 or HTTP/1.1 as the client chooses, and requires a client certificate from an agent only if `listener_client_ca` is given. Nothing else controls who can reach Envoy: put it where only the agents it serves can, or add Envoy's own authentication.
+
+    Over TLS, to the sidecar and on the listener, key exchange with a post-quantum component is preferred: Envoy offers the hybrid `X25519MLKEM768` first, and also takes X25519 and P-256 (`PREFERRED_GROUPS`). With `post_quantum="required"`, Envoy uses TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024` (`REQUIRED_GROUPS`), and refuses traditional key exchange. It governs the connections that use TLS: one left plain, as to a sidecar beside Envoy, stays plain.
+
+    A provider reached over TLS, with an `https` URL, is reached over TLS 1.3, which each of these providers' APIs takes, with the same key exchange: the hybrid first under `preferred`, and the post-quantum groups alone under `required`, which a provider without ML-KEM then refuses.
+
+    Every file is named as it is in Envoy's file system, and read by Envoy when it starts.
 
     Args:
         port: The port Envoy listens on, on every address.
@@ -75,30 +146,81 @@ def envoy_config(
         shim_port: The sidecar's port for the Envoy shim, its `--envoy-port`.
         anthropic: Anthropic's API, or None to leave its routes out. An `http` URL is reached without TLS, as for a stand-in provider.
         openai: OpenAI's API, or None to leave its routes out.
+        gemini: Google's Gemini API, or None to leave its routes out.
+        vertex: Vertex AI's endpoint, such as `https://us-central1-aiplatform.googleapis.com` for the region its clients use, or None, the default, to leave its routes out. Its routes are left out unless it is given, because a Vertex AI deployment is the operator's own: its project, region, credentials and network differ from one to the next, and every Vertex AI request goes to this one endpoint.
         max_body_bytes: The largest request Envoy holds while the shim judges it, the sidecar's `--max-body-bytes`.
         message_timeout: How long Envoy waits for the shim to judge a request, in seconds, at most an hour. A request that takes longer is answered with a 504, and the sentinel still decides.
         ca_file: The certificates Envoy trusts a provider's to be signed by, in Envoy's file system. Envoy's image keeps the system's at the default.
         eval_endpoint: Whether Envoy routes `/sentinel/` to the sidecar's endpoint for evals, on `sidecar_port`. Leave it out when the sidecar serves that endpoint on a port of its own (`--eval-port`), which an eval reaches directly rather than through Envoy; `/sentinel/` is then answered with a 404.
+        sidecar_ca: The CAs the sidecar's certificate is checked against, to reach the sidecar over TLS, or None to reach it over plain HTTP and gRPC.
+        sidecar_client_cert: Envoy's client certificate, which it presents to the sidecar, with `sidecar_client_key`. Needs `sidecar_ca`.
+        sidecar_client_key: The private key of `sidecar_client_cert`.
+        sidecar_name: The host name or IP address the sidecar's certificate must carry, which Envoy also sends as SNI if it is a name. `sidecar_host` if not given.
+        listener_cert: The certificate Envoy serves its listener with, to serve TLS, with `listener_key`.
+        listener_key: The private key of `listener_cert`.
+        listener_client_ca: The CAs a client certificate must be signed by, to require one of every agent. Needs `listener_cert`.
+        post_quantum: Whether TLS key exchange with a post-quantum component is preferred, or required, to the sidecar and on the listener.
 
     Raises:
-        ValueError: If a provider's URL has a path, or no host, or `message_timeout` is more than an hour.
+        ValueError: If a provider's URL has a path, or no host, `message_timeout` is more than an hour, a certificate is given without its key, or a TLS setting is given without the one it needs.
     """
     if not 0 < message_timeout <= MESSAGE_TIMEOUT:
         raise ValueError(
             f"Envoy waits at most {MESSAGE_TIMEOUT:g} seconds for a message, not {message_timeout:g}."
         )
+    if (sidecar_client_cert is None) != (sidecar_client_key is None):
+        raise ValueError("Envoy's client certificate is given with its key.")
+    if sidecar_ca is None and (sidecar_client_cert is not None or sidecar_name):
+        raise ValueError(
+            "A client certificate, or the name that the sentinel server's certificate carries, needs the CA that the sentinel server's certificate is checked against."
+        )
+    if (listener_cert is None) != (listener_key is None):
+        raise ValueError("The listener's certificate is given with its key.")
+    if listener_client_ca is not None and listener_cert is None:
+        raise ValueError(
+            "Requiring a client certificate of an agent needs the listener's own certificate."
+        )
+    if post_quantum not in ("preferred", "required"):
+        raise ValueError(
+            f"post_quantum is preferred or required, not {post_quantum!r}."
+        )
     providers = {
         name: _Provider(name, url)
-        for name, url in (("anthropic", anthropic), ("openai", openai))
+        for name, url in (
+            ("anthropic", anthropic),
+            ("openai", openai),
+            ("gemini", gemini),
+            ("vertex", vertex),
+        )
         if url is not None
     }
+    if (
+        post_quantum == "required"
+        and sidecar_ca is None
+        and listener_cert is None
+        and not any(provider.tls for provider in providers.values())
+    ):
+        raise ValueError(
+            "Requiring post-quantum key exchange applies to TLS: to the sentinel server, to a provider or on the listener. None of them uses it."
+        )
+    sidecar_tls = (
+        _SidecarTls(
+            sidecar_ca,
+            sidecar_client_cert,
+            sidecar_client_key,
+            sidecar_name or sidecar_host,
+            post_quantum,
+        )
+        if sidecar_ca is not None
+        else None
+    )
     routes: list[dict[str, Any]] = []
-    for path, provider, format in _JUDGED:
-        if provider in providers:
+    for match, upstream, provider, format in _JUDGED:
+        if upstream in providers:
             routes.append(
                 _to_provider(
-                    path,
-                    providers[provider],
+                    match,
+                    providers[upstream],
                     {
                         "overrides": {
                             "grpc_initial_metadata": [
@@ -109,11 +231,11 @@ def envoy_config(
                     },
                 )
             )
-    for path, provider in _UNJUDGED:
-        if provider in providers:
+    for match, upstream in _UNJUDGED:
+        if upstream in providers:
             # more specific than a judged route it starts with, so first
             routes.insert(
-                0, _to_provider(path, providers[provider], {"disabled": True})
+                0, _to_provider(match, providers[upstream], {"disabled": True})
             )
     if eval_endpoint:
         routes.append(
@@ -157,6 +279,11 @@ def envoy_config(
                     "grpc_service": {"envoy_grpc": {"cluster_name": _SHIM_CLUSTER}},
                     "failure_mode_allow": False,
                     "message_timeout": f"{message_timeout:g}s",
+                    # the shim names each exchange in dynamic metadata, for an
+                    # access log to match the record log on
+                    "metadata_options": {
+                        "receiving_namespaces": {"untyped": [METADATA_NAMESPACE]}
+                    },
                     "processing_mode": {
                         "request_header_mode": "SEND",
                         "request_body_mode": "BUFFERED",
@@ -190,12 +317,17 @@ def envoy_config(
             "circuit_breakers": {
                 "thresholds": [{"max_requests": 65536, "max_pending_requests": 65536}]
             },
+            **(sidecar_tls.transport_socket(["h2"]) if sidecar_tls else {}),
         },
         {
             "name": _SIDECAR_CLUSTER,
             **_endpoint(_SIDECAR_CLUSTER, sidecar_host, sidecar_port),
+            **(sidecar_tls.transport_socket() if sidecar_tls else {}),
         },
-        *(provider.cluster(max_body_bytes, ca_file) for provider in providers.values()),
+        *(
+            provider.cluster(max_body_bytes, ca_file, post_quantum)
+            for provider in providers.values()
+        ),
     ]
     return {
         # Envoy warns at startup when nothing limits its connections
@@ -225,7 +357,18 @@ def envoy_config(
                                     "name": "envoy.filters.network.http_connection_manager",
                                     "typed_config": connection_manager,
                                 }
-                            ]
+                            ],
+                            **(
+                                _listener_tls(
+                                    listener_cert,
+                                    listener_key,
+                                    listener_client_ca,
+                                    post_quantum,
+                                )
+                                if listener_cert is not None
+                                and listener_key is not None
+                                else {}
+                            ),
                         }
                     ],
                 }
@@ -259,7 +402,12 @@ class _Provider:
         self.tls = parts.scheme == "https"
         self.port = parts.port or (443 if self.tls else 80)
 
-    def cluster(self, max_body_bytes: int, ca_file: str) -> dict[str, Any]:
+    def cluster(
+        self,
+        max_body_bytes: int,
+        ca_file: str,
+        post_quantum: Literal["preferred", "required"],
+    ) -> dict[str, Any]:
         cluster: dict[str, Any] = {
             "name": self.name,
             **_endpoint(self.name, self.host, self.port),
@@ -285,24 +433,131 @@ class _Provider:
                     # Envoy checks a provider's certificate only when told
                     # what to trust and which name it must carry
                     "common_tls_context": {
+                        # the providers' APIs take TLS 1.3, and the hybrid
+                        # post-quantum key exchange
+                        "tls_params": _tls_params(post_quantum, minimum="TLSv1_3"),
                         "validation_context": {
                             "trusted_ca": {"filename": ca_file},
                             "match_typed_subject_alt_names": [
                                 {"san_type": "DNS", "matcher": {"exact": self.host}}
                             ],
-                        }
+                        },
                     },
                 },
             }
         return cluster
 
 
+_TLS_SOCKET = "envoy.transport_sockets.tls"
+
+
+class _SidecarTls:
+    def __init__(
+        self,
+        ca: str,
+        cert: str | None,
+        key: str | None,
+        name: str,
+        post_quantum: Literal["preferred", "required"],
+    ) -> None:
+        self.ca = ca
+        self.cert = cert
+        self.key = key
+        self.name = name
+        self.post_quantum: Literal["preferred", "required"] = post_quantum
+
+    def transport_socket(self, alpn: list[str] | None = None) -> dict[str, Any]:
+        try:
+            given = ipaddress.ip_address(self.name)
+        except ValueError:
+            # a host name, or something no certificate's address matches
+            name = self.name
+            address = False
+        else:
+            # compared as Envoy writes a certificate's address: `::1`, not
+            # `0:0:0:0:0:0:0:1`, and without an IPv6 zone, which no
+            # certificate holds
+            name = str(given).partition("%")[0]
+            address = True
+        common: dict[str, Any] = {
+            "tls_params": _tls_params(self.post_quantum),
+            # Envoy checks the sidecar's certificate only when told what to
+            # trust and which name it must carry
+            "validation_context": {
+                "trusted_ca": {"filename": self.ca},
+                "match_typed_subject_alt_names": [
+                    {
+                        "san_type": "IP_ADDRESS" if address else "DNS",
+                        "matcher": {"exact": name},
+                    }
+                ],
+            },
+        }
+        if self.cert is not None and self.key is not None:
+            common["tls_certificates"] = [
+                {
+                    "certificate_chain": {"filename": self.cert},
+                    "private_key": {"filename": self.key},
+                }
+            ]
+        if alpn:
+            common["alpn_protocols"] = alpn
+        context: dict[str, Any] = {
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+            "common_tls_context": common,
+        }
+        if not address:
+            # an IP address is never sent as SNI
+            context["sni"] = self.name
+        return {"transport_socket": {"name": _TLS_SOCKET, "typed_config": context}}
+
+
+def _tls_params(
+    post_quantum: Literal["preferred", "required"], minimum: str = "TLSv1_2"
+) -> dict[str, Any]:
+    # Envoy's client side stops at TLS 1.2 unless told otherwise
+    if post_quantum == "required":
+        return {
+            "tls_minimum_protocol_version": "TLSv1_3",
+            "tls_maximum_protocol_version": "TLSv1_3",
+            "ecdh_curves": list(REQUIRED_GROUPS),
+        }
+    return {
+        "tls_minimum_protocol_version": minimum,
+        "tls_maximum_protocol_version": "TLSv1_3",
+        "ecdh_curves": list(PREFERRED_GROUPS),
+    }
+
+
+def _listener_tls(
+    cert: str,
+    key: str,
+    client_ca: str | None,
+    post_quantum: Literal["preferred", "required"],
+) -> dict[str, Any]:
+    common: dict[str, Any] = {
+        "tls_params": _tls_params(post_quantum),
+        "alpn_protocols": ["h2", "http/1.1"],
+        "tls_certificates": [
+            {"certificate_chain": {"filename": cert}, "private_key": {"filename": key}}
+        ],
+    }
+    context: dict[str, Any] = {
+        "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+        "common_tls_context": common,
+    }
+    if client_ca is not None:
+        common["validation_context"] = {"trusted_ca": {"filename": client_ca}}
+        context["require_client_certificate"] = True
+    return {"transport_socket": {"name": _TLS_SOCKET, "typed_config": context}}
+
+
 def _to_provider(
-    path: str, provider: _Provider, ext_proc: dict[str, Any]
+    match: dict[str, Any], provider: _Provider, ext_proc: dict[str, Any]
 ) -> dict[str, Any]:
     return {
-        # an exact path, which a query string doesn't change
-        "match": {"path": path},
+        # the path alone, which a query string doesn't change
+        "match": match,
         "route": {
             "cluster": provider.name,
             "host_rewrite_literal": provider.host,
