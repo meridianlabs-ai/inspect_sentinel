@@ -529,9 +529,9 @@ The server's fixed word for why a call was not judged is shown in ordinary words
 | `error` | sentinel error |
 | `provider_error` | provider error |
 | `cut_off` | connection cut off |
-| `replaced_attempt` | replaced by a retry |
+| `replaced_attempt` | replaced by a new attempt |
 | `cancelled` | cancelled |
-| `result_under_review` | waiting for review |
+| `result_under_review` | refused during review |
 | `expired` | expired |
 | `busy` | server busy |
 | `completed` | sample already ended |
