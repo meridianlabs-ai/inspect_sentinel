@@ -9,13 +9,15 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    GenerateConfig,
     ModelOutput,
     messages_from_anthropic,
     model_output_from_anthropic,
 )
+from inspect_ai.tool import ToolChoice, ToolInfo
 
 from ._exchange import is_event_stream
-from ._inspect_ai import anthropic_message
+from ._inspect_ai import anthropic_message, anthropic_offered
 from ._json import ARGUMENTS_DEPTH, deeper_than
 from ._wire import (
     Edits,
@@ -71,6 +73,19 @@ _DELTAS = frozenset(
     }
 )
 
+# The blocks of a system message among the messages that change the tools the
+# model has from there on, and the kinds of `tool` each is read with: a tool
+# named by a reference, and for an addition one defined by value, whose
+# `definition` is an entry of `tools`. A reference to an MCP connector's tool
+# or toolset is not read, since inspect_ai reads an MCP server as one tool.
+# See "Mid-conversation system messages and tool changes" in Anthropic's
+# documentation, and BetaRequestToolAdditionBlockParam and
+# BetaRequestToolRemovalBlockParam in the SDK.
+_CHANGES: dict[object, frozenset[str]] = {
+    "tool_addition": frozenset({"tool_reference", "tool_definition"}),
+    "tool_removal": frozenset({"tool_reference"}),
+}
+
 
 async def read_reply(content_type: str, body: bytes) -> ModelOutput:
     if is_event_stream(content_type):
@@ -95,26 +110,162 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     if not isinstance(messages, list):
         raise UnreadableError("The request has no list of messages.")
     _check_system(request.get("system"))
+    # the system prompt is read as one message, of all its blocks' text
+    _check_not_a_change(_system(request.get("system")) or "")
     texts: list[object] = []
+    entries: list[object] = []
     for entry in cast("list[object]", messages):
         if not isinstance(entry, dict):
+            entries.append(entry)
             continue
         entry = cast("dict[str, Any]", entry)
         if entry.get("role") == "assistant" and isinstance(entry.get("content"), list):
             _check_blocks(entry["content"], "request")
-        if entry.get("role") == "system":
-            _check_system(entry.get("content"))
         _check_documents(entry.get("content"))
         texts.extend(_texts(entry))
+        if entry.get("role") == "system":
+            _check_system(entry.get("content"), changes=True)
+            entry = _changes_as_text(entry)
+        entries.append(entry)
     try:
         read = await messages_from_anthropic(
-            cast(Any, messages), _system(request.get("system"))
+            cast(Any, entries), _system(request.get("system"))
         )
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
         raise UnreadableError("The request holds a message that can't be read.") from ex
     check_internal_kept(texts, read, "request")
     return read
+
+
+def offered(
+    request: dict[str, Any],
+) -> tuple[list[ToolInfo], ToolChoice | None, GenerateConfig]:
+    return anthropic_offered(request | _tools_held(request))
+
+
+def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
+    # The request's `tools`, and after them each tool its system messages
+    # define, in the order they define them. Nothing is taken out or told
+    # once for twice: not a tool a message removes, nor an earlier definition
+    # of a tool defined again, nor one defined the same as another. The
+    # request still holds each of them, and a later message or a compaction
+    # can offer a removed tool again, so a step is told of every definition
+    # the request holds rather than of fewer tools than the model may be
+    # offered. Which are in effect, and in what order they changed, is read
+    # in the messages.
+    messages: object = request.get("messages")
+    changes = [
+        cast("dict[str, Any]", block)
+        for entry in cast(
+            "list[object]", messages if isinstance(messages, list) else []
+        )
+        if isinstance(entry, dict)
+        and cast("dict[str, Any]", entry).get("role") == "system"
+        and isinstance(cast("dict[str, Any]", entry).get("content"), list)
+        for block in cast("list[object]", cast("dict[str, Any]", entry)["content"])
+        if _is_change(block)
+    ]
+    if not changes:
+        return {}
+    declared: object = request.get("tools")
+    if declared is not None and not isinstance(declared, list):
+        raise UnreadableError("The request's tools are not a list.")
+    tools = list(cast("list[object]", declared or []))
+    names = {_name(tool) for tool in tools}
+    for block in changes:
+        name, definition = _changed(block)
+        if definition is not None:
+            tools.append(definition)
+            names.add(_name(definition))
+        elif block["type"] == "tool_addition" and name not in names:
+            # the API refuses it, and a provider that didn't would offer the
+            # model a tool this request doesn't show
+            raise UnreadableError(
+                f"The request adds a tool it doesn't declare: {name!r}."
+            )
+    return {"tools": tools}
+
+
+def _written(value: dict[str, Any]) -> str:
+    # one writing of a tool change, whatever order its keys were sent in,
+    # and with its text as it is rather than escaped
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def _is_change(block: object) -> bool:
+    kind = _kind(block)
+    return isinstance(block, dict) and isinstance(kind, str) and kind in _CHANGES
+
+
+def _name(tool: object) -> str | None:
+    name: object = (
+        cast("dict[str, Any]", tool).get("name") if isinstance(tool, dict) else None
+    )
+    return name if isinstance(name, str) else None
+
+
+def _changed(block: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    # the tool a `tool_addition` or `tool_removal` block names, or the
+    # definition it gives
+    kind = block["type"]
+    tool: object = block.get("tool")
+    of = _kind(tool)
+    if (
+        not isinstance(tool, dict)
+        or not isinstance(of, str)
+        or of not in _CHANGES[kind]
+    ):
+        raise UnreadableError(
+            f"The request holds a {kind} of a kind that would not be read: {of!r}."
+        )
+    tool = cast("dict[str, Any]", tool)
+    if of == "tool_definition":
+        definition: object = tool.get("definition")
+        if not isinstance(definition, dict):
+            raise UnreadableError(
+                f"The request holds a {kind} whose definition is not an object."
+            )
+        return None, cast("dict[str, Any]", definition)
+    name: object = tool.get("name")
+    if not isinstance(name, str):
+        raise UnreadableError(f"The request holds a {kind} that names no tool.")
+    return name, None
+
+
+def _changes_as_text(message: dict[str, Any]) -> dict[str, Any]:
+    # inspect_ai's Anthropic converter reads each text block of a system
+    # message as a system message of its own, whole, and drops a block that
+    # adds or removes a tool. So each such block is given to it as a text
+    # block that holds the block as the request wrote it, in its place among
+    # the others: a monitor then reads the change where the model is sent it,
+    # with the name, description and schema of a tool it defines. The cache
+    # marks are left out, which the model is not sent and which a client
+    # moves from one request to the next, and the keys are written in one
+    # order, so that the same change reads the same in every request.
+    content: object = message.get("content")
+    if not isinstance(content, list):
+        return message
+    blocks: list[object] = []
+    for block in cast("list[object]", content):
+        if _is_change(block):
+            block = {"type": "text", "text": _written(_settled_change(block))}
+        blocks.append(block)
+    return {**message, "content": blocks}
+
+
+def _settled_change(block: object) -> dict[str, Any]:
+    # a tool change without its cache mark, or its definition's
+    change = _unmarked(block)
+    _, definition = _changed(change)
+    if definition is not None:
+        change["tool"] = change["tool"] | {"definition": _unmarked(definition)}
+    return change
+
+
+def _unmarked(block: object) -> dict[str, Any]:
+    found = cast("dict[str, Any]", block) if isinstance(block, dict) else {}
+    return {key: value for key, value in found.items() if key != "cache_control"}
 
 
 async def rejected_turn(
@@ -362,7 +513,27 @@ def settled(entry: object) -> object:
             else block
             for block in cast("list[object]", content)
         ]
+        if message.get("role") == "system":
+            # a tool a system message defines can hold a mark of its own
+            content = [
+                _unmarked_definition(block) for block in cast("list[object]", content)
+            ]
     return {**message, "content": content}
+
+
+def _unmarked_definition(block: object) -> object:
+    if not _is_change(block):
+        return block
+    change = cast("dict[str, Any]", block)
+    tool: object = change.get("tool")
+    if not isinstance(tool, dict):
+        return block
+    found = cast("dict[str, Any]", tool)
+    if found.get("type") != "tool_definition" or not isinstance(
+        found.get("definition"), dict
+    ):
+        return block
+    return change | {"tool": found | {"definition": _unmarked(found["definition"])}}
 
 
 def _kind(block: object) -> object:
@@ -438,9 +609,10 @@ def _block_texts(blocks: object) -> list[object]:
     return texts
 
 
-def _check_system(system: object) -> None:
+def _check_system(system: object, *, changes: bool = False) -> None:
     # The system prompt is a string or a list of text blocks. A system message
-    # among the messages can also hold blocks that add or remove tools.
+    # among the messages can also hold blocks that add or remove tools, which
+    # `changes` allows and _changes_as_text() then writes as text.
     # _system() reads only the `text` of each block, and inspect_ai's Anthropic
     # converter only the text blocks of a system message. Both drop the rest
     # without an error, while the model is sent all of it. Both also read a
@@ -448,6 +620,8 @@ def _check_system(system: object) -> None:
     # nothing. See anthropic_system_to_texts() in inspect_ai's
     # src/inspect_ai/agent/_bridge/anthropic_api_impl.py.
     if system is None or isinstance(system, str):
+        if changes and isinstance(system, str):
+            _check_not_a_change(system)
         return
     if not isinstance(system, list):
         raise UnreadableError(
@@ -455,6 +629,9 @@ def _check_system(system: object) -> None:
         )
     for block in cast("list[object]", system):
         kind = _kind(block)
+        if changes and _is_change(block):
+            _changed(cast("dict[str, Any]", block))
+            continue
         if kind != "text":
             raise UnreadableError(
                 f"The request holds system content of a kind that would not be read: {kind!r}."
@@ -468,6 +645,33 @@ def _check_system(system: object) -> None:
             raise UnreadableError(
                 "The request holds a system text block whose text is not a string."
             )
+        if changes:
+            _check_not_a_change(text)
+
+
+def _check_not_a_change(text: str) -> None:
+    # A tool change is read as a system message whose text is the change as
+    # JSON. System text that is itself that, in the system prompt or in a
+    # system message, would be read as the same message, so a request that
+    # made the change in its place would look to a monitor like one it had
+    # already read.
+    if not text.lstrip().startswith("{"):
+        return
+    try:
+        found: object = json.loads(text)
+    except (ValueError, RecursionError):
+        # not JSON, or nested deeper than a change this server reads can be
+        return
+    if not _is_change(found):
+        return
+    try:
+        _changed(cast("dict[str, Any]", found))
+    except UnreadableError:
+        # not a change this server reads, so no change is read as this text
+        return
+    raise UnreadableError(
+        "The request holds system text that would be read as a tool change."
+    )
 
 
 def _check_documents(content: object) -> None:

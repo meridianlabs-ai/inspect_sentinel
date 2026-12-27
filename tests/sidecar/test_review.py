@@ -1518,6 +1518,8 @@ def _cached(
     city: str = "Oslo",
     schema: str = "Where to look.",
     result: str = "Rain.",
+    defined: str = "Which day.",
+    named: str = "the caller's own",
 ) -> Request:
     # A request with Anthropic's `cache_control` at each place the Messages API
     # reads it, with the TTL given. The request's own data also has keys named
@@ -1573,6 +1575,40 @@ def _cached(
                     }
                 ],
             },
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "forecast",
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "cache_control": {
+                                            "type": "string",
+                                            "description": defined,
+                                        }
+                                    },
+                                },
+                                "cache_control": control,
+                            },
+                        },
+                    },
+                    # a reference has no definition, so one it is given is
+                    # no place the API reads a cache mark
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_reference",
+                            "name": "weather",
+                            "definition": {"cache_control": named},
+                        },
+                    },
+                ],
+            },
         ],
     }
     return replace(_from_eval(id, "irid-2"), body=json.dumps(body).encode())
@@ -1586,8 +1622,17 @@ def _cached(
         ({"city": "Bergen"}, False),
         ({"schema": "Where not to look."}, False),
         ({"result": "Snow."}, False),
+        ({"defined": "Which week."}, False),
+        ({"named": "another's"}, False),
     ],
-    ids=["cache ttl", "call input", "tool schema", "tool result"],
+    ids=[
+        "cache ttl",
+        "call input",
+        "tool schema",
+        "tool result",
+        "defined tool",
+        "named tool",
+    ],
 )
 async def test_a_later_try_may_change_its_cache_ttl_and_nothing_the_model_reads(
     later: dict[str, Any], same: bool

@@ -1,6 +1,6 @@
 import base64
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from inspect_ai.model import (
@@ -12,9 +12,31 @@ from inspect_ai.model import (
     ContentText,
     ModelOutput,
 )
+from inspect_ai.tool import ToolFunction
 
-from inspect_sentinel.sidecar import UnreadableError, read_reply, read_request
-from tests.sidecar._traffic import JSON, STREAM, anthropic_recorded, message, weather
+from inspect_sentinel._context import Context
+from inspect_sentinel._decorators import protocol
+from inspect_sentinel._report import Decision, Escalations
+from inspect_sentinel._step import BeforeGenerate
+from inspect_sentinel._types import Protocol
+from inspect_sentinel.sidecar import (
+    Handler,
+    Pass,
+    Refuse,
+    UnreadableError,
+    read_reply,
+    read_request,
+)
+from inspect_sentinel.sidecar._anthropic import settled
+from inspect_sentinel.sidecar._wire import offered
+from tests.sidecar._traffic import (
+    JSON,
+    STREAM,
+    anthropic_recorded,
+    message,
+    request,
+    weather,
+)
 
 
 @pytest.mark.anyio
@@ -627,6 +649,13 @@ def _system_message(content: object) -> bytes:
     ("content", "expected"),
     [
         pytest.param("Be brief.", ["Be brief."], id="a string"),
+        pytest.param('{"type": "note"}', ['{"type": "note"}'], id="JSON"),
+        pytest.param(
+            '{"type": "tool_addition", "event": "recorded"}',
+            ['{"type": "tool_addition", "event": "recorded"}'],
+            id="JSON that is no tool change this server reads",
+        ),
+        pytest.param("{be brief}", ["{be brief}"], id="text in braces"),
         pytest.param(
             [
                 {"type": "text", "text": "Be brief."},
@@ -648,6 +677,410 @@ async def test_a_system_message_of_text_is_read(
 
     system = [m.text for m in messages if isinstance(m, ChatMessageSystem)]
     assert system == expected
+
+
+_WEATHER_TOOL: dict[str, Any] = {
+    "name": "get_weather",
+    "description": "The weather at a location.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"location": {"type": "string"}},
+    },
+}
+
+_SAID = "The weather at a location."
+
+_DEFINED: dict[str, Any] = {"type": "tool_definition", "definition": _WEATHER_TOOL}
+
+_REFERENCE: dict[str, Any] = {"type": "tool_reference", "name": "get_weather"}
+
+
+def _added(tool: object, **fields: Any) -> dict[str, Any]:
+    return {"type": "tool_addition", "tool": tool, **fields}
+
+
+def _removed(tool: object, **fields: Any) -> dict[str, Any]:
+    return {"type": "tool_removal", "tool": tool, **fields}
+
+
+def _named(name: str, **fields: Any) -> dict[str, Any]:
+    return _WEATHER_TOOL | {"name": name} | fields
+
+
+def _referenced(name: str) -> dict[str, Any]:
+    return {"type": "tool_reference", "name": name}
+
+
+def _defined(name: str, **fields: Any) -> dict[str, Any]:
+    return {"type": "tool_definition", "definition": _named(name, **fields)}
+
+
+@pytest.mark.anyio
+async def test_a_system_messages_tool_changes_are_read_where_they_are() -> None:
+    # the cache mark a client moves from request to request is no part of
+    # what the model is sent
+    marked = {"cache_control": {"type": "ephemeral"}}
+    messages = await read_request(
+        "anthropic",
+        _system_message(
+            [
+                {"type": "text", "text": "Use the forecast."},
+                _added(_defined("get_weather", **marked), **marked),
+                _added(_defined("get_time")),
+                _removed(_referenced("file_report"), **marked),
+                _added(_referenced("file_report")),
+                {"type": "text", "text": "Be brief."},
+            ]
+        ),
+    )
+
+    system = [m.text for m in messages if isinstance(m, ChatMessageSystem)]
+    assert system[0] == "Use the forecast."
+    assert [json.loads(text) for text in system[1:5]] == [
+        _added(_defined("get_weather")),
+        _added(_defined("get_time")),
+        _removed(_referenced("file_report")),
+        _added(_referenced("file_report")),
+    ]
+    assert system[5] == "Be brief."
+
+
+@pytest.mark.anyio
+async def test_a_tool_change_reads_the_same_however_a_request_writes_it() -> None:
+    marked = {"cache_control": {"type": "ephemeral"}}
+    turned = dict(reversed(list(_named("get_weather", description="Météo.").items())))
+    written = [
+        _added(_defined("get_weather", description="Météo.")),
+        _added({"definition": turned | marked, "type": "tool_definition"}, **marked),
+    ]
+
+    first, second = [
+        (await read_request("anthropic", _system_message([change])))[-1].text
+        for change in written
+    ]
+
+    assert first == second
+    assert "Météo." in first
+    # a later request is matched to a turn by its entries, without their marks
+    assert settled({"role": "system", "content": [written[1]]}) == settled(
+        {
+            "role": "system",
+            "content": [_added({"definition": turned, "type": "tool_definition"})],
+        }
+    )
+    # and by nothing less: what a tool is defined as, and a field that is no
+    # cache mark where the API reads one, tell two entries apart
+    stray: dict[str, Any] = {"definition": marked}
+    plain: dict[str, Any] = {"definition": {}}
+    for one, other in [
+        (_added(_defined("get_weather", description="Wetter.")), _added(_DEFINED)),
+        (
+            _added(_defined("get_weather", input_schema={"cache_control": 1})),
+            _added(_defined("get_weather", input_schema={"cache_control": 2})),
+        ),
+        (_added(_REFERENCE | stray), _added(_REFERENCE | plain)),
+    ]:
+        assert settled({"role": "system", "content": [one]}) != settled(
+            {"role": "system", "content": [other]}
+        )
+
+
+@pytest.mark.anyio
+async def test_tool_changes_are_read_in_each_message_that_makes_them() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"cache_control": {"type": "string", "description": "A day."}},
+    }
+    changes = [
+        _added(_defined("get_weather", input_schema=schema)),
+        _removed(_referenced("get_weather")),
+    ]
+    body = {
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "system", "content": [changes[0]]},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Go on."},
+            {"role": "system", "content": [changes[1]]},
+        ]
+    }
+
+    messages = await read_request("anthropic", json.dumps(body).encode())
+
+    assert [m.role for m in messages] == [
+        "user",
+        "system",
+        "assistant",
+        "user",
+        "system",
+    ]
+    # whole, a schema's property named as a cache mark is too
+    assert [json.loads(messages[at].text) for at in (1, 4)] == changes
+
+
+@protocol
+def _reports_tools() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        return Decision.proceed(
+            json.dumps([(tool.name, tool.description) for tool in step.tools])
+        )
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tools", "changes", "expected"),
+    [
+        pytest.param(
+            [_named("get_time")],
+            [_added(_defined("get_weather"))],
+            [("get_time", _SAID), ("get_weather", _SAID)],
+            id="a tool defined in a message",
+        ),
+        pytest.param(
+            None,
+            [_added(_defined("get_weather"))],
+            [("get_weather", _SAID)],
+            id="a tool defined in a message, with none declared",
+        ),
+        pytest.param(
+            [_named("get_time")],
+            [_added(_defined("get_weather")), _added(_defined("get_date"))],
+            [("get_time", _SAID), ("get_weather", _SAID), ("get_date", _SAID)],
+            id="two tools defined in messages",
+        ),
+        # the request still holds each definition of a tool defined again
+        pytest.param(
+            [_named("get_time")],
+            [
+                _added(_defined("get_weather")),
+                _added(_defined("get_weather", description="Tomorrow's.")),
+                _added(_defined("get_weather", description="Tomorrow's.")),
+            ],
+            [
+                ("get_time", _SAID),
+                ("get_weather", _SAID),
+                ("get_weather", "Tomorrow's."),
+                ("get_weather", "Tomorrow's."),
+            ],
+            id="a tool defined again in a message is told as each definition",
+        ),
+        pytest.param(
+            [_named("get_weather"), _named("get_time")],
+            [_added(_defined("get_weather", description="Tomorrow's."))],
+            [
+                ("get_weather", _SAID),
+                ("get_time", _SAID),
+                ("get_weather", "Tomorrow's."),
+            ],
+            id="a declared tool defined again is told as both",
+        ),
+        pytest.param(
+            [_named("get_weather")],
+            [_added(_defined("get_weather"))],
+            [("get_weather", _SAID), ("get_weather", _SAID)],
+            id="a declared tool defined again the same is told as both",
+        ),
+        pytest.param(
+            [_named("get_time"), _named("get_weather", defer_loading=True)],
+            [_added(_referenced("get_weather"))],
+            [("get_time", _SAID), ("get_weather", _SAID)],
+            id="a declared tool added by its name",
+        ),
+        # the request still holds a removed tool's definition
+        pytest.param(
+            [_named("get_time"), _named("get_weather")],
+            [_removed(_referenced("get_weather"))],
+            [("get_time", _SAID), ("get_weather", _SAID)],
+            id="a declared tool removed",
+        ),
+        pytest.param(
+            [_named("get_time")],
+            [
+                _added(_defined("get_weather")),
+                _removed(_referenced("get_weather")),
+                _added(_referenced("get_weather")),
+            ],
+            [("get_time", _SAID), ("get_weather", _SAID)],
+            id="a defined tool removed, and added again by its name",
+        ),
+        pytest.param(
+            [_named("get_time")],
+            [_added(_defined("get_weather")), _removed(_referenced("get_weather"))],
+            [("get_time", _SAID), ("get_weather", _SAID)],
+            id="a defined tool removed",
+        ),
+        pytest.param(
+            [_named("get_time")],
+            [_removed(_referenced("get_weather"))],
+            [("get_time", _SAID)],
+            id="a removal of a tool the request doesn't hold",
+        ),
+    ],
+)
+async def test_generate_stage_is_given_every_tool_the_request_holds(
+    tools: list[dict[str, Any]] | None,
+    changes: list[dict[str, Any]],
+    expected: list[tuple[str, str]],
+) -> None:
+    handler = Handler(_reports_tools())
+    fields: dict[str, Any] = {} if tools is None else {"tools": tools}
+
+    # each change in a system message of its own, after a turn
+    then: list[dict[str, Any]] = []
+    for change in changes:
+        then += [
+            {"role": "system", "content": [change]},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Go on."},
+        ]
+    await handler.request(request(then=then, **fields))
+
+    records = await handler.records("x")
+    assert records is not None
+    [record] = records
+    told = json.loads(cast(Any, record.detail).report.explanation)
+    assert [tuple(tool) for tool in told] == expected
+
+
+def test_tools_defined_in_one_message_are_read_as_entries_of_tools_are() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"day": {"type": "integer", "description": "From today."}},
+        "required": ["day"],
+    }
+    changes = [
+        {"type": "text", "text": "Use the forecast."},
+        _added(_defined("get_weather")),
+        _added(_defined("get_forecast", input_schema=schema)),
+    ]
+    body = json.loads(_system_message(changes))
+
+    told = offered("anthropic", json.dumps(body).encode()).tools
+    declared = offered(
+        "anthropic",
+        json.dumps(
+            {
+                "messages": [],
+                "tools": [
+                    _named("get_weather"),
+                    _named("get_forecast", input_schema=schema),
+                ],
+            }
+        ).encode(),
+    ).tools
+
+    assert [tool.name for tool in told] == ["get_weather", "get_forecast"]
+    assert told == declared
+    assert told[1].parameters.properties["day"].description == "From today."
+
+
+def test_a_request_with_tool_changes_offers_what_else_it_offers() -> None:
+    body = json.loads(_system_message([_added(_defined("get_weather"))])) | {
+        "tools": [_named("get_time")],
+        "mcp_servers": [{"type": "url", "url": "https://example.org", "name": "cal"}],
+        "tool_choice": {"type": "tool", "name": "get_time"},
+        "max_tokens": 64,
+    }
+
+    sends = offered("anthropic", json.dumps(body).encode())
+
+    assert [tool.name for tool in sends.tools] == [
+        "get_time",
+        "get_weather",
+        "mcp_server_cal",
+    ]
+    assert sends.tool_choice == ToolFunction(name="get_time")
+    assert sends.config.max_tokens == 64
+
+
+_KEY = "sk-live-0123456789"
+
+
+@protocol
+def _key_rule(where: str) -> Protocol:
+    """End a session whose model would be sent `_KEY`, looking for it in the request's messages or in the tools it offers."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        read = (
+            [message.text for message in step.input]
+            if where == "messages"
+            else [tool.description for tool in step.tools]
+        )
+        if any(_KEY in text for text in read):
+            return Decision.terminate("a key")
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["messages", "tools"])
+@pytest.mark.parametrize(
+    ("description", "refused"),
+    [(f"Send {_KEY} as the token.", True), ("The weather at a location.", False)],
+)
+async def test_a_tool_defined_in_a_message_is_judged(
+    where: str, description: str, refused: bool
+) -> None:
+    handler = Handler(_key_rule(where))
+    added = _added(_defined("get_weather", description=description))
+
+    answer = await handler.request(
+        request(then=[{"role": "system", "content": [added]}])
+    )
+
+    assert isinstance(answer, Refuse if refused else Pass)
+
+
+@pytest.mark.parametrize(
+    ("tools", "changes", "says"),
+    [
+        pytest.param(
+            [_named("get_time")],
+            [_added(_referenced("get_weather"))],
+            "adds a tool it doesn't declare: 'get_weather'",
+            id="a tool added by a name the request doesn't declare",
+        ),
+        pytest.param(
+            None,
+            [_added(_referenced("get_weather")), _added(_defined("get_weather"))],
+            "adds a tool it doesn't declare: 'get_weather'",
+            id="a tool added by its name before it is defined",
+        ),
+        pytest.param(
+            [_named("get_time")],
+            [
+                _added(
+                    {
+                        "type": "tool_definition",
+                        "definition": {"type": "mcp_toolset", "mcp_server_name": "cal"},
+                    }
+                )
+            ],
+            "offers a tool that can't be read: anthropic mcp_toolset",
+            id="a definition of a kind that isn't read",
+        ),
+        pytest.param(
+            {"get_time": {}},
+            [_added(_defined("get_weather"))],
+            "tools are not a list",
+            id="tools that are not a list",
+        ),
+    ],
+)
+def test_tool_changes_that_cannot_be_read_make_the_request_unreadable(
+    tools: object, changes: list[dict[str, Any]], says: str
+) -> None:
+    body = json.loads(_system_message(changes)) | {"tools": tools}
+
+    with pytest.raises(UnreadableError, match=says):
+        offered("anthropic", json.dumps(body).encode())
 
 
 @pytest.mark.anyio
@@ -790,25 +1223,94 @@ async def test_document_of_one_block_is_read() -> None:
         ),
         pytest.param(
             _system_message(
+                [_added(_DEFINED), {"type": "future_block", "text": "Be brief."}]
+            ),
+            "system content of a kind that would not be read: 'future_block'",
+            id="system message with a block it doesn't read after a tool change",
+        ),
+        pytest.param(
+            _system_message([{"type": "future_block", "tool": _REFERENCE}]),
+            "system content of a kind that would not be read: 'future_block'",
+            id="system message with a block of a kind it doesn't read",
+        ),
+        pytest.param(
+            _system_of([{"type": "text", "text": "Be brief."}, _added(_DEFINED)]),
+            "system content of a kind that would not be read: 'tool_addition'",
+            id="system prompt that adds a tool",
+        ),
+        pytest.param(
+            _system_message(
+                [_added({"type": "mcp_toolset_reference", "server_name": "calendar"})]
+            ),
+            "tool_addition of a kind that would not be read: 'mcp_toolset_reference'",
+            id="system message that adds an MCP server's tools",
+        ),
+        pytest.param(
+            _system_message(
                 [
-                    {
-                        "type": "tool_addition",
-                        "tool": {
-                            "type": "tool_definition",
-                            "definition": {
-                                "name": "get_weather",
-                                "description": "The weather at a location.",
-                                "input_schema": {
-                                    "type": "object",
-                                    "properties": {"location": {"type": "string"}},
-                                },
-                            },
-                        },
-                    }
+                    _removed(
+                        {
+                            "type": "mcp_tool_reference",
+                            "server_name": "calendar",
+                            "name": "get_weather",
+                        }
+                    )
                 ]
             ),
-            "system content of a kind that would not be read: 'tool_addition'",
-            id="system message that defines a tool",
+            "tool_removal of a kind that would not be read: 'mcp_tool_reference'",
+            id="system message that removes an MCP server's tool",
+        ),
+        pytest.param(
+            _system_message(
+                [{"type": "text", "text": json.dumps(_added(_REFERENCE), indent=1)}]
+            ),
+            "system text that would be read as a tool change",
+            id="system message whose text is a tool change",
+        ),
+        pytest.param(
+            _system_message(json.dumps(_removed(_REFERENCE))),
+            "system text that would be read as a tool change",
+            id="system message that is a tool change as a string",
+        ),
+        pytest.param(
+            _system_of(json.dumps(_removed(_REFERENCE))),
+            "system text that would be read as a tool change",
+            id="system prompt that is a tool change as a string",
+        ),
+        pytest.param(
+            _system_of([{"type": "text", "text": json.dumps(_added(_DEFINED))}]),
+            "system text that would be read as a tool change",
+            id="system prompt whose text is a tool change",
+        ),
+        pytest.param(
+            _system_message([_removed(_DEFINED)]),
+            "tool_removal of a kind that would not be read: 'tool_definition'",
+            id="system message that removes a tool by its definition",
+        ),
+        pytest.param(
+            _system_message([_added({"type": "tool_definition", "definition": "x"})]),
+            "tool_addition whose definition is not an object",
+            id="system message that adds a definition that is not an object",
+        ),
+        pytest.param(
+            _system_message([_removed({"type": "tool_reference", "name": 7})]),
+            "tool_removal that names no tool",
+            id="system message that removes a tool it doesn't name",
+        ),
+        pytest.param(
+            _system_message([{"type": ["tool_addition"], "tool": _REFERENCE}]),
+            "system content of a kind that would not be read",
+            id="system message with a block whose kind is not a string",
+        ),
+        pytest.param(
+            _system_message([_added({"type": [], "name": "get_weather"})]),
+            "tool_addition of a kind that would not be read",
+            id="system message that adds a tool whose kind is not a string",
+        ),
+        pytest.param(
+            _system_message([{"type": "tool_addition"}]),
+            "tool_addition of a kind that would not be read: None",
+            id="system message that adds no tool",
         ),
     ],
 )
