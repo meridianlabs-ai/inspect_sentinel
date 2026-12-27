@@ -89,7 +89,7 @@ def test_only_a_name_the_configured_sentinel_has_is_kept() -> None:
     assert SECRET not in repr((decided_by, monitors))
 
 
-def test_the_top_protocol_is_named_whatever_paths_are_known() -> None:
+def test_the_top_protocol_is_named_only_as_the_configuration_names_it() -> None:
     decision = _returned(Decision.reject("x"))
     record = Record(
         kind="record",
@@ -99,7 +99,13 @@ def test_the_top_protocol_is_named_whatever_paths_are_known() -> None:
         detail=Reported(name="gate", path="", report=decision, function="decide"),
     )
 
-    assert step_reports(decision, [record], known=frozenset())[0] == "gate"
+    # whatever paths are known, as it has none: by the name the configuration
+    # gives it, and not at all where the configuration has no such protocol,
+    # as for the `concurrent()` a sentinel given as a list runs under
+    known: frozenset[str] = frozenset()
+    assert step_reports(decision, [record], known, "gate")[0] == "gate"
+    assert step_reports(decision, [record], known)[0] is None
+    assert step_reports(decision, [record])[0] == "gate"
 
 
 def test_a_terminate_no_protocol_returned_names_no_decider() -> None:

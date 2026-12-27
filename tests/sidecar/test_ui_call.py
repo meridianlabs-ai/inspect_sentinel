@@ -29,7 +29,7 @@ from inspect_sentinel.sidecar._ui_api import (
     read_ended,
     read_sample,
 )
-from inspect_sentinel.sidecar._ui_details import instance_paths
+from inspect_sentinel.sidecar._ui_details import instance_paths, top_protocol
 from inspect_sentinel.sidecar._ui_ended import MAX_STEPS, EndedCalls
 from inspect_sentinel.sidecar._ui_models import (
     CallResponse,
@@ -150,6 +150,7 @@ class _Kept:
             # of a handler that judges; a test that hands over records of
             # its own names what it likes
             known=instance_paths(self.handler) if handler is not None else None,
+            top_protocol=top_protocol(self.handler) if handler is not None else None,
             wall=self.clock,
         )
 
@@ -1274,6 +1275,72 @@ def _makes_final(advice: Protocol, *, reworded: bool) -> Protocol:
     return decide
 
 
+@protocol
+def _changes_what_it_was_given(advice: Protocol) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        # the very decision the one it asked returned, changed and returned
+        (given,) = await run_protocols(advice, context, step)
+        decision = given.report
+        decision.action = "reject"
+        decision.message = "from the one above"
+        return decision
+
+    return decide
+
+
+@protocol
+def _unsure() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        return Decision.escalate("unsure")
+
+    return decide
+
+
+def _refusing_what_was_escalated(told: str, wait: float) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep(wait)
+        # a copy of the escalation, which keeps whose it first was
+        return escalations[0].report.model_copy(
+            update={"action": "reject", "message": told}
+        )
+
+    return decide
+
+
+@protocol
+def _enforces() -> Protocol:
+    return _refusing_what_was_escalated("from the slow one", 0.01)
+
+
+@protocol
+def _advises() -> Protocol:
+    return _refusing_what_was_escalated("from the quick one", 0.0)
+
+
+@protocol
+def _asks_two_about_an_escalation(
+    unsure: Protocol, enforce: Protocol, advice: Protocol, *, copied: bool
+) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raised = await run_protocols(unsure, context, step)
+        replies = await run_protocols(
+            [enforce, advice], context, step, escalations=tuple(raised)
+        )
+        strongest = replies.strongest()
+        assert strongest is not None
+        return strongest.report.model_copy() if copied else strongest.report
+
+    return decide
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sentinel", "said", "decided"),
@@ -1346,10 +1413,72 @@ def _makes_final(advice: Protocol, *, reworded: bool) -> Protocol:
             "outer/leaf",
             id="passed up",
         ),
+        # a protocol changes the decision it was given, in place: the one
+        # that returned it let the call go
+        pytest.param(
+            lambda: sequential(
+                {"outer": _changes_what_it_was_given(weather_rule(city="Tokyo"))}
+            ),
+            "from the one above",
+            "outer",
+            id="another's changed in place",
+        ),
+        # two each return a copy of one escalation as a reject, and the
+        # protocol above returns the first configured one's
+        pytest.param(
+            lambda: sequential(
+                {
+                    "asks": _asks_two_about_an_escalation(
+                        _unsure(), _enforces(), _advises(), copied=False
+                    )
+                }
+            ),
+            "from the slow one",
+            "asks/_enforces",
+            id="one of two copies of an escalation",
+        ),
+        # where it returns a copy of its own, nothing recorded says whose it
+        # went with, and none is named
+        pytest.param(
+            lambda: sequential(
+                {
+                    "asks": _asks_two_about_an_escalation(
+                        _unsure(), _enforces(), _advises(), copied=True
+                    )
+                }
+            ),
+            "from the slow one",
+            None,
+            id="a copy of one of two copies",
+        ),
+        # the top protocol's own decision is named as the configuration names
+        # the protocol
+        pytest.param(
+            lambda: concurrent(
+                {
+                    "one": weather_rule("modify", city="Paris"),
+                    "two": weather_rule("modify", city="Paris"),
+                }
+            ),
+            None,
+            "concurrent",
+            id="the top protocol's own",
+        ),
+        # a sentinel given as a list runs under a protocol the configuration
+        # doesn't have, whose name one it does have may share: it isn't named
+        pytest.param(
+            lambda: [
+                concurrent({"inner": weather_rule("modify", city="Paris")}),
+                weather_rule("modify", city="Paris"),
+            ],
+            None,
+            None,
+            id="a top protocol the configuration doesn't have",
+        ),
     ],
 )
 async def test_who_decided_is_whose_decision_the_agent_was_given(
-    sentinel: Callable[[], Protocol], said: str | None, decided: str
+    sentinel: Callable[[], Sentinels], said: str | None, decided: str | None
 ) -> None:
     kept = _Kept(await holding(Handler(sentinel())))
     kept.serve()
@@ -1361,9 +1490,57 @@ async def test_who_decided_is_whose_decision_the_agent_was_given(
     assert isinstance(answered, Refuse)
     assert [
         told
-        for told in ("from the slow one", "from the quick one", "from the final one")
+        for told in (
+            "from the slow one",
+            "from the quick one",
+            "from the final one",
+            "from the one above",
+        )
         if told in answered.message
     ] == ([said] if said is not None else [])
     (row,) = kept.rows()
     (step,) = [step for step in kept.call(row.number).steps if step.action == "reject"]
     assert (row.decided_by, step.decided_by) == (decided, decided)
+
+
+@pytest.mark.anyio
+async def test_a_call_its_eval_ended_names_no_step_that_stopped_it() -> None:
+    judging, ended = anyio.Event(), anyio.Event()
+
+    @protocol
+    def _gate() -> Protocol:
+        async def decide(
+            context: Context, step: BeforeToolCall, escalations: Escalations
+        ) -> Decision | None:
+            if step.call.arguments.get("location") == "Tokyo":
+                return Decision.reject("Tokyo", message="Tokyo is not allowed.")
+            judging.set()
+            await ended.wait()
+            return Decision.proceed()
+
+        return decide
+
+    kept = _Kept(await holding(Handler(sequential({"gate": _gate()}))))
+    kept.serve()
+    handler = kept.handler
+    await handler.request(_from_eval("a", "irid-1"))
+
+    async def replied() -> None:
+        calls = message(weather("Tokyo"), weather("Paris", id="toolu_2"))
+        await handler.reply(reply(calls, id="a"))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(replied)
+        await judging.wait()
+        # the eval ends the sample while the second tool call is judged
+        assert await handler.end_sample("sample_123", "eval_789") == "ended"
+        ended.set()
+
+    (row,) = kept.rows()
+    # the sentinel rejected a step and ended nothing: the call's terminate is
+    # the eval's, and no step of it is what stopped it
+    assert [step.action for step in kept.call(row.number).steps] == [
+        "reject",
+        "proceed",
+    ]
+    assert (row.outcome, row.stopped_at, row.decided_by) == ("terminate", None, None)

@@ -154,12 +154,12 @@ class CallDetail:
                 CallStep(stage, False, None, None, (), None, replaced=True)
             )
 
-    @property
-    def stopped(self) -> tuple[Stage, str | None] | None:
-        """The stage of the step that stopped the call and who decided it: the step the run was ended at, or else the first step rejected. None where there was neither."""
+    def stopped(self, terminated: bool) -> tuple[Stage, str | None] | None:
+        """The stage of the step that stopped the call and who decided it. For a call that ended as a `terminate`, the step the run was ended at, and None where the call has none: the eval ended its sample, or its run was ended at another call, and no step of this one did it. For any other call, the first step rejected, or None where none was."""
         stops = [s for s in (self._request_stop, self._reply_stop) if s is not None]
-        stop = next((s for s in stops if s.ended_run), stops[0] if stops else None)
-        return (stop.stage, stop.decided_by) if stop is not None else None
+        if terminated:
+            stops = [s for s in stops if s.ended_run]
+        return (stops[0].stage, stops[0].decided_by) if stops else None
 
 
 @dataclass(frozen=True)
@@ -212,10 +212,10 @@ class EndedCall:
     """How many steps of it the sentinel rejected, those not kept among them, and none of a reply another took the place of."""
 
     stopped_at: Stage | None = None
-    """The stage of the step the sentinel ended the run at, or else of the first step it rejected; None where it did neither."""
+    """For a call that ended as a `terminate`, the stage of the step the sentinel ended the run at; for any other, of the first step it rejected. None where the call has no such step, as a call its eval ended."""
 
     stopped_by: str | None = None
-    """Who decided the step `stopped_at` names: the path of the first protocol that returned that decision, or its name for the sentinel's top protocol; None where there is no such step or none returned it."""
+    """Who decided the step `stopped_at` names, as a step's `decided_by`; None where there is no such step or it names none."""
 
     top_score: float | None = None
     """The highest finite score any monitor gave any step of it, those not kept among them; None where none gave one."""
@@ -239,6 +239,7 @@ class EndedCalls:
         | None = None,
         sample_of: Callable[[InspectSample], int | None] | None = None,
         known: Collection[str] | None = None,
+        top_protocol: str | None = None,
         wall: Callable[[], float] = time.time,
         since: float | None = None,
     ) -> None:
@@ -249,10 +250,12 @@ class EndedCalls:
             session_of: Gives the number of the session a call's run and sample are of, where it is kept, or None to keep no call's session. It is asked as the call is kept, after the call was counted under its session, so the session is there to find.
             sample_of: Gives the number of a sample's row, where it is kept, or None to keep no call's sample. It is asked as the call is kept, after the call was counted under its sample.
             known: The path of each monitor and protocol of the configured sentinel, so that a step names no other: a protocol may run one under a name it makes from the request it is judging. None to keep any path that was recorded.
+            top_protocol: With `known`, the name the configuration gives the sentinel's top protocol, or None where the configuration has no such protocol, so that a step names it only where the configuration does.
             wall: The wall clock, in seconds since the epoch.
             since: When keeping began, where the caller read the clock itself so that all it keeps began at one instant; None to read it now.
         """
         self._known = known
+        self._top_protocol = top_protocol
         self._session_of = session_of
         self._sample_of = sample_of
         self._wall = wall
@@ -303,7 +306,10 @@ class EndedCalls:
         detail.judged += 1
         decided = _action(decision.action if decision is not None else None)
         decided_by, monitors, top = step_reports(
-            decision if decided is not None else None, records, self._known
+            decision if decided is not None else None,
+            records,
+            self._known,
+            self._top_protocol,
         )
         # counted of every step, one past `MAX_STEPS` too, so the call's row
         # in the list is right however many steps it had
@@ -364,7 +370,7 @@ class EndedCalls:
             steps_begun += 1
             if len(steps) < MAX_STEPS:
                 steps.append(CallStep(begun.stage, False, None, None, (), None))
-        stopped = detail.stopped if detail is not None else None
+        stopped = detail.stopped(decided == "terminate") if detail is not None else None
         self._kept.append(
             EndedCall(
                 number=self._total,

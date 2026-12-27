@@ -35,6 +35,7 @@ from inspect_sentinel.sidecar import (
 )
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._host import RunHost
+from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
 from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
 from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._ui import built_app, ui_app
@@ -1609,7 +1610,23 @@ def _kept(state: MemoryState) -> dict[str, object]:
         for store in (state._runs, state._ended)
         for key, (_, run) in store._kept.items()
     ]
-    kept["tasks"] = (sorted(state._tasks), dict(state._pinned_tasks))
+    kept["tasks"] = (
+        [
+            (
+                key,
+                used,
+                expiry,
+                sorted(map(str, task.sample_ids)),
+                sorted(map(str, task.samples)),
+                {str(id): sorted(runs) for id, runs in task.runs.items()},
+                sorted(map(str, task.freed)),
+                sorted(map(str, task.until_expiry)),
+                (task.changed, task.held, task.in_progress),
+            )
+            for key, (used, expiry, task) in state._tasks.items()
+        ],
+        dict(state._pinned_tasks),
+    )
     return kept
 
 
@@ -1649,7 +1666,22 @@ async def _judged(
     def answered(id: str, city: str = "Paris") -> Reply:
         return reply(message(weather(city)), id=id)
 
+    task = TaskRegistration.model_validate(
+        {
+            "task": "philadelphia",
+            "sample_ids": ["one", "two", "three", "four"],
+            "epochs": 2,
+        }
+    )
+    facts = SampleFacts(sample_id="one", sample_input="What is the weather?")
     steps: list[tuple[float, Callable[[], Awaitable[object]]]] = [
+        (0, lambda: handler.register_task("eval_789", task)),
+        (
+            0,
+            lambda: handler.complete_registration(
+                "eval_789", "philadelphia", facts, "one"
+            ),
+        ),
         (0, lambda: handler.request(sent("a", "one"))),
         (0, lambda: handler.request(sent("idle", "three"))),
         (1, lambda: handler.reply(answered("a"))),
@@ -1663,7 +1695,8 @@ async def _judged(
         (12, lambda: handler.request(sent("late", "three"))),
         (12, lambda: handler.reply(answered("d", "Tokyo"))),
         (12, lambda: handler.request(sent("e", "one", 2))),
-        (13, lambda: handler.end_sample("one", "eval_789")),
+        # which frees what the registration held of the sample
+        (13, lambda: handler.end_sample("one", "eval_789", "philadelphia")),
         (13, lambda: handler.request(sent("f", "one", 3))),
         (13, lambda: handler.reply(answered("c3"))),
         (14, lambda: handler.end_sample("two", "eval_789")),
@@ -1676,7 +1709,7 @@ async def _judged(
         course.append((await step(), _kept(state)))
         if client is not None:
             for path in API:
-                assert (await client.get(path, headers=SIGNED_IN)).status_code < 500
+                assert (await client.get(path, headers=SIGNED_IN)).status_code == 200
     if client is not None:
         await client.aclose()
     return course

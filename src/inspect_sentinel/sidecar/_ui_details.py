@@ -146,6 +146,14 @@ def instance_paths(handler: Handler) -> frozenset[str]:
     return frozenset(paths)
 
 
+def top_protocol(handler: Handler) -> str | None:
+    """The name the sentinel tree of `/api/configuration` gives the running sentinel's top protocol, or None where the top protocol is no node of that tree: a sentinel given as a list, a mapping or a monitor runs under a `concurrent()` of the runner's own."""
+    given = handler.sentinel
+    if not _given_root(given):
+        return None
+    return registry_unqualified_name(registry_info(given))
+
+
 def _instance_paths(instance: object, path: str, paths: set[str]) -> None:
     if path:
         paths.add(path)

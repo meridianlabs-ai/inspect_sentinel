@@ -942,10 +942,10 @@ class EndedCall(BaseModel):
     """How many steps of the call the sentinel rejected, counting any past the 32 the call's page shows."""
 
     stopped_at: StageName | None
-    """The stage of the step the sentinel ended the run at, or else of the first step it rejected. None for a call with no such step."""
+    """For a call that ended as a `terminate`, the stage of the step the sentinel ended the run at, and None where no step of the call did, as where its eval ended the sample. For any other call, the stage of the first step the sentinel rejected, and None where it rejected none."""
 
     decided_by: str | None
-    """Who decided the step `stopped_at` names: the path of the protocol whose decision the sentinel used, or its name for the sentinel's top protocol, which has no path. None with no such step, and where no protocol's decision was used."""
+    """Who decided the step `stopped_at` names: the path of the protocol whose decision the sentinel used, or the name the configuration gives the sentinel's top protocol, which has no path. None with no such step, where no protocol's decision was used, and where what was recorded doesn't say which protocol's it was or the protocol is none the configuration has."""
 
     top_score: float | None
     """The highest score any monitor gave any step of the call: a monitor's `suspicion`, or a structured one's highest dimension. None where no monitor gave a finite score."""
@@ -1027,7 +1027,7 @@ class CallStep(BaseModel):
     """The action of the step's decision. None for a step not judged, and for one no protocol decided."""
 
     decided_by: str | None
-    """The path of the protocol whose decision the sentinel used at the step, or its name for the sentinel's top protocol, which has no path. None where no protocol's decision was used."""
+    """The path of the protocol whose decision the sentinel used at the step, or the name the configuration gives the sentinel's top protocol, which has no path. None where no protocol's decision was used, and where what was recorded doesn't say which protocol's it was or the protocol is none the configuration has."""
 
     monitors: list[MonitorScoreInfo]
     """The monitors that reported on the step, in the order they reported, 20 at most."""

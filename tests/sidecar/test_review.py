@@ -5706,4 +5706,6 @@ async def test_the_health_ui_changes_nothing_of_a_call_judged_past_its_runs_expi
             assert (await _result(client, until="decided"))["outcome"] == "terminate"
             # the sample's next request is refused, as the person decided
             later = await handler.request(_from_eval("y", "irid-2"))
+            # for its run having been ended (400), and not as busy (429)
             assert isinstance(later, Refuse)
+            assert later.status == 400

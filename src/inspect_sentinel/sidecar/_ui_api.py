@@ -943,6 +943,7 @@ def task_routes(
         return eval_pages.read(
             number,
             found.registered,
+            evals.sample_ids(number, found.registered),
             lambda: _written(read_eval_task(evals, kept, number, since)),
         )
 

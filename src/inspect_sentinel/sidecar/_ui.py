@@ -47,7 +47,7 @@ from ._ui_auth import (
 )
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
-from ._ui_details import instance_paths, monitor_rows
+from ._ui_details import instance_paths, monitor_rows, top_protocol
 from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, ConfigurationResponse
@@ -251,6 +251,7 @@ def ui_app(
         session_of=sessions.number_of,
         sample_of=seen.number_of,
         known=instance_paths(handler),
+        top_protocol=top_protocol(handler),
         since=began,
     )
     handler.keep_ended(ended)

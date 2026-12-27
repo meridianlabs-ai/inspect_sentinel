@@ -287,17 +287,25 @@ class Sessions:
                     epochs=task.registered.registration.epochs,
                 )
                 self._kept[kind][key] = seen
-            if seen.from_file:
-                # looked up, so that it takes no longer however many evals
-                # have a call awaiting its reply
-                whose = self._evals.get(key)
-                in_progress = (
-                    awaiting_reply.tasks.get(whose, 0) if whose is not None else 0
-                )
-            else:
-                in_progress = task.registered.in_progress if task is not None else 0
+            in_progress = self._in_progress(key, seen, task, awaiting_reply)
             rows.append(SessionRow(seen, in_progress, registered=task is not None))
         return rows
+
+    def _in_progress(
+        self,
+        key: str,
+        seen: SeenSession,
+        task: KeptTask | None,
+        awaiting_reply: HeldCounts,
+    ) -> int:
+        if seen.kind == "agent":
+            return awaiting_reply.runs.get(key, 0)
+        if seen.from_file:
+            # looked up, so that it takes no longer however many evals
+            # have a call awaiting its reply
+            whose = self._evals.get(key)
+            return awaiting_reply.tasks.get(whose, 0) if whose is not None else 0
+        return task.registered.in_progress if task is not None else 0
 
     def find(
         self,
@@ -404,23 +412,31 @@ class Sessions:
             if kind == "eval":
                 held = kept_tasks()
             awaiting_reply = held_counts()
+        registered = self._digests.read(held) if kind == "eval" else {}
         while len(kept) > self._capacity:
             # the newest is the one just kept or counted, and stays
             newest = next(reversed(kept))
-            rows = [
-                (key, row)
-                for key, row in zip(
-                    list(kept), self._rows(kind, held, awaiting_reply), strict=True
-                )
-                if key != newest
-            ]
-            key, row = min(
-                rows,
-                key=lambda found: (found[1].standing, _last_active(found[1].seen)),
-            )
-            del kept[key]
+            # Only what the choice is made by is worked out: how much the
+            # server still holds of each (`SessionRow.standing`) and when it
+            # last had a call. No row is built and no session is written
+            # to, as this runs where a call ends.
+            chosen: tuple[tuple[int, tuple[float, int]], str] | None = None
+            for key, seen in kept.items():
+                if key == newest:
+                    continue
+                task = registered.get(key)
+                if self._in_progress(key, seen, task, awaiting_reply) > 0:
+                    standing = 2
+                else:
+                    standing = 1 if task is not None else 0
+                order = (standing, _last_active(seen))
+                if chosen is None or order < chosen[0]:
+                    chosen = (order, key)
+            if chosen is None:
+                return
+            key = chosen[1]
+            self._taken.append(kept.pop(key).number)
             self._evals.pop(key, None)
-            self._taken.append(row.seen.number)
 
 
 def _last_active(seen: SeenSession) -> tuple[float, int]:

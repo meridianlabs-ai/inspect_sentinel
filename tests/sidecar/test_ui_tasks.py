@@ -675,6 +675,51 @@ async def test_a_task_page_asked_for_again_is_answered_without_being_made_again(
     assert (unchanged, last) == (more, [])
 
 
+@pytest.mark.anyio
+async def test_a_task_page_is_made_again_only_for_a_sample_it_lists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_sentinel.sidecar import _ui_api
+
+    made: list[str] = []
+    written = _ui_api.wire_json
+
+    def wrote(content: object) -> str:
+        made.append("written")
+        return written(content)
+
+    monkeypatch.setattr(_ui_api, "wire_json", wrote)
+    # one sample more than the page lists
+    kept = _kept("eval-one", "weather", list(range(MAX_SAMPLES + 1)))
+    registered = kept.registered
+    app = Starlette(routes=task_routes(_tasks(), lambda: [kept]))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+
+        async def read() -> tuple[bytes, int]:
+            made.clear()
+            answered = await client.get(f"{API_PREFIX}/eval-task?number=1")
+            return answered.content, len(made)
+
+        first, _ = await read()
+        # the facts of a sample the page doesn't list are kept, and freed
+        registered.complete(_sample(MAX_SAMPLES), "run-unlisted")
+        kept_unlisted = await read()
+        registered.end("run-unlisted")
+        freed_unlisted = await read()
+        # and those of one it lists
+        registered.complete(_sample(3, sample_input="listed"), "run-listed")
+        listed, listed_made = await read()
+        again = await read()
+        registered.end("run-listed")
+        freed, freed_made = await read()
+
+    assert (kept_unlisted, freed_unlisted) == ((first, 0), (first, 0))
+    assert (listed != first, listed_made, again) == (True, 1, (listed, 0))
+    assert (freed, freed_made) == (first, 1)
+
+
 def test_a_page_is_kept_made_only_while_its_registration_is() -> None:
     pages = KeptPages(capacity=2)
     made: list[int] = []
@@ -691,19 +736,19 @@ def test_a_page_is_kept_made_only_while_its_registration_is() -> None:
         for number in [1, 2, 3]
     }
     for number in [1, 2, 1, 2]:
-        assert pages.read(number, held[number], make(number)) == b"%d" % number
+        assert pages.read(number, held[number], [], make(number)) == b"%d" % number
     assert (made, len(pages)) == ([1, 2], 2)
 
     # no more are kept than the most: the one asked for longest ago makes way
-    pages.read(1, held[1], make(1))
-    pages.read(3, held[3], make(3))
+    pages.read(1, held[1], [], make(1))
+    pages.read(3, held[3], [], make(3))
     assert (made, len(pages)) == ([1, 2, 3], 2)
-    pages.read(2, held[2], make(2))
+    pages.read(2, held[2], [], make(2))
     assert made == [1, 2, 3, 2]
 
     # another registration under the number is read for itself
     replaced = _kept("eval-one", "task-2", []).registered
-    pages.read(2, replaced, make(2))
+    pages.read(2, replaced, [], make(2))
     assert made == [1, 2, 3, 2, 2]
 
     # one the server no longer holds is let go of without being asked for

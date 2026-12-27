@@ -842,6 +842,9 @@ class Record:
     fetches: tuple[Fetched, ...] = ()
     """The calls its function made through `Host.fetch`, in the order made, as the runner hands them over with the first record of the function's run. An `abstained` record always has at least one."""
 
+    action: str | None = None
+    """The action of the decision in `detail` as it was when recorded, which a protocol above may since have changed on the decision itself. None for a record of no decision."""
+
 
 class ListRecorder:
     """Keeps what the runner records, in order, each with when its monitor or protocol ran, as the runner timed it."""
@@ -942,5 +945,8 @@ class ListRecorder:
                 completed=times.completed.timestamp() if times is not None else None,
                 working_time=times.working_time if times is not None else None,
                 fetches=times.fetches if times is not None else (),
+                action=detail.report.action
+                if isinstance(detail, Reported) and isinstance(detail.report, Decision)
+                else None,
             )
         )

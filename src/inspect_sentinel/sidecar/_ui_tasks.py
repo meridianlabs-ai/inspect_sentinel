@@ -6,6 +6,7 @@ import re
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Sized
+from dataclasses import dataclass
 from typing import Any, Final, Generic, TypeVar, cast
 
 from inspect_ai.model import ChatMessage
@@ -182,8 +183,9 @@ def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
             while name in plain:
                 # two keys with one text, as 1 and "1": the later is marked,
                 # so neither value takes the other's place
-                name = f"{name} ({type(key).__name__})"
-                budget.take(len(name))
+                mark = f" ({type(key).__name__})"
+                name += mark
+                budget.take(len(mark))
             plain[name] = _plain(each, budget, depth + 1)
         return plain
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -573,50 +575,84 @@ MAX_KEPT_PAGES: Final = 8
 """The most pages of tasks evals registered that are kept made."""
 
 
+@dataclass
+class _KeptPage:
+    registered: weakref.ReferenceType[RegisteredTask]
+    changed: int
+    page: bytes
+    # what the page shows of the registration's samples: how many it has,
+    # those listed, and the facts held of each as the page was made
+    total: int
+    listed: tuple[str | int, ...]
+    facts: tuple[weakref.ReferenceType[SampleFacts] | None, ...]
+
+    def shows(self, registered: RegisteredTask, listed: Sequence[str | int]) -> bool:
+        if len(registered.sample_ids) != self.total or tuple(listed) != self.listed:
+            return False
+        for id, kept in zip(self.listed, self.facts, strict=True):
+            now = registered.samples.get(id)
+            if kept is None:
+                if now is not None:
+                    return False
+            elif now is None or kept() is not now:
+                return False
+        return True
+
+
 class KeptPages:
     """The pages of the tasks evals registered, kept as they are sent, so that a page asked for again, as an open page is every few seconds, takes no work that grows with the task's samples.
 
-    A page is kept under its task's number for as long as the server holds the registration it was made from with the facts of its samples unchanged (`RegisteredTask.changed`), and is let go of as that registration is: it holds no registration in memory. No more than `capacity` are kept, the one asked for longest ago making way.
+    A page is kept under its task's number for as long as the server holds the registration it was made from with what the page shows of its samples unchanged, and is let go of as that registration is: it holds no registration in memory, and no sample's facts. Where the facts held of a sample changed since (`RegisteredTask.changed`), the page is made again only if the sample is one it lists, or the count of the task's samples changed: finding that out is a lookup for each sample listed, `MAX_SAMPLES` at most, and is done once for each such change. No more than `capacity` are kept, the one asked for longest ago making way.
     """
 
     def __init__(self, capacity: int = MAX_KEPT_PAGES) -> None:
         self._capacity = capacity
-        self._pages: OrderedDict[
-            int, tuple[weakref.ReferenceType[RegisteredTask], int, bytes]
-        ] = OrderedDict()
+        self._pages: OrderedDict[int, _KeptPage] = OrderedDict()
 
     def __len__(self) -> int:
         return len(self._pages)
 
     def read(
-        self, number: int, registered: RegisteredTask, make: Callable[[], bytes]
+        self,
+        number: int,
+        registered: RegisteredTask,
+        listed: Sequence[str | int],
+        make: Callable[[], bytes],
     ) -> bytes:
-        """The page of a task, made with `make` only where the one kept isn't of this registration as it is now.
+        """The page of a task, made with `make` only where the one kept doesn't show this registration as it is now.
 
         Args:
             number: The task's number.
             registered: The task's registration, as the server holds it now.
+            listed: The samples the page lists, in its order.
             make: Makes the page, as the bytes sent.
         """
         kept = self._pages.get(number)
-        if (
-            kept is not None
-            and kept[0]() is registered
-            and kept[1] == registered.changed
-        ):
-            self._pages.move_to_end(number)
-            return kept[2]
+        if kept is not None and kept.registered() is registered:
+            if kept.changed != registered.changed and kept.shows(registered, listed):
+                # a sample the page doesn't list changed
+                kept.changed = registered.changed
+            if kept.changed == registered.changed:
+                self._pages.move_to_end(number)
+                return kept.page
         # read before the page is made, so that a change made meanwhile, were
         # there ever one, makes it again
         changed = registered.changed
+        total = len(registered.sample_ids)
+        facts = tuple(
+            weakref.ref(found) if found is not None else None
+            for found in (registered.samples.get(id) for id in listed)
+        )
         page = make()
 
         def gone(of: weakref.ReferenceType[RegisteredTask]) -> None:
             now = self._pages.get(number)
-            if now is not None and now[0] is of:
+            if now is not None and now.registered is of:
                 del self._pages[number]
 
-        self._pages[number] = (weakref.ref(registered, gone), changed, page)
+        self._pages[number] = _KeptPage(
+            weakref.ref(registered, gone), changed, page, total, tuple(listed), facts
+        )
         self._pages.move_to_end(number)
         while len(self._pages) > self._capacity:
             self._pages.popitem(last=False)

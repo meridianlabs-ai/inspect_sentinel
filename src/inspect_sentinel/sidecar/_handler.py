@@ -972,7 +972,7 @@ class Handler:
         return self._tasks, self._state.kept_tasks()
 
     def calls_awaiting_reply(self) -> HeldCounts:
-        """How many calls await their reply from the provider now, for the health UI: by the run of each that no eval names, and by the eval and task of each that one does. Reading them renews nothing, waits for nothing, holds up no call, and takes no longer however many there are."""
+        """How many calls await their reply from the provider now, for the health UI: by the run of each that no eval names, and by the eval and task of each that one does. Reading them renews nothing, waits for nothing and holds up no call. It takes no longer however many await a reply, but for dropping those past their expiry, which is work once for each such call, done here or by whatever next asks for it."""
         return self._state.held_counts()
 
     def count_calls(self, counts: CallCounts) -> None:
