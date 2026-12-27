@@ -582,7 +582,7 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         str(generate),
         "lets_settings_through",
         "mockllm/model",
-        "https://endpoint-host.internal/v1/${CLASSIFIER_PATH}?query=endpoint-query",
+        "https://endpoint-host.internal/v1/${CLASSIFIER_PATH}?query=…",
         "x-literal",
         # the settings for every judge model that are limits, and header names
         '"timeout","value":61',
@@ -603,6 +603,7 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         EVAL_TOKEN,
         ENDPOINT_KEY,
         "url-variable-marker",
+        "endpoint-query",
         "literal-header-marker",
         "role-config-marker",
         "x-role",

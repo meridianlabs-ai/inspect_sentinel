@@ -19,6 +19,7 @@ from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall
 from .._types import Group
 from ._handler import Handler
 from ._host import SidecarHost, model_role_option
+from ._registration import host_and_name
 from ._ui_models import (
     EndpointInfo,
     GenerateSettingInfo,
@@ -106,16 +107,18 @@ _URL: Final = re.compile(r"(?:[A-Za-z][\w+.-]*::)*[A-Za-z][\w+.-]*://")
 
 
 def without_credentials(text: str) -> str:
-    """A location as the health UI shows it. Of one that is or ends in a URL, or a chain of them (`simplecache::https://host/folder/file`), only what can't hold a credential is shown: the scheme, the host and the file's name, without a user and password, the folders of its path, a query or a fragment. Anything else is as given."""
+    """A location as the health UI shows it. Of one that is or ends in a URL, or a chain of them (`simplecache::https://host/folder/file`), only what can't hold a credential is shown: the scheme, the host and the file's name, without a user and password, the folders of its path, a query or a fragment. One that can't be read without a risk of showing a credential (an `@` after a `?` or a `#`) is shown as its scheme alone. Anything else is as given."""
+    if "://" not in text:
+        return text
     found = _URL.search(text)
     if found is None:
         return text
     # all after the last `@` is the host and path, as a loader reads it, so a
-    # password that holds an `@`, a `/`, a `?`, a `#` or a space goes with the
-    # user. The query and the fragment are cut after that, not before
-    rest = re.split(r"[?#]", text[found.end() :].rpartition("@")[2], maxsplit=1)[0]
-    host, _, path = rest.partition("/")
-    name = path.rstrip("/").rpartition("/")[2]
+    # password that holds an `@`, a `/` or a space goes with the user
+    read = host_and_name(text[found.end() :])
+    if read is None:
+        return f"{text[: found.end()]}{HIDDEN}"
+    host, name = read
     return (
         f"{text[: found.end()]}{host}/{name}"
         if name
@@ -444,9 +447,32 @@ def _generate_setting(key: str, value: Any) -> GenerateSettingInfo:
     return GenerateSettingInfo(key=key, value=None, withheld=True)
 
 
+_REFERENCE: Final = re.compile(r"\$\{\w+\}")
+# a value that only names an environment variable
+
+
+def without_query_values(url: str) -> str:
+    """An endpoint's URL as the health UI shows it: as written up to its query, then each parameter of the query by name with its value hidden (`?api-version=…&key=…`), as a key may be written there. A value that only names an environment variable (`${NAME}`) is shown, as nothing of the variable is in it. A parameter with no `=` is hidden whole, and a fragment is dropped."""
+    base, asked, query = url.partition("#")[0].partition("?")
+    if not asked:
+        return base
+    shown: list[str] = []
+    for parameter in query.split("&"):
+        name, given, value = parameter.partition("=")
+        if not given:
+            shown.append(HIDDEN if parameter else "")
+        elif _REFERENCE.fullmatch(value):
+            shown.append(parameter)
+        else:
+            shown.append(f"{name}={HIDDEN}")
+    return f"{base}?{'&'.join(shown)}"
+
+
 def read_endpoints(start: Mapping[str, Any]) -> list[EndpointInfo]:
     endpoints: dict[str, dict[str, Any]] = start.get("endpoints", {})
     return [
-        EndpointInfo.model_validate({"name": name, **described})
+        EndpointInfo.model_validate(
+            {"name": name, **described, "url": without_query_values(described["url"])}
+        )
         for name, described in endpoints.items()
     ]

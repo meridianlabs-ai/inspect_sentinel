@@ -299,7 +299,7 @@ class EndpointInfo(BaseModel):
     name: str
 
     url: str
-    """The URL as written, before `${NAME}` is replaced."""
+    """The URL as written, before `${NAME}` is replaced, with the value of each parameter of its query hidden (`?key=…`) unless it only names an environment variable."""
 
     methods: list[str]
     timeout: float

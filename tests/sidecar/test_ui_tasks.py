@@ -1532,15 +1532,40 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
             "test.yaml",
         ),
         # or a `?` or a `#`, which doesn't begin the query there
+        # an `@` or a link after a `?` or a `#` is a password that holds
+        # one, or a query that holds an `@` or a link: all of it is hidden
+        ("https://user:pa?SECRET@files.example/suite/test.yaml", "https://…", "…"),
+        ("simplecache::https://user:pa#SECRET@files.example/test.yaml", "…", "…"),
         (
-            "https://user:pa?ss@files.example/suite/test.yaml?sig=EXAMPLE",
+            "https://files.example/suite/test.yaml?email=sam@example.org&token=SECRET",
+            "https://…",
+            "…",
+        ),
+        (
+            "https://files.example/suite/test.yaml?next=::https://SECRET/x",
+            "https://…",
+            "…",
+        ),
+        (
+            "sftp://user:pa#SECRET@h1/dir/a.zip::https://u2:p2@h2/b/c.yaml",
+            "sftp://…",
+            "…",
+        ),
+        # a password that holds `://` or `::` goes with the user
+        (
+            "https://user:pa://SECRET@files.example/suite/test.yaml",
             "https://files.example/test.yaml",
             "test.yaml",
         ),
         (
-            "simplecache::https://user:pa#ss@files.example/suite/test.yaml",
+            "https://user:pa::SECRET@files.example/suite/test.yaml",
             "https://files.example/test.yaml",
             "test.yaml",
+        ),
+        (
+            "https://files.example/SECRETFOLDER/",
+            "https://files.example",
+            "files.example",
         ),
         # a folder of the path may be a credential, as a link made to share
         (

@@ -20,7 +20,11 @@ from inspect_sentinel._types import Monitor
 from inspect_sentinel.sidecar import Handler, SidecarHost, _host, _serve
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._serve import apps, serve, serve_command
-from inspect_sentinel.sidecar._ui_details import HIDDEN, shown_command_line
+from inspect_sentinel.sidecar._ui_details import (
+    HIDDEN,
+    read_endpoints,
+    shown_command_line,
+)
 from tests.sidecar._traffic import weather_rule
 from tests.sidecar.test_ui_settings import _get, _served, served_ui
 
@@ -311,9 +315,21 @@ def test_a_value_that_can_hold_settings_is_hidden_on_the_command_line(
         # a password a loader reads up to the last `@`, whatever it holds
         ("https://sam@example.org:SECRET@host/b.yaml", "https://host/b.yaml"),
         ("https://user:p@ss/W ORD@host/b.yaml", "https://host/b.yaml"),
-        ("https://user:pa?ss@host/a/b.yaml", "https://host/b.yaml"),
-        ("https://user:pa#ss@host/a/b.yaml?token=T", "https://host/b.yaml"),
-        ("m=mockllm/https://u:p?x@host/y", "m=mockllm/https://host/y"),
+        # an `@` after a `?` or a `#` is a password that holds one or a query
+        # that holds an `@`: either reading shows part of the other's secret,
+        # so only the scheme is shown
+        ("https://user:pa?SECRET@host/a/b.yaml", "https://…"),
+        ("https://user:pa#SECRET@host/a/b.yaml?token=T", "https://…"),
+        ("m=mockllm/https://u:p?SECRET@host/y", "m=mockllm/https://…"),
+        ("https://host/a/b.yaml?email=sam@example.org&token=SECRET", "https://…"),
+        ("https://host/a/b.yaml?next=a@b/c/SECRET", "https://…"),
+        ("https://host/a/b.yaml#sam@example.org&token=SECRET", "https://…"),
+        (
+            "simplecache::s3://bucket/b.yaml?c=sa@proj/x&sig=SECRET",
+            "simplecache::s3://…",
+        ),
+        # a folder is never the file's name
+        ("https://host/SECRETFOLDER/", "https://host"),
         ("https://user:pass@host", "https://host"),
         # a URL inside a longer value, as a model's name may hold
         (
@@ -462,3 +478,44 @@ def test_params_that_json_cant_hold_are_sent_as_the_start_entry_writes_them() ->
     [odd, _] = answered["sentinel"]
     assert odd["params"] == recorded["params"]
     assert odd["params"]["limit"] is None
+
+
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        ("https://policy.internal/v1/${ENV}", "https://policy.internal/v1/${ENV}"),
+        (
+            "https://api.example/v1/check?api-version=2024-06&key=SECRET",
+            "https://api.example/v1/check?api-version=…&key=…",
+        ),
+        # a value that only names a variable holds nothing of it
+        (
+            "https://api.example/check?key=${API_KEY}&tenant=acme-${ENV}",
+            "https://api.example/check?key=${API_KEY}&tenant=…",
+        ),
+        # a parameter with no `=` may be the key itself; a fragment goes
+        ("https://api.example/check?SECRET#part", "https://api.example/check?…"),
+        (
+            "https://api.example/check?a=1&&b==2#x=SECRET",
+            "https://api.example/check?a=…&&b=…",
+        ),
+        ("https://api.example/check?", "https://api.example/check?"),
+        ("https://api.example/check#frag?key=SECRET", "https://api.example/check"),
+    ],
+)
+def test_an_endpoint_is_shown_with_the_values_of_its_query_hidden(
+    written: str, shown: str
+) -> None:
+    described = {
+        "url": written,
+        "methods": ["GET"],
+        "timeout": 5.0,
+        "max_retries": 0,
+        "idempotent": True,
+        "headers": [],
+    }
+
+    [endpoint] = read_endpoints({"endpoints": {"check": described}})
+
+    assert endpoint.url == shown
+    assert "SECRET" not in endpoint.url

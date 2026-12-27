@@ -354,43 +354,63 @@ _TASKS_FILES = frozenset({".yaml", ".yml", ".json"})
 _CUT = re.compile(r"[?#]")
 # where a URL's query or fragment begins
 
+_LINK = re.compile(r"(?:^|::)([A-Za-z][\w+.-]*)://")
+# a URL's scheme, at the start or as a link of a chain
+
+HIDDEN_LOCATION = "…"
+# shown in place of what can't be read without a risk of showing a credential
+
+
+def host_and_name(rest: str) -> tuple[str, str] | None:
+    """The host and the file's name of a URL, given all that follows its `scheme://`: what follows the last `@`, up to the query or fragment, without the folders of the path. None where an `@` follows a `?` or a `#`: that is a password holding one or a query holding an `@`, which can't be told apart, and either reading would show part of the other's secret."""
+    cut = _CUT.search(rest)
+    end = cut.start() if cut else len(rest)
+    if rest.rfind("@") > end:
+        return None
+    host, _, path = rest[:end].rpartition("@")[2].partition("/")
+    return host, path.rpartition("/")[2]
+
 
 def _file_location(path: str | Path) -> str:
     # a local file's absolute path. Of anything else, as a URL or a chain of
     # them (`simplecache::https://host/folder/file`), only what can't hold a
     # credential: the scheme and host the file is read from and the file's
     # name, without a user and password, the folders of its path, a query or
-    # a fragment. One whose host can't be told is its file's name alone
+    # a fragment. One whose host can't be told is its file's name alone, and
+    # one that can't be read without a risk of showing a credential is hidden
     text = str(path)
     if "://" not in text and "::" not in text:
         return os.path.abspath(path)
-    # all up to the last `@` is a user and password, whatever it holds (a
-    # `?` or a `#` too), and goes first, the scheme before it kept
-    before, at, after = text.rpartition("@")
-    scheme_end = before.rfind("://")
-    if at and scheme_end >= 0:
-        text = f"{before[: scheme_end + 3]}{after}"
-    # all from the first `?` or `#` goes before the chain is read, as a
-    # query may hold `::` too
-    last = _CUT.split(text, maxsplit=1)[0].split("::")[-1]
-    # the host and the file's name are read after the last `@`: a password
-    # may hold a `/`, which would otherwise end the host there
-    scheme, found, rest = last.partition("://")
-    if found:
-        last = f"{scheme}://{rest.rpartition('@')[2]}"
-    name = last.rstrip("/").rpartition("/")[2].rpartition("@")[2]
+    links = list(_LINK.finditer(text))
+    cut = _CUT.search(text)
+    end = cut.start() if cut else len(text)
+    # an `@` or a link after a `?` or a `#` is a password that holds one, or
+    # a query that holds an `@` or a link: nothing of it is safe to show
+    at = text.rfind("@")
+    if at > end or any(link.start() >= end for link in links):
+        first = links[0] if links and links[0].start() == 0 else None
+        return f"{first.group(1)}://{HIDDEN_LOCATION}" if first else HIDDEN_LOCATION
+    body = text[:end]
+    if at >= 0:
+        # all up to the last `@` is a user and password, whatever it holds;
+        # the scheme is the last link's before it
+        before = [link for link in links if link.end() <= at]
+        scheme = before[-1].group(1) if before else None
+        rest = body[at + 1 :]
+    else:
+        last = body.split("::")[-1]
+        found = _LINK.match(last)
+        scheme = found.group(1) if found else None
+        rest = last[found.end() :] if found else last
+    host, _, folders = rest.partition("/")
+    name = (folders if scheme else rest).rpartition("/")[2]
+    if scheme is None or not host:
+        return name
     try:
-        parts = urlsplit(last)
-        host = parts.netloc.rpartition("@")[2]
+        urlsplit(f"{scheme}://{host}")
     except ValueError:
         return name
-    if not parts.scheme or "://" not in last or not host:
-        return name
-    return (
-        f"{parts.scheme}://{host}/{name}"
-        if parts.path.strip("/")
-        else f"{parts.scheme}://{host}"
-    )
+    return f"{scheme}://{host}/{name}" if name else f"{scheme}://{host}"
 
 
 def read_tasks_file(path: str | Path) -> dict[str, FileTask]:
