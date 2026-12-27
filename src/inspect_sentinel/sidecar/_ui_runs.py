@@ -10,7 +10,10 @@ from typing import Final, Literal, Protocol
 from .._context import InspectSample
 from ._ui_calls import CallMark, call_mark
 from ._ui_steps import plain_id
-from ._ui_tasks import task_name
+from ._ui_tasks import bounded_text, task_name
+
+MAX_ID_DIGITS: Final = 128
+"""The most characters an id may have to be listed, and the most digits of a whole number read as they are."""
 
 MAX_RUNS: Final = 500
 """How many samples are kept: those whose calls ended latest, the one longest without a call making way for each new one."""
@@ -136,6 +139,7 @@ class SeenSamples:
         # the samples an eval ended before any call of theirs was counted, by
         # the digest of their uuid and eval, the oldest making way
         self._ended_early: OrderedDict[str, None] = OrderedDict()
+        self._begun: OrderedDict[str, str] = OrderedDict()
 
     @property
     def since(self) -> float:
@@ -202,10 +206,13 @@ class SeenSamples:
         now = self._wall()
         if kept is None:
             self._total += 1
-            run_digest = _run_digest(sample)
-            ended_early = run_digest in self._ended_early
-            if ended_early:
-                del self._ended_early[run_digest]
+            # ended early as this sample, or as its run where the server
+            # couldn't tell which sample the run was of
+            ended_early = False
+            for early in (key, _run_digest(sample)):
+                if early in self._ended_early:
+                    del self._ended_early[early]
+                    ended_early = True
             kept = SeenSample(
                 number=self._total,
                 session=session,
@@ -224,6 +231,10 @@ class SeenSamples:
                 state="finished" if ended_early else "open",
             )
         state: RunState = kept.state
+        if state != "finished" and sample.attempt_number > kept.attempt:
+            # a later attempt begins open: what the sentinel did to an
+            # earlier one is not this one's
+            state = "open"
         # an earlier attempt's call that ends late says nothing of the latest
         if state != "finished" and sample.attempt_number >= kept.attempt:
             if outcome != "terminate":
@@ -256,6 +267,20 @@ class SeenSamples:
         for key in [key for key, seen in self._kept.items() if seen.session in taken]:
             del self._kept[key]
 
+    def began(self, sample: InspectSample) -> None:
+        """Note the sample a run's latest call is of, so that the eval's end of the run is that sample's.
+
+        A run id an eval used before for another sample has that sample's row still. No more are noted than rows are held, and nothing in it can raise.
+
+        Args:
+            sample: The sample an eval named, from a header that passed its check.
+        """
+        run = _run_digest(sample)
+        self._begun[run] = _sample_key(sample)
+        self._begun.move_to_end(run)
+        if len(self._begun) > self._capacity:
+            self._begun.popitem(last=False)
+
     def finished(
         self, sample_uuid: str, eval_id: str, *, by_sentinel: bool = False
     ) -> None:
@@ -263,22 +288,27 @@ class SeenSamples:
 
         A sample with no call counted yet has no row. It is remembered as ended, so that the row its first call makes, as a call that was in progress ends, reads `finished`. No more are remembered than rows are held: the row of one forgotten reads `open`, as nothing says it finished, and never as ended by the sentinel, which only a call the sentinel ended says.
 
+        Only the one sample is marked: the one `began` was last told of for the run, so a row of another sample the eval once used the run id for is left as it is. Where none was told of, the row of that run id whose call ended latest is the one marked.
+
         Args:
             sample_uuid: The sample's uuid.
             eval_id: The eval that ended it.
             by_sentinel: Whether the sentinel had ended the sample before its eval did.
         """
         run = _digest_of(sample_uuid, eval_id)
-        found = False
-        for key, kept in self._kept.items():
-            if key.startswith(run):
-                found = True
-                if kept.state == "open":
-                    self._kept[key] = replace(kept, state="finished")
-        if found or by_sentinel:
+        key = self._begun.get(run)
+        early = key if key is not None else run
+        if key is None:
+            key = next((at for at in reversed(self._kept) if at.startswith(run)), None)
+        kept = self._kept.get(key) if key is not None else None
+        if kept is not None and key is not None:
+            if kept.state == "open":
+                self._kept[key] = replace(kept, state="finished")
             return
-        self._ended_early[run] = None
-        self._ended_early.move_to_end(run)
+        if by_sentinel:
+            return
+        self._ended_early[early] = None
+        self._ended_early.move_to_end(early)
         if len(self._ended_early) > self._capacity:
             self._ended_early.popitem(last=False)
 
@@ -373,7 +403,17 @@ def _bytes(text: str) -> bytes:
 
 
 def _digest_of(*parts: str | int) -> str:
-    return hashlib.sha256(_bytes(json.dumps(parts))).hexdigest()
+    return hashlib.sha256(
+        _bytes(json.dumps([_part(part) for part in parts]))
+    ).hexdigest()
+
+
+def _part(part: str | int) -> str | int:
+    # a whole number too long to print is told by its size and its last
+    # bits, so that no id or epoch makes a digest of it raise or take long
+    if isinstance(part, int) and part.bit_length() > 4 * MAX_ID_DIGITS:
+        return f"int:{part.bit_length()}:{part % 2**256}"
+    return part
 
 
 def _run_digest(sample: InspectSample) -> str:
@@ -381,9 +421,13 @@ def _run_digest(sample: InspectSample) -> str:
 
 
 def _sample_key(sample: InspectSample) -> str:
-    # the run's digest first, so that an eval's ending of the run finds it
-    rest = _digest_of(sample.task, sample.sample_id, sample.epoch)
-    return f"{_run_digest(sample)}:{rest}"
+    return _key_of(_run_digest(sample), sample.task, sample.sample_id, sample.epoch)
+
+
+def _key_of(run: str, task: str, sample_id: str | int, epoch: int) -> str:
+    # the run's digest first, so that an eval's ending of a run the server
+    # knows no sample of finds it
+    return f"{run}:{_digest_of(task, sample_id, epoch)}"
 
 
 def _digits(digest: str) -> str | None:
@@ -396,7 +440,7 @@ def _digits(digest: str) -> str | None:
 def _sample_id(id: str | int) -> str | None:
     # a number's digits are checked as a string id is, so that one too long
     # to be an id isn't listed either
-    return plain_id(id if isinstance(id, str) else str(id))
+    return plain_id(bounded_text(id, MAX_ID_DIGITS))
 
 
 def _seconds(judging_time: float | None) -> float:

@@ -68,6 +68,7 @@ from inspect_sentinel.sidecar._ui_tasks import (
     MAX_TOOLS,
     EvalTasks,
     FileTasks,
+    bounded_text,
     browser_int,
     capped_int,
     input_preview,
@@ -1307,31 +1308,39 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
     [
         (
             "https://user:pass@files.example/suite/test.json?sig=EXAMPLE#part",
-            "https://files.example/suite/test.json",
+            "https://files.example/test.json",
             "test.json",
         ),
-        ("s3://bucket/suite/test.yaml", "s3://bucket/suite/test.yaml", "test.yaml"),
+        ("s3://bucket/suite/test.yaml", "s3://bucket/test.yaml", "test.yaml"),
+        # a folder of the path may be a credential, as a link made to share
+        (
+            "https://storage.example/p/SECRET/n/ns/b/bucket/o/tasks.yaml",
+            "https://storage.example/tasks.yaml",
+            "tasks.yaml",
+        ),
+        # and a query may hold what reads as a chain's link
+        (
+            "https://files.example/foo.json?access_token=abc::SecretPart",
+            "https://files.example/foo.json",
+            "foo.json",
+        ),
         (
             "simplecache::https://user:pass@files.example/test.json?sig=EXAMPLE",
-            "simplecache::https://files.example/test.json",
+            "https://files.example/test.json",
             "test.json",
         ),
         (
             "zip://data.json::https://user:pass@files.example/a.zip",
-            "zip://data.json::https://files.example/a.zip",
+            "https://files.example/a.zip",
             "a.zip",
         ),
         (
             "zip://data.json::simplecache::s3://key:secret@bucket/a.zip#part",
-            "zip://data.json::simplecache::s3://bucket/a.zip",
+            "s3://bucket/a.zip",
             "a.zip",
         ),
-        (
-            "zip://data.json::/srv/tasks/a.zip",
-            "zip://data.json::/srv/tasks/a.zip",
-            "a.zip",
-        ),
-        # one that can't be read as a URL is its file's name alone
+        ("zip://data.json::/srv/tasks/a.zip", "a.zip", "a.zip"),
+        # one whose host can't be told is its file's name alone
         (
             "simplecache::user:pass@files.example/test.json?sig=EXAMPLE",
             "test.json",
@@ -1351,3 +1360,143 @@ def test_a_tasks_file_read_from_a_url_is_shown_without_what_may_be_a_credential(
 
     assert page is not None
     assert (page.path, page.file, listed.file) == (path, file, file)
+
+
+def test_a_value_is_made_text_without_printing_more_than_is_shown() -> None:
+    _CountedInt.printed = 0
+    long = _CountedInt(10**4000)
+
+    assert bounded_text(long) == "[cannot be shown]"
+    assert _CountedInt.printed == 0
+    assert bounded_text(10**150) == str(10**150)
+    assert bounded_text("a" * 500) == "a" * MAX_TASK_NAME
+    assert bounded_text(b"x" * 1_000_000) == "[cannot be shown]"
+    assert bounded_text(7) == "7"
+
+
+def test_a_sample_id_too_long_to_print_fails_no_page() -> None:
+    # a YAML file may give a whole number Python won't print
+    huge = int("f" * 3800, 16)
+    odd = _sample("x").model_copy(update={"sample_id": huge})
+    tasks = _tasks(_task("big", [odd, _sample(1)]))
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", [huge, 2], held=[odd])
+
+    page = read_task(tasks, 1).task
+    detail = read_task_sample(tasks, 1, 1).sample
+    registered = read_eval_task(evals, [kept], 1).task
+    sample = read_eval_task_sample(evals, [kept], 1, 1).sample
+
+    assert page is not None and registered is not None
+    assert detail is not None and sample is not None
+    shown = [page.samples[0], detail, registered.samples[0], sample]
+    assert [each.sample_id for each in shown] == ["[cannot be shown]"] * 4
+    assert (page.samples[1].sample_id, registered.samples[1].sample_id) == ("1", "2")
+
+
+def test_a_sample_the_tasks_page_does_not_list_has_no_place() -> None:
+    tasks = _tasks(_task("many", MAX_SAMPLES + 1))
+
+    page = read_task(tasks, 1).task
+
+    assert page is not None
+    assert (len(page.samples), page.samples_total) == (MAX_SAMPLES, MAX_SAMPLES + 1)
+    assert read_task_sample(tasks, 1, MAX_SAMPLES).sample is not None
+    assert read_task_sample(tasks, 1, MAX_SAMPLES + 1).sample is None
+
+
+def test_metadata_read_and_not_shown_is_read_once_over_all_its_entries() -> None:
+    read = 0
+
+    class Counted(list[int]):
+        def __iter__(self) -> Iterator[int]:
+            nonlocal read
+            for each in super().__iter__():
+                read += 1
+                yield each
+
+    deep: Any = 1
+    for _ in range(MAX_DEPTH + 2):
+        deep = [deep]
+    # each entry is read for most of what may be shown, and then can't be
+    given = {f"entry {at}": [Counted([0] * 40_000), deep] for at in range(10)}
+
+    entries, total = metadata_entries(given)
+
+    assert total == 10
+    assert [value for _, value in entries] == ["[cannot be shown]"]
+    assert read <= MAX_METADATA + 1
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        # whole numbers too large for a browser, as keys nested in a value
+        {"x": {10**16 + at: 0 for at in range(2500)}},
+        {"x": {10**18 + at: 1 for at in range(1800)}},
+    ],
+)
+def test_metadata_with_large_number_keys_is_given_where_it_fits(
+    metadata: dict[Any, Any],
+) -> None:
+    shown, written = _written(metadata)
+
+    assert (shown, written <= MAX_METADATA) == (1, True)
+
+
+def test_bytes_too_long_to_show_are_not_printed() -> None:
+    printed = 0
+
+    class Counted(bytes):
+        def __str__(self) -> str:
+            nonlocal printed
+            printed += 1
+            return super().__str__()
+
+        __repr__ = __str__
+
+    entries, total = metadata_entries({"blob": Counted(b"x" * 1_050_000), "after": 1})
+
+    assert (entries, total, printed) == ([], 2, 0)
+
+
+def test_metadata_is_worked_out_once_for_as_long_as_what_it_is_of_is_held() -> None:
+    read = 0
+
+    class Counted(dict[str, Any]):
+        def items(self) -> Any:
+            nonlocal read
+            read += 1
+            return super().items()
+
+    task = _task("audit", 1)
+    task.metadata = Counted(task.metadata)
+    tasks = _tasks(task)
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", ["a"])
+    kept.registered.registration.metadata = Counted({"suite": "nightly"})
+
+    first = [read_task(tasks, 1).task, read_eval_task(evals, [kept], 1).task]
+    again = [read_task(tasks, 1).task, read_eval_task(evals, [kept], 1).task]
+
+    assert first == again and first[0] is not None and first[0].metadata is not None
+    assert read == 2
+    # and a registration that takes its place is read for itself
+    other = _kept("eval-one", "weather", ["a"], metadata={"suite": "weekly"})
+    page = read_eval_task(evals, [other], 1).task
+    assert page is not None and page.metadata is not None
+    assert page.metadata.entries == [("suite", "weekly")]
+
+
+def test_a_sample_added_takes_no_place_of_one_the_list_was_not_read_as_far_as() -> None:
+    evals = EvalTasks()
+    named: list[str | int] = ["a"] * (MAX_IDS_READ + 1)
+    kept = _kept("eval-one", "weather", [*named, "b"])
+    kept.registered.complete(_sample("c"))
+
+    page = read_eval_task(evals, [kept], 1).task
+
+    assert page is not None
+    # "b" is named past where the list is read to, so "c" isn't put at its place
+    assert [each.sample_id for each in page.samples] == ["a"]
+    assert page.samples_total == 3

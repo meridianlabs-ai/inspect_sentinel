@@ -1142,6 +1142,9 @@ class Handler:
                 or self._ended is not None
             ):
                 attempt.where = where
+            if self._seen is not None:
+                # the sample this run's call is of, for when its eval ends it
+                self._seen.began(signed.sample)
             if (
                 self._entries is not None
                 or self._calls is not None
@@ -4175,6 +4178,10 @@ class Handler:
             )
         # what the health UI noted of its steps is kept with a call only
         attempt.tried.detail = None
+        if self._entries is None:
+            # where the call is was kept only to count it, which is done: its
+            # sample, as the eval named it, isn't held for as long as the try
+            attempt.where = None
         if self._entries is None or where is None:
             return
         self._log_unjudged_steps(where, attempt.tried)

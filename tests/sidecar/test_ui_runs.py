@@ -1,3 +1,4 @@
+import gc
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -5,6 +6,7 @@ import pytest
 
 from inspect_sentinel._context import InspectSample
 from inspect_sentinel.sidecar import Handler, Pass
+from inspect_sentinel.sidecar._state import Attempt
 from inspect_sentinel.sidecar._ui_runs import MAX_RUNS, SeenSample, SeenSamples
 from tests.sidecar._traffic import (
     holding,
@@ -385,3 +387,102 @@ def test_a_name_utf8_cannot_write_is_still_counted() -> None:
     assert [(row.eval_id, row.task, row.state) for row in _rows(totals)] == [
         (None, None, "finished")
     ]
+
+
+def test_a_later_attempt_does_not_begin_as_the_sentinel_ended_the_one_before() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "terminate", None)
+    assert [row.state for row in _rows(totals)] == ["terminated"]
+    # the eval closes the second attempt while its first call awaits a reply
+    second = _sample(attempt="attempt_2", attempt_number=2)
+    totals.ended(None, second, "terminate", None, ended_by_eval=True)
+    assert [(row.state, row.attempt) for row in _rows(totals)] == [("open", 2)]
+
+    totals.finished("sample_123", "eval_789")
+
+    assert [row.state for row in _rows(totals)] == ["finished"]
+
+
+def test_an_eval_ends_the_one_sample_of_a_uuid_it_used_before_for_another() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "proceed", None)
+    # the same eval and uuid, for another sample, ended before its first reply
+    totals.began(_sample(sample_id=2))
+    totals.finished("sample_123", "eval_789")
+    totals.ended(None, _sample(sample_id=2), "terminate", None, ended_by_eval=True)
+
+    assert [(row.sample_id, row.state) for row in _rows(totals)] == [
+        ("2", "finished"),
+        ("1", "open"),
+    ]
+
+
+def test_a_sample_whose_run_the_server_knows_no_sample_of_ends_its_newest_row() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "proceed", None)
+    totals.ended(None, _sample(sample_id=2), "proceed", None)
+
+    totals.finished("sample_123", "eval_789")
+
+    assert [(row.sample_id, row.state) for row in _rows(totals)] == [
+        ("2", "finished"),
+        ("1", "open"),
+    ]
+
+
+def test_an_id_or_epoch_too_long_to_print_is_counted_like_any_other() -> None:
+    totals, _ = _totals()
+    huge = 10**5000
+    odd = _sample(sample_id=huge, epoch=huge)
+
+    totals.began(odd)
+    totals.ended(None, odd, "proceed", None)
+    totals.ended(None, odd, "proceed", None)
+    totals.finished("sample_123", "eval_789")
+
+    assert [(row.sample_id, row.calls, row.state) for row in _rows(totals)] == [
+        (None, 2, "finished")
+    ]
+
+
+@pytest.mark.anyio
+async def test_the_handler_ends_the_sample_its_run_is_of_and_no_other_of_its_uuid() -> (
+    None
+):
+    handler = await holding(Handler(weather_rule()))
+    totals = SeenSamples()
+    handler.keep_runs(totals)
+    # a row of a run the server no longer holds, of the same eval and uuid
+    totals.ended(None, _sample(sample_id=2), "proceed", None)
+    sent = replace(request("a"), headers=inspect_headers())
+    assert await handler.request(sent) == Pass()
+
+    assert await handler.end_sample("sample_123", "eval_789") == "ended"
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+
+    assert [(row.sample_id, row.state) for row in _rows(totals)] == [
+        ("1", "finished"),
+        ("2", "open"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_call_counted_is_not_held_by_where_it_was_once_it_ended() -> None:
+    # with no record log, where a call is was kept only to count it
+    handler = await holding(Handler(weather_rule()))
+    totals = SeenSamples()
+    handler.keep_runs(totals)
+    sent = replace(request("held-a"), headers=inspect_headers())
+    assert await handler.request(sent) == Pass()
+    await handler.reply(reply(message(weather("Paris")), id="held-a"))
+
+    gc.collect()
+    held = [
+        each
+        for each in gc.get_objects()
+        if isinstance(each, Attempt)
+        and each.exchange == "held-a"
+        and each.where is not None
+    ]
+
+    assert (len(_rows(totals)), held) == (1, [])

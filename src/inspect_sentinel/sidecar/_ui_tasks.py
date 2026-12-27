@@ -4,8 +4,8 @@ import json
 import math
 import re
 import weakref
-from collections.abc import Mapping, Sequence
-from typing import Any, Final, cast
+from collections.abc import Callable, Mapping, Sequence, Sized
+from typing import Any, Final, Generic, TypeVar, cast
 
 from inspect_ai.model import ChatMessage
 
@@ -68,6 +68,26 @@ _UNSHOWN: Final = "[cannot be shown]"
 
 MAX_DEPTH: Final = 64
 """How deep a metadata value may nest and still be shown: a value inside this many lists and mappings is as deep as any is shown, and one that holds a deeper one is shown as `[cannot be shown]`. Well under what the answer's model and a browser's JSON reader take."""
+
+
+def bounded_text(value: object, most: int = MAX_TASK_NAME) -> str:
+    """A value an eval or a tasks file gave, as no more than `most` characters of text, for any value that reaches an answer: a sample's id, a name, a metadata key.
+
+    It is decided from what costs nothing to ask before any text is made, so a value of any size takes a bounded time, and nothing makes it raise. A whole number of more than `most` digits is `[cannot be shown]`, told from its bits without printing it; so is anything else that holds more than `most` items, as a run of bytes, and anything that can't be printed.
+    """
+    if isinstance(value, str):
+        return value[:most]
+    try:
+        if isinstance(value, int):
+            # more bits than four a digit is more digits than `most`
+            if value.bit_length() > 4 * most:
+                return _UNSHOWN
+        elif isinstance(value, Sized) and len(value) > most:
+            return _UNSHOWN
+        return str(value)[:most]
+    except Exception:
+        return _UNSHOWN
+
 
 MAX_BROWSER_INT: Final = 2**53 - 1
 """The largest whole number a browser reads exactly. A larger one, or one below its negative, reads there as another number, or as one that is no number at all."""
@@ -142,7 +162,9 @@ def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
         if abs(value) <= MAX_BROWSER_INT:
             budget.take(1)
             return value
-        return _number_text(value, budget)
+        digits = _number_text(value, budget)
+        budget.take(len(digits) + 1)
+        return digits
     if isinstance(value, float):
         budget.take(1)
         return value if math.isfinite(value) else str(value)
@@ -160,16 +182,21 @@ def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
         return [
             _plain(each, budget, depth + 1) for each in cast(Sequence[object], value)
         ]
+    if isinstance(value, Sized) and len(value) > budget.left:
+        # as a run of bytes, whose text is longer than it is: turned away
+        # before any of it is printed
+        raise _TooLarge
     text = str(value)
     budget.take(len(text) + 1)
     return text
 
 
 def _number_text(number: int, budget: _Budget) -> str:
-    # a whole number too large for a browser, as its digits. It has more
-    # digits than a quarter of its bits, so one too long to show is turned
-    # away before any are worked out
-    budget.take(number.bit_length() // 4)
+    # a whole number too large for a browser, as its digits, which whoever
+    # asks charges for once. It has more digits than a quarter of its bits,
+    # so one too long to show is turned away before any are worked out
+    if number.bit_length() // 4 > budget.left:
+        raise _TooLarge
     try:
         return str(number)
     except ValueError:
@@ -189,52 +216,85 @@ def _key(key: object, budget: _Budget) -> str:
     return name
 
 
-def _entry(value: Any, most: int) -> tuple[Any, str] | None:
-    # a metadata value as JSON can carry it, and as JSON text, or None for
-    # one whose JSON is longer than `most` characters, which is found without
-    # reading more of it than that. Nothing a tasks file or an eval can give
-    # makes this raise
-    try:
-        plain = _plain(value, _Budget(most))
-        return plain, wire_json(plain)
-    except _TooLarge:
-        return None
-    except Exception:
-        # as one nested too deep to read. Its text isn't asked for, which
-        # could take as long as the value is large
-        return _UNSHOWN, json.dumps(_UNSHOWN)
-
-
 def metadata_entries(metadata: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], int]:
     """Metadata as JSON values, each with its key, in the order given, and how many top-level entries it has.
 
-    The entries are given for as long as they fit in `MAX_METADATA` characters as the JSON the API sends (`wire_json`), written as a list of pairs of a key and its value: those that fit exactly are given, the first that doesn't fit, and all after it, are left out, and no more of a key or a value is read than would fit. A value nested deeper than `MAX_DEPTH` is given as `[cannot be shown]`. A value JSON or a browser has no form for is given as the text Python prints it as: a number that isn't finite, as `nan`; a whole number too large for a browser to read exactly; a key that isn't a string, as a date; and whatever else a YAML file can hold.
+    The entries are given for as long as they fit in `MAX_METADATA` characters as the JSON the API sends (`wire_json`), written as a list of pairs of a key and its value: those that fit exactly are given, the first that doesn't fit, and all after it, are left out. No more of the metadata is read than `MAX_METADATA` characters of it over all its entries, those shown as `[cannot be shown]` among them, so that metadata of any size and shape takes a bounded time to turn into an answer. A value nested deeper than `MAX_DEPTH` is given as `[cannot be shown]`. A value JSON or a browser has no form for is given as the text Python prints it as: a number that isn't finite, as `nan`; a whole number too large for a browser to read exactly; a key that isn't a string, as a date; and whatever else a YAML file can hold.
     """
     shown: list[tuple[str, Any]] = []
     # the list's own brackets
     left = MAX_METADATA - 2
+    # what is left to read over all the entries. An entry that is shown takes
+    # no more of it than its JSON is long, so it only runs out before `left`
+    # where an entry was read and not shown
+    work = MAX_METADATA
     for key, value in metadata.items():
         # the pair's brackets and the comma in it, and the comma before it
         # where it isn't the first
         left -= 4 if shown else 3
+        most = min(left, work)
+        budget = _Budget(most)
         try:
-            name = _key(key, _Budget(left))
+            try:
+                name = _key(key, budget)
+            except _TooLarge:
+                raise
+            except Exception:
+                name = _UNSHOWN
+            try:
+                plain = _plain(value, budget)
+            except _TooLarge:
+                raise
+            except Exception:
+                # as one nested too deep to read. Its text isn't asked for,
+                # which could take as long as the value is large
+                plain = _UNSHOWN
+            written = len(wire_json(name)) + len(wire_json(plain))
         except _TooLarge:
             break
         except Exception:
-            name = _UNSHOWN
-        left -= len(wire_json(name))
-        if left < 0:
+            # nothing a tasks file or an eval can give makes this raise
             break
-        entry = _entry(value, left)
-        if entry is None:
-            break
-        plain, written = entry
-        left -= len(written)
+        finally:
+            work -= most - max(budget.left, 0)
+        left -= written
         if left < 0:
             break
         shown.append((name, plain))
     return shown, len(metadata)
+
+
+_Made = TypeVar("_Made")
+
+
+class Once(Generic[_Made]):
+    """What was worked out of an object, kept for as long as the object lives and no longer, so that what a page shows of a registration or a tasks file's task is worked out once and not at every poll, and a registration another took the place of is let go of."""
+
+    def __init__(self) -> None:
+        self._made: dict[int, tuple[weakref.ReferenceType[object], _Made]] = {}
+
+    def __len__(self) -> int:
+        return len(self._made)
+
+    def of(self, owner: object, make: Callable[[], _Made]) -> _Made:
+        """What `make` gives, worked out the first time it is asked for of `owner`."""
+        key = id(owner)
+        kept = self._made.get(key)
+        if kept is not None and kept[0]() is owner:
+            return kept[1]
+        made = make()
+
+        def gone(ref: weakref.ReferenceType[object]) -> None:
+            held = self._made.get(key)
+            if held is not None and held[0] is ref:
+                del self._made[key]
+
+        try:
+            self._made[key] = (weakref.ref(owner, gone), made)
+        except TypeError:
+            # an object that can't be watched is worked out each time
+            pass
+        return made
 
 
 MAX_PARTS: Final = 1000
@@ -348,9 +408,10 @@ class FileTasks:
         return self._tasks[number - 1] if 1 <= number <= len(self._tasks) else None
 
     def find_sample(self, number: int, sample: int) -> SampleFacts | None:
-        """The sample at a place in a task, counted from 1, or None where there is none."""
+        """The sample at a place in a task, counted from 1, or None where there is none: only the first `MAX_SAMPLES` samples, which the task's page lists, have a place."""
         task = self.find(number)
-        if task is None or not 1 <= sample <= len(task.samples):
+        # only a sample the task's page lists has a place
+        if task is None or not 1 <= sample <= min(len(task.samples), MAX_SAMPLES):
             return None
         return task.samples[sample - 1]
 
@@ -384,15 +445,19 @@ MAX_IDS_READ: Final = 10 * MAX_SAMPLES
 """The most ids read of a registration's list to find the samples a task's page lists. A list that names its samples once each is read no further than `MAX_SAMPLES`."""
 
 
-def _named_first(registered: RegisteredTask) -> list[str | int]:
+def _named_first(registered: RegisteredTask) -> tuple[list[str | int], bool]:
     # the first `MAX_SAMPLES` samples a registration names, each once, reading
-    # no more of its list than it takes to find them
+    # no more of its list than it takes to find them, and whether that is all
+    # it names: False where the list wasn't read to its end, as one that
+    # names a sample over and over
     found: dict[str | int, None] = {}
+    read = 0
     for id in itertools.islice(registered.registration.sample_ids, MAX_IDS_READ):
+        read += 1
         found[id] = None
         if len(found) == MAX_SAMPLES:
             break
-    return list(found)
+    return list(found), read == len(registered.registration.sample_ids)
 
 
 class EvalTasks:
@@ -409,7 +474,9 @@ class EvalTasks:
         self._ids: dict[
             int,
             tuple[
-                weakref.ReferenceType[RegisteredTask], list[str | int], list[str | int]
+                weakref.ReferenceType[RegisteredTask],
+                tuple[list[str | int], bool],
+                list[str | int],
             ],
         ] = {}
         # the samples of each task its page lists, by the task's number: the
@@ -461,7 +528,7 @@ class EvalTasks:
     def sample_ids(self, number: int, registered: RegisteredTask) -> list[str | int]:
         """The samples of a task its page lists, in its order, `MAX_SAMPLES` at most: those its registration named, in its order, each once, and then each a sample's own registration added, in the order they were.
 
-        Those the registration names are found once and kept until another registration takes its place, and no more of a registration is read than it takes to find them, so that asking costs the same however many samples it names. A registration only ever gains samples, and one it gains is put after all that were listed, so a sample keeps its place for as long as the registration is the same.
+        Those the registration names are found once and kept until another registration takes its place, and no more of a registration is read than it takes to find them, so that asking costs the same however many samples it names. A registration only ever gains samples, and one it gains is put after all that were listed, so a sample keeps its place for as long as the registration is the same. Where the registration's list wasn't read to its end, as `MAX_IDS_READ` allows, those added aren't listed: the place of one can't be told without the rest of the list.
 
         Args:
             number: The task's number.
@@ -476,6 +543,11 @@ class EvalTasks:
             if kept is not None and kept[0]() is registered
             else _named_first(registered)
         )
-        ids = [*named, *registered.added[: MAX_SAMPLES - len(named)]]
+        first, all_named = named
+        # a sample added is listed after all the registration names, so none
+        # is listed where the registration's list wasn't read to its end: it
+        # would take the place of a sample the list names further on
+        added = registered.added[: MAX_SAMPLES - len(first)] if all_named else []
+        ids = [*first, *added]
         self._ids[number] = (weakref.ref(registered), named, ids)
         return ids

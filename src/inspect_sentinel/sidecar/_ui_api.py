@@ -74,6 +74,8 @@ from ._ui_tasks import (
     MAX_TOOLS,
     EvalTasks,
     FileTasks,
+    Once,
+    bounded_text,
     browser_int,
     capped_int,
     cut,
@@ -447,11 +449,22 @@ def _cut(text: str | None, most: int) -> CutText | None:
     return CutText(text=shown, cut=was_cut)
 
 
-def _metadata(metadata: Mapping[str, object]) -> MetadataInfo | None:
+_METADATA: Once[MetadataInfo] = Once()
+# the metadata of each task and sample as its page shows it, worked out once
+# for as long as the server holds what it is of
+
+
+def _metadata(owner: object, metadata: Mapping[str, object]) -> MetadataInfo | None:
+    # `owner` is what holds the metadata: a tasks file's task, a registration
+    # or a sample's facts, none of which changes once it is held
     if not metadata:
         return None
-    entries, total = metadata_entries(metadata)
-    return MetadataInfo(entries=entries, total=total)
+
+    def make() -> MetadataInfo:
+        entries, total = metadata_entries(metadata)
+        return MetadataInfo(entries=entries, total=total)
+
+    return _METADATA.of(owner, make)
 
 
 MAX_PATH = 4096
@@ -547,7 +560,7 @@ def file_task(tasks: FileTasks, number: int) -> TaskDetail | None:
         file=_file_name(task),
         path=task.path[:MAX_PATH] if task.path is not None else None,
         description=_cut(task.task_description, MAX_TEXT),
-        metadata=_metadata(task.metadata),
+        metadata=_metadata(task, task.metadata),
         tools=[
             TaskToolInfo(
                 name=name[:MAX_TASK_NAME], registry_name=registry[:MAX_TASK_NAME]
@@ -559,7 +572,7 @@ def file_task(tasks: FileTasks, number: int) -> TaskDetail | None:
         samples=[
             TaskSampleInfo(
                 number=place,
-                sample_id=str(sample.sample_id)[:MAX_TASK_NAME],
+                sample_id=bounded_text(sample.sample_id),
                 description=_cut(sample.sample_description, MAX_SUMMARY),
                 input=_preview(sample),
                 details=True,
@@ -579,7 +592,7 @@ def _sample_detail(place: int, sample: SampleFacts) -> TaskSampleDetail:
     given = sample.sample_input
     return TaskSampleDetail(
         number=place,
-        sample_id=str(sample.sample_id)[:MAX_TASK_NAME],
+        sample_id=bounded_text(sample.sample_id),
         details=True,
         description=_cut(sample.sample_description, MAX_TEXT),
         # a string given empty is still the input, and is shown as one
@@ -591,7 +604,7 @@ def _sample_detail(place: int, sample: SampleFacts) -> TaskSampleDetail:
         else None,
         messages_total=total,
         messages_cut=messages_cut,
-        metadata=_metadata(sample.metadata),
+        metadata=_metadata(sample, sample.metadata),
     )
 
 
@@ -633,7 +646,7 @@ def read_eval_task(
         samples.append(
             TaskSampleInfo(
                 number=place,
-                sample_id=str(id)[:MAX_TASK_NAME],
+                sample_id=bounded_text(id),
                 description=_cut(facts.sample_description, MAX_SUMMARY)
                 if facts is not None
                 else None,
@@ -651,7 +664,7 @@ def read_eval_task(
             file=None,
             path=None,
             description=_cut(registration.task_description, MAX_TEXT),
-            metadata=_metadata(registration.metadata),
+            metadata=_metadata(registration, registration.metadata),
             tools=[],
             tools_total=0,
             epochs=browser_int(registration.epochs),
@@ -681,7 +694,7 @@ def read_eval_task_sample(
                 if facts is not None
                 else TaskSampleDetail(
                     number=place,
-                    sample_id=str(id)[:MAX_TASK_NAME],
+                    sample_id=bounded_text(id),
                     details=False,
                     description=None,
                     input=None,

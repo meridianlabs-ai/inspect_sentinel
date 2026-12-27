@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from inspect_ai.model import ChatMessage
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError
@@ -303,7 +303,7 @@ class FileTask(TaskFacts):
         return os.path.basename(self._path) if self._path is not None else None
 
     def read_from(self, path: str | Path) -> None:
-        """Record the tasks file the task was read from. For one read from a URL, the URL is recorded without what may hold a credential: a user and password, a query, or a fragment, in each link of a chained URL (`simplecache::https://host/file`). A URL that can't be read so is recorded as its file's name alone."""
+        """Record the tasks file the task was read from. For one read from a URL, or a chain of them (`simplecache::https://host/folder/file`), only what can't hold a credential is recorded: the scheme and host the file is read from and the file's name, without a user and password, the folders of its path, a query or a fragment. One whose host can't be told is recorded as its file's name alone."""
         self._path = _file_location(path)
 
 
@@ -346,39 +346,35 @@ def read_tasks_folder(folder: str | Path) -> dict[str, FileTask]:
 _TASKS_FILES = frozenset({".yaml", ".yml", ".json"})
 
 
-_PROTOCOL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
-# a link of a chained URL that is a protocol by itself, as `simplecache`
+_CUT = re.compile(r"[?#]")
+# where a URL's query or fragment begins
 
 
 def _file_location(path: str | Path) -> str:
-    # a local file's absolute path, or a URL's address and path alone. A
-    # chained URL, as `simplecache::https://host/file`, is each of its links
-    # so, and one with a link that can't be read as a URL is its file's name
-    # alone, so that nothing which may hold a credential is kept
+    # a local file's absolute path. Of anything else, as a URL or a chain of
+    # them (`simplecache::https://host/folder/file`), only what can't hold a
+    # credential: the scheme and host the file is read from and the file's
+    # name, without a user and password, the folders of its path, a query or
+    # a fragment. One whose host can't be told is its file's name alone
     text = str(path)
     if "://" not in text and "::" not in text:
         return os.path.abspath(path)
-    links = [_link(link) for link in text.split("::")]
-    if all(link is not None for link in links):
-        return "::".join(link for link in links if link is not None)
-    name = text.split("::")[-1].partition("?")[0].partition("#")[0]
-    return name.rstrip("/").rpartition("/")[2].rpartition("@")[2]
-
-
-def _link(link: str) -> str | None:
-    # a link of a URL without a user and password, a query or a fragment, or
-    # None for one that can't be told to hold none
-    if _PROTOCOL.fullmatch(link):
-        return link
+    # all from the first `?` or `#` goes before the chain is read, as a
+    # query may hold `::` too
+    last = _CUT.split(text, maxsplit=1)[0].split("::")[-1]
+    name = last.rstrip("/").rpartition("/")[2].rpartition("@")[2]
     try:
-        parts = urlsplit(link)
-        if parts.scheme and "://" in link:
-            host = parts.netloc.rpartition("@")[2]
-            return urlunsplit((parts.scheme, host, parts.path, "", ""))
+        parts = urlsplit(last)
+        host = parts.netloc.rpartition("@")[2]
     except ValueError:
-        return None
-    # a path on this machine, which has no place for a credential
-    return link if link.startswith(("/", "./", "../")) and "@" not in link else None
+        return name
+    if not parts.scheme or "://" not in last or not host:
+        return name
+    return (
+        f"{parts.scheme}://{host}/{name}"
+        if parts.path.strip("/")
+        else f"{parts.scheme}://{host}"
+    )
 
 
 def read_tasks_file(path: str | Path) -> dict[str, FileTask]:
