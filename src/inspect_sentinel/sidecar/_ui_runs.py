@@ -32,7 +32,7 @@ NamedBy = Literal["eval", "header", "opening"]
 """What tells a run apart: an Inspect eval named its sample; the caller named its session in the run header; or nothing named it, and it is known by how its conversation opens."""
 
 RunState = Literal["open", "terminated", "finished"]
-"""`terminated` while the latest call that ended was ended by the sentinel; `finished` once the eval ended the sample; otherwise `open`."""
+"""`terminated` where a sentinel ended the attempt the sample's run is at, whether or not the eval ended the sample after; otherwise `finished` where the eval ended the sample; otherwise `open`. Read from the run as the handler holds it, and never worked out from how the sample's calls ended."""
 
 
 @dataclass(frozen=True)
@@ -252,7 +252,7 @@ class SeenSamples:
             del self._kept[key]
 
     def began(self, sample: InspectSample, standing: RunStanding) -> None:
-        """Show on a sample's row that the handler began a later attempt at it, whether or not a call of the attempt ever ends. A sample with no row yet has none made: the row its first call makes reads where its run stands then.
+        """Show on a sample's row where its run stands as a request of the sample reaches the run, which is where a later attempt begins, whether or not a call of the attempt ever ends. A sample with no row yet has none made: the row its first call makes reads where its run stands then.
 
         Args:
             sample: The sample an eval named, from a header that passed its check.

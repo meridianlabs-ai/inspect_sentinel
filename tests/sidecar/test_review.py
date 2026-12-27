@@ -76,6 +76,8 @@ from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import ERROR_BODY_BYTES
 from inspect_sentinel.sidecar._review import UnknownQuestionError
 from inspect_sentinel.sidecar._state import ListRecorder, MemoryState
+from inspect_sentinel.sidecar._ui_ended import EndedCalls
+from inspect_sentinel.sidecar._ui_runs import SeenSamples
 from inspect_sentinel.sidecar._wire import Format, UnreadableError
 from tests.sidecar._traffic import (
     JSON,
@@ -5646,3 +5648,62 @@ async def test_no_refusal_of_a_judged_reply_is_a_status_an_sdk_retries() -> None
         }
 
     assert statuses <= _NOT_RETRIED_BY_AN_SDK
+
+
+@protocol(portable=False)
+def meanwhile(happens: Any) -> Protocol:
+    """A protocol that runs before `human()`. It waits for `happens`, which is what goes on elsewhere while it judges, then escalates."""
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await happens()
+        return Decision.escalate("checked by a person, after a while")
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ui", [False, True], ids=["no ui", "ui"])
+@pytest.mark.parametrize("ends", ["a person ends it", "its eval ends it"])
+async def test_the_health_ui_changes_nothing_of_a_call_judged_past_its_runs_expiry(
+    monkeypatch: pytest.MonkeyPatch, ui: bool, ends: str
+) -> None:
+    now = _state_clock(monkeypatch)
+    other: dict[str, Any] = {"sample_uuid": "sample_other", "sample_id": "2"}
+    asking: list[httpx.AsyncClient] = []
+
+    async def another_samples_call_ends() -> None:
+        # while the sentinel judges the call, another sample's call comes and
+        # is cut off, after the first sample's run has gone unnamed for its
+        # expiry
+        now[0] = 5.0
+        assert isinstance(
+            await handler.request(_from_eval("other", "irid-other", **other)), Pass
+        )
+        # and the eval asks after the call, which keeps its records
+        await _result(asking[0])
+        now[0] = 11.0
+        await handler.reply_not_judged("other", "cut_off")
+
+    handler = Handler(
+        sequential([meanwhile(another_samples_call_ends), human(stages=["tool_call"])]),
+        state=MemoryState(expiry=10),
+    )
+    if ui:
+        handler.keep_runs(SeenSamples())
+        handler.keep_ended(EndedCalls())
+    async with _serving(handler) as client:
+        asking.append(client)
+        question = await _paused_question(handler, client)
+        if ends == "its eval ends it":
+            # the run is still the handler's, so its eval ends it, and the
+            # question with it
+            assert await handler.end_sample("sample_123", "eval_789") == "ended"
+            assert await _list_pending(client) == []
+        else:
+            await _answer(client, question["id"], "terminate", "Stop here.")
+            assert (await _result(client, until="decided"))["outcome"] == "terminate"
+            # the sample's next request is refused, as the person decided
+            later = await handler.request(_from_eval("y", "irid-2"))
+            assert isinstance(later, Refuse)

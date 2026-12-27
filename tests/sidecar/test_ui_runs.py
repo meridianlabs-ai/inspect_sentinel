@@ -3,18 +3,21 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import anyio
 import pytest
 
 from inspect_sentinel._context import InspectSample
-from inspect_sentinel.sidecar import Handler, Pass
+from inspect_sentinel.sidecar import Handler, Pass, Refuse, Request
 from inspect_sentinel.sidecar._state import Attempt, RunStanding
 from inspect_sentinel.sidecar._ui_runs import MAX_RUNS, SeenSample, SeenSamples
 from tests.sidecar._traffic import (
+    Gate,
     holding,
     inspect_headers,
     message,
     reply,
     request,
+    waits_at_requests,
     weather,
     weather_rule,
 )
@@ -565,3 +568,38 @@ async def test_a_samples_first_row_shows_its_latest_attempt_however_many_began_s
         1,
         "open",
     )
+
+
+@pytest.mark.anyio
+async def test_a_sample_whose_attempts_were_refused_as_busy_shows_the_one_then_taken() -> (
+    None
+):
+    gate = Gate()
+    handler = await holding(Handler(waits_at_requests(gate), max_agent_calls=1))
+    totals = SeenSamples()
+    handler.keep_runs(totals)
+
+    def sent(id: str, attempt: int, uuid: str = "sample_123") -> Request:
+        headers = inspect_headers(
+            irid=f"irid-{id}",
+            sample_uuid=uuid,
+            sample_id=uuid,
+            attempt=f"attempt_{attempt}",
+            attempt_number=attempt,
+        )
+        return replace(request(id), headers=headers)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            # another sample's request has the one place there is
+            group.start_soon(handler.request, sent("other", 1, "sample_other"))
+            await gate.holds(1)
+            for id, attempt in [("a", 1), ("b", 2)]:
+                refused = await handler.request(sent(id, attempt))
+                assert isinstance(refused, Refuse) and refused.status == 429
+            gate.open.set()
+        # the second attempt is sent again and taken, and its reply is awaited
+        assert await handler.request(sent("b-2", 2)) == Pass()
+
+    (row,) = [row for row in _rows(totals) if row.sample_id == "sample_123"]
+    assert (row.attempt, row.calls, row.state) == (2, 2, "open")

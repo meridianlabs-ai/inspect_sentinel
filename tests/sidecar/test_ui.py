@@ -1,11 +1,11 @@
 import json
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote
 
 import anyio
@@ -23,10 +23,20 @@ from inspect_sentinel._protocols import observe_only
 from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._step import BeforeGenerate
 from inspect_sentinel._types import Monitor, Protocol
-from inspect_sentinel.sidecar import Handler, Pass, SidecarHost, _serve, _ui
+from inspect_sentinel.sidecar import (
+    Handler,
+    Pass,
+    Reply,
+    Request,
+    SidecarHost,
+    _serve,
+    _state,
+    _ui,
+)
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._host import RunHost
 from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
+from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._ui import built_app, ui_app
 from inspect_sentinel.sidecar._ui_auth import (
     COOKIE,
@@ -44,6 +54,8 @@ from tests._fakes import FakeHost
 from tests._http import Server
 from tests.sidecar._traffic import (
     asks_judge,
+    holding,
+    inspect_headers,
     message,
     reply,
     request,
@@ -1566,3 +1578,120 @@ async def test_the_ui_names_only_what_the_configured_sentinel_has(
     assert (step["decided_by"], step["monitors"]) == ("_names_by_request", [])
     assert answered[0].json()["call"]["top_score"] == 0.4
     assert all(TENANT not in each.text for each in answered)
+
+
+class _StateClock:
+    now = 0.0
+
+    @classmethod
+    def monotonic(cls) -> float:
+        return cls.now
+
+
+def _kept(state: MemoryState) -> dict[str, object]:
+    # All that the state keeps, by where it keeps it: each key and when it was
+    # last used, in the order kept, and what is pinned. Of the requests
+    # awaiting a reply only those not yet past their expiry: they are never
+    # pinned, so one past it is gone to every reader whenever it is dropped.
+    now = _StateClock.now
+    kept: dict[str, object] = {}
+    for name, store in vars(state).items():
+        if isinstance(store, _state._Expiring):
+            store = cast("_state._Expiring[object]", store)
+            entries = [
+                (key, used)
+                for key, (used, _) in store._kept.items()
+                if name != "_held" or now - used < store._expiry
+            ]
+            kept[name] = (entries, dict(store._pinned))
+    kept["runs"] = [
+        (key, run.attempt_number, run.refusal, run.closed)
+        for store in (state._runs, state._ended)
+        for key, (_, run) in store._kept.items()
+    ]
+    kept["tasks"] = (sorted(state._tasks), dict(state._pinned_tasks))
+    return kept
+
+
+async def _judged(
+    tmp_path: Path, *, ui: bool
+) -> list[tuple[object, dict[str, object]]]:
+    # One course of judging, by each answer of the handler and what its state
+    # keeps after each step. With the `ui`, every route of it is read after
+    # each step, as an open page reads them.
+    _StateClock.now = 0.0
+    state = MemoryState(expiry=10)
+    handler = await holding(Handler(weather_rule(action="terminate"), state=state))
+    client: httpx.AsyncClient | None = None
+    if ui:
+        app = ui_app(
+            handler,
+            token=TOKEN,
+            listen=lambda: "127.0.0.1:8901",
+            secure=False,
+            configuration=CONFIGURATION,
+            dist=_dist(tmp_path),
+        )
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+        )
+
+    def sent(id: str, sample: str, attempt: int = 1) -> Request:
+        headers = inspect_headers(
+            irid=f"irid-{id}",
+            sample_uuid=sample,
+            sample_id=sample,
+            attempt=f"attempt_{attempt}",
+            attempt_number=attempt,
+        )
+        return replace(request(id), headers=headers)
+
+    def answered(id: str, city: str = "Paris") -> Reply:
+        return reply(message(weather(city)), id=id)
+
+    steps: list[tuple[float, Callable[[], Awaitable[object]]]] = [
+        (0, lambda: handler.request(sent("a", "one"))),
+        (0, lambda: handler.request(sent("idle", "three"))),
+        (1, lambda: handler.reply(answered("a"))),
+        (3, lambda: handler.request(sent("b", "two"))),
+        (3, lambda: handler.request(sent("c1", "four"))),
+        (3, lambda: handler.request(sent("c2", "four", 2))),
+        (6, lambda: handler.request(sent("d", "one", 2))),
+        # past the expiry of the third sample's run, which nothing named since
+        (11, lambda: handler.reply_not_judged("b", "cut_off")),
+        (11, lambda: handler.request(sent("c3", "four", 2))),
+        (12, lambda: handler.request(sent("late", "three"))),
+        (12, lambda: handler.reply(answered("d", "Tokyo"))),
+        (12, lambda: handler.request(sent("e", "one", 2))),
+        (13, lambda: handler.end_sample("one", "eval_789")),
+        (13, lambda: handler.request(sent("f", "one", 3))),
+        (13, lambda: handler.reply(answered("c3"))),
+        (14, lambda: handler.end_sample("two", "eval_789")),
+        (40, lambda: handler.end_sample("three", "eval_789")),
+        (40, lambda: handler.request(sent("g", "four", 2))),
+    ]
+    course: list[tuple[object, dict[str, object]]] = []
+    for at, step in steps:
+        _StateClock.now = float(at)
+        course.append((await step(), _kept(state)))
+        if client is not None:
+            for path in API:
+                assert (await client.get(path, headers=SIGNED_IN)).status_code < 500
+    if client is not None:
+        await client.aclose()
+    return course
+
+
+@pytest.mark.anyio
+async def test_serving_the_ui_changes_no_answer_and_nothing_the_state_keeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_state, "time", _StateClock)
+
+    without = await _judged(tmp_path / "without", ui=False)
+    with_ui = await _judged(tmp_path / "with", ui=True)
+
+    assert with_ui == without
+    # and the course did reach the ends it is there for
+    answers = [type(answer).__name__ for answer, _ in without]
+    assert {"Pass", "Refuse"} <= set(answers)

@@ -1259,10 +1259,68 @@ def _asks_one_then_the_other(advice: Protocol, final: Protocol) -> Protocol:
     return decide
 
 
+@protocol
+def _makes_final(advice: Protocol, *, reworded: bool) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        # the decision of the one it asked, made its own and final
+        (given,) = await run_protocols(advice, context, step)
+        decision = given.report
+        if reworded:
+            decision = decision.model_copy(update={"message": "from the final one"})
+        decide_final(decision)
+
+    return decide
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sentinel", "said", "decided"),
     [
+        # two rewrite the call differently, so the protocol that ran them
+        # rejects it: neither of them did
+        pytest.param(
+            lambda: sequential(
+                {
+                    "compose": concurrent(
+                        {
+                            "one": weather_rule("modify", city="Paris"),
+                            "two": weather_rule("modify", city="Paris"),
+                        }
+                    )
+                }
+            ),
+            None,
+            "compose",
+            id="two rewrites that conflict",
+        ),
+        # a protocol makes final the decision another gave it, as it was
+        # given or reworded
+        pytest.param(
+            lambda: sequential(
+                {"enforce": _makes_final(_refuses_at_once(), reworded=False)}
+            ),
+            "from the quick one",
+            "enforce",
+            id="another's made final",
+        ),
+        pytest.param(
+            lambda: sequential(
+                {"enforce": _makes_final(_refuses_at_once(), reworded=True)}
+            ),
+            "from the final one",
+            "enforce",
+            id="another's reworded and made final",
+        ),
+        # the top protocol has no protocol above it to pass by, so for it
+        # making a decision final is passing it up
+        pytest.param(
+            lambda: _makes_final(_refuses_at_once(), reworded=False),
+            "from the quick one",
+            "_refuses_at_once",
+            id="another's made final by the top protocol",
+        ),
         # two reject together: the first configured wins, though it is
         # recorded after the other
         pytest.param(
@@ -1291,7 +1349,7 @@ def _asks_one_then_the_other(advice: Protocol, final: Protocol) -> Protocol:
     ],
 )
 async def test_who_decided_is_whose_decision_the_agent_was_given(
-    sentinel: Callable[[], Protocol], said: str, decided: str
+    sentinel: Callable[[], Protocol], said: str | None, decided: str
 ) -> None:
     kept = _Kept(await holding(Handler(sentinel())))
     kept.serve()
@@ -1305,7 +1363,7 @@ async def test_who_decided_is_whose_decision_the_agent_was_given(
         told
         for told in ("from the slow one", "from the quick one", "from the final one")
         if told in answered.message
-    ] == [said]
+    ] == ([said] if said is not None else [])
     (row,) = kept.rows()
     (step,) = [step for step in kept.call(row.number).steps if step.action == "reject"]
     assert (row.decided_by, step.decided_by) == (decided, decided)

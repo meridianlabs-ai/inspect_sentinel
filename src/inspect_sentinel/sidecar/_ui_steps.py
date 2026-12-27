@@ -55,22 +55,32 @@ def _who_decided(
         and isinstance(record.detail, Reported)
         and isinstance(record.detail.report, Decision)
     ]
-    # the runner records the step's decision once, as the object it returns: by
-    # the sentinel's top protocol, or by the protocol that decided it final
+    # The runner records the decision it returns last: at the empty path where
+    # the sentinel's top protocol returned it, and at the path of the protocol
+    # that called `decide_final()` where one did.
     stood = [found for found in decisions if found[2] is decision]
     if not stood:
         # a `terminate` the runner made of an `escalate` nothing handled
         return None
-    # the runner stamps a decision with the function that first returned it,
-    # and the stamp stays through each copy passed up: the records with the
-    # stamp are of that function, and then of each protocol that passed it up
+    last = stood[-1]
+    credited = [last]
     first = origin(decision)[1]
-    passed_up = (
-        [found for found in decisions if origin(found[2])[1] is first]
-        if first is not None
-        else []
-    )
-    for record, name, _ in [*passed_up, stood[-1]]:
+    if not last[0].path and first is not None:
+        # Returned, so it may have been passed up. The runner stamps a
+        # decision with the invocation that first returned it, and the stamp
+        # stays through each copy: the records with the stamp are of that
+        # protocol and then of each one above it, in that order. Two children
+        # may have decided alike, and only the stamp says whose was passed
+        # up. A protocol that passed it up with another action, as
+        # `concurrent()` rejects two rewrites that conflict, made that
+        # decision itself, so the walk down stops above the first record of
+        # another action.
+        lineage = [found for found in decisions if origin(found[2])[1] is first]
+        for found in reversed(lineage[: lineage.index(last)]):
+            if found[2].action != decision.action:
+                break
+            credited.append(found)
+    for record, name, _ in reversed(credited):
         # the sentinel's top protocol, at the empty path, is always its own,
         # and has no path, so its name
         if known is None or not record.path or record.path in known:
@@ -85,7 +95,7 @@ def step_reports(
 ) -> tuple[str | None, tuple[MonitorScore, ...], float | None]:
     """What the health UI keeps of what was recorded while a step was judged: who decided it, and what each monitor scored it. Nothing a report said is kept: no explanation, reference or metadata.
 
-    Who decided is read from the runner, never worked out from the order or the actions of what was recorded: the runner records the decision it returns, and stamps each decision with the function that first returned it during the step.
+    Who decided is the protocol whose decision the runner returned. A decision made final by `decide_final()` is the protocol's that called it, at whose path the runner records it. A decision the top protocol returned is the lowest protocol's that returned it with that action: the one that first returned it where every protocol above passed it up, and the first protocol above that changed its action where one did.
 
     A protocol may run a monitor or a protocol under a name it makes as it runs, from the request it is judging, so a recorded path may hold text of a request. With `known`, only the paths the configured sentinel has are kept: a monitor at another path is left out of the step's monitors, and a protocol at another path isn't named as who decided.
 
@@ -95,7 +105,7 @@ def step_reports(
         known: The path of each monitor and protocol of the configured sentinel, or None to keep any path.
 
     Returns:
-        The path of the protocol that first returned `decision`, or of the first protocol above it that passed it up where its own path isn't kept, or of the protocol that decided it final; its name for the sentinel's top protocol, which has no path; and None where no protocol returned it, as for an `escalate` nothing handled. Then the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` or at a path that isn't kept among them, or None where none gave one.
+        The path of the protocol whose decision `decision` is, as above, or of the first protocol above it that passed it up where its own path isn't kept; its name for the sentinel's top protocol, which has no path; and None where no protocol returned it, as for an `escalate` nothing handled. Then the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` or at a path that isn't kept among them, or None where none gave one.
     """
     monitors: list[MonitorScore] = []
     top: float | None = None

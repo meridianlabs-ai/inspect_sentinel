@@ -990,7 +990,7 @@ class State(Protocol):
         ...
 
     def run_standing(self, key: str) -> RunStanding | None:
-        """Where a run stands, kept or ended, or None if neither is kept, renewing nothing. Synchronous, so that it is read in one step, as a call ends."""
+        """Where a run stands, kept or ended, or None if neither is kept. Asking renews nothing and drops nothing: what the state keeps is the same after as before, of this run and of every other, so that a reader never decides what a later request finds. Synchronous, so that it is read in one step, as a call ends."""
         ...
 
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:
@@ -1172,6 +1172,10 @@ class MemoryState:
         return self._held.count()
 
     def held_counts(self) -> HeldCounts:
+        # Dropping the requests past their expiry here changes nothing a
+        # later request finds: a request awaiting its reply is never pinned,
+        # so one past its expiry is gone to whatever asks for it next,
+        # whenever it is dropped. A run isn't so (`run_standing`).
         self._held.sweep()
         return HeldCounts(runs=self._held_runs, tasks=self._held_tasks)
 
@@ -1270,9 +1274,13 @@ class MemoryState:
         return kept if kept is not None else self._ended.peek(key)
 
     def run_standing(self, key: str) -> RunStanding | None:
-        run = self._runs.peek(key)
+        # Looked at and nothing more. `peek` drops every run past its expiry,
+        # and one of them may be a run that a judgment still under way is
+        # about to pin for a person: a reader must not decide that it isn't
+        # kept.
+        run = self._runs.look(key)
         if run is None:
-            run = self._ended.peek(key)
+            run = self._ended.look(key)
         if run is None:
             return None
         return RunStanding(
@@ -1485,6 +1493,18 @@ class _Expiring(Generic[V]):
         self.sweep()
         kept = self._kept.get(key)
         return kept[1] if kept is not None else None
+
+    def look(self, key: str) -> V | None:
+        # What `peek` would give, with nothing dropped, renewed or moved: an
+        # entry past its expiry that isn't pinned reads as not kept, and is
+        # left for the next use of the store to drop.
+        kept = self._kept.get(key)
+        if kept is None:
+            return None
+        used, value = kept
+        if time.monotonic() - used >= self._expiry and key not in self._pinned:
+            return None
+        return value
 
     def put(self, key: str, value: V) -> None:
         # swept here too: what is only ever put, such as a request whose reply

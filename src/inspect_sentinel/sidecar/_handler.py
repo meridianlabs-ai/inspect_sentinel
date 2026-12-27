@@ -1685,11 +1685,9 @@ class Handler:
         # sidecar took. Otherwise an attempt whose every request was refused would
         # leave the run as the attempt before it left it, and `sample_result` would
         # give the eval that attempt's store and end for this one.
-        if (
-            self._begin_sample_attempt(run, sample) is None
-            and run.attempt == sample.attempt
-            and not run.attempt_closed
-        ):
+        clash = self._begin_sample_attempt(run, sample)
+        self._show_standing(sample)
+        if clash is None and run.attempt == sample.attempt and not run.attempt_closed:
             run.requests.setdefault(attempt.request, []).append(attempt.tried)
 
     def _standing(self, sample_uuid: str, eval_id: str) -> RunStanding | None:
@@ -1700,6 +1698,17 @@ class Handler:
             return None
         return standing
 
+    def _show_standing(self, sample: InspectSample) -> None:
+        # The sample's row in the health UI shows where its run stands from
+        # here, before any call of the attempt ends. Told at each request of
+        # the sample that reaches its run, and not only where the request
+        # began an attempt: a run made from the attempts remembered of busy
+        # refusals is at its attempt already.
+        if self._seen is not None:
+            standing = self._standing(sample.sample_uuid, sample.eval_id)
+            if standing is not None:
+                self._seen.began(sample, standing)
+
     def _begin_sample_attempt(self, run: Run, sample: InspectSample) -> Refuse | None:
         # Begin the attempt at its sample that a request names, if the run isn't at
         # it yet, and stop what the attempt before it left waiting, for which nobody
@@ -1708,12 +1717,6 @@ class Handler:
         was = run.attempt
         clash = _begin_attempt(run, sample)
         if run.attempt != was:
-            if self._seen is not None:
-                # the sample's row shows the attempt from here, before any
-                # call of it ends
-                standing = self._standing(sample.sample_uuid, sample.eval_id)
-                if standing is not None:
-                    self._seen.began(sample, standing)
             eval_id, sample_uuid, now, number = (
                 sample.eval_id,
                 sample.sample_uuid,
@@ -2950,6 +2953,7 @@ class Handler:
                 if previous is not None:
                     run.attempt_number, run.attempt = previous
             clash = self._begin_sample_attempt(run, sample)
+            self._show_standing(sample)
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)
             if run.attempt_closed and sample_attempt == run.attempt:
