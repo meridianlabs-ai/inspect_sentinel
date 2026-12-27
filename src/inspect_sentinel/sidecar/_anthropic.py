@@ -527,7 +527,9 @@ def _unmarked_definition(block: object) -> object:
     if not isinstance(tool, dict):
         return block
     found = cast("dict[str, Any]", tool)
-    if not isinstance(found.get("definition"), dict):
+    if found.get("type") != "tool_definition" or not isinstance(
+        found.get("definition"), dict
+    ):
         return block
     return change | {"tool": found | {"definition": _unmarked(found["definition"])}}
 
@@ -616,6 +618,8 @@ def _check_system(system: object, *, changes: bool = False) -> None:
     # nothing. See anthropic_system_to_texts() in inspect_ai's
     # src/inspect_ai/agent/_bridge/anthropic_api_impl.py.
     if system is None or isinstance(system, str):
+        if changes and isinstance(system, str):
+            _check_not_a_change(system)
         return
     if not isinstance(system, list):
         raise UnreadableError(
@@ -639,6 +643,26 @@ def _check_system(system: object, *, changes: bool = False) -> None:
             raise UnreadableError(
                 "The request holds a system text block whose text is not a string."
             )
+        if changes:
+            _check_not_a_change(text)
+
+
+def _check_not_a_change(text: str) -> None:
+    # A tool change is read as a system message whose text is the change as
+    # JSON. A system message's own text that is exactly that would be read
+    # as the same message, so a later request that made the change in its
+    # place would look to a monitor like one it had already read.
+    if not text.lstrip().startswith("{"):
+        return
+    try:
+        found: object = json.loads(text)
+    except (ValueError, RecursionError):
+        # not JSON, or nested deeper than a change this server reads can be
+        return
+    if _is_change(found):
+        raise UnreadableError(
+            "The request holds system text that would be read as a tool change."
+        )
 
 
 def _check_documents(content: object) -> None:

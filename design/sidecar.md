@@ -373,7 +373,8 @@ What is still unreadable:
 - **Any other block in a system message**, and any block but text in the system prompt, where the API takes no tool changes.
 - **A change that names an MCP connector's tool or toolset** (`mcp_tool_reference`, `mcp_toolset_reference`). inspect_ai reads an MCP server as one tool, so one of its tools can't be taken out of what a step is given. A `tool_removal` takes only a reference, so one with a definition is unreadable too.
 - **A definition that can't be read as an entry of `tools`**, such as an `mcp_toolset`, by the rule for any declaration ("Tools a request declares").
-- **An addition by a name the request neither declares nor defines.** The API refuses it. A provider that didn't would offer the model a tool the request doesn't show.
+- **System text that is itself a tool change as JSON**, in a system message among the messages. It would be read as the same message as the change, so a later request that made the change in its place would look to a monitor like one it had already read.
+- **An addition by a name the request neither declares nor has defined by then.** The API refuses it. A provider that didn't would offer the model a tool the request doesn't show.
 - **Tool changes in a request whose `tools` is neither a list nor null.**
 - **A compaction with tool changes**, in a reply or sent back in a request (the table above). Its `tool_changes` are these same blocks, but they arrive in a reply, where there is no message to read them as. This is not yet designed.
 

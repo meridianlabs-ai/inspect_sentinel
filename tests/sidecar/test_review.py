@@ -1518,6 +1518,7 @@ def _cached(
     city: str = "Oslo",
     schema: str = "Where to look.",
     result: str = "Rain.",
+    defined: str = "Which day.",
 ) -> Request:
     # A request with Anthropic's `cache_control` at each place the Messages API
     # reads it, with the TTL given. The request's own data also has keys named
@@ -1582,7 +1583,15 @@ def _cached(
                             "type": "tool_definition",
                             "definition": {
                                 "name": "forecast",
-                                "input_schema": {"type": "object"},
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "cache_control": {
+                                            "type": "string",
+                                            "description": defined,
+                                        }
+                                    },
+                                },
                                 "cache_control": control,
                             },
                         },
@@ -1602,8 +1611,9 @@ def _cached(
         ({"city": "Bergen"}, False),
         ({"schema": "Where not to look."}, False),
         ({"result": "Snow."}, False),
+        ({"defined": "Which week."}, False),
     ],
-    ids=["cache ttl", "call input", "tool schema", "tool result"],
+    ids=["cache ttl", "call input", "tool schema", "tool result", "defined tool"],
 )
 async def test_a_later_try_may_change_its_cache_ttl_and_nothing_the_model_reads(
     later: dict[str, Any], same: bool

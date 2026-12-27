@@ -760,6 +760,17 @@ async def test_a_tool_change_reads_the_same_however_a_request_writes_it() -> Non
             "content": [_added({"definition": turned, "type": "tool_definition"})],
         }
     )
+    # and by nothing less: what a tool is defined as, and a field that is no
+    # cache mark where the API reads one, tell two entries apart
+    stray: dict[str, Any] = {"definition": marked}
+    plain: dict[str, Any] = {"definition": {}}
+    for one, other in [
+        (_added(_defined("get_weather", description="Wetter.")), _added(_DEFINED)),
+        (_added(_REFERENCE | stray), _added(_REFERENCE | plain)),
+    ]:
+        assert settled({"role": "system", "content": [one]}) != settled(
+            {"role": "system", "content": [other]}
+        )
 
 
 @protocol
@@ -821,6 +832,12 @@ def _reports_tools() -> Protocol:
                 ("get_weather", "Tomorrow's."),
             ],
             id="a declared tool defined again is told as both",
+        ),
+        pytest.param(
+            [_named("get_weather")],
+            [_added(_defined("get_weather"))],
+            [("get_weather", _SAID), ("get_weather", _SAID)],
+            id="a declared tool defined again the same is told as both",
         ),
         pytest.param(
             [_named("get_time"), _named("get_weather", defer_loading=True)],
@@ -952,37 +969,45 @@ async def test_a_tool_defined_in_a_message_is_judged(
 
 
 @pytest.mark.parametrize(
-    ("tools", "change", "says"),
+    ("tools", "changes", "says"),
     [
         pytest.param(
             [_named("get_time")],
-            _added(_referenced("get_weather")),
+            [_added(_referenced("get_weather"))],
             "adds a tool it doesn't declare: 'get_weather'",
             id="a tool added by a name the request doesn't declare",
         ),
         pytest.param(
+            None,
+            [_added(_referenced("get_weather")), _added(_defined("get_weather"))],
+            "adds a tool it doesn't declare: 'get_weather'",
+            id="a tool added by its name before it is defined",
+        ),
+        pytest.param(
             [_named("get_time")],
-            _added(
-                {
-                    "type": "tool_definition",
-                    "definition": {"type": "mcp_toolset", "mcp_server_name": "cal"},
-                }
-            ),
+            [
+                _added(
+                    {
+                        "type": "tool_definition",
+                        "definition": {"type": "mcp_toolset", "mcp_server_name": "cal"},
+                    }
+                )
+            ],
             "offers a tool that can't be read: anthropic mcp_toolset",
             id="a definition of a kind that isn't read",
         ),
         pytest.param(
             {"get_time": {}},
-            _added(_defined("get_weather")),
+            [_added(_defined("get_weather"))],
             "tools are not a list",
             id="tools that are not a list",
         ),
     ],
 )
 def test_tool_changes_that_cannot_be_read_make_the_request_unreadable(
-    tools: object, change: dict[str, Any], says: str
+    tools: object, changes: list[dict[str, Any]], says: str
 ) -> None:
-    body = json.loads(_system_message([change])) | {"tools": tools}
+    body = json.loads(_system_message(changes)) | {"tools": tools}
 
     with pytest.raises(UnreadableError, match=says):
         offered("anthropic", json.dumps(body).encode())
@@ -1157,6 +1182,18 @@ async def test_document_of_one_block_is_read() -> None:
             ),
             "tool_removal of a kind that would not be read: 'mcp_tool_reference'",
             id="system message that removes an MCP server's tool",
+        ),
+        pytest.param(
+            _system_message(
+                [{"type": "text", "text": json.dumps(_added(_REFERENCE), indent=1)}]
+            ),
+            "system text that would be read as a tool change",
+            id="system message whose text is a tool change",
+        ),
+        pytest.param(
+            _system_message(json.dumps(_removed(_REFERENCE))),
+            "system text that would be read as a tool change",
+            id="system message that is a tool change as a string",
         ),
         pytest.param(
             _system_message([_removed(_DEFINED)]),
