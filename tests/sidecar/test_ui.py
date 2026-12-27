@@ -2,6 +2,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,12 +16,13 @@ from starlette.applications import Starlette
 from starlette.types import Message
 from uvicorn.config import LOGGING_CONFIG
 
+from inspect_sentinel import run_monitors
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import monitor
+from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._protocols import observe_only
-from inspect_sentinel._report import Observation
+from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._step import BeforeGenerate
-from inspect_sentinel._types import Monitor
+from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.sidecar import Handler, Pass, SidecarHost, _serve, _ui
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._host import RunHost
@@ -1507,3 +1509,53 @@ async def test_every_answer_that_gives_a_number_began_at_one_instant(
         }
 
     assert len(set(since.values())) == 1, since
+
+
+TENANT = "tenant_the_request_named"
+
+
+@protocol
+def _names_by_request(checks: Monitor) -> Protocol:
+    # runs its monitor under a name the request chose
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert context.proxy is not None
+        named = {context.proxy.headers["x-tenant"]: checks}
+        await run_monitors(named, context, step)
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_the_ui_names_only_what_the_configured_sentinel_has(
+    tmp_path: Path,
+) -> None:
+    handler = Handler(_names_by_request(_scores()))
+    app = ui_app(
+        handler,
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+    sent = replace(request("a"), headers={"x-tenant": TENANT})
+    assert await handler.request(sent) == Pass()
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = [
+            await client.get(path, headers=SIGNED_IN)
+            for path in ["/api/call?number=1", "/api/calls/recent", "/api/monitors"]
+        ]
+
+    assert [each.status_code for each in answered] == [200, 200, 200]
+    (step, *_) = answered[0].json()["steps"]
+    assert (step["decided_by"], step["monitors"]) == ("_names_by_request", [])
+    assert answered[0].json()["call"]["top_score"] == 0.4
+    assert all(TENANT not in each.text for each in answered)

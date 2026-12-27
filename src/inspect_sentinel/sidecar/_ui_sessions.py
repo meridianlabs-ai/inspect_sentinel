@@ -15,6 +15,9 @@ from ._ui_tasks import KeptDigests, name_digest, task_name
 MAX_SESSIONS: Final = 250
 """How many sessions of each kind are kept: an eval's make way only for an eval's, and an agent's only for an agent's."""
 
+MAX_HELD_ID: Final = 1024
+"""The most characters of an eval's id a session holds to look up the eval's calls that await a reply."""
+
 NONE_HELD: Final = HeldCounts(runs={}, tasks={})
 """No call awaiting its reply."""
 
@@ -109,7 +112,7 @@ class Sessions:
 
     Its memory is bounded: `capacity` rows of each kind, each a fixed number of counts and short checked strings. Where a kind is full, a new session takes the place of one with nothing in progress whose registration the server no longer holds, the one longest without a call first, a session that has had no call counted from when it started. Where there is none such, one that is still registered and has nothing in progress makes way, and only where every session has something in progress does the one longest without a call among them. So an eval that finished makes way before one that is setting up, and that before one that is running, and neither kind pushes out the other. Each session that made way is handed over by `taken`, so that what is kept of its samples can go with it.
 
-    Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Making way is more, and happens only as a session is first kept while its kind is full, never for a later call of a session kept: it reads what the server holds now, once, which is a pass over the registrations kept and over the kind's `capacity` sessions, still with nothing awaited. It takes no longer however many calls await a reply: the server counts those by whose they are as each begins and ends.
+    Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Making way is more, and happens only as a session is first kept while its kind is full, never for a later call of a session kept: it reads what the server holds now, once, which is a pass over the registrations kept and over the kind's `capacity` sessions, still with nothing awaited. It takes no longer however many calls await a reply, or however many evals they are of: the server counts those by whose they are as each begins and ends, and a session's count is looked up. For that, the session of an eval whose task was registered beforehand also holds the eval's id, where it is `MAX_HELD_ID` characters at most; a session with a longer id reads as having no call in progress.
     """
 
     def __init__(
@@ -147,6 +150,10 @@ class Sessions:
         }
         self._total = 0
         self._digests = KeptDigests()
+        # whose each session of a task registered beforehand is, as the
+        # server counts the calls awaiting a reply by: the eval's id and the
+        # task's name, for an id of `MAX_HELD_ID` characters at most
+        self._evals: dict[str, tuple[str, str]] = {}
 
     @property
     def since(self) -> float:
@@ -270,7 +277,6 @@ class Sessions:
                 for key, seen in self._kept[kind].items()
             ]
         registered = self._digests.read(kept)
-        waiting: dict[str, int] | None = None
         rows: list[SessionRow] = []
         for key, seen in list(self._kept[kind].items()):
             task = registered.get(key)
@@ -282,14 +288,12 @@ class Sessions:
                 )
                 self._kept[kind][key] = seen
             if seen.from_file:
-                if waiting is None:
-                    # read only where a session's task was registered
-                    # beforehand: the evals with a call awaiting its reply
-                    waiting = {
-                        name_digest(*pair): count
-                        for pair, count in awaiting_reply.tasks.items()
-                    }
-                in_progress = waiting.get(key, 0)
+                # looked up, so that it takes no longer however many evals
+                # have a call awaiting its reply
+                whose = self._evals.get(key)
+                in_progress = (
+                    awaiting_reply.tasks.get(whose, 0) if whose is not None else 0
+                )
             else:
                 in_progress = task.registered.in_progress if task is not None else 0
             rows.append(SessionRow(seen, in_progress, registered=task is not None))
@@ -346,6 +350,8 @@ class Sessions:
         )
         if file is None:
             return seen
+        if len(eval_id) <= MAX_HELD_ID:
+            self._evals[name_digest(eval_id, task)] = (eval_id, task)
         return replace(seen, samples=len(file.samples))
 
     def _new(
@@ -407,6 +413,7 @@ class Sessions:
                 key=lambda found: (found[1].standing, _last_active(found[1].seen)),
             )
             del kept[key]
+            self._evals.pop(key, None)
             self._taken.append(row.seen.number)
 
 

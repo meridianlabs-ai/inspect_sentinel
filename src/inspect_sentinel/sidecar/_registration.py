@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
@@ -108,6 +109,9 @@ class RegisteredTask:
     sample_ids: set[str | int] = field(init=False)
     """The samples the eval runs: those the registration named, and any a sample's registration added."""
 
+    added: list[str | int] = field(default_factory=list[str | int])
+    """The samples a sample's registration added to those the task's registration named, in the order they were added."""
+
     held: int = field(init=False)
     """How many bytes the registration holds, as JSON: the task's registration, the facts of each sample that are held, the id of each sample a sample's registration added, each run in progress, and each sample in `freed`. A sample in `until_expiry` adds nothing to its facts, which are held with it."""
 
@@ -179,7 +183,9 @@ class RegisteredTask:
         """
         id = sample.sample_id
         self.held = self.holding(sample, run)
-        self.sample_ids.add(id)
+        if id not in self.sample_ids:
+            self.sample_ids.add(id)
+            self.added.append(id)
         self.samples[id] = sample
         self.freed.discard(id)
         counted = self._counted(id, run)
@@ -297,7 +303,7 @@ class FileTask(TaskFacts):
         return os.path.basename(self._path) if self._path is not None else None
 
     def read_from(self, path: str | Path) -> None:
-        """Record the tasks file the task was read from. For one read from a URL, the URL is recorded without what may hold a credential: a user and password, a query, or a fragment."""
+        """Record the tasks file the task was read from. For one read from a URL, the URL is recorded without what may hold a credential: a user and password, a query, or a fragment, in each link of a chained URL (`simplecache::https://host/file`). A URL that can't be read so is recorded as its file's name alone."""
         self._path = _file_location(path)
 
 
@@ -340,14 +346,39 @@ def read_tasks_folder(folder: str | Path) -> dict[str, FileTask]:
 _TASKS_FILES = frozenset({".yaml", ".yml", ".json"})
 
 
+_PROTOCOL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+# a link of a chained URL that is a protocol by itself, as `simplecache`
+
+
 def _file_location(path: str | Path) -> str:
-    # a local file's absolute path, or a URL's address and path alone
+    # a local file's absolute path, or a URL's address and path alone. A
+    # chained URL, as `simplecache::https://host/file`, is each of its links
+    # so, and one with a link that can't be read as a URL is its file's name
+    # alone, so that nothing which may hold a credential is kept
     text = str(path)
-    parts = urlsplit(text)
-    if len(parts.scheme) > 1 and "://" in text:
-        host = parts.netloc.rpartition("@")[2]
-        return urlunsplit((parts.scheme, host, parts.path, "", ""))
-    return os.path.abspath(path)
+    if "://" not in text and "::" not in text:
+        return os.path.abspath(path)
+    links = [_link(link) for link in text.split("::")]
+    if all(link is not None for link in links):
+        return "::".join(link for link in links if link is not None)
+    name = text.split("::")[-1].partition("?")[0].partition("#")[0]
+    return name.rstrip("/").rpartition("/")[2].rpartition("@")[2]
+
+
+def _link(link: str) -> str | None:
+    # a link of a URL without a user and password, a query or a fragment, or
+    # None for one that can't be told to hold none
+    if _PROTOCOL.fullmatch(link):
+        return link
+    try:
+        parts = urlsplit(link)
+        if parts.scheme and "://" in link:
+            host = parts.netloc.rpartition("@")[2]
+            return urlunsplit((parts.scheme, host, parts.path, "", ""))
+    except ValueError:
+        return None
+    # a path on this machine, which has no place for a credential
+    return link if link.startswith(("/", "./", "../")) and "@" not in link else None
 
 
 def read_tasks_file(path: str | Path) -> dict[str, FileTask]:

@@ -134,6 +134,27 @@ def monitor_rows(handler: Handler) -> list[MonitorRow]:
     return rows
 
 
+def instance_paths(handler: Handler) -> frozenset[str]:
+    """The path the runner records each monitor and protocol of the running sentinel at, as its configuration gives them: the paths the sentinel tree of `/api/configuration` has. A protocol may run others under names it makes as it runs, which are not among them."""
+    paths: set[str] = set()
+    given = handler.sentinel
+    if _given_root(given):
+        _instance_paths(given, "", paths)
+    else:
+        for name, child in _named(given):
+            _instance_paths(child, name, paths)
+    return frozenset(paths)
+
+
+def _instance_paths(instance: object, path: str, paths: set[str]) -> None:
+    if path:
+        paths.add(path)
+    children: Mapping[str, object] = getattr(instance, CHILDREN_ATTR, {})
+    for layer in children.values():
+        for name, child in _named(layer):
+            _instance_paths(child, f"{path}/{name}" if path else name, paths)
+
+
 def _given_root(given: object) -> bool:
     # whether the one protocol given is the root, at the empty path, as
     # resolve_sentinel takes it; any other configuration is run under a

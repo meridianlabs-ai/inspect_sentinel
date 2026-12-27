@@ -341,6 +341,39 @@ async def test_a_sample_ended_while_its_first_call_awaits_a_reply_is_finished() 
     assert [row.state for row in _rows(totals)] == ["finished"]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("ends", [False, True], ids=["scored", "scored and ended"])
+async def test_a_call_ended_by_its_eval_closing_the_attempt_is_not_the_sentinels_end(
+    ends: bool,
+) -> None:
+    handler = await holding(Handler(weather_rule()))
+    totals = SeenSamples()
+    handler.keep_runs(totals)
+    sent = replace(request("a"), headers=inspect_headers())
+    assert await handler.request(sent) == Pass()
+
+    await handler.sample_result("sample_123", "eval_789", close_attempt="attempt_1")
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+    if ends:
+        assert await handler.end_sample("sample_123", "eval_789") == "ended"
+
+    assert [row.state for row in _rows(totals)] == ["finished" if ends else "open"]
+
+
+def test_a_sample_whose_early_end_was_forgotten_never_reads_as_the_sentinels() -> None:
+    totals, _ = _totals(capacity=2)
+    for uuid in ["a", "b", "c"]:
+        totals.finished(uuid, "eval_789")
+
+    # the call the eval's end stopped is counted once its reply comes
+    for uuid in ["a", "b"]:
+        totals.ended(
+            None, _sample(sample_uuid=uuid), "terminate", None, ended_by_eval=True
+        )
+
+    assert [row.state for row in _rows(totals)] == ["finished", "open"]
+
+
 def test_a_name_utf8_cannot_write_is_still_counted() -> None:
     totals, _ = _totals()
     odd = _sample(eval_id="e\ud800", task="t\udfff", sample_uuid="s\ud800")

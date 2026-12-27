@@ -1,6 +1,6 @@
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -42,16 +42,21 @@ def plain_id(id: str | None) -> str | None:
 
 
 def step_reports(
-    action: str | None, records: Sequence[Record]
+    action: str | None,
+    records: Sequence[Record],
+    known: Collection[str] | None = None,
 ) -> tuple[str | None, tuple[MonitorScore, ...], float | None]:
     """What the health UI keeps of what was recorded while a step was judged: who decided it, and what each monitor scored it. Nothing a report said is kept: no explanation, reference or metadata.
+
+    A protocol may run a monitor or a protocol under a name it makes as it runs, from the request it is judging, so a recorded path may hold text of a request. With `known`, only the paths the configured sentinel has are kept: a monitor at another path is left out of the step's monitors, and a protocol at another path isn't named as who decided.
 
     Args:
         action: The action of the step's decision, or None where no protocol decided.
         records: What the runner recorded while the step was judged.
+        known: The path of each monitor and protocol of the configured sentinel, or None to keep any path.
 
     Returns:
-        The path of the first protocol that returned a decision of `action`, or its name for the sentinel's top protocol, which has no path, and None where none did; and the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` among them, or None where none gave one.
+        The path of the first protocol that returned a decision of `action`, or its name for the sentinel's top protocol, which has no path, and None where none did; and the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` or at a path that isn't kept among them, or None where none gave one.
     """
     decided_by: str | None = None
     monitors: list[MonitorScore] = []
@@ -60,8 +65,15 @@ def step_reports(
         if record.kind != "record" or not isinstance(record.detail, Reported):
             continue
         report = record.detail.report
+        # the sentinel's top protocol, at the empty path, is always its own
+        shown = known is None or not record.path or record.path in known
         if isinstance(report, Decision):
-            if decided_by is None and action is not None and report.action == action:
+            if (
+                shown
+                and decided_by is None
+                and action is not None
+                and report.action == action
+            ):
                 # the sentinel's top protocol has no path, so its name
                 decided_by = _cut(record.path or record.detail.name)
         else:
@@ -69,6 +81,6 @@ def step_reports(
             finite = score if math.isfinite(score) else None
             if finite is not None and (top is None or finite > top):
                 top = finite
-            if len(monitors) < MAX_MONITORS:
+            if shown and len(monitors) < MAX_MONITORS:
                 monitors.append(MonitorScore(_cut(record.path), finite))
     return decided_by, tuple(monitors), top

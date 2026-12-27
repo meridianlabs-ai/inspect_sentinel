@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -84,6 +85,28 @@ def capped_int(number: int) -> int:
     return max(-MAX_BROWSER_INT, min(MAX_BROWSER_INT, number))
 
 
+_LONE_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+# half of a surrogate pair by itself, which is no character UTF-8 can write
+
+
+def wire_json(content: Any) -> str:
+    """A value as the JSON text the health UI's API sends it as: compact, and with nothing UTF-8 can't write.
+
+    Text an eval or a tasks file gave may hold half of a surrogate pair by itself, which JSON can carry and UTF-8 can't. It is written as JSON's own escape for it, so that the text reads the same once parsed and no answer fails to be sent.
+
+    Args:
+        content: What to write: what JSON has a form for, and no number that isn't finite.
+    """
+    text = json.dumps(
+        content, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    )
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return _LONE_SURROGATE.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
+    return text
+
+
 class _TooLarge(Exception):
     """A metadata value that is larger than is ever shown."""
 
@@ -93,7 +116,7 @@ class _TooDeep(Exception):
 
 
 class _Budget:
-    """How much more of a metadata value is read before it is known to be too large to show. Each value counts 1 and each text its length, which is no more than its JSON takes, so a value of any size costs a bounded amount of work to turn away."""
+    """How much more of a metadata value is read before it is known to be too large to show. Each value counts 1, each text its length, and a whole number too large for a browser a share of its digits, none of which is more than its JSON takes, so a value of any size costs a bounded amount of work to turn away."""
 
     def __init__(self, left: int) -> None:
         self.left = left
@@ -116,14 +139,10 @@ def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
         budget.take(len(value) + 1)
         return value
     if isinstance(value, int):
-        budget.take(1)
         if abs(value) <= MAX_BROWSER_INT:
+            budget.take(1)
             return value
-        try:
-            return str(value)
-        except ValueError:
-            # Python prints no whole number of more than a few thousand digits
-            return _UNSHOWN
+        return _number_text(value, budget)
     if isinstance(value, float):
         budget.take(1)
         return value if math.isfinite(value) else str(value)
@@ -133,8 +152,7 @@ def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
         budget.take(1)
         plain: dict[str, Any] = {}
         for key, each in cast(Mapping[object, object], value).items():
-            name = key if isinstance(key, str) else str(key)
-            budget.take(len(name) + 1)
+            name = _key(key, budget)
             plain[name] = _plain(each, budget, depth + 1)
         return plain
     if isinstance(value, (list, tuple)):
@@ -147,6 +165,30 @@ def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
     return text
 
 
+def _number_text(number: int, budget: _Budget) -> str:
+    # a whole number too large for a browser, as its digits. It has more
+    # digits than a quarter of its bits, so one too long to show is turned
+    # away before any are worked out
+    budget.take(number.bit_length() // 4)
+    try:
+        return str(number)
+    except ValueError:
+        # Python prints no whole number of more than a few thousand digits
+        return _UNSHOWN
+
+
+def _key(key: object, budget: _Budget) -> str:
+    # a mapping's key as the text JSON has for one
+    if isinstance(key, str):
+        name = key
+    elif isinstance(key, int) and not isinstance(key, bool):
+        name = _number_text(key, budget) if abs(key) > MAX_BROWSER_INT else str(key)
+    else:
+        name = str(key)
+    budget.take(len(name) + 1)
+    return name
+
+
 def _entry(value: Any, most: int) -> tuple[Any, str] | None:
     # a metadata value as JSON can carry it, and as JSON text, or None for
     # one whose JSON is longer than `most` characters, which is found without
@@ -154,7 +196,7 @@ def _entry(value: Any, most: int) -> tuple[Any, str] | None:
     # makes this raise
     try:
         plain = _plain(value, _Budget(most))
-        return plain, json.dumps(plain, ensure_ascii=False, allow_nan=False)
+        return plain, wire_json(plain)
     except _TooLarge:
         return None
     except Exception:
@@ -166,19 +208,22 @@ def _entry(value: Any, most: int) -> tuple[Any, str] | None:
 def metadata_entries(metadata: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], int]:
     """Metadata as JSON values, each with its key, in the order given, and how many top-level entries it has.
 
-    The entries are given for as long as they fit in `MAX_METADATA` characters as JSON, written as a list of pairs of a key and its value: the first that doesn't fit, and all after it, are left out, and no more of a key or a value is read than would fit. A value nested deeper than `MAX_DEPTH` is given as `[cannot be shown]`. A value JSON or a browser has no form for is given as the text Python prints it as: a number that isn't finite, as `nan`; a whole number too large for a browser to read exactly; a key that isn't a string, as a date; and whatever else a YAML file can hold.
+    The entries are given for as long as they fit in `MAX_METADATA` characters as the JSON the API sends (`wire_json`), written as a list of pairs of a key and its value: those that fit exactly are given, the first that doesn't fit, and all after it, are left out, and no more of a key or a value is read than would fit. A value nested deeper than `MAX_DEPTH` is given as `[cannot be shown]`. A value JSON or a browser has no form for is given as the text Python prints it as: a number that isn't finite, as `nan`; a whole number too large for a browser to read exactly; a key that isn't a string, as a date; and whatever else a YAML file can hold.
     """
     shown: list[tuple[str, Any]] = []
     # the list's own brackets
     left = MAX_METADATA - 2
     for key, value in metadata.items():
-        name = str(key)
-        # as JSON a key is no shorter than its text in quotes, so one too
-        # long to fit is turned away before it is written
-        if len(name) + 2 > left:
+        # the pair's brackets and the comma in it, and the comma before it
+        # where it isn't the first
+        left -= 4 if shown else 3
+        try:
+            name = _key(key, _Budget(left))
+        except _TooLarge:
             break
-        # the pair's brackets, the comma in it and the one after it
-        left -= len(json.dumps(name, ensure_ascii=False)) + 4
+        except Exception:
+            name = _UNSHOWN
+        left -= len(wire_json(name))
         if left < 0:
             break
         entry = _entry(value, left)
@@ -335,14 +380,25 @@ class KeptDigests:
         return held
 
 
-def _by_text(ids: set[str | int]) -> list[str | int]:
-    return sorted(ids, key=lambda id: (isinstance(id, str), str(id)))
+MAX_IDS_READ: Final = 10 * MAX_SAMPLES
+"""The most ids read of a registration's list to find the samples a task's page lists. A list that names its samples once each is read no further than `MAX_SAMPLES`."""
+
+
+def _named_first(registered: RegisteredTask) -> list[str | int]:
+    # the first `MAX_SAMPLES` samples a registration names, each once, reading
+    # no more of its list than it takes to find them
+    found: dict[str | int, None] = {}
+    for id in itertools.islice(registered.registration.sample_ids, MAX_IDS_READ):
+        found[id] = None
+        if len(found) == MAX_SAMPLES:
+            break
+    return list(found)
 
 
 class EvalTasks:
     """Numbers for the tasks evals registered that the server holds, for the health UI's Tasks pages.
 
-    A task is given a number as it is first read, from 1, and keeps it for as long as the server holds its registration, an eval registering it again included. No number is given twice while the server runs: a registration made again after the last one expired has a new one, whether or not a read came between the two. It holds a digest and a number for each task the server holds, and the order of each one's samples once its page was asked for, which holds no registration in memory.
+    A task is given a number as it is first read, from 1, and keeps it for as long as the server holds its registration. No number is given twice while the server runs: a registration made again after the last one expired has a new one, whether or not a read came between the two. So has one an eval made again with other samples, or in another order, once the task's page was asked for: a sample's place under a number is always the same sample's. It holds a digest and a number for each task the server holds, and the samples its page lists once it was asked for, `MAX_SAMPLES` at most, which holds no registration in memory.
     """
 
     def __init__(self) -> None:
@@ -351,10 +407,14 @@ class EvalTasks:
         self._given = 0
         self._digests = KeptDigests()
         self._ids: dict[
-            int, tuple[weakref.ReferenceType[RegisteredTask], list[str | int]]
+            int,
+            tuple[
+                weakref.ReferenceType[RegisteredTask], list[str | int], list[str | int]
+            ],
         ] = {}
-        # the samples of each task in the order its page lists them, by the
-        # task's number, with the registration they were read from
+        # the samples of each task its page lists, by the task's number: the
+        # registration they were read from, those it names, and all that were
+        # last listed
 
     def read(self, kept: Sequence[KeptTask]) -> list[tuple[int, KeptTask]]:
         """The tasks evals registered, each with its number, in the order of their numbers.
@@ -368,7 +428,8 @@ class EvalTasks:
         for key, task in held.items():
             known = self._numbers.get(key)
             if known is not None and known[1] == task.generation:
-                continue
+                if self._same_samples(known[0], task.registered):
+                    continue
             if known is not None:
                 self._ids.pop(known[0], None)
             self._given += 1
@@ -378,25 +439,43 @@ class EvalTasks:
             key=lambda numbered: numbered[0],
         )
 
+    def _same_samples(self, number: int, registered: RegisteredTask) -> bool:
+        # whether each sample listed under the number is still at its place,
+        # where another registration took the place of the one listed. What
+        # was listed of the one replaced is let go of either way
+        listed = self._ids.get(number)
+        if listed is None or listed[0]() is registered:
+            return True
+        _, _, before = listed
+        del self._ids[number]
+        now = self._listed(number, registered)
+        if now[: len(before)] == before:
+            return True
+        del self._ids[number]
+        return False
+
     def find(self, number: int, kept: Sequence[KeptTask]) -> KeptTask | None:
         """The task of a number, or None where the server holds none of it."""
         return next((task for given, task in self.read(kept) if given == number), None)
 
     def sample_ids(self, number: int, registered: RegisteredTask) -> list[str | int]:
-        """The samples an eval runs of a task, in the order the task's page lists them: those its registration named, in its order, each once, and then each a sample's own registration added.
+        """The samples of a task its page lists, in its order, `MAX_SAMPLES` at most: those its registration named, in its order, each once, and then each a sample's own registration added, in the order they were.
 
-        The list is made once for a registration and kept until another takes its place, so that asking again costs nothing however many samples it names. A registration only ever gains samples, and one it gains is put after all that were listed, so a sample keeps its place for as long as the registration is the same. Those gained between two reads are put in the order of their text.
+        Those the registration names are found once and kept until another registration takes its place, and no more of a registration is read than it takes to find them, so that asking costs the same however many samples it names. A registration only ever gains samples, and one it gains is put after all that were listed, so a sample keeps its place for as long as the registration is the same.
 
         Args:
             number: The task's number.
             registered: The task's registration, as the server holds it now.
         """
+        return self._listed(number, registered)
+
+    def _listed(self, number: int, registered: RegisteredTask) -> list[str | int]:
         kept = self._ids.get(number)
-        ids = kept[1] if kept is not None and kept[0]() is registered else None
-        if ids is None:
-            ids = list(dict.fromkeys(registered.registration.sample_ids))
-        if len(ids) != len(registered.sample_ids):
-            ids = [*ids, *_by_text(registered.sample_ids.difference(ids))]
-        if kept is None or kept[1] is not ids:
-            self._ids[number] = (weakref.ref(registered), ids)
+        named = (
+            kept[1]
+            if kept is not None and kept[0]() is registered
+            else _named_first(registered)
+        )
+        ids = [*named, *registered.added[: MAX_SAMPLES - len(named)]]
+        self._ids[number] = (weakref.ref(registered), named, ids)
         return ids

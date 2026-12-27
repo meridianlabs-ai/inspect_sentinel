@@ -8,7 +8,7 @@ from typing import Any
 import anyio
 import pytest
 
-from inspect_sentinel import human, sequential
+from inspect_sentinel import human, run_monitors, run_protocols, sequential
 from inspect_sentinel._context import Context, InspectSample
 from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._protocols import observe_only
@@ -28,6 +28,7 @@ from inspect_sentinel.sidecar._ui_api import (
     read_ended,
     read_sample,
 )
+from inspect_sentinel.sidecar._ui_details import instance_paths
 from inspect_sentinel.sidecar._ui_ended import MAX_STEPS, EndedCalls
 from inspect_sentinel.sidecar._ui_models import (
     CallResponse,
@@ -44,9 +45,17 @@ from tests.sidecar._traffic import (
     TOKEN,
     holding,
     inspect_headers,
+    message,
     notes_headers_slowly,
+    reply,
     request,
     weather_rule,
+)
+from tests.sidecar.test_review import (
+    _at_awaiting_resend,
+    _clocks,
+    _result_request,
+    _serving,
 )
 from tests.sidecar.test_ui_calls import (
     _SCENARIOS,
@@ -136,6 +145,9 @@ class _Kept:
             capacity,
             session_of=self.sessions.number_of,
             sample_of=self.samples.number_of,
+            # of a handler that judges; a test that hands over records of
+            # its own names what it likes
+            known=instance_paths(self.handler) if handler is not None else None,
             wall=self.clock,
         )
 
@@ -971,6 +983,40 @@ async def test_a_request_whose_reply_never_came_keeps_no_steps_once_it_expires(
     assert dict(waiting.tasks) == {("eval_789", "philadelphia"): 2}
 
 
+@pytest.mark.anyio
+async def test_a_paused_call_the_provider_is_slow_to_answer_keeps_its_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A person approved a tool result and the eval sent its call again. The
+    # provider takes longer than the state keeps a request, while its reply
+    # keeps arriving: the call is live, and its page has the steps judged.
+    now = _clocks(monkeypatch)
+    handler = await holding(
+        Handler(human(stages=["tool_result"]), state=MemoryState(expiry=10))
+    )
+    kept = _Kept(handler)
+    kept.serve()
+    async with _serving(handler) as client:
+        await _at_awaiting_resend(handler, client)
+        assert isinstance(await handler.request(_result_request("y2")), Pass)
+        for _ in range(3):
+            now[0] += 6
+            handler.reply_progress("y2")
+            # as a poll of the UI reads it
+            handler.calls_awaiting_reply()
+        assert await handler._state.peek_held("y2") is None  # pyright: ignore[reportPrivateUsage]
+        await handler.reply(
+            reply(
+                message({"type": "text", "text": "It rains."}, stop_reason="end_turn"),
+                id="y2",
+            )
+        )
+
+    page = kept.call(kept.rows()[0].number)
+    assert [(step.stage, step.judged) for step in page.steps] == [("tool_result", True)]
+    assert page.steps_begun == 1
+
+
 def test_a_step_a_replaced_reply_began_and_did_not_judge_is_still_counted() -> None:
     kept = _Kept()
     attempt = Attempt("exchange", "eval_789")
@@ -998,3 +1044,67 @@ def test_a_step_a_replaced_reply_began_and_did_not_judge_is_still_counted() -> N
         ("tool_call", True, False),
     ]
     assert page.steps_begun == 5
+
+
+TENANT = "tenant_the_request_named"
+
+
+@monitor
+def _scores_requests() -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation:
+        return Observation(suspicion=0.5)
+
+    return check
+
+
+@protocol
+def _refuses_requests() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        return Decision.terminate("not this one")
+
+    return decide
+
+
+@protocol
+def _names_by_tenant(checks: Monitor, rule: Protocol) -> Protocol:
+    # runs what it was given under a name the request chose
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert context.proxy is not None
+        tenant = context.proxy.headers["x-tenant"]
+        await run_monitors({tenant: checks}, context, step)
+        decided = await run_protocols({f"{tenant}_rule": rule}, context, step)
+        strongest = decided.strongest()
+        return strongest.report if strongest is not None else None
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_name_made_from_a_request_is_on_no_page() -> None:
+    kept = _Kept(
+        await holding(
+            Handler(_names_by_tenant(_scores_requests(), _refuses_requests()))
+        )
+    )
+    kept.serve()
+
+    answered = await kept.handler.request(
+        replace(request("a"), headers={"x-tenant": TENANT})
+    )
+
+    assert isinstance(answered, Refuse)
+    (row,) = kept.rows()
+    page = kept.call(row.number)
+    (step,) = page.steps
+    # the configured protocol that passed the decision up is who decided
+    assert (step.action, step.decided_by, step.monitors) == (
+        "terminate",
+        "_names_by_tenant",
+        [],
+    )
+    assert (row.decided_by, row.top_score) == ("_names_by_tenant", 0.5)
+    assert TENANT not in row.model_dump_json() + page.model_dump_json()

@@ -57,6 +57,41 @@ def test_a_step_is_read_for_who_decided_and_what_the_monitors_scored() -> None:
     assert SECRET not in repr((decided_by, monitors))
 
 
+def test_only_a_name_the_configured_sentinel_has_is_kept() -> None:
+    # a protocol may run a monitor or a protocol under a name it makes from
+    # the request it is judging
+    decided_by, monitors, top = step_reports(
+        "reject",
+        [
+            _scored("gate/suspicion", 0.2),
+            _scored(f"gate/{SECRET}", 0.9),
+            _decision(f"gate/{SECRET}", Decision.reject("x")),
+            _decision("gate", Decision.reject("x")),
+        ],
+        known={"gate", "gate/suspicion"},
+    )
+
+    # the configured protocol that passed the decision up, and the score
+    # still counts as the step's highest
+    assert (decided_by, top) == ("gate", 0.9)
+    assert [monitor.path for monitor in monitors] == ["gate/suspicion"]
+    assert SECRET not in repr((decided_by, monitors))
+
+
+def test_the_top_protocol_is_named_whatever_paths_are_known() -> None:
+    record = Record(
+        kind="record",
+        stage="tool_call",
+        path="",
+        factory="pkg/gate",
+        detail=Reported(
+            name="gate", path="", report=Decision.reject("x"), function="decide"
+        ),
+    )
+
+    assert step_reports("reject", [record], known=frozenset())[0] == "gate"
+
+
 def test_a_terminate_no_protocol_returned_names_no_decider() -> None:
     # an `escalate` nothing handled reaches the handler as a `terminate`
     decided_by, _, _ = step_reports(

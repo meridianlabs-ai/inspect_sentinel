@@ -1652,6 +1652,7 @@ class Handler:
         ]
         self._operations_with_provider[request.id] = operation
         operation.with_provider = (request.id, held)
+        held.tried.paused_call = True
         await self._state.hold(request.id, held)
         if not operation.sent:
             # the request goes to the provider for the first time: a try after
@@ -4157,6 +4158,9 @@ class Handler:
                 attempt.reason,
                 _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
                 rejected=_rejected_a_step(attempt.tried),
+                # the eval ended the sample, or closed the attempt at it:
+                # the call was ended with it, and by no sentinel
+                ended_by_eval=attempt.stop_cause == "completed",
             )
         if self._ended is not None and where is not None:
             self._ended.ended(

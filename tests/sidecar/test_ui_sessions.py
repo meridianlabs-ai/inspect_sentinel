@@ -663,16 +663,17 @@ def test_an_eval_id_utf8_cannot_write_is_a_session_like_any_other() -> None:
     assert (row.seen.eval_id, row.seen.calls, row.registered) == (None, 1, True)
 
 
+class _Unread(dict[Any, int]):
+    def __iter__(self) -> Iterator[Any]:
+        raise AssertionError("every call awaiting its reply was read")
+
+    def items(self) -> Any:
+        raise AssertionError("every call awaiting its reply was read")
+
+
 def test_making_way_reads_no_call_that_awaits_its_reply() -> None:
-    class Unread(dict[str, int]):
-        def __iter__(self) -> Iterator[str]:
-            raise AssertionError("every call awaiting its reply was read")
-
-        def items(self) -> Any:
-            raise AssertionError("every call awaiting its reply was read")
-
     waiting = HeldCounts(
-        runs=Unread(
+        runs=_Unread(
             {"opening:" + "a" * 16: 1, **{f"opening:{n:016x}": 1 for n in range(999)}}
         ),
         tasks={},
@@ -683,6 +684,34 @@ def test_making_way_reads_no_call_that_awaits_its_reply() -> None:
         clock.now += 1
 
     assert [row.seen.session for row in sessions.read()] == ["c" * 8, "a" * 8]
+
+
+def test_an_evals_calls_awaiting_a_reply_are_looked_up_and_not_read_through() -> None:
+    # as many evals with a call awaiting its reply as an agent can name
+    waiting = HeldCounts(
+        runs={},
+        tasks=_Unread(
+            {
+                ("eval_a", "philadelphia"): 2,
+                **{(f"other_{n}", "philadelphia"): 1 for n in range(999)},
+            }
+        ),
+    )
+    sessions, clock = _sessions(
+        capacity=2,
+        files={"philadelphia": _file_task("philadelphia", 4)},
+        live=lambda: ([], waiting),
+    )
+    for letter in "abc":
+        sessions.ended(None, _sample(eval_id=f"eval_{letter}"), None)
+        clock.now += 1
+
+    rows = sessions.read((), waiting)
+    # the one with calls in progress stayed, and the idle one made way
+    assert [(row.seen.eval_id, row.in_progress) for row in rows] == [
+        ("eval_c", 0),
+        ("eval_a", 2),
+    ]
 
 
 @pytest.mark.anyio

@@ -47,7 +47,7 @@ from ._ui_auth import (
 )
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
-from ._ui_details import monitor_rows
+from ._ui_details import instance_paths, monitor_rows
 from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, ConfigurationResponse
@@ -246,8 +246,12 @@ def ui_app(
     seen = SeenSamples(sessions=sessions)
     handler.keep_runs(seen)
     # and the calls that ended latest, each with its session's number
+    # naming only the monitors and protocols the configuration has
     ended = EndedCalls(
-        session_of=sessions.number_of, sample_of=seen.number_of, since=began
+        session_of=sessions.number_of,
+        sample_of=seen.number_of,
+        known=instance_paths(handler),
+        since=began,
     )
     handler.keep_ended(ended)
     # each monitor instance of the sentinel tree the configuration shows

@@ -172,6 +172,7 @@ class SeenSamples:
         judging_time: float | None = None,
         *,
         rejected: bool = False,
+        ended_by_eval: bool = False,
     ) -> None:
         """Count a call that ended now in its sample's totals and its session's.
 
@@ -182,6 +183,7 @@ class SeenSamples:
             reason: Why a call that wasn't decided was not judged.
             judging_time: How long the sentinel spent judging the call, in seconds, for a call it judged.
             rejected: Whether the sentinel decided `reject` of any step of the call.
+            ended_by_eval: For a call with the outcome `terminate`, whether it has it because the eval had ended the sample, or closed the attempt at it, and not because the sentinel ended the run. Such a call says nothing of the sample's state: it is the eval's to say that the sample finished.
         """
         mark = call_mark(outcome, reason, rejected)
         key = _sample_key(sample) if sample is not None else None
@@ -224,7 +226,10 @@ class SeenSamples:
         state: RunState = kept.state
         # an earlier attempt's call that ends late says nothing of the latest
         if state != "finished" and sample.attempt_number >= kept.attempt:
-            state = "terminated" if outcome == "terminate" else "open"
+            if outcome != "terminate":
+                state = "open"
+            elif not ended_by_eval:
+                state = "terminated"
         self._kept[key] = replace(
             kept,
             # a session that made way and was kept again has a new number
@@ -256,7 +261,7 @@ class SeenSamples:
     ) -> None:
         """Mark a sample as one its eval ended. One the sentinel had ended stays `terminated`.
 
-        A sample with no call counted yet has no row. It is remembered as ended, so that the row its first call makes, as a call that was in progress ends, reads `finished` and not as ended by the sentinel.
+        A sample with no call counted yet has no row. It is remembered as ended, so that the row its first call makes, as a call that was in progress ends, reads `finished`. No more are remembered than rows are held: the row of one forgotten reads `open`, as nothing says it finished, and never as ended by the sentinel, which only a call the sentinel ended says.
 
         Args:
             sample_uuid: The sample's uuid.

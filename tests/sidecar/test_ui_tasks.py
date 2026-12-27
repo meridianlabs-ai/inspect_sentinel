@@ -54,6 +54,7 @@ from inspect_sentinel.sidecar._ui_models import (
 )
 from inspect_sentinel.sidecar._ui_tasks import (
     MAX_DEPTH,
+    MAX_IDS_READ,
     MAX_INPUT,
     MAX_MESSAGES,
     MAX_METADATA,
@@ -72,6 +73,7 @@ from inspect_sentinel.sidecar._ui_tasks import (
     input_preview,
     message_text,
     metadata_entries,
+    wire_json,
 )
 from tests.sidecar._traffic import weather_rule
 
@@ -716,7 +718,7 @@ def test_an_evals_tasks_page_shows_its_registration_and_which_samples_are_held()
         held=[_sample("oslo"), _sample("added", sample_description=None)],
     )
     # one a sample's own registration added
-    kept.registered.sample_ids.add("added")
+    kept.registered.complete(_sample("added", sample_description=None))
 
     page = read_eval_task(evals, [kept], 1, 5.0)
 
@@ -945,11 +947,11 @@ def test_an_evals_samples_are_put_in_order_once_for_a_registration() -> None:
 
     first = evals.sample_ids(1, kept.registered)
     again = evals.sample_ids(1, kept.registered)
-    kept.registered.sample_ids.add("c")
+    kept.registered.complete(_sample("c"))
     grown = evals.sample_ids(1, kept.registered)
     other = _kept("eval-one", "weather", ["z"])
 
-    assert first == ["b", "a"] and again is first
+    assert first == ["b", "a"] and again == first
     assert grown == ["b", "a", "c"]
     assert evals.sample_ids(1, other.registered) == ["z"]
 
@@ -1018,9 +1020,9 @@ def test_a_sample_an_eval_adds_keeps_the_place_it_was_listed_at() -> None:
     evals = EvalTasks()
     kept = _kept("eval-one", "weather", ["first"])
     evals.read([kept])
-    kept.registered.sample_ids.add("z")
+    kept.registered.complete(_sample("z"))
     before = evals.sample_ids(1, kept.registered)
-    kept.registered.sample_ids.add("a")
+    kept.registered.complete(_sample("a"))
 
     assert before == ["first", "z"]
     assert evals.sample_ids(1, kept.registered) == ["first", "z", "a"]
@@ -1036,6 +1038,102 @@ def test_a_sample_named_twice_is_listed_and_counted_once() -> None:
     assert page is not None
     assert [sample.sample_id for sample in page.samples] == ["new", "again"]
     assert (listed.samples, page.samples_total) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    ("again", "number"),
+    [
+        (["red", "blue"], 1),
+        # every sample that was listed is still at its place
+        (["red", "blue", "green"], 1),
+        (["blue"], 2),
+        (["blue", "red"], 2),
+        ([], 2),
+    ],
+    ids=["the same", "more", "fewer", "another order", "none"],
+)
+def test_a_task_registered_again_keeps_its_number_only_with_its_samples_in_place(
+    again: list[str | int], number: int
+) -> None:
+    evals = EvalTasks()
+    first = _kept("eval-one", "weather", ["red", "blue"], held=[_sample("red")])
+    assert read_eval_task_sample(evals, [first], 1, 1).sample is not None
+    second = _kept("eval-one", "weather", again, held=[_sample("blue")])
+
+    listed = read_tasks(_tasks(), evals, [second]).tasks
+    old = read_eval_task_sample(evals, [second], 1, 1)
+
+    assert [task.number for task in listed] == [number]
+    # the link to the first sample opens the same sample, or none
+    assert old.task_found is (number == 1)
+    assert old.sample is None or old.sample.sample_id == "red"
+
+
+def test_a_sample_added_to_the_one_replaced_and_not_named_again_renumbers() -> None:
+    evals = EvalTasks()
+    first = _kept("eval-one", "weather", ["red"])
+    first.registered.complete(_sample("added"))
+    read_eval_task(evals, [first], 1)
+
+    assert [n for n, _ in evals.read([_kept("eval-one", "weather", ["red"])])] == [2]
+
+
+class _CountedIds(list[str | int]):
+    read = 0
+
+    def __iter__(self) -> Iterator[str | int]:
+        for each in super().__iter__():
+            _CountedIds.read += 1
+            yield each
+
+
+def test_no_more_of_a_registrations_samples_are_read_than_are_listed() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", list(range(50_000)))
+    kept.registered.registration.sample_ids = _CountedIds(range(50_000))
+    for id in ["x", "y"]:
+        kept.registered.complete(_sample(id))
+    _CountedIds.read = 0
+
+    page = read_eval_task(evals, [kept], 1).task
+    again = _kept("eval-one", "weather", list(range(50_000)))
+    again.registered.registration.sample_ids = _CountedIds(range(50_000))
+    read_tasks(_tasks(), evals, [again])
+
+    assert page is not None
+    assert (len(page.samples), page.samples_total) == (MAX_SAMPLES, 50_002)
+    assert _CountedIds.read <= 2 * MAX_SAMPLES
+    # a sample that isn't listed has no place
+    assert read_eval_task_sample(evals, [kept], 1, MAX_SAMPLES + 1).sample is None
+
+
+def test_a_list_that_names_one_sample_over_and_over_is_not_read_to_its_end() -> None:
+    evals = EvalTasks()
+    kept = _kept("eval-one", "weather", ["a"])
+    kept.registered.registration.sample_ids = _CountedIds(["a"] * 500_000)
+    _CountedIds.read = 0
+
+    assert evals.sample_ids(1, kept.registered) == ["a"]
+    assert _CountedIds.read <= MAX_IDS_READ
+
+
+class _Id(str):
+    """A sample id that can be watched for being let go of."""
+
+
+def test_the_samples_listed_of_a_registration_that_was_replaced_are_let_go_of() -> None:
+    evals = EvalTasks()
+    old = _kept("eval-one", "weather", ["a"])
+    big = _Id("b" * 1000)
+    old.registered.registration.sample_ids = [big]
+    read_eval_task(evals, [old], 1)
+    gone = weakref.ref(big)
+    del old, big
+    # the tasks are listed, and no task's page is opened
+    read_tasks(_tasks(), evals, [_kept("eval-one", "weather", [])])
+    gc.collect()
+
+    assert gone() is None
 
 
 def test_a_registration_another_took_the_place_of_is_not_kept() -> None:
@@ -1072,6 +1170,115 @@ def test_metadata_fits_the_most_as_the_answer_writes_it() -> None:
     assert len(written) <= MAX_METADATA
 
 
+def _written(metadata: dict[Any, Any]) -> tuple[int, int]:
+    # how many entries are given, and how long they are as the API sends them
+    entries, _ = metadata_entries(metadata)
+    return len(entries), len(wire_json(_as_sent(entries)))
+
+
+def _as_sent(entries: list[tuple[str, Any]]) -> Any:
+    return MetadataInfo(entries=entries, total=0).model_dump(mode="json")["entries"]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "given", "length"),
+    [
+        ({"x": "q" * (MAX_METADATA - 10)}, 1, MAX_METADATA),
+        ({"x": "q" * (MAX_METADATA - 9)}, 0, 2),
+        ({"x": "q" * (MAX_METADATA - 18), "y": 1}, 2, MAX_METADATA),
+        ({"x": "q" * (MAX_METADATA - 18), "y": 10}, 1, MAX_METADATA - 8),
+        # as it is sent, with nothing between its values but a comma
+        ({"list": [0] * 30_000}, 1, 60_012),
+        ({"map": {str(n): n for n in range(4_000)}}, 1, None),
+        # half of a surrogate pair is sent as its escape, six characters
+        ({"x": "\ud800" * 10_000}, 1, 60_010),
+        ({"x": "\ud800" * 11_000}, 0, 2),
+        ({"k\ud800": "q" * (MAX_METADATA - 16)}, 1, MAX_METADATA),
+        ({"k\ud800": "q" * (MAX_METADATA - 15)}, 0, 2),
+    ],
+    ids=[
+        "exactly fits",
+        "one over",
+        "two exactly fit",
+        "the second is one over",
+        "a list",
+        "a mapping",
+        "surrogates that fit",
+        "surrogates that don't",
+        "a key with a surrogate",
+        "a key with a surrogate, one over",
+    ],
+)
+def test_metadata_is_given_for_as_long_as_it_fits_as_it_is_sent(
+    metadata: dict[Any, Any], given: int, length: int | None
+) -> None:
+    shown, written = _written(metadata)
+
+    assert shown == given and written <= MAX_METADATA
+    assert length is None or written == length
+
+
+class _CountedInt(int):
+    printed = 0
+
+    def __str__(self) -> str:
+        _CountedInt.printed += 1
+        return super().__str__()
+
+
+def test_numbers_too_large_for_a_browser_are_not_printed_once_they_cannot_fit() -> None:
+    _CountedInt.printed = 0
+    many = [_CountedInt(HUGE) for _ in range(MAX_METADATA // 2)]
+
+    given: dict[Any, Any] = {"many": many, _CountedInt(HUGE): many}
+
+    entries, total = metadata_entries(given)
+
+    assert (entries, total) == ([], 2)
+    # each has 401 digits, so fewer fit than this
+    assert _CountedInt.printed <= MAX_METADATA // 300
+
+
+def test_a_key_python_cannot_print_is_still_answered() -> None:
+    given: dict[Any, Any] = {10**5000: 1, "after": 2}
+
+    entries, total = metadata_entries(given)
+
+    assert (entries, total) == ([("[cannot be shown]", 1), ("after", 2)], 2)
+
+
+@pytest.mark.anyio
+async def test_the_routes_answer_text_utf8_cannot_write() -> None:
+    odd = "half \ud800 of a pair"
+    tasks = _tasks(
+        _task(
+            "audit",
+            samples=[
+                _sample(
+                    odd, metadata={odd: [odd]}, sample_input=odd, sample_description=odd
+                )
+            ],
+            metadata={odd: {"nested": odd}},
+            task_description=odd,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=Starlette(routes=task_routes(tasks))),
+        base_url="http://sidecar",
+    ) as client:
+        listed = await client.get(f"{API_PREFIX}/tasks")
+        task = await client.get(f"{API_PREFIX}/task?number=1")
+        sample = await client.get(f"{API_PREFIX}/task/sample?task=1&number=1")
+
+    assert [answer.status_code for answer in (listed, task, sample)] == [200] * 3
+    # and a browser reads back the text that was given
+    assert json.loads(task.content)["task"]["metadata"]["entries"] == [
+        [odd, {"nested": odd}]
+    ]
+    found = json.loads(sample.content)["sample"]
+    assert (found["sample_id"], found["metadata"]["entries"]) == (odd, [[odd, [odd]]])
+
+
 def test_a_key_too_long_to_show_is_left_out_with_all_after_it() -> None:
     entries, total = metadata_entries({"x" * (MAX_METADATA + 1): 1, "after": 2})
 
@@ -1104,6 +1311,33 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
             "test.json",
         ),
         ("s3://bucket/suite/test.yaml", "s3://bucket/suite/test.yaml", "test.yaml"),
+        (
+            "simplecache::https://user:pass@files.example/test.json?sig=EXAMPLE",
+            "simplecache::https://files.example/test.json",
+            "test.json",
+        ),
+        (
+            "zip://data.json::https://user:pass@files.example/a.zip",
+            "zip://data.json::https://files.example/a.zip",
+            "a.zip",
+        ),
+        (
+            "zip://data.json::simplecache::s3://key:secret@bucket/a.zip#part",
+            "zip://data.json::simplecache::s3://bucket/a.zip",
+            "a.zip",
+        ),
+        (
+            "zip://data.json::/srv/tasks/a.zip",
+            "zip://data.json::/srv/tasks/a.zip",
+            "a.zip",
+        ),
+        # one that can't be read as a URL is its file's name alone
+        (
+            "simplecache::user:pass@files.example/test.json?sig=EXAMPLE",
+            "test.json",
+            "test.json",
+        ),
+        ("zip://data.json::https://user:pass@[bad/a.zip", "a.zip", "a.zip"),
     ],
 )
 def test_a_tasks_file_read_from_a_url_is_shown_without_what_may_be_a_credential(

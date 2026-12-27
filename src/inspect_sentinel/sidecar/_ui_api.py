@@ -81,7 +81,15 @@ from ._ui_tasks import (
     input_preview,
     metadata_entries,
     task_name,
+    wire_json,
 )
+
+
+class UiJson(JSONResponse):
+    """An answer of the health UI's API. Nothing a string in it holds keeps it from being sent: see `wire_json`."""
+
+    def render(self, content: object) -> bytes:
+        return wire_json(content).encode("utf-8")
 
 
 def read_status(
@@ -620,7 +628,7 @@ def read_eval_task(
     registration = registered.registration
     ids = evals.sample_ids(number, registered)
     samples: list[TaskSampleInfo] = []
-    for place, id in enumerate(ids[:MAX_SAMPLES], start=1):
+    for place, id in enumerate(ids, start=1):
         facts = registered.samples.get(id)
         samples.append(
             TaskSampleInfo(
@@ -648,7 +656,7 @@ def read_eval_task(
             tools_total=0,
             epochs=browser_int(registration.epochs),
             samples=samples,
-            samples_total=len(ids),
+            samples_total=len(registered.sample_ids),
         ),
     )
 
@@ -721,12 +729,12 @@ def _numbered(
         # given twice is refused rather than one of them taken
         number = _number(given[0]) if len(given) == 1 else None
         if number is None:
-            return JSONResponse(
+            return UiJson(
                 bad.model_dump(mode="json"),
                 status_code=400,
                 headers={"cache-control": "no-store"},
             )
-        return JSONResponse(
+        return UiJson(
             read(number).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
@@ -750,18 +758,18 @@ def api_routes(
     endpoints: Callable[[], EndpointsResponse],
 ) -> list[Route]:
     async def get_status(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             status().model_dump(mode="json"), headers={"cache-control": "no-store"}
         )
 
     async def get_configuration(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             configuration.model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_in_flight(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             in_flight().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
@@ -771,48 +779,48 @@ def api_routes(
         # given twice is refused rather than one of them taken
         window = _WINDOWS.get(given[0]) if len(given) == 1 else None
         if window is None:
-            return JSONResponse(
+            return UiJson(
                 _BAD_WINDOW.model_dump(mode="json"),
                 status_code=400,
                 headers={"cache-control": "no-store"},
             )
-        return JSONResponse(
+        return UiJson(
             calls(window).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_decisions(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             decisions().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_sessions(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             sessions().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_ended(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             ended().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_monitors(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             monitors().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_model_roles(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             model_roles().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
     async def get_endpoints(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             endpoints().model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
@@ -901,7 +909,7 @@ def task_routes(
         )
 
     async def get_tasks(request: Request) -> JSONResponse:
-        return JSONResponse(
+        return UiJson(
             read_tasks(tasks, evals, live(), since, files=rows).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
@@ -916,12 +924,12 @@ def task_routes(
             numbers = [_number(each[0]) if len(each) == 1 else None for each in given]
             task, sample = numbers
             if task is None or sample is None:
-                return JSONResponse(
+                return UiJson(
                     _BAD_TASK_SAMPLE.model_dump(mode="json"),
                     status_code=400,
                     headers={"cache-control": "no-store"},
                 )
-            return JSONResponse(
+            return UiJson(
                 read(task, sample).model_dump(mode="json"),
                 headers={"cache-control": "no-store"},
             )

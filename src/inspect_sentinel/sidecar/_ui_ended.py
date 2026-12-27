@@ -1,6 +1,6 @@
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
@@ -237,6 +237,7 @@ class EndedCalls:
         session_of: Callable[[str | None, InspectSample | None], int | None]
         | None = None,
         sample_of: Callable[[InspectSample], int | None] | None = None,
+        known: Collection[str] | None = None,
         wall: Callable[[], float] = time.time,
         since: float | None = None,
     ) -> None:
@@ -246,9 +247,11 @@ class EndedCalls:
             capacity: The most calls held.
             session_of: Gives the number of the session a call's run and sample are of, where it is kept, or None to keep no call's session. It is asked as the call is kept, after the call was counted under its session, so the session is there to find.
             sample_of: Gives the number of a sample's row, where it is kept, or None to keep no call's sample. It is asked as the call is kept, after the call was counted under its sample.
+            known: The path of each monitor and protocol of the configured sentinel, so that a step names no other: a protocol may run one under a name it makes from the request it is judging. None to keep any path that was recorded.
             wall: The wall clock, in seconds since the epoch.
             since: When keeping began, where the caller read the clock itself so that all it keeps began at one instant; None to read it now.
         """
+        self._known = known
         self._session_of = session_of
         self._sample_of = sample_of
         self._wall = wall
@@ -298,7 +301,7 @@ class EndedCalls:
             detail = tried.detail = CallDetail()
         detail.judged += 1
         decided = _action(action)
-        decided_by, monitors, top = step_reports(decided, records)
+        decided_by, monitors, top = step_reports(decided, records, self._known)
         # counted of every step, one past `MAX_STEPS` too, so the call's row
         # in the list is right however many steps it had
         detail.note(stage, decided, decided_by, stage in REPLY_STAGES)

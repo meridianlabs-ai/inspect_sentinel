@@ -140,6 +140,8 @@ class Tried:
     """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
     detail: CallDetail | None = None
     """For the health UI's page of a call, what it keeps of each step judged, from the first step judged until the call ends, when `EndedCalls` takes it. None with no UI, and before a step is judged."""
+    paused_call: bool = False
+    """Whether the attempt is of a model call paused for a person whose request went on to the provider. Such a call keeps its own copy of the request past the state's expiry and ends in its own time, so `detail` is kept until it does."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
         """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
@@ -905,7 +907,7 @@ class State(Protocol):
         ...
 
     def kept_tasks(self) -> list[KeptTask]:
-        """Each task an eval registered that is kept now, in no order. Asking renews none of them. Synchronous, so that they are read in one step."""
+        """Each task an eval registered that is kept now, in no order. Asking renews none of them and drops none: what the state keeps is the same after as before, so that a reader never decides what a later request finds. Synchronous, so that they are read in one step."""
         ...
 
     def held_counts(self) -> HeldCounts:
@@ -1137,7 +1139,10 @@ class MemoryState:
         self._uncount_held(id)
         # No end of the call takes what the health UI noted of its steps, and
         # the sample's run keeps the try for as long as the sample is live.
-        held.tried.detail = None
+        # A model call paused for a person keeps its own copy of the request
+        # and may yet be answered: its end takes what was noted.
+        if not held.tried.paused_call:
+            held.tried.detail = None
 
     async def peek_held(self, id: str) -> Held | None:
         return self._held.peek(id)
@@ -1150,7 +1155,10 @@ class MemoryState:
         return HeldCounts(runs=self._held_runs, tasks=self._held_tasks)
 
     def kept_tasks(self) -> list[KeptTask]:
-        self._expire_tasks()
+        # Read and nothing more: a registration past its expiry is left for
+        # the next request that names a task to drop. One a paused call pins
+        # before then is kept, and a reader must not decide that it isn't.
+        now = time.monotonic()
         return [
             KeptTask(
                 eval_id=eval_id,
@@ -1158,7 +1166,8 @@ class MemoryState:
                 registered=registered,
                 generation=self._task_generations[(eval_id, task)],
             )
-            for (eval_id, task), (_, _, registered) in self._tasks.items()
+            for (eval_id, task), (used, expiry, registered) in self._tasks.items()
+            if now - used < expiry or (eval_id, task) in self._pinned_tasks
         ]
 
     async def pin(self, pinned: Pinned) -> None:
