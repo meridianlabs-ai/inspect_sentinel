@@ -493,6 +493,33 @@ def test_files_the_stanza_names_are_found_beside_it_and_shown_as_configured(
     assert answered["certificate_expires"] == _expiry(certs / SIDECAR_CERT)
 
 
+def test_a_location_given_as_a_url_is_shown_without_what_can_hold_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    given = "https://user:URL_USER@files.example/folder/config.yaml?access_token=URL_MARKER#URL_PART"
+
+    def built(config: object) -> Protocol:
+        # the file itself isn't read here: the sentinel is built as if it had been
+        return lets_settings_through()
+
+    monkeypatch.setattr(_serve, "sentinel_from_config", built)
+
+    answered = _served(
+        monkeypatch,
+        lambda: serve_command.main(
+            ["--sentinel", given, "--ui-port", "8910"], standalone_mode=False
+        ),
+    )
+
+    shown = "https://files.example/folder/config.yaml"
+    configuration = answered.json()
+    assert _rows(configuration)["sentinel"]["value"] == shown
+    assert configuration["process"]["command_line"][1:3] == ["--sentinel", shown]
+    assert not any(
+        marker in answered.text for marker in ("URL_USER", "URL_MARKER", "URL_PART")
+    )
+
+
 def test_no_token_file_content_or_secret_is_ever_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

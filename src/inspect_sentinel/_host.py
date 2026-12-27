@@ -901,13 +901,16 @@ class StepState:
     # this step; tasks share it through the context var, and no lock is needed
     # since they run on one event loop and each access is one dict operation
     factories: dict[str, str]
-    # instance path -> the monitor, protocol or group that ran there in this
-    # step, or `_SEVERAL` where more than one did, for a host that tells its
-    # configured instances from one run under a name made as the step ran
-    instances: dict[str, object]
+    # instance path -> the `id()` of the monitor, protocol or group that ran
+    # there in this step, or `_SEVERAL` where more than one did, for a host
+    # that tells its configured instances from one run under a name made as
+    # the step ran. An id and no reference, so an instance made for one run
+    # is freed as it would be; a host compares it with the id of an instance
+    # it keeps alive, which no other object can have meanwhile
+    instances: dict[str, int]
 
 
-_SEVERAL = object()
+_SEVERAL = -1
 
 
 class Layer(NamedTuple):
@@ -943,16 +946,18 @@ def enter_layer(path: str, factory: str, instance: object = None) -> None:
         raise ValueError(
             f"Instance path {path!r} already ran {running!r} in this step, so {factory!r} cannot run under it too. Give each instance its own name."
         )
-    if state.instances.setdefault(path, instance) is not instance:
+    noted = _SEVERAL if instance is None else id(instance)
+    if state.instances.setdefault(path, noted) != noted:
         state.instances[path] = _SEVERAL
 
 
-def ran_at(path: str) -> object:
-    # the monitor, protocol or group the runner ran at the path in the running
-    # step: None outside a step, where none ran there, and where several did
+def ran_at(path: str) -> int | None:
+    # the `id()` of the monitor, protocol or group the runner ran at the path
+    # in the running step: None outside a step, where none ran there, and
+    # where several did
     state = _step.get()
     ran = state.instances.get(path) if state is not None else None
-    return None if ran is _SEVERAL else ran
+    return None if ran == _SEVERAL else ran
 
 
 def layer(context: Context, caller: str) -> Layer:

@@ -1,18 +1,20 @@
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Final, Literal, cast
 
 from inspect_ai._util.registry import (
     is_registry_object,
     registry_info,
+    registry_lookup,
     registry_unqualified_name,
 )
 from inspect_ai.log import SentinelConfig, SentinelEntry
 from inspect_ai.model import GenerateConfig
 
 from .._config import config_name
-from .._decorators import CHILDREN_ATTR, watched_stages
+from .._decorators import CHILDREN_ATTR, VERSION, watched_stages
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall
 from .._types import Group
 from ._handler import Handler
@@ -85,17 +87,29 @@ def shown_command_line(command: str, arguments: Sequence[str]) -> list[str]:
     for argument in arguments:
         if hides is not None:
             # the value of the option before it
-            shown.append(HIDDEN if hides(argument) else argument)
+            shown.append(HIDDEN if hides(argument) else without_credentials(argument))
             hides = None
             continue
         option, sep, value = argument.partition("=")
         found = _FREE_FORM.get(option)
         if found is not None and sep:
-            shown.append(f"{option}={HIDDEN}" if found(value) else argument)
+            shown.append(
+                f"{option}={HIDDEN}" if found(value) else without_credentials(argument)
+            )
             continue
-        shown.append(argument)
+        shown.append(without_credentials(argument))
         hides = found
     return shown
+
+
+_USER: Final = re.compile(r"(?<=://)[^/@?#\s]*@")
+
+
+def without_credentials(text: str) -> str:
+    """A location as the health UI shows it. One that is a URL, or a chain of them (`simplecache::https://host/file`), is shown without what can hold a credential: a user and password, a query and a fragment. Anything else is as given."""
+    if "://" not in text:
+        return text
+    return _USER.sub("", re.split(r"[?#]", text, maxsplit=1)[0])
 
 
 def read_process(
@@ -330,10 +344,19 @@ def _written(value: object) -> SentinelEntry | None:
     if not isinstance(name, str) or not isinstance(params, dict):
         return None
     version = held.get("version")
+    if not isinstance(version, int):
+        # a param's value doesn't write the version, so it comes from the
+        # factory it names, as a nested layer's does
+        factory = registry_lookup(held["type"], name)
+        version = (
+            None
+            if factory is None
+            else cast(int, registry_info(factory).metadata.get(VERSION, 0))
+        )
     return SentinelEntry(
         name=config_name(name),
         params=cast(dict[str, Any], params),
-        version=version if isinstance(version, int) else None,
+        version=version,
     )
 
 

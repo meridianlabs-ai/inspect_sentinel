@@ -1577,7 +1577,8 @@ async def test_the_ui_names_only_what_the_configured_sentinel_has(
     assert [each.status_code for each in answered] == [200, 200, 200]
     (step, *_) = answered[0].json()["steps"]
     assert (step["decided_by"], step["monitors"]) == ("_names_by_request", [])
-    assert answered[0].json()["call"]["top_score"] == 0.4
+    # the score of a monitor that isn't a configured one is never read
+    assert answered[0].json()["call"]["top_score"] is None
     assert all(TENANT not in each.text for each in answered)
 
 

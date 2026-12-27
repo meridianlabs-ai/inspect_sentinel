@@ -1,5 +1,6 @@
 import gc
 import json
+import weakref
 from _collections_abc import dict_items, dict_keys, dict_values
 from collections.abc import (
     Awaitable,
@@ -1066,6 +1067,136 @@ async def test_a_structured_score_is_read_once_a_report_and_none_of_it_kept() ->
     assert served.otherwise == without.otherwise
 
 
+@protocol
+def _watches_with_its_own(shared: Observation) -> Protocol:
+    # builds the monitor it runs as it judges, so it is none the configuration has
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        @monitor
+        def _cached() -> Monitor:
+            async def check(context: Context, step: BeforeToolCall) -> Observation:
+                return shared
+
+            return check
+
+        await run_protocols(
+            {"watch": observe_only({"cached": _cached()})}, context, step
+        )
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_the_score_of_a_monitor_that_is_not_a_configured_one_is_never_read() -> (
+    None
+):
+    async def judged(serving: bool) -> tuple[_Kept, _Dimensions]:
+        dimensions = _Dimensions({f"d{n}": n / 1000 for n in range(1000)})
+        shared = Observation(suspicion=0.0)
+        shared.suspicion = dimensions
+        kept = _Kept(await holding(Handler(_watches_with_its_own(shared))))
+        if serving:
+            kept.serve()
+        calls = [weather("Paris", id=f"toolu_{n}") for n in range(100)]
+        await kept.handler.request(request("a"))
+        answered = await kept.handler.reply(reply(message(*calls), id="a"))
+        assert isinstance(answered, Pass)
+        return kept, dimensions
+
+    _, without = await judged(serving=False)
+    kept, served = await judged(serving=True)
+
+    # the UI neither counts nor shows it, and reads nothing of what it scored
+    (row,) = kept.rows()
+    assert row.top_score is None
+    assert (served.valued, served.otherwise) == (without.valued, without.otherwise)
+
+
+class _Heavy:
+    # stands for what a monitor made for one run may hold on to
+    def __init__(self) -> None:
+        self.held = bytearray(1024)
+
+
+def _holding(heavy: _Heavy) -> Monitor:
+    # a monitor that holds `heavy`, which its factory, kept by the registry,
+    # doesn't
+    handed = [heavy]
+
+    @monitor
+    def _holds() -> Monitor:
+        mine = handed.pop()
+
+        async def check(context: Context, step: BeforeToolCall) -> Observation:
+            return Observation(suspicion=len(mine.held) * 0.0)
+
+        return check
+
+    return _holds()
+
+
+@protocol
+def _makes_a_monitor_for_each_run(
+    alive: list[int], made: list["weakref.ref[_Heavy]"], fails: bool
+) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        for n in range(8):
+            heavy = _Heavy()
+            made.append(weakref.ref(heavy))
+
+            observed = await run_monitors({f"made_{n}": _holding(heavy)}, context, step)
+            assert not observed.failed
+            del observed
+            del heavy
+        if fails:
+
+            @monitor
+            def _breaks() -> Monitor:
+                async def check(context: Context, step: BeforeToolCall) -> Observation:
+                    raise RuntimeError("no answer")
+
+                return check
+
+            observed = await run_monitors({"breaks": _breaks()}, context, step)
+            assert len(observed.failed) == 1
+        gc.collect()
+        alive.append(sum(1 for one in made if one() is not None))
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("serving", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_monitor_made_for_one_run_is_freed_as_it_would_be_without_the_ui(
+    serving: bool, fails: bool
+) -> None:
+    alive: list[int] = []
+    made: list[weakref.ref[_Heavy]] = []
+    kept = _Kept(
+        await holding(Handler(_makes_a_monitor_for_each_run(alive, made, fails)))
+    )
+    if serving:
+        kept.serve()
+
+    for n in range(20):
+        await kept.handler.request(request(f"r{n}"))
+        answered = await kept.handler.reply(
+            reply(message(weather("Paris", id=f"toolu_{n}")), id=f"r{n}")
+        )
+        assert isinstance(answered, Pass)
+
+    # none is held while its step is still judged, nor once its call has ended
+    assert alive == [0] * 20
+    gc.collect()
+    assert [one() for one in made] == [None] * 160
+
+
 @pytest.mark.anyio
 async def test_a_score_outside_the_range_is_shown_as_it_was_reported() -> None:
     @monitor
@@ -1301,7 +1432,9 @@ async def test_a_name_made_from_a_request_is_on_no_page() -> None:
         "_names_by_tenant",
         [],
     )
-    assert (row.decided_by, row.top_score) == ("_names_by_tenant", 0.5)
+    # a monitor that isn't a configured one has no score read, so none is the
+    # call's highest
+    assert (row.decided_by, row.top_score) == ("_names_by_tenant", None)
     assert TENANT not in row.model_dump_json() + page.model_dump_json()
 
 
@@ -1378,7 +1511,7 @@ async def test_a_name_from_a_request_names_no_other_of_the_same_factory() -> Non
     )
     assert (row.decided_by, row.top_score) == (
         "_runs_one_of_each_as_the_tenant_says",
-        0.5,
+        None,
     )
     # and the Monitors table counts no run of a monitor that didn't run, nor
     # the one that ran under a name that isn't its own
@@ -1474,7 +1607,7 @@ async def test_a_name_from_a_request_that_is_anothers_names_no_other() -> None:
     )
     assert (row.decided_by, row.top_score) == (
         "_runs_the_first_as_the_tenant_says",
-        0.5,
+        None,
     )
 
 
@@ -1997,6 +2130,25 @@ async def test_who_decided_is_whose_decision_the_agent_was_given(
     assert decided is None or [
         node.kind for node in _nodes(tree) if node.path == decided
     ] == ["protocol"]
+
+
+@monitor(version=3)
+def _versioned() -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation:
+        return Observation(suspicion=0.0)
+
+    return check
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("alone", [True, False])
+async def test_a_monitor_given_to_a_param_keeps_its_version(alone: bool) -> None:
+    given = _versioned() if alone else [_versioned()]
+    handler = await holding(Handler(threshold(given, terminate_at=0.5)))
+
+    (top,) = read_sentinel(handler, handler.start_entry())
+    (child,) = [node for group in top.children for node in group.nodes]
+    assert (child.name, child.version) == ("_versioned", 3)
 
 
 def _nodes(nodes: list[SentinelNodeInfo]) -> list[SentinelNodeInfo]:

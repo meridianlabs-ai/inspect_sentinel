@@ -19,6 +19,7 @@ from ._ui_details import (
     read_process,
     read_sentinel,
     shown_command_line,
+    without_credentials,
 )
 from ._ui_models import (
     ConfigurationResponse,
@@ -186,7 +187,7 @@ def command_line_settings(
             # as it was given, made absolute, not resolved through a link
             "sentinel": os.path.abspath(sentinel)
             if Path(sentinel).is_file()
-            else sentinel,
+            else without_credentials(sentinel),
             "tasks": ctx.params["tasks_folder"],
         },
         sources=sources,

@@ -299,6 +299,28 @@ def test_a_value_that_can_hold_settings_is_hidden_on_the_command_line(
     ]
 
 
+@pytest.mark.parametrize(
+    ("given", "shown"),
+    [
+        ("https://host/a/b.yaml?token=T#part", "https://host/a/b.yaml"),
+        ("https://user:pass@host/b.yaml", "https://host/b.yaml"),
+        (
+            "simplecache::s3://key:secret@bucket/b.yaml?versionId=1",
+            "simplecache::s3://bucket/b.yaml",
+        ),
+        # no URL: as given
+        ("what?is#this", "what?is#this"),
+        ("/srv/tasks/a@b.yaml", "/srv/tasks/a@b.yaml"),
+    ],
+)
+def test_a_url_on_the_command_line_is_shown_without_a_user_query_or_fragment(
+    given: str, shown: str
+) -> None:
+    assert shown_command_line(
+        "sentinel serve", ["--sentinel", given, f"--sentinel={given}", given]
+    ) == ["sentinel serve", "--sentinel", shown, f"--sentinel={shown}", shown]
+
+
 def test_a_generate_config_file_is_shown_by_its_path(tmp_path: Path) -> None:
     file = tmp_path / "generate.yaml"
     file.write_text("timeout: 3\n")

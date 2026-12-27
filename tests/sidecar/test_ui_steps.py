@@ -54,7 +54,8 @@ def _seen(
     for record in records:
         reported = record.detail
         assert isinstance(reported, Reported)
-        at = ran.get(record.path) if ran is not None else None
+        ran_there = ran.get(record.path) if ran is not None else None
+        at = None if ran_there is None else id(ran_there)
         report = reported.report
         seen[id(reported)] = (
             Seen(at, report.action, float("nan"))

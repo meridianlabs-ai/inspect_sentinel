@@ -6,7 +6,7 @@ from typing import Final
 
 from .._report import Decision, Reported, origin
 from ._host import Record
-from ._ui_monitors import Seen
+from ._ui_monitors import Seen, is_configured
 
 MAX_NAME: Final = 200
 """The most characters kept of a monitor's or protocol's path, so that the memory stays bounded."""
@@ -52,9 +52,7 @@ def _configured(
     # whether the record is of the very monitor or protocol the configuration
     # has at that path: a protocol may run another under a name it makes from
     # the request, which may be a name the configuration gives a different one
-    return known is None or (
-        noted.ran is not None and known.get(record.path) is noted.ran
-    )
+    return known is None or is_configured(known, record.path, noted.ran)
 
 
 def _who_decided(

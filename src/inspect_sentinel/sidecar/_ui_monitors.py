@@ -69,14 +69,22 @@ _HUGE: Final = 1 << 1000
 class Seen(NamedTuple):
     """What the health UI notes of one report as the runner records it, since a protocol above may change the decision or observation itself afterwards."""
 
-    ran: object
-    """The monitor, protocol or group the runner ran at the report's path, by identity; None where more than one ran there in the step."""
+    ran: int | None
+    """The `id()` of the monitor, protocol or group the runner ran at the report's path; None where more than one ran there in the step. No reference to it is kept, so one made for a single run is freed as it would be without the UI."""
 
     action: str | None
     """A decision's action as it was recorded; None for an observation."""
 
     score: float
-    """An observation's score as it was recorded, the highest dimension of a structured one, and NaN where it is no number; NaN for a decision."""
+    """An observation's score as it was recorded, the highest dimension of a structured one, and NaN where it is no number; NaN for a decision, and for an observation of a monitor that isn't the configured one at its path, whose score is never read."""
+
+
+def is_configured(known: Mapping[str, object], path: str, ran: int | None) -> bool:
+    """Whether the runner ran at `path` the very instance `known` has there. `ran` is an `id()`: the configured instance is alive as long as `known` is, so no other object can have its id."""
+    if ran is None:
+        return False
+    configured = known.get(path)
+    return configured is not None and id(configured) == ran
 
 
 @dataclass(frozen=True)
@@ -305,11 +313,16 @@ class CountingRecorder:
         self._counts = counts
         self._seen = seen
 
-    def _counted(self, path: str, ran: object) -> MonitorCounts | None:
+    def _configured(self, path: str, ran: int | None) -> bool:
         counts = self._counts
-        if counts is None or counts.known is None:
-            return counts
-        return counts if ran is not None and counts.known.get(path) is ran else None
+        return (
+            counts is None
+            or counts.known is None
+            or is_configured(counts.known, path, ran)
+        )
+
+    def _counted(self, path: str, ran: int | None) -> MonitorCounts | None:
+        return self._counts if self._configured(path, ran) else None
 
     def record(
         self,
@@ -327,12 +340,14 @@ class CountingRecorder:
             if self._seen is not None:
                 self._seen[id(reported)] = Seen(ran, report.action, math.nan)
             return
-        score = peak(report)
+        # a monitor that isn't a configured one is neither counted nor shown,
+        # so its score is not read: it costs what it does without the UI
+        configured = self._configured(context.path, ran)
+        score = peak(report) if configured else math.nan
         if self._seen is not None:
             self._seen[id(reported)] = Seen(ran, None, score)
-        counts = self._counted(context.path, ran)
-        if counts is not None:
-            counts.scored(context.path, stage(step), score, times)
+        if configured and self._counts is not None:
+            self._counts.scored(context.path, stage(step), score, times)
 
     def failed(
         self,
