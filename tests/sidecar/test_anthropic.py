@@ -768,11 +768,48 @@ async def test_a_tool_change_reads_the_same_however_a_request_writes_it() -> Non
     plain: dict[str, Any] = {"definition": {}}
     for one, other in [
         (_added(_defined("get_weather", description="Wetter.")), _added(_DEFINED)),
+        (
+            _added(_defined("get_weather", input_schema={"cache_control": 1})),
+            _added(_defined("get_weather", input_schema={"cache_control": 2})),
+        ),
         (_added(_REFERENCE | stray), _added(_REFERENCE | plain)),
     ]:
         assert settled({"role": "system", "content": [one]}) != settled(
             {"role": "system", "content": [other]}
         )
+
+
+@pytest.mark.anyio
+async def test_tool_changes_are_read_in_each_message_that_makes_them() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"cache_control": {"type": "string", "description": "A day."}},
+    }
+    changes = [
+        _added(_defined("get_weather", input_schema=schema)),
+        _removed(_referenced("get_weather")),
+    ]
+    body = {
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "system", "content": [changes[0]]},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Go on."},
+            {"role": "system", "content": [changes[1]]},
+        ]
+    }
+
+    messages = await read_request("anthropic", json.dumps(body).encode())
+
+    assert [m.role for m in messages] == [
+        "user",
+        "system",
+        "assistant",
+        "user",
+        "system",
+    ]
+    # whole, a schema's property named as a cache mark is too
+    assert [json.loads(messages[at].text) for at in (1, 4)] == changes
 
 
 @protocol
@@ -863,6 +900,12 @@ def _reports_tools() -> Protocol:
             ],
             [("get_time", _SAID), ("get_weather", _SAID)],
             id="a defined tool removed, and added again by its name",
+        ),
+        pytest.param(
+            [_named("get_time")],
+            [_added(_defined("get_weather")), _removed(_referenced("get_weather"))],
+            [("get_time", _SAID), ("get_weather", _SAID)],
+            id="a defined tool removed",
         ),
         pytest.param(
             [_named("get_time")],

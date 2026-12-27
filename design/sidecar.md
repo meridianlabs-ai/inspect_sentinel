@@ -378,6 +378,8 @@ What is still unreadable:
 - **Tool changes in a request whose `tools` is neither a list nor null.**
 - **A compaction with tool changes**, in a reply or sent back in a request (the table above). Its `tool_changes` are these same blocks, but they arrive in a reply, where there is no message to read them as. This is not yet designed.
 
+**A tool change and text that says the same are told apart only by that refusal.** The sidecar matches one request's messages to another's by what they say, and a tool change is read as text. Within an Anthropic conversation, text that would match a change is refused, in the system prompt and in a system message. A client that wrote such text in another provider's format, and then went on with the same conversation in Anthropic's format with the change in its place, would have the change taken for a message a monitor had already read. That takes a client that writes its requests to deceive, and a conversation that changes format partway. Closing it needs a tool change to be content of its own kind in a message, which a monitor's rendering would also have to show, and is not yet designed.
+
 Not read, as before: a system message's `clear_at` and `output_config`. Anthropic's documentation says the API refuses a message that changes tools and is scoped to a turn with `clear_at`. A provider that took one would stop applying its changes after the next user message, and the step would still be told of its tools.
 
 ### Reasoning from Claude Haiku 4.5
