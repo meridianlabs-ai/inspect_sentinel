@@ -14,6 +14,7 @@ from ._registration import FileTask, SampleFacts
 from ._state import KeptTask
 from ._ui_calls import WINDOWS, CallCounts, percentile
 from ._ui_decisions import DecisionCounts
+from ._ui_details import without_credentials
 from ._ui_ended import EndedCall as KeptCall
 from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
@@ -388,7 +389,7 @@ def read_model_roles(counts: RoleCounts | None, since: datetime) -> ModelRolesRe
     roles = [
         ModelRoleUse(
             role=counted.row.role,
-            model=counted.row.model,
+            model=without_credentials(counted.row.model),
             calls=counted.used.calls,
             failed=counted.used.failed,
             input_tokens=counted.used.input_tokens,

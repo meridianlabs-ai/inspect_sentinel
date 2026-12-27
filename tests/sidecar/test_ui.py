@@ -1414,6 +1414,32 @@ async def test_the_ui_counts_the_judge_model_calls_made_once_it_is_built(
 
 
 @pytest.mark.anyio
+async def test_a_model_named_with_a_url_is_counted_without_its_credentials(
+    tmp_path: Path,
+) -> None:
+    named = "mockllm/https://user:url-secret@files.example/f/other?t=url-secret"
+    app = ui_app(
+        Handler(weather_rule(), host=SidecarHost({"grader": named})),
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/model-roles", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    assert "url-secret" not in answered.text
+    (row,) = answered.json()["roles"]
+    assert row["model"] == "mockllm/https://files.example/other"
+
+
+@pytest.mark.anyio
 async def test_the_ui_counts_no_judge_model_call_of_another_host(
     tmp_path: Path,
 ) -> None:
