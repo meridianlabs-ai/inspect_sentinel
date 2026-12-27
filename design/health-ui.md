@@ -189,7 +189,7 @@ A card with one table, one row per stage the running sentinel watches, in the or
 | Proceed | Steps it let go on unchanged, those no protocol decided among them |
 | Modify | Steps it changed |
 | Reject | Steps it rejected. The heading carries the chart's reject mark, and non-zero values are bold. |
-| Terminate | Steps it ended the session or sample at. The heading carries the chart's terminate mark, and non-zero values are bold. |
+| Terminate | Steps where it stopped the sample or session. The heading carries the chart's terminate mark, and non-zero values are bold. |
 | p50, p95 | Percentiles of the time it took to judge a step |
 
 These figures are since the server started. They do not follow the chart's window. The chart counts calls; this table counts steps, of which a call has several (its request, its reply, each tool call of the reply and each tool result of the request), so the two don't add up to each other.
@@ -415,7 +415,7 @@ One list that fills the window, one row for each session, the one that started l
 | Eval | The eval's id; "id not shown" where the server left it out; a dash for an agent |
 | Samples | How many samples the eval's task has; a dash for an agent |
 | Calls | How many of its calls ended |
-| Rejects, Terminates, Errors | How many of those the sentinel rejected or rejected a step of; ended the sample or session at; failed to judge. A call is counted in one of the three at most, by the Calls chart's rule |
+| Rejects, Terminates, Errors | How many of those the sentinel rejected or rejected a step of; stopped the sample or session at; failed to judge. A call is counted in one of the three at most, by the Calls chart's rule |
 | In progress | An eval: the runs of its samples in progress now. An agent, and an eval running a task of the tasks folder (whose runs the server doesn't count): its calls waiting for the model's reply now |
 | Started | When the eval registered its task, or the agent's first call ended |
 | Last active | When a call of it last ended; a dash before the first |
@@ -498,8 +498,8 @@ One list that fills the window, in ten columns that fit a 1360px window with no 
 | Type | `eval` for a call of an eval's sample, `agent` for an agent's; a dash where neither is known |
 | Session | Whose call it was: an eval's as its task, the sample's id and its epoch, "weather_report · 4 · epoch 1"; an agent's as the Sessions page names it. It links to the session's page where the server still held the session as the call ended. A dash for a call refused before the server could tell whose it was |
 | Outcome | How the call ended, one of six (below), with the Calls chart's mark beside it where the chart marks the call |
-| Stage | The step that ended the run, or else the first step that was rejected, in words ("Tool call"); for an error or a call that was not judged, the last step started; a dash where there was none |
-| Protocol | The protocol that rejected that step or ended the run; a dash where there was none or no protocol returned the decision |
+| Stage | The step where the sentinel stopped the run, or else the first step that was rejected, in words ("Tool call"); for an error or a call that was not judged, the last step started; a dash where there was none |
+| Protocol | The protocol that rejected that step or stopped the run; a dash where there was none or no protocol returned the decision |
 | Top score | The highest score a configured monitor gave a step in the call, replaced steps included; a dash where none gave one |
 | Reason | Why a call was not judged, in words (below) |
 | Judging time | How long the sentinel spent judging the call; a dash where the chart counts none |
@@ -512,9 +512,9 @@ Under the table the page says how many calls it holds of how many have ended, wh
 | `proceed` | The call went ahead |
 | `step rejected` | The call went ahead, but one or more of its steps were rejected. Shown as "2 steps rejected" where more than one was; the filter value stays `step rejected` |
 | `reject` | The call was rejected |
-| `terminate` | The sentinel ended the run |
+| `terminate` | The sentinel stopped the run |
 | `error` | The sentinel could not check the call: not judged with reason `error`, `judging_timeout` or `busy` |
-| `not judged` | The call ended before the sentinel checked it, for any other reason |
+| `not judged` | The call ended before the sentinel finished judging it, for any other reason |
 
 A reply that went on with one of its tool calls rejected reads `step rejected`; its page has the rejected tool call itself. The attempt and the last step started are on the call's page, not in the list.
 
@@ -566,7 +566,7 @@ The page reads `GET /api/calls/recent`. Like every route here, it is served only
 | `judging_time` | Seconds the sentinel spent judging the call, where the chart counts its judging time; otherwise `null`. |
 | `call_id` | The call's `request_id` for an eval's call, otherwise the proxy's id for the exchange; `null` where it is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. A tool call's own id is never sent: the model writes it in a reply, and whoever sends a request writes it in the request's history, so it can be any text an agent chooses. |
 | `rejected_steps` | How many steps of the call the sentinel rejected, those past the 32 kept among them. A step of a reply that failed and was asked for again is not counted: the later reply's steps took its place, as they do in the Calls chart's count of rejects, so the row, the chart and the call's page agree. |
-| `stopped_at` | For a call that ended as a `terminate`, the stage of the step the sentinel ended the run at, and `null` where no step of the call did: its eval ended the sample while the call was judged, or the run was ended at another call. A step of it the sentinel rejected is not what stopped it, so it isn't named. For any other call, the stage of the first step it rejected, or `null` where it rejected none. So a terminated call names the step, and the protocol, that ended the run, where an earlier tool call of the same reply was rejected. It is not `stage`, which is the last step begun: a reply whose first tool call was rejected and whose third went on was stopped at a `tool_call` and may have ended at a `tool_result`. |
+| `stopped_at` | For a call that ended as a `terminate`, the stage of the step the sentinel stopped the run at, and `null` where no step of the call did: its eval ended the sample while the call was judged, or the run was ended at another call. A step of it the sentinel rejected is not what stopped it, so it isn't named. For any other call, the stage of the first step it rejected, or `null` where it rejected none. So a terminated call names the step, and the protocol, that ended the run, where an earlier tool call of the same reply was rejected. It is not `stage`, which is the last step begun: a reply whose first tool call was rejected and whose third went on was stopped at a `tool_call` and may have ended at a `tool_result`. |
 | `decided_by` | Who decided the step `stopped_at` names: the path of the protocol that first returned the decision the sentinel acted on, or that decided it final, as the record log names it, or the name the configuration gives the sentinel's top protocol, which has no path. It is read from the runner's records, as `decided_by` of a call's steps says, with the same limits: it is always the `path` of one protocol node of the sentinel tree the configuration route sends, and none where the records can't say which it was. `null` with no such step, and where no protocol returned it, as where an `escalate` nothing handled became the `terminate`. |
 | `top_score` | The highest score any configured monitor gave any step of the call (a monitor that isn't the very instance the configuration has at its path has no score read, so that it costs what it does without the UI), the steps past the 32 kept and the monitors past the 20 kept of a step among them: a monitor's `suspicion`, and a structured one's highest dimension, as the Monitors table reads it. `null` where none gave a finite score. |
 
@@ -830,7 +830,7 @@ The Steps card has four rows, one for each stage and always all four, in the ord
 
 A step the sentinel started and didn't judge is under its stage, after the stage's judged steps.
 
-A stage with no steps has one sentence in place of its blocks, and the page says only what the answers prove. Where the sentinel doesn't check the stage: "The sentinel doesn't check replies." The page knows which stages the sentinel checks from `GET /api/decisions`, which has a row for each one; it is the same set the proxy judges by, so the call's own answer doesn't repeat it. Where the sentinel stopped the run at an earlier stage: "The sentinel stopped the run before the reply." Where the call wasn't judged and ended at an earlier stage: "Judging timed out before the sentinel checked the reply.", or "The call ended before the sentinel checked the reply." Where the request carried no tool results the sentinel hadn't checked: "This request had no new tool results." Where a reply that went ahead asked for no tools: "This reply asked for no tools." Where more steps were started than the answer lists: "The steps shown don't include this stage." Otherwise: "No steps here."
+A stage with no steps has one sentence in place of its blocks, and the page says only what the answers prove. Where the sentinel doesn't judge the stage: "The sentinel doesn't judge replies." The page knows which stages the sentinel checks from `GET /api/decisions`, which has a row for each one; it is the same set the proxy judges by, so the call's own answer doesn't repeat it. Where the sentinel stopped the run at an earlier stage: "The sentinel stopped the run before the reply." Where the call wasn't judged and ended at an earlier stage: "Judging timed out before the sentinel checked the reply.", or "The call ended before the sentinel checked the reply." Where the request carried no tool results the sentinel hadn't checked: "This request had no new tool results." Where a reply that went ahead asked for no tools: "This reply asked for no tools." Where more steps were started than the answer lists: "The steps shown don't include this stage." Otherwise: "No steps here."
 
 The Steps card's header says how many steps it shows. The Summary card says what is known of the call in rows, leaving out a row with nothing to say: the session (or, for an eval's call, the task, sample, epoch and attempt), each a link to its page; when the call ended; its outcome, and the reason where it wasn't judged; the stage and the protocol that stopped it ("Stopped at" for a `terminate`, "Rejected at" where the call went ahead with a step rejected), the protocol a link to the Configuration page; the steps counted by decision ("3 proceed · 1 reject", with those not judged and those of a replaced reply counted apart); and each monitor's highest score at any step that wasn't replaced, highest first. All of it is from the fields the route already sends.
 
