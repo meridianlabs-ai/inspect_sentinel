@@ -1303,10 +1303,31 @@ async def test_a_request_whose_reply_never_came_keeps_no_steps_once_it_expires(
         now[0] += 4
 
     waiting = handler.calls_awaiting_reply()
-    # the first is no longer held, counted, or holding what was noted of it
+    # the first is no longer counted, or holding what was noted of it, as the
+    # count is read: nothing else need ask for the request first
+    read = (dict(waiting.tasks), [tried.detail is None for tried in tries])
+    assert read == ({("eval_789", "philadelphia"): 2}, [True, False, False])
     assert await state.peek_held("a") is None
-    assert [tried.detail is None for tried in tries] == [True, False, False]
-    assert dict(waiting.tasks) == {("eval_789", "philadelphia"): 2}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("from_eval", [True, False])
+async def test_a_call_that_ended_leaves_no_steps_on_what_was_held_of_it(
+    from_eval: bool,
+) -> None:
+    state = MemoryState()
+    handler = await holding(Handler(notes_headers_slowly([], 0), state=state))
+    _Kept(handler).serve()
+    sent = (
+        replace(request("a"), headers=inspect_headers()) if from_eval else request("a")
+    )
+    assert await handler.request(sent) == Pass()
+    held = await state.peek_held("a")
+    assert held is not None and held.tried.detail is not None
+
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+
+    assert held.tried.detail is None
 
 
 @pytest.mark.anyio

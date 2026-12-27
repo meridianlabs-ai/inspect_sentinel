@@ -1,5 +1,7 @@
+import gc
 import hashlib
 import json
+import weakref
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -751,6 +753,36 @@ async def test_the_calls_awaiting_a_reply_are_counted_as_each_begins_and_ends() 
     (run,) = counted[0]
     assert counted == ({run: 2}, {("eval_789", "philadelphia"): 1})
     assert (dict(waiting.runs), dict(waiting.tasks)) == ({run: 1}, {})
+
+
+@pytest.mark.anyio
+async def test_a_request_sent_again_under_its_id_awaits_one_reply() -> None:
+    handler = await holding(Handler(weather_rule()))
+    await handler.request(request("a"))
+    await handler.request(request("a"))
+    waiting = handler.calls_awaiting_reply()
+
+    assert list(waiting.runs.values()) == [1]
+
+
+class _Watched(str):
+    """An eval's id that can be watched for being let go of."""
+
+
+def test_an_evals_session_of_the_tasks_folder_that_made_way_keeps_no_id() -> None:
+    sessions, clock = _sessions(
+        capacity=1, files={"philadelphia": _file_task("philadelphia", 4)}
+    )
+    first = _Watched("eval_first")
+    sessions.ended(None, _sample(eval_id=first), None)
+    gone = weakref.ref(first)
+    del first
+    clock.now += 1
+    sessions.ended(None, _sample(eval_id="eval_next"), None)
+    gc.collect()
+
+    assert len(sessions.taken()) == 1
+    assert gone() is None
 
 
 @pytest.mark.anyio

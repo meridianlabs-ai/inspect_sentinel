@@ -367,6 +367,11 @@ def _file_location(path: str | Path) -> str:
     # all from the first `?` or `#` goes before the chain is read, as a
     # query may hold `::` too
     last = _CUT.split(text, maxsplit=1)[0].split("::")[-1]
+    # the host and the file's name are read after the last `@`: a password
+    # may hold a `/`, which would otherwise end the host there
+    scheme, found, rest = last.partition("://")
+    if found:
+        last = f"{scheme}://{rest.rpartition('@')[2]}"
     name = last.rstrip("/").rpartition("/")[2].rpartition("@")[2]
     try:
         parts = urlsplit(last)

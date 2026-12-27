@@ -86,7 +86,7 @@ The names in the trail are ones the pages already show, from the same answers th
 
 ### Title block
 
-The page of one session, sample or call starts with one row over its list. At the left is its name, large, and directly beneath it one tight line saying what it is: "Eval session" and the eval's id, then "started" and "last active" times; for a sample its epoch, attempt and times; for a call whose it was (the session and the sample as links), the attempt and when it ended. At the right are the headline figures: Calls, Rejects, Terminates and Errors for a session, with State first for a sample; Outcome (with the reason where the call wasn't judged), Judging time, and Counted as only where it differs from the outcome, for a call. A count of rejects, terminates or errors takes the chart's colour only where it is not zero. These pages have no way-back link: the trail leads back.
+The page of one session, sample or call starts with one row over its list. At the left is its name, large, and directly beneath it one tight line saying what it is: "Eval session" and the eval's id, then "started" and "last active" times; for a sample its epoch, attempt and times; for a call whose it was (the session and the sample as links), the attempt and when it ended. At the right are the headline figures: Calls, Rejects, Terminates and Errors for a session, with State first for a sample; Outcome (with the reason where the call wasn't judged, and "step rejected" where it went ahead with a step rejected) and Judging time, for a call. A count of rejects, terminates or errors takes the chart's colour only where it is not zero. These pages have no way-back link: the trail leads back.
 
 ### Notice band
 
@@ -498,11 +498,11 @@ One list that fills the window, in ten columns that fit a 1360px window with no 
 | Type | `eval` for a call of an eval's sample, `agent` for an agent's; a dash where neither is known |
 | Session | Whose call it was: an eval's as its task, the sample's id and its epoch, "weather_report · 4 · epoch 1"; an agent's as the Sessions page names it. It links to the session's page where the server still held the session as the call ended. A dash for a call refused before the server could tell whose it was |
 | Outcome | How the call ended, one of six (below), with the Calls chart's mark beside it where the chart marks the call |
-| Step | The step that ended the run, or else the first step that was rejected, in words ("Tool call"); for an error or a call that was not judged, the last step started; a dash where there was none |
+| Stage | The step that ended the run, or else the first step that was rejected, in words ("Tool call"); for an error or a call that was not judged, the last step started; a dash where there was none |
 | Protocol | The protocol that rejected that step or ended the run; a dash where there was none or no protocol returned the decision |
-| Top score | The highest score any monitor gave a step in the call; a dash where none gave one |
+| Top score | The highest score a configured monitor gave a step in the call, replaced steps included; a dash where none gave one |
 | Reason | Why a call was not judged, in words (below) |
-| Judging | How long the sentinel spent judging the call; a dash where the chart counts none |
+| Judging time | How long the sentinel spent judging the call; a dash where the chart counts none |
 | Call | The id the record log names the call by, where a person looks for the rest |
 
 Under the table the page says how many calls it holds of how many have ended, where older ones have made way. With none, it says that no call has ended since the server started.
@@ -522,19 +522,19 @@ The server's fixed word for why a call was not judged is shown in ordinary words
 
 | Server's `reason` | Shown |
 |---|---|
-| `unreadable` | request unreadable |
-| `unregistered` | sample not registered |
+| `unreadable` | request or reply unreadable |
+| `unregistered` | eval didn't register the sample |
 | `judging_timeout` | judging timed out |
 | `client_timeout` | client timed out |
 | `error` | sentinel error |
 | `provider_error` | provider error |
 | `cut_off` | connection cut off |
-| `replaced_attempt` | replaced by a new attempt |
-| `cancelled` | cancelled |
-| `result_under_review` | refused during review |
-| `expired` | expired |
+| `replaced_attempt` | eval started a new attempt |
+| `cancelled` | eval cancelled the request |
+| `result_under_review` | a person is reviewing a tool result |
+| `expired` | request waited too long |
 | `busy` | server busy |
-| `completed` | sample already ended |
+| `completed` | eval ended the attempt or sample |
 | `terminated` | run already stopped |
 | `other` | nothing: a dash |
 

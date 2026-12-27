@@ -1305,6 +1305,51 @@ def test_the_samples_listed_of_a_registration_that_was_replaced_are_let_go_of() 
     assert gone() is None
 
 
+def test_the_samples_listed_of_a_task_no_longer_held_are_let_go_of() -> None:
+    evals = EvalTasks()
+    old = _kept("eval-one", "weather", ["a"])
+    big = _Id("b" * 1000)
+    old.registered.registration.sample_ids = [big]
+    read_eval_task(evals, [old], 1)
+    gone = weakref.ref(big)
+    del old, big
+    # the tasks are listed, and the server holds none
+    read_tasks(_tasks(), evals, [])
+    gc.collect()
+
+    assert gone() is None
+
+
+class _Name(str):
+    """An eval's id that can be watched for being let go of."""
+
+
+@pytest.mark.anyio
+async def test_a_registration_that_expired_leaves_nothing_of_its_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now[0]
+
+    monkeypatch.setattr(_state, "time", Clock)
+    state = MemoryState()
+    name = _Name("eval-one")
+    facts = _kept("eval-one", "weather", []).registered
+    assert await state.register(name, "weather", facts, 10.0, 5) == "kept"
+    gone = weakref.ref(name)
+    del name
+    now[0] += 11.0
+    # the next registration drops those past their expiry
+    assert await state.register("eval-two", "weather", facts, 10.0, 5) == "kept"
+    gc.collect()
+
+    assert gone() is None
+
+
 def test_a_registration_another_took_the_place_of_is_not_kept() -> None:
     evals = EvalTasks()
     old = _kept("eval-one", "weather", ["a"], held=[_sample("a")])
@@ -1480,6 +1525,12 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
             "test.json",
         ),
         ("s3://bucket/suite/test.yaml", "s3://bucket/test.yaml", "test.yaml"),
+        # a password may hold a `/`: the host is what follows the last `@`
+        (
+            "https://user:pa/ss@files.example/suite/test.yaml",
+            "https://files.example/test.yaml",
+            "test.yaml",
+        ),
         # a folder of the path may be a credential, as a link made to share
         (
             "https://storage.example/p/SECRET/n/ns/b/bucket/o/tasks.yaml",

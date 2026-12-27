@@ -1524,11 +1524,6 @@ class _Expiring(Generic[V]):
         self.sweep()
         return len(self._kept)
 
-    def values(self) -> list[V]:
-        # what is kept now, without counting as a use
-        self.sweep()
-        return [value for _, value in self._kept.values()]
-
     def sweep(self) -> None:
         now = time.monotonic()
         # The loop looks at each entry at most once, because a pinned entry is
