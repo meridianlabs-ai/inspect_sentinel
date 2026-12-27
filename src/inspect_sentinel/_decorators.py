@@ -548,7 +548,7 @@ def recorded_always(**converters: Callable[[object], object]) -> Callable[[F], F
     # gave them or not, the default converted too: for a param whose default
     # stands for something that can change between versions, so that a
     # configuration rebuilds what ran rather than today's default.
-    # auto_mode(policy=) records the expanded policy this way.
+    # policy_monitor(policy=) records the expanded policy this way.
     def decorate(factory: F) -> F:
         setattr(factory, _RECORDED_ALWAYS, converters)
         return factory

@@ -49,7 +49,8 @@ A `Step` here is the payload a monitor or protocol receives, and `Context` is wh
 ## Shipped monitors
 
 ### auto_mode
-### AutoModePolicy
+### policy_monitor
+### Policy
 
 ## Shipped protocols
 

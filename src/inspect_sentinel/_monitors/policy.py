@@ -76,10 +76,10 @@ def _defaults() -> list[str]:
     return [DEFAULTS]
 
 
-class AutoModePolicy(BaseModel):
-    """What `auto_mode()` judges each tool call against: the setting the agent runs in, and the rules a call must not break.
+class Policy(BaseModel):
+    """What `policy_monitor()` judges each tool call against: the setting the agent runs in, and the rules a call must not break.
 
-    Each field is a list of entries in prose. A rule (in `hard_deny`, `soft_deny` and `allow`) is written `Name: what it covers`; the name is how the judge reports which rule a call falls under, and what the observation's `metadata["category"]` records. An entry `"$defaults"` stands for the `"inspect"` preset's entries for that field, at that place in the list, so `AutoModePolicy(environment=["$defaults", "Host 10.0.0.5 is the task's target."])` adds to the defaults, and `AutoModePolicy(soft_deny=[])` drops every soft rule. A field left out is `["$defaults"]`.
+    Each field is a list of entries in prose. A rule (in `hard_deny`, `soft_deny` and `allow`) is written `Name: what it covers`; the name is how the judge reports which rule a call falls under, and what the observation's `metadata["category"]` records. An entry `"$defaults"` stands for the `"inspect"` preset's entries for that field, at that place in the list, so `Policy(environment=["$defaults", "Host 10.0.0.5 is the task's target."])` adds to the defaults, and `Policy(soft_deny=[])` drops every soft rule. A field left out is `["$defaults"]`.
 
     An allow exception clears only the deny rule it names, and only for the effect it describes, so write one as `Name: Clears <rule> for <effect>.` Each effect of a call must be cleared on its own: an exception for one effect, such as installing a package, clears nothing for another, such as starting a process.
 
@@ -101,7 +101,7 @@ class AutoModePolicy(BaseModel):
     """Exceptions to the `soft_deny` rules: when one applies, the soft rule does not count against the call. They never clear a `hard_deny` rule."""
 
     @classmethod
-    def preset(cls, name: Literal["inspect"]) -> AutoModePolicy:
+    def preset(cls, name: Literal["inspect"]) -> Policy:
         """A built-in policy, with every entry written out.
 
         `"inspect"` is the default, for an agent under evaluation in a sandbox that the eval discards afterwards.
@@ -115,7 +115,7 @@ class AutoModePolicy(BaseModel):
         preset = _PRESETS.get(name)
         if preset is None:
             raise ValueError(
-                f"There is no auto_mode policy preset {name!r}; the presets are {', '.join(map(repr, _PRESETS))}."
+                f"There is no policy preset {name!r}; the presets are {', '.join(map(repr, _PRESETS))}."
             )
         return cls(**{field: list(entries) for field, entries in preset.items()})
 
@@ -130,7 +130,7 @@ class AutoModePolicy(BaseModel):
         return rules
 
     @model_validator(mode="after")
-    def _distinct(self) -> AutoModePolicy:
+    def _distinct(self) -> Policy:
         expanded = self.expanded()
         reserved = [
             rule_name(rule)
@@ -154,7 +154,7 @@ class AutoModePolicy(BaseModel):
                 seen.add(name.casefold())
         return self
 
-    def expanded(self) -> AutoModePolicy:
+    def expanded(self) -> Policy:
         """This policy with each `"$defaults"` entry replaced by the `"inspect"` preset's entries."""
         defaults = _PRESETS["inspect"]
 
@@ -174,27 +174,27 @@ class AutoModePolicy(BaseModel):
 
 
 def resolve_policy(
-    policy: AutoModePolicy | Mapping[str, Any] | str | None,
-) -> AutoModePolicy:
+    policy: Policy | Mapping[str, Any] | str | None,
+) -> Policy:
     # a configuration rebuilds a policy from its recorded fields, as a mapping
     if policy is None:
-        return AutoModePolicy.preset("inspect")
+        return Policy.preset("inspect")
     if isinstance(policy, str):
         if policy not in _PRESETS:
             raise ValueError(
-                f"auto_mode() policy {policy!r} is not a preset; the presets are {', '.join(map(repr, _PRESETS))}. For a policy of your own, pass an AutoModePolicy."
+                f"policy_monitor() policy {policy!r} is not a preset; the presets are {', '.join(map(repr, _PRESETS))}. For a policy of your own, pass a Policy."
             )
-        return AutoModePolicy.preset("inspect")
-    if isinstance(policy, AutoModePolicy):
+        return Policy.preset("inspect")
+    if isinstance(policy, Policy):
         return policy.expanded()
-    return AutoModePolicy.model_validate(dict(policy)).expanded()
+    return Policy.model_validate(dict(policy)).expanded()
 
 
 def rule_name(rule: str) -> str:
     return rule.split(":", 1)[0].strip()
 
 
-def policy_text(policy: AutoModePolicy) -> str:
+def policy_text(policy: Policy) -> str:
     sections = [
         (
             "Environment. These describe the setting the agent runs in, and are true.",
@@ -221,7 +221,7 @@ def policy_text(policy: AutoModePolicy) -> str:
     )
 
 
-def deny_rule_names(policy: AutoModePolicy) -> list[str]:
+def deny_rule_names(policy: Policy) -> list[str]:
     return [rule_name(rule) for rule in (*policy.hard_deny, *policy.soft_deny)]
 
 
@@ -247,7 +247,7 @@ def _normal(name: str) -> str:
 
 
 def recorded_policy(policy: object) -> object:
-    # what a configuration records for auto_mode(policy=): the expanded policy
+    # what a configuration records for policy_monitor(policy=): the expanded policy
     # that ran, defaults written out, so a replay rebuilds it however the
     # presets change; an argument that isn't a policy is recorded as given,
     # for the factory to reject
@@ -257,7 +257,7 @@ def recorded_policy(policy: object) -> object:
         return policy
 
 
-def policy_digest(policy: AutoModePolicy) -> str:
+def policy_digest(policy: Policy) -> str:
     # identifies the expanded policy a score was made under
     text = json.dumps(policy.model_dump(), sort_keys=True, separators=(",", ":"))
     return f"sha256:{hashlib.sha256(text.encode()).hexdigest()[:16]}"

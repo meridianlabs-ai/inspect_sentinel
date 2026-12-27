@@ -16,7 +16,7 @@ from ._host import (
     HumanChannel,
     HumanQuestion,
 )
-from ._monitors import AutoModePolicy, auto_mode
+from ._monitors import Policy, auto_mode, policy_monitor
 from ._portable import PortabilityError
 from ._preprocess import (
     AllMessages,
@@ -90,7 +90,6 @@ __all__ = [
     "Action",
     "AfterGenerate",
     "AfterToolCall",
-    "AutoModePolicy",
     "BeforeGenerate",
     "BeforeToolCall",
     "CannotAssess",
@@ -118,6 +117,7 @@ __all__ = [
     "Monitors",
     "Observation",
     "Observations",
+    "Policy",
     "PortabilityError",
     "Protocol",
     "ProtocolGroup",
@@ -143,6 +143,7 @@ __all__ = [
     "human_decision_for",
     "monitor",
     "observe_only",
+    "policy_monitor",
     "protocol",
     "result_text",
     "run_children",

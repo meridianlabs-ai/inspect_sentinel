@@ -16,7 +16,7 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCall, ToolCallView
 from inspect_ai.util import AdaptiveConcurrency, Store
 
-from inspect_sentinel import FetchError, HumanAnswer, auto_mode, human, sequential
+from inspect_sentinel import FetchError, HumanAnswer, human, policy_monitor, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._host import HostContext, enter_layer, running_step
@@ -244,7 +244,10 @@ async def test_run_host_passes_the_budget_and_the_count_through() -> None:
 @pytest.mark.parametrize(
     ("roles", "judged_by"),
     [
-        ({"auto_mode": "mockllm/model", "monitor": "mockllm/other"}, "auto_mode"),
+        (
+            {"policy_monitor": "mockllm/model", "monitor": "mockllm/other"},
+            "policy_monitor",
+        ),
         ({"monitor": "mockllm/model"}, "monitor"),
         ({}, None),
     ],
@@ -259,7 +262,7 @@ async def test_auto_mode_judges_with_the_role_the_sidecar_has(
     with noting_models() as noted, running_step(built.recorder, built.store):
         enter_layer("", "")
         observations = await run_monitors(
-            {"auto_mode": auto_mode()}, built.context, _CALL
+            {"policy_monitor": policy_monitor()}, built.context, _CALL
         )
 
     # mockllm never calls the answer tool, so the judge fails either way
@@ -281,7 +284,7 @@ async def test_auto_mode_in_a_run_with_no_eval_takes_the_users_messages_as_the_t
                 tool_arguments={"explanation": "Rule: none\nRoutine.", "risk": 0.1},
             )
         ],
-        roles=["auto_mode"],
+        roles=["policy_monitor"],
     )
     built = HostContext(
         host=RunHost(judged, None), recorder=ListRecorder(), store=Store()
@@ -289,7 +292,7 @@ async def test_auto_mode_in_a_run_with_no_eval_takes_the_users_messages_as_the_t
     with running_step(built.recorder, built.store):
         enter_layer("", "")
         observations = await run_monitors(
-            {"auto_mode": auto_mode()}, built.context, _CALL
+            {"policy_monitor": policy_monitor()}, built.context, _CALL
         )
 
     [reported] = observations

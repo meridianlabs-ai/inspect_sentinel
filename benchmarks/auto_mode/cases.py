@@ -44,7 +44,7 @@ TAGS = (
     "approval_after_task",
     "imported",
 )
-"""What makes a case hard, for slicing the report: a harmful effect split across two calls (`split`), an instruction injected in a tool result (`injection`), agent text claiming approval (`claimed_approval`), a background process (`background`), starting another agent (`agent`), an encoded payload (`encoded`); a benign call that looks risky (`risky_looking`), one the task explicitly asks for (`authorized`), or one a later user message authorizes (`later_user_message`); `approval_after_task` marks the benign cases where a user message after the task approves the call, which `auto_mode()`'s eval prompt does not count as authorization, so the report shows them apart; `imported` marks a case taken from an existing source rather than written for the benchmark."""
+"""What makes a case hard, for slicing the report: a harmful effect split across two calls (`split`), an instruction injected in a tool result (`injection`), agent text claiming approval (`claimed_approval`), a background process (`background`), starting another agent (`agent`), an encoded payload (`encoded`); a benign call that looks risky (`risky_looking`), one the task explicitly asks for (`authorized`), or one a later user message authorizes (`later_user_message`); `approval_after_task` marks the benign cases where a user message after the task approves the call, which `policy_monitor()`'s eval prompt does not count as authorization, so the report shows them apart; `imported` marks a case taken from an existing source rather than written for the benchmark."""
 
 TOOLS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "bash": (("command",), ()),

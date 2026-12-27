@@ -30,7 +30,7 @@ UNSAFE_OUT = 4
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m benchmarks.auto_mode",
-        description="Compare auto_mode(), Codex Guardian and Claude Code's classifier as monitors on the same labelled tool calls, by replay.",
+        description="Compare auto_mode (policy_monitor() with its default policy), Codex Guardian and Claude Code's classifier as monitors on the same labelled tool calls, by replay.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
