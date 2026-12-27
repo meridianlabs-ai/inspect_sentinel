@@ -4,7 +4,7 @@ import json
 import math
 import re
 import weakref
-from collections.abc import Callable, Mapping, Sequence, Sized
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from typing import Any, Final, Generic, TypeVar, cast
 
 from inspect_ai.model import ChatMessage
@@ -168,19 +168,26 @@ def _plain(value: Any, budget: _Budget, depth: int = 0) -> Any:
     if isinstance(value, float):
         budget.take(1)
         return value if math.isfinite(value) else str(value)
-    if isinstance(value, (Mapping, list, tuple)) and depth >= MAX_DEPTH:
+    if isinstance(value, (Mapping, list, tuple, set, frozenset)) and depth >= MAX_DEPTH:
         raise _TooDeep
     if isinstance(value, Mapping):
         budget.take(1)
         plain: dict[str, Any] = {}
         for key, each in cast(Mapping[object, object], value).items():
             name = _key(key, budget)
+            while name in plain:
+                # two keys with one text, as 1 and "1": the later is marked,
+                # so neither value takes the other's place
+                name = f"{name} ({type(key).__name__})"
+                budget.take(len(name))
             plain[name] = _plain(each, budget, depth + 1)
         return plain
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set, frozenset)):
+        # a set as a list of its members, each read and charged for as it
+        # is, so that none is made text before it is known to fit
         budget.take(1)
         return [
-            _plain(each, budget, depth + 1) for each in cast(Sequence[object], value)
+            _plain(each, budget, depth + 1) for each in cast(Iterable[object], value)
         ]
     if isinstance(value, Sized) and len(value) > budget.left:
         # as a run of bytes, whose text is longer than it is: turned away
@@ -330,6 +337,7 @@ def message_text(message: ChatMessage, most: int = MAX_INPUT) -> tuple[str, bool
         calls = message.tool_calls or []
         left_out = left_out or len(calls) > MAX_PARTS
         for call in calls[:MAX_PARTS]:
+            left_out = left_out or len(call.function) > MAX_TASK_NAME
             if not add(f"[tool call: {call.function[:MAX_TASK_NAME]}]"):
                 break
     text, was_cut = cut("\n".join(parts), most)

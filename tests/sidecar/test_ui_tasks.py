@@ -1500,3 +1500,60 @@ def test_a_sample_added_takes_no_place_of_one_the_list_was_not_read_as_far_as() 
     # "b" is named past where the list is read to, so "c" isn't put at its place
     assert [each.sample_id for each in page.samples] == ["a"]
     assert page.samples_total == 3
+
+
+def test_a_set_with_a_member_too_long_to_show_is_left_out_before_it_is_made_text() -> (
+    None
+):
+    printed = 0
+
+    class Member(str):
+        def __repr__(self) -> str:
+            nonlocal printed
+            printed += 1
+            return super().__repr__()
+
+    entries, total = metadata_entries(
+        {"small": {"a"}, "big": {Member("x" * (MAX_METADATA + 1))}, "after": 1}
+    )
+
+    assert (entries, total, printed) == ([("small", ["a"])], 3, 0)
+
+
+def test_nested_keys_with_one_text_each_keep_their_value() -> None:
+    entries, _ = metadata_entries({"by": {1: "number", "1": "text", "2": "other"}})
+
+    assert entries == [("by", {"1": "number", "1 (str)": "text", "2": "other"})]
+
+
+def test_a_tool_call_whose_name_was_shortened_says_some_was_left_out() -> None:
+    def calls(name: str) -> ChatMessageAssistant:
+        return ChatMessageAssistant(
+            content="ok", tool_calls=[ToolCall(id="1", function=name, arguments={})]
+        )
+
+    fits, long = "f" * MAX_TASK_NAME, "f" * (MAX_TASK_NAME + 1)
+
+    assert message_text(calls(fits)) == (f"ok\n[tool call: {fits}]", False)
+    assert message_text(calls(long)) == (f"ok\n[tool call: {fits}]", True)
+
+
+def test_a_file_samples_metadata_is_kept_no_longer_than_its_page() -> None:
+    from inspect_sentinel.sidecar import _ui_api
+
+    tasks = _tasks(_task("audit", 5))
+    kept = len(_ui_api._METADATA)
+
+    pages = [read_task_sample(tasks, 1, place).sample for place in range(1, 6)]
+
+    assert all(page is not None and page.metadata is not None for page in pages)
+    assert len(_ui_api._METADATA) == kept
+
+
+def test_a_tasks_tools_are_listed_by_name_up_to_the_most_shown() -> None:
+    tools = {f"tool-{n:04}": f"pkg/tool-{n}" for n in reversed(range(MAX_TOOLS + 5))}
+
+    page = read_task(_tasks(_task("audit", tools=tools)), 1).task
+
+    assert page is not None and page.tools_total == MAX_TOOLS + 5
+    assert [tool.name for tool in page.tools] == sorted(tools)[:MAX_TOOLS]

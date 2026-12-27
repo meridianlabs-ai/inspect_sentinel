@@ -93,6 +93,8 @@ API = [
     "/api/sessions",
     "/api/session?number=1",
     "/api/calls/recent",
+    "/api/sample?number=1",
+    "/api/call?number=1",
     "/api/monitors",
     "/api/model-roles",
     "/api/endpoints",
@@ -1505,6 +1507,11 @@ async def test_every_answer_that_gives_a_number_began_at_one_instant(
                 "/api/calls/recent",
                 "/api/sample?number=1",
                 "/api/call?number=1",
+                "/api/tasks",
+                "/api/task?number=1",
+                "/api/task/sample?task=1&number=1",
+                "/api/eval-task?number=1",
+                "/api/eval-task/sample?task=1&number=1",
             )
         }
 

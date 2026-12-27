@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import lru_cache
+from heapq import nsmallest
 from typing import get_args
 
 from pydantic import BaseModel
@@ -454,9 +455,13 @@ _METADATA: Once[MetadataInfo] = Once()
 # for as long as the server holds what it is of
 
 
-def _metadata(owner: object, metadata: Mapping[str, object]) -> MetadataInfo | None:
+def _metadata(
+    owner: object, metadata: Mapping[str, object], keep: bool = True
+) -> MetadataInfo | None:
     # `owner` is what holds the metadata: a tasks file's task, a registration
-    # or a sample's facts, none of which changes once it is held
+    # or a sample's facts, none of which changes once it is held. It isn't
+    # kept for a tasks file's sample, whose whole page is among the latest
+    # kept or isn't kept at all
     if not metadata:
         return None
 
@@ -464,7 +469,7 @@ def _metadata(owner: object, metadata: Mapping[str, object]) -> MetadataInfo | N
         entries, total = metadata_entries(metadata)
         return MetadataInfo(entries=entries, total=total)
 
-    return _METADATA.of(owner, make)
+    return _METADATA.of(owner, make) if keep else make()
 
 
 MAX_PATH = 4096
@@ -565,7 +570,7 @@ def file_task(tasks: FileTasks, number: int) -> TaskDetail | None:
             TaskToolInfo(
                 name=name[:MAX_TASK_NAME], registry_name=registry[:MAX_TASK_NAME]
             )
-            for name, registry in sorted(task.tools.items())[:MAX_TOOLS]
+            for name, registry in nsmallest(MAX_TOOLS, task.tools.items())
         ],
         tools_total=len(task.tools),
         epochs=None,
@@ -587,7 +592,9 @@ def read_task(tasks: FileTasks, number: int, since: float = 0.0) -> TaskResponse
     return TaskResponse(since=_at(since), task=file_task(tasks, number))
 
 
-def _sample_detail(place: int, sample: SampleFacts) -> TaskSampleDetail:
+def _sample_detail(
+    place: int, sample: SampleFacts, keep: bool = True
+) -> TaskSampleDetail:
     messages, total, messages_cut = input_messages(sample)
     given = sample.sample_input
     return TaskSampleDetail(
@@ -604,7 +611,7 @@ def _sample_detail(place: int, sample: SampleFacts) -> TaskSampleDetail:
         else None,
         messages_total=total,
         messages_cut=messages_cut,
-        metadata=_metadata(sample, sample.metadata),
+        metadata=_metadata(sample, sample.metadata, keep),
     )
 
 
@@ -613,7 +620,7 @@ def file_task_sample(
 ) -> TaskSampleDetail | None:
     """A sample of a task registered beforehand as its page shows it, or None where there is none at that place."""
     sample = tasks.find_sample(number, place)
-    return _sample_detail(place, sample) if sample is not None else None
+    return _sample_detail(place, sample, keep=False) if sample is not None else None
 
 
 def read_task_sample(

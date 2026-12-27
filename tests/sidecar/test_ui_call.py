@@ -11,7 +11,8 @@ import pytest
 from inspect_sentinel import human, run_monitors, run_protocols, sequential
 from inspect_sentinel._context import Context, InspectSample
 from inspect_sentinel._decorators import monitor, protocol
-from inspect_sentinel._protocols import observe_only
+from inspect_sentinel._final import decide_final
+from inspect_sentinel._protocols import concurrent, observe_only
 from inspect_sentinel._report import Decision, Escalations, Observation, Reported
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Monitor, Protocol, Sentinels
@@ -1108,3 +1109,52 @@ async def test_a_name_made_from_a_request_is_on_no_page() -> None:
     )
     assert (row.decided_by, row.top_score) == ("_names_by_tenant", 0.5)
     assert TENANT not in row.model_dump_json() + page.model_dump_json()
+
+
+@protocol
+def _ends_requests() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        return Decision.terminate("not this one")
+
+    return decide
+
+
+@protocol
+def _ends_requests_for_good() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        # outlives its sibling's terminate, which cancels it
+        with anyio.CancelScope(shield=True):
+            await anyio.sleep(0.01)
+            decide_final(Decision.terminate("for good"))
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_the_protocol_whose_decision_stood_is_who_decided() -> None:
+    kept = _Kept(
+        await holding(
+            Handler(
+                concurrent(
+                    {"first": _ends_requests(), "final": _ends_requests_for_good()}
+                )
+            )
+        )
+    )
+    kept.serve()
+
+    assert isinstance(await kept.handler.request(request("a")), Refuse)
+
+    (row,) = kept.rows()
+    (step,) = kept.call(row.number).steps
+    # the first one's terminate was recorded, and then that the final one's
+    # took its place
+    assert (row.decided_by, step.action, step.decided_by) == (
+        "final",
+        "terminate",
+        "final",
+    )

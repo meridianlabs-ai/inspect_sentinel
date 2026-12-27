@@ -167,6 +167,12 @@ def test_an_evals_sample_is_listed_by_what_names_it_and_never_its_uuid() -> None
         ({"sample_id": NAME}, ("eval_789", "philadelphia", None)),
         ({"sample_id": "<b>"}, ("eval_789", "philadelphia", None)),
         ({"sample_id": 10**200}, ("eval_789", "philadelphia", None)),
+        # an id as long as one may be, and one a character longer, which is
+        # never listed as the id it begins with
+        ({"sample_id": "a" * 128}, ("eval_789", "philadelphia", "a" * 128)),
+        ({"sample_id": "a" * 129}, ("eval_789", "philadelphia", None)),
+        ({"sample_id": 10**127}, ("eval_789", "philadelphia", str(10**127))),
+        ({"sample_id": 10**128}, ("eval_789", "philadelphia", None)),
         ({"eval_id": NAME}, (None, "philadelphia", "1")),
     ],
 )
@@ -486,3 +492,71 @@ async def test_a_call_counted_is_not_held_by_where_it_was_once_it_ended() -> Non
     ]
 
     assert (len(_rows(totals)), held) == (1, [])
+
+
+SENTINEL = ("terminate", False)
+REFUSED = ("terminate", True)
+OK = ("proceed", False)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "eval_ends", "state"),
+    [
+        # one attempt, with every call of it ended
+        (OK, None, None, "open"),
+        (OK, None, "after", "finished"),
+        (SENTINEL, None, None, "terminated"),
+        (SENTINEL, None, "after", "terminated"),
+        # a second attempt whose first call awaits its reply as the eval ends
+        # the sample: the reply is refused, or was already on its way
+        (OK, REFUSED, "before", "finished"),
+        (OK, OK, "before", "finished"),
+        (OK, SENTINEL, "before", "finished"),
+        (SENTINEL, REFUSED, "before", "finished"),
+        (SENTINEL, OK, "before", "finished"),
+        (SENTINEL, SENTINEL, "before", "finished"),
+        # the reply comes, and then the eval ends the sample
+        (OK, REFUSED, "after", "finished"),
+        (OK, OK, "after", "finished"),
+        (OK, SENTINEL, "after", "terminated"),
+        (SENTINEL, REFUSED, "after", "finished"),
+        (SENTINEL, OK, "after", "finished"),
+        (SENTINEL, SENTINEL, "after", "terminated"),
+        # the eval hasn't ended the sample
+        (OK, REFUSED, None, "open"),
+        (OK, OK, None, "open"),
+        (OK, SENTINEL, None, "terminated"),
+        (SENTINEL, REFUSED, None, "open"),
+        (SENTINEL, OK, None, "open"),
+        (SENTINEL, SENTINEL, None, "terminated"),
+    ],
+)
+def test_a_samples_state_is_what_its_eval_and_the_sentinel_did_in_any_order(
+    first: tuple[str, bool],
+    second: tuple[str, bool] | None,
+    eval_ends: str | None,
+    state: str,
+) -> None:
+    totals, _ = _totals()
+    totals.began(_sample())
+    totals.ended(None, _sample(), first[0], None, ended_by_eval=first[1])
+    if second is not None:
+        later = _sample(attempt="attempt_2", attempt_number=2)
+        totals.began(later)
+        if eval_ends == "before":
+            totals.finished("sample_123", "eval_789")
+        totals.ended(None, later, second[0], None, ended_by_eval=second[1])
+    if eval_ends == "after":
+        totals.finished("sample_123", "eval_789")
+
+    assert [row.state for row in _rows(totals)] == [state]
+
+
+def test_a_later_attempt_that_began_is_not_the_one_the_sentinel_ended() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "terminate", None)
+
+    # its first call awaits a reply: no call of it has ended
+    totals.began(_sample(attempt="attempt_2", attempt_number=2))
+
+    assert [(row.state, row.attempt) for row in _rows(totals)] == [("open", 2)]

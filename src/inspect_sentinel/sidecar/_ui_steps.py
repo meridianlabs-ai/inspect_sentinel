@@ -56,11 +56,21 @@ def step_reports(
         known: The path of each monitor and protocol of the configured sentinel, or None to keep any path.
 
     Returns:
-        The path of the first protocol that returned a decision of `action`, or its name for the sentinel's top protocol, which has no path, and None where none did; and the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` or at a path that isn't kept among them, or None where none gave one.
+        The path of the first protocol that returned a decision of `action` that stood, one a final decision took the place of passed over, or its name for the sentinel's top protocol, which has no path, and None where none did; and the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` or at a path that isn't kept among them, or None where none gave one.
     """
     decided_by: str | None = None
     monitors: list[MonitorScore] = []
     top: float | None = None
+    # the decisions that did not stand: the runner records one as any other,
+    # and then that another's final decision took its place
+    withdrawn = {
+        record.path
+        for record in records
+        if record.kind == "superseded"
+        and isinstance(record.detail, Reported)
+        and isinstance(record.detail.report, Decision)
+        and record.detail.report.action == action
+    }
     for record in records:
         if record.kind != "record" or not isinstance(record.detail, Reported):
             continue
@@ -73,6 +83,7 @@ def step_reports(
                 and decided_by is None
                 and action is not None
                 and report.action == action
+                and record.path not in withdrawn
             ):
                 # the sentinel's top protocol has no path, so its name
                 decided_by = _cut(record.path or record.detail.name)

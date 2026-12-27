@@ -10,7 +10,7 @@ from typing import Final, Literal, Protocol
 from .._context import InspectSample
 from ._ui_calls import CallMark, call_mark
 from ._ui_steps import plain_id
-from ._ui_tasks import bounded_text, task_name
+from ._ui_tasks import task_name
 
 MAX_ID_DIGITS: Final = 128
 """The most characters an id may have to be listed, and the most digits of a whole number read as they are."""
@@ -77,6 +77,13 @@ class SeenSample:
     """When a call of it last ended, in seconds since the epoch."""
 
     state: RunState
+    """What `_state` makes of the two facts below: never set apart from them."""
+
+    ended: bool = False
+    """Whether its eval has ended the sample. Once it has, nothing says otherwise: a call of it that ends later doesn't open it again."""
+
+    sentinel_ended: bool = False
+    """Whether the sentinel ended the latest attempt at it: the latest call of that attempt to end was ended by the sentinel. A later attempt begins without it."""
 
 
 class SessionTotals(Protocol):
@@ -228,19 +235,21 @@ class SeenSamples:
                 judging_time=0.0,
                 first_call=now,
                 last_call=now,
-                state="finished" if ended_early else "open",
+                state=_state(ended_early, False),
+                ended=ended_early,
             )
-        state: RunState = kept.state
-        if state != "finished" and sample.attempt_number > kept.attempt:
-            # a later attempt begins open: what the sentinel did to an
-            # earlier one is not this one's
-            state = "open"
-        # an earlier attempt's call that ends late says nothing of the latest
-        if state != "finished" and sample.attempt_number >= kept.attempt:
+        # what the sentinel did to an earlier attempt is not a later one's
+        sentinel_ended = (
+            kept.sentinel_ended if sample.attempt_number <= kept.attempt else False
+        )
+        # an earlier attempt's call that ends late says nothing of the latest,
+        # and neither does one its eval ended, or one that ends after the eval
+        # ended the sample: that one was refused because the sample had ended
+        if sample.attempt_number >= kept.attempt:
             if outcome != "terminate":
-                state = "open"
-            elif not ended_by_eval:
-                state = "terminated"
+                sentinel_ended = False
+            elif not ended_by_eval and not kept.ended:
+                sentinel_ended = True
         self._kept[key] = replace(
             kept,
             # a session that made way and was kept again has a new number
@@ -252,7 +261,8 @@ class SeenSamples:
             errors=kept.errors + (mark == "errors"),
             judging_time=kept.judging_time + _seconds(judging_time),
             last_call=now,
-            state=state,
+            state=_state(kept.ended, sentinel_ended),
+            sentinel_ended=sentinel_ended,
         )
         self._kept.move_to_end(key)
         if len(self._kept) > self._capacity:
@@ -276,10 +286,21 @@ class SeenSamples:
             sample: The sample an eval named, from a header that passed its check.
         """
         run = _run_digest(sample)
-        self._begun[run] = _sample_key(sample)
+        key = _sample_key(sample)
+        self._begun[run] = key
         self._begun.move_to_end(run)
         if len(self._begun) > self._capacity:
             self._begun.popitem(last=False)
+        kept = self._kept.get(key)
+        if kept is not None and sample.attempt_number > kept.attempt:
+            # a later attempt begins without what the sentinel did to an
+            # earlier one, whether or not a call of it ever ends
+            self._kept[key] = replace(
+                kept,
+                attempt=sample.attempt_number,
+                state=_state(kept.ended, False),
+                sentinel_ended=False,
+            )
 
     def finished(
         self, sample_uuid: str, eval_id: str, *, by_sentinel: bool = False
@@ -302,8 +323,9 @@ class SeenSamples:
             key = next((at for at in reversed(self._kept) if at.startswith(run)), None)
         kept = self._kept.get(key) if key is not None else None
         if kept is not None and key is not None:
-            if kept.state == "open":
-                self._kept[key] = replace(kept, state="finished")
+            self._kept[key] = replace(
+                kept, state=_state(True, kept.sentinel_ended), ended=True
+            )
             return
         if by_sentinel:
             return
@@ -437,10 +459,25 @@ def _digits(digest: str) -> str | None:
     return digest[:SESSION_DIGITS]
 
 
+def _state(ended: bool, sentinel_ended: bool) -> RunState:
+    # the one place a row's state is made, from the two facts kept of it: the
+    # sentinel's ending of the latest attempt is said first, as it is what an
+    # operator looks for, and the eval's ending of the sample otherwise
+    if sentinel_ended:
+        return "terminated"
+    return "finished" if ended else "open"
+
+
 def _sample_id(id: str | int) -> str | None:
-    # a number's digits are checked as a string id is, so that one too long
-    # to be an id isn't listed either
-    return plain_id(bounded_text(id, MAX_ID_DIGITS))
+    # the whole id is checked, never a part cut from it, so that one too long
+    # to be an id isn't listed as another's. A number's digits are checked as
+    # a string id is, and one of more bits than `MAX_ID_DIGITS` digits can
+    # have is too long without being printed
+    if isinstance(id, int):
+        if id.bit_length() > 4 * MAX_ID_DIGITS:
+            return None
+        id = str(id)
+    return plain_id(id) if len(id) <= MAX_ID_DIGITS else None
 
 
 def _seconds(judging_time: float | None) -> float:
