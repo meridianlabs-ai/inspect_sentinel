@@ -5,8 +5,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
-from urllib.parse import urlsplit
+from typing import Any, Literal, NamedTuple, TypeAlias
 
 from inspect_ai.model import ChatMessage
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError
@@ -354,21 +353,78 @@ _TASKS_FILES = frozenset({".yaml", ".yml", ".json"})
 _CUT = re.compile(r"[?#]")
 # where a URL's query or fragment begins
 
-_LINK = re.compile(r"(?:^|::)([A-Za-z][\w+.-]*)://")
-# a URL's scheme, at the start or as a link of a chain
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+_HOST = re.compile(r"[A-Za-z0-9._\-\[\]:]*")
+_FOLDER = re.compile(r"/|%2[Ff]")
+# what ends a folder of a path, written or encoded
 
 HIDDEN_LOCATION = "…"
 # shown in place of what can't be read without a risk of showing a credential
 
 
-def host_and_name(rest: str) -> tuple[str, str] | None:
-    """The host and the file's name of a URL, given all that follows its `scheme://`: what follows the last `@`, up to the query or fragment, without the folders of the path. None where an `@` follows a `?` or a `#`: that is a password holding one or a query holding an `@`, which can't be told apart, and either reading would show part of the other's secret."""
+class ShownUrl(NamedTuple):
+    """What of a URL in a text can be shown. `scheme`, `host` and `name` are of the URL the file is read from, the last link of a chain. `host` is None where nothing but the scheme can be shown, and the scheme is then the first one, empty where the text has none. `scheme` is None where the last link of a chain is a local path."""
+
+    start: int
+    """Where the URL's scheme begins in the text."""
+    end: int
+    """Where its query or fragment begins, or the text's end."""
+    scheme: str | None
+    host: str | None
+    name: str
+
+
+def shown_url(text: str) -> ShownUrl | None:
+    """Read the first URL in a text, or the chain of URLs it begins (`zip://a.json::https://host/folder/file`), for showing without what may be a credential: its scheme, its host and its file's name, and no user, password, folder, query or fragment. None where the text holds no `://`.
+
+    Where the text can be read two ways, one of which would show part of a credential, only the scheme is shown: an `@` after a `?` or a `#` (a password that holds one, or a query that holds an `@`), an `@` after a `/` (a password that holds one, or a folder that holds an `@`), a user and password in a chain of more than one URL, a folder in a link of a chain before its last, a host with a character no host has, or a scheme that isn't one. Nothing here compares more than once over the text.
+    """
+    mark = text.find("://")
+    if mark < 0:
+        return None
+    start = mark
+    while start > 0 and (
+        (text[start - 1].isascii() and text[start - 1].isalnum())
+        or text[start - 1] in "+.-"
+    ):
+        start -= 1
+    while start < mark and not text[start].isalpha():
+        start += 1
+    rest = text[mark + 3 :]
     cut = _CUT.search(rest)
     end = cut.start() if cut else len(rest)
-    if rest.rfind("@") > end:
-        return None
-    host, _, path = rest[:end].rpartition("@")[2].partition("/")
-    return host, path.rpartition("/")[2]
+    body, tail = rest[:end], rest[end:]
+    first = text[start:mark]
+
+    def hidden() -> ShownUrl:
+        return ShownUrl(start, mark + 3 + end, first, None, "")
+
+    if not first or "@" in tail:
+        return hidden()
+    scheme: str | None = first
+    if "::" in body or "://" in body:
+        *earlier, last = body.split("::")
+        # a link before the last names a file inside the next one. With a
+        # folder it may be one URL whose folder holds `::`, read as a chain
+        if "@" in body or any(
+            "/" in link.partition("://")[2] or ("://" not in link and "/" in link)
+            for link in earlier
+        ):
+            return hidden()
+        scheme, found, body = last.partition("://")
+        if not found:
+            # the chain ends in a local path
+            return ShownUrl(start, mark + 3 + end, None, None, last.rpartition("/")[2])
+        if not _SCHEME.fullmatch(scheme) or "://" in body:
+            return hidden()
+    user, at, where = body.rpartition("@")
+    if at and "/" in user:
+        return hidden()
+    host, _, path = where.partition("/")
+    if not _HOST.fullmatch(host):
+        return hidden()
+    name = _FOLDER.split(path)[-1].partition(";")[0]
+    return ShownUrl(start, mark + 3 + end, scheme, host, name)
 
 
 def _file_location(path: str | Path) -> str:
@@ -381,36 +437,26 @@ def _file_location(path: str | Path) -> str:
     text = str(path)
     if "://" not in text and "::" not in text:
         return os.path.abspath(path)
-    links = list(_LINK.finditer(text))
-    cut = _CUT.search(text)
-    end = cut.start() if cut else len(text)
-    # an `@` or a link after a `?` or a `#` is a password that holds one, or
-    # a query that holds an `@` or a link: nothing of it is safe to show
-    at = text.rfind("@")
-    if at > end or any(link.start() >= end for link in links):
-        first = links[0] if links and links[0].start() == 0 else None
-        return f"{first.group(1)}://{HIDDEN_LOCATION}" if first else HIDDEN_LOCATION
-    body = text[:end]
-    if at >= 0:
-        # all up to the last `@` is a user and password, whatever it holds;
-        # the scheme is the last link's before it
-        before = [link for link in links if link.end() <= at]
-        scheme = before[-1].group(1) if before else None
-        rest = body[at + 1 :]
-    else:
-        last = body.split("::")[-1]
-        found = _LINK.match(last)
-        scheme = found.group(1) if found else None
-        rest = last[found.end() :] if found else last
-    host, _, folders = rest.partition("/")
-    name = (folders if scheme else rest).rpartition("/")[2]
-    if scheme is None or not host:
-        return name
-    try:
-        urlsplit(f"{scheme}://{host}")
-    except ValueError:
-        return name
-    return f"{scheme}://{host}/{name}" if name else f"{scheme}://{host}"
+    read = shown_url(text)
+    if read is None:
+        # a chain with no URL in it
+        cut = _CUT.search(text)
+        end = cut.start() if cut else len(text)
+        if "@" in text[end:]:
+            return HIDDEN_LOCATION
+        last = text[:end].split("::")[-1]
+        return last.rpartition("/")[2].rpartition("@")[2]
+    if read.scheme is None:
+        return read.name
+    if read.host is None:
+        return f"{read.scheme}://{HIDDEN_LOCATION}" if read.scheme else HIDDEN_LOCATION
+    if not read.host:
+        return read.name
+    return (
+        f"{read.scheme}://{read.host}/{read.name}"
+        if read.name
+        else f"{read.scheme}://{read.host}"
+    )
 
 
 def read_tasks_file(path: str | Path) -> dict[str, FileTask]:

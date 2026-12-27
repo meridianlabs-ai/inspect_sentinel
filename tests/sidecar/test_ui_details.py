@@ -314,7 +314,21 @@ def test_a_value_that_can_hold_settings_is_hidden_on_the_command_line(
         ("https://host/p/SECRET/n/space/o/b.yaml", "https://host/b.yaml"),
         # a password a loader reads up to the last `@`, whatever it holds
         ("https://sam@example.org:SECRET@host/b.yaml", "https://host/b.yaml"),
-        ("https://user:p@ss/W ORD@host/b.yaml", "https://host/b.yaml"),
+        # an `@` after a `/` is a password that holds one or a folder that
+        # holds an `@`: only the scheme is shown
+        ("https://user:p@ss/W ORD@host/b.yaml", "https://…"),
+        ("https://host/a/b@SECRETFOLDER/c/f.yaml", "https://…"),
+        # a chain is read to its last link, and hidden where it has a user
+        ("zip://data.json::https://host/a/b.zip", "https://host/b.zip"),
+        ("zip://data.json::https://user:SECRET@host/b.zip", "zip://…"),
+        ("https://user:ab::SECRET://cd@host/dir/f.yaml", "https://…"),
+        # a folder that holds `::word://` isn't read as a chain's link
+        ("https://host/a::SECRET://b/f.yaml", "https://…"),
+        ("gs://[::1]/SECRETFOLDER/name", "gs://…"),
+        ("https://host\\SECRETDIR\\f.yaml", "https://…"),
+        ("https://host/b/o/SECRETDIR%2Fsub%2Ff.yaml?alt=media", "https://host/f.yaml"),
+        ("https://host/dir/f.yaml;sid=SECRET", "https://host/f.yaml"),
+        ("://user:SECRET@host/dir/f", "://…"),
         # an `@` after a `?` or a `#` is a password that holds one or a query
         # that holds an `@`: either reading shows part of the other's secret,
         # so only the scheme is shown
@@ -500,6 +514,12 @@ def test_params_that_json_cant_hold_are_sent_as_the_start_entry_writes_them() ->
             "https://api.example/check?a=…&&b=…",
         ),
         ("https://api.example/check?", "https://api.example/check?"),
+        ("https://api.example/check?SECRET;a=1", "https://api.example/check?…;a=…"),
+        ("https://api.example/check?SECRET?a=1", "https://api.example/check?…"),
+        (
+            "https://api.example/check?k=${1}&j=${A}${B}",
+            "https://api.example/check?k=…&j=…",
+        ),
         ("https://api.example/check#frag?key=SECRET", "https://api.example/check"),
     ],
 )

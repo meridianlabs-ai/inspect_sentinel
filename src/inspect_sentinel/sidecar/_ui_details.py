@@ -19,7 +19,7 @@ from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall
 from .._types import Group
 from ._handler import Handler
 from ._host import SidecarHost, model_role_option
-from ._registration import host_and_name
+from ._registration import shown_url
 from ._ui_models import (
     EndpointInfo,
     GenerateSettingInfo,
@@ -103,26 +103,21 @@ def shown_command_line(command: str, arguments: Sequence[str]) -> list[str]:
     return shown
 
 
-_URL: Final = re.compile(r"(?:[A-Za-z][\w+.-]*::)*[A-Za-z][\w+.-]*://")
-
-
 def without_credentials(text: str) -> str:
-    """A location as the health UI shows it. Of one that is or ends in a URL, or a chain of them (`simplecache::https://host/folder/file`), only what can't hold a credential is shown: the scheme, the host and the file's name, without a user and password, the folders of its path, a query or a fragment. One that can't be read without a risk of showing a credential (an `@` after a `?` or a `#`) is shown as its scheme alone. Anything else is as given."""
-    if "://" not in text:
-        return text
-    found = _URL.search(text)
-    if found is None:
-        return text
-    # all after the last `@` is the host and path, as a loader reads it, so a
-    # password that holds an `@`, a `/` or a space goes with the user
-    read = host_and_name(text[found.end() :])
+    """A location as the health UI shows it. Of one that is or holds a URL, or a chain of them (`simplecache::https://host/folder/file`), only what can't hold a credential is shown: the scheme, the host and the file's name, without a user and password, the folders of its path, a query or a fragment. One that can't be read without a risk of showing a credential is shown as its scheme alone (see `shown_url`). Anything else is as given."""
+    read = shown_url(text)
     if read is None:
-        return f"{text[: found.end()]}{HIDDEN}"
-    host, name = read
+        return text
+    head = text[: read.start]
+    if read.scheme is None or read.host is None:
+        # a chain that ends in a local path is hidden too: what reads as
+        # one may be a host written with `::` and the folders after it
+        first = text[read.start :].partition("://")[0]
+        return f"{head}{first}://{HIDDEN}"
     return (
-        f"{text[: found.end()]}{host}/{name}"
-        if name
-        else f"{text[: found.end()]}{host}"
+        f"{head}{read.scheme}://{read.host}/{read.name}"
+        if read.name
+        else f"{head}{read.scheme}://{read.host}"
     )
 
 
@@ -447,8 +442,11 @@ def _generate_setting(key: str, value: Any) -> GenerateSettingInfo:
     return GenerateSettingInfo(key=key, value=None, withheld=True)
 
 
-_REFERENCE: Final = re.compile(r"\$\{\w+\}")
+_REFERENCE: Final = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 # a value that only names an environment variable
+
+_PARAMETER: Final = re.compile(r"[\w.\-\[\]]*")
+# a query parameter's name
 
 
 def without_query_values(url: str) -> str:
@@ -457,15 +455,19 @@ def without_query_values(url: str) -> str:
     if not asked:
         return base
     shown: list[str] = []
-    for parameter in query.split("&"):
-        name, given, value = parameter.partition("=")
-        if not given:
-            shown.append(HIDDEN if parameter else "")
+    # a parameter ends at an `&` or a `;`
+    for part in re.split(r"([&;])", query):
+        name, given, value = part.partition("=")
+        if part in ("&", ";", ""):
+            shown.append(part)
+        elif not given or not _PARAMETER.fullmatch(name):
+            # no name to tell from a value
+            shown.append(HIDDEN)
         elif _REFERENCE.fullmatch(value):
-            shown.append(parameter)
+            shown.append(part)
         else:
             shown.append(f"{name}={HIDDEN}")
-    return f"{base}?{'&'.join(shown)}"
+    return f"{base}?{''.join(shown)}"
 
 
 def read_endpoints(start: Mapping[str, Any]) -> list[EndpointInfo]:

@@ -1525,17 +1525,22 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
             "test.json",
         ),
         ("s3://bucket/suite/test.yaml", "s3://bucket/test.yaml", "test.yaml"),
-        # a password may hold a `/`: the host is what follows the last `@`
+        # an `@` after a `/` is a password that holds one or a folder that
+        # holds an `@`, so all but the scheme is hidden
         (
             "https://user:pa/ss@files.example/suite/test.yaml",
-            "https://files.example/test.yaml",
-            "test.yaml",
+            "https://…",
+            "…",
         ),
         # or a `?` or a `#`, which doesn't begin the query there
         # an `@` or a link after a `?` or a `#` is a password that holds
         # one, or a query that holds an `@` or a link: all of it is hidden
         ("https://user:pa?SECRET@files.example/suite/test.yaml", "https://…", "…"),
-        ("simplecache::https://user:pa#SECRET@files.example/test.yaml", "…", "…"),
+        (
+            "simplecache::https://user:pa#SECRET@files.example/test.yaml",
+            "https://…",
+            "…",
+        ),
         (
             "https://files.example/suite/test.yaml?email=sam@example.org&token=SECRET",
             "https://…",
@@ -1543,24 +1548,29 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
         ),
         (
             "https://files.example/suite/test.yaml?next=::https://SECRET/x",
-            "https://…",
-            "…",
+            "https://files.example/test.yaml",
+            "test.yaml",
         ),
         (
             "sftp://user:pa#SECRET@h1/dir/a.zip::https://u2:p2@h2/b/c.yaml",
             "sftp://…",
             "…",
         ),
-        # a password that holds `://` or `::` goes with the user
+        # a user and password in a chain, or what reads as one, hides it
         (
             "https://user:pa://SECRET@files.example/suite/test.yaml",
-            "https://files.example/test.yaml",
-            "test.yaml",
+            "https://…",
+            "…",
         ),
         (
             "https://user:pa::SECRET@files.example/suite/test.yaml",
-            "https://files.example/test.yaml",
-            "test.yaml",
+            "https://…",
+            "…",
+        ),
+        (
+            "https://user:ab::SECRET://cd@files.example/suite/test.yaml",
+            "https://…",
+            "…",
         ),
         (
             "https://files.example/SECRETFOLDER/",
@@ -1585,12 +1595,17 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
             "test.json",
         ),
         (
-            "zip://data.json::https://user:pass@files.example/a.zip",
+            "zip://data.json::https://files.example/suite/a.zip",
             "https://files.example/a.zip",
             "a.zip",
         ),
         (
-            "zip://data.json::simplecache::s3://key:secret@bucket/a.zip#part",
+            "zip://data.json::https://user:pass@files.example/a.zip",
+            "zip://…",
+            "…",
+        ),
+        (
+            "zip://data.json::simplecache::s3://bucket/suite/a.zip#part",
             "s3://bucket/a.zip",
             "a.zip",
         ),
@@ -1601,7 +1616,7 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
             "test.json",
             "test.json",
         ),
-        ("zip://data.json::https://user:pass@[bad/a.zip", "a.zip", "a.zip"),
+        ("zip://data.json::https://user:pass@[bad/a.zip", "zip://…", "…"),
     ],
 )
 def test_a_tasks_file_read_from_a_url_is_shown_without_what_may_be_a_credential(
