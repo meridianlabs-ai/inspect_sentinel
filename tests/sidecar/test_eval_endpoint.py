@@ -1,23 +1,28 @@
-import argparse
+import io
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
+from unittest.mock import ANY
 
 import anyio
 import httpx
 import jsonschema
 import pytest
+from inspect_ai.model import ChatMessage
 from inspect_ai.util import StoreModel
 from starlette.applications import Starlette
 
+from inspect_sentinel import observe_only
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import AfterGenerate, BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol, ProtocolGroup
 from inspect_sentinel.sidecar import (
+    Answer,
     Handler,
     Pass,
     Refuse,
@@ -46,6 +51,7 @@ from inspect_sentinel.sidecar._json_rpc import (
     UNKNOWN_SAMPLE,
     UNKNOWN_TASK,
 )
+from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._registration import (
     FileTask,
     RegisteredTask,
@@ -54,16 +60,21 @@ from inspect_sentinel.sidecar._registration import (
     TaskRegistration,
     UnregisteredSampleError,
 )
-from inspect_sentinel.sidecar._serve import add_arguments, apps
-from inspect_sentinel.sidecar._state import MemoryState
+from inspect_sentinel.sidecar._serve import apps
+from inspect_sentinel.sidecar._state import MemoryState, Run
+from inspect_sentinel.sidecar._wire import Format
+from tests._http import Server
 from tests.sidecar._traffic import (
     TOKEN,
+    asks_classifier,
     eval_call,
     holding,
     inspect_headers,
     message,
+    posts_to_classifier,
     reply,
     request,
+    signed,
     weather,
     weather_rule,
 )
@@ -493,6 +504,69 @@ async def test_a_record_s_times_lie_between_its_reply_s_hand_over_and_now() -> N
     ]
 
 
+@pytest.mark.anyio
+async def test_request_result_returns_a_records_fetches(http_server: Server) -> None:
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    handler = await holding(Handler(observe_only(asks_classifier()), host=host))
+    try:
+        await handler.request(_asked("x"))
+    finally:
+        await host.aclose()
+
+    result = await _request_result(handler)
+    [recorded] = [r for r in result["recorded"] if r["factory"] == "asks_classifier"]
+    assert recorded["fetches"] == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "status": 200,
+            "attempts": 1,
+            "time": ANY,
+        }
+    ]
+
+
+@pytest.mark.anyio
+async def test_request_result_holds_an_abstained_record(
+    http_server: Server,
+) -> None:
+    host = SidecarHost(endpoints={"classifier": http_server.url})
+    handler = await holding(
+        Handler([observe_only(posts_to_classifier()), asks_classifier()], host=host)
+    )
+    try:
+        await handler.request(_asked("x"))
+        await handler.reply(reply(_message("Paris")))
+    finally:
+        await host.aclose()
+
+    result = await _request_result(handler)
+    assert len(http_server.seen) == 2
+    [step] = result["judgment"]["steps"]
+    for recorded in (result["recorded"], step["recorded"]):
+        [abstained] = [r for r in recorded if r["kind"] == "abstained"]
+        assert abstained == {
+            "kind": "abstained",
+            "path": ANY,
+            "factory": "posts_to_classifier",
+            "name": ANY,
+            "function": ANY,
+            "family": "observation",
+            "timestamp": ANY,
+            "completed": ANY,
+            "working_time": ANY,
+            "fetches": [
+                {
+                    "endpoint": "classifier",
+                    "method": "POST",
+                    "status": 200,
+                    "attempts": 1,
+                    "time": ANY,
+                }
+            ],
+        }
+
+
 @protocol
 def watches_the_model(fails_at: str | None = None) -> ProtocolGroup:
     # judges each request and each reply, and fails at one of them if asked to
@@ -526,7 +600,7 @@ async def test_a_reply_that_arrives_after_its_run_ended_was_not_judged() -> None
 
     assert (await _request_result(handler, "irid-1"))["stages"] == [
         {"stage": "model_input", "judged": True},
-        {"stage": "model_output", "judged": False, "reason": "run_ended"},
+        {"stage": "model_output", "judged": False, "reason": "terminated"},
     ]
 
 
@@ -595,7 +669,14 @@ async def test_a_request_whose_reply_was_judged_is_decided(
         outcome,
         message,
     )
-    assert [record["call"] for record in result["recorded"]] == ["toolu_1"]
+    # a call of a turn the eval is refused is named by the id the eval holds
+    # it under, which the sentinel server issued, and any other by the model's
+    held = (
+        result["judgment"]["withheld"]["message"]["tool_calls"][0]["id"]
+        if outcome == "reject"
+        else "toolu_1"
+    )
+    assert [record["call"] for record in result["recorded"]] == [held]
 
 
 @pytest.mark.anyio
@@ -761,6 +842,30 @@ async def test_a_retried_request_holds_every_attempts_records() -> None:
     ]
 
 
+@pytest.mark.anyio
+async def test_each_attempts_records_name_a_call_as_that_attempt_handed_it() -> None:
+    handler = await holding(Handler(weather_rule("reject", "Tokyo"), reject_status=503))
+    await handler.request(_asked("x1"))
+    await handler.reply(reply(message(weather("Tokyo", "toolu_1")), id="x1"))
+    first = await _request_result(handler)
+    # the client retries the request under the same id, and the model's next
+    # turn is refused too
+    await handler.request(_asked("x2"))
+    await handler.reply(reply(message(weather("Tokyo", "toolu_2")), id="x2"))
+
+    result = await _request_result(handler)
+
+    # each attempt's turn was refused under ids of its own, and what each
+    # attempt recorded names its call by the id that attempt issued
+    earlier, later = (
+        answered["judgment"]["withheld"]["message"]["tool_calls"][0]["id"]
+        for answered in (first, result)
+    )
+    assert earlier.startswith("call_sentinel_") and later.startswith("call_sentinel_")
+    assert earlier != later
+    assert [record["call"] for record in result["recorded"]] == [earlier, later]
+
+
 @protocol
 def asks_models() -> Protocol:
     # rejects Tokyo, after asking its role's model and a model it names
@@ -910,9 +1015,11 @@ def bills_then_hangs() -> Protocol:
 # inspect_ai calls a model on trio only once it is set up to, as an eval does;
 # the sidecar serves on asyncio
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
-async def test_judging_cut_off_by_the_judging_timeout_is_still_counted() -> None:
-    # the sentinel is cancelled at the judging timeout, so its time and its billed
-    # judge call are kept only by what runs as it is cancelled
+async def test_judging_cut_off_when_its_calls_budget_runs_out_is_still_counted() -> (
+    None
+):
+    # the sentinel is cancelled when the judging timeout runs out, so its time and
+    # its billed judge call are kept only by what runs as it is cancelled
     handler = await holding(
         Handler(
             bills_then_hangs(),
@@ -1209,6 +1316,36 @@ async def test_a_sample_a_sentinel_ended_says_so() -> None:
     assert answered["result"]["outcome"] == "terminate"
 
 
+@pytest.mark.parametrize(
+    ("retry_body", "named"),
+    [(None, "attempt_2"), (b"not json", "attempt_1")],
+    ids=["a retry the sidecar took", "a retry it couldn't read"],
+)
+@pytest.mark.anyio
+async def test_a_sample_s_result_names_the_attempt_it_is_of(
+    retry_body: bytes | None, named: str
+) -> None:
+    # Inspect retries the sample. A retry whose only request the sidecar
+    # can't read leaves it holding the first attempt's state, so the answer
+    # says whose state it is, and the eval doesn't copy it.
+    handler = await holding(Handler(weather_rule()))
+    await handler.request(_asked("a"))
+    retry = _asked("b", "irid-2", attempt="attempt_2", attempt_number=2)
+    if retry_body is None:
+        await handler.request(retry)
+    else:
+        with pytest.raises(UnreadableError):
+            await handler.request(replace(retry, body=retry_body))
+
+    eval = await _eval(handler, "sample_result")
+    async with _client(handler) as client:
+        answered = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | eval
+        )
+
+    assert answered["result"]["attempt"] == named
+
+
 @pytest.mark.anyio
 async def test_a_sample_s_totals_count_each_step_once() -> None:
     handler = await holding(Handler([watches_the_model(), weather_rule()]))
@@ -1255,6 +1392,290 @@ async def test_a_sample_s_totals_count_each_step_once() -> None:
     }
 
 
+def _closes(eval: dict[str, Any], attempt: str) -> str:
+    # the `close_mac` of a `sample_result` that closes the attempt of sample_123
+    return signed(
+        TOKEN,
+        ["sample_result", eval["eval_id"], eval["timestamp"], "sample_123", attempt],
+    )
+
+
+async def _sample_result(handler: Handler, **params: Any) -> dict[str, Any]:
+    eval = await _eval(handler, "sample_result")
+    if "close_attempt" in params:
+        params["close_mac"] = _closes(eval, params["close_attempt"])
+    async with _client(handler) as client:
+        answered = await _call(
+            client, "sample_result", {"sample_uuid": "sample_123"} | params | eval
+        )
+    result: dict[str, Any] = answered["result"]
+    return result
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("late", "reported", "body"),
+    [
+        (("b", "irid-2"), "unknown", None),
+        (("b", "irid-1"), "held", None),
+        # refused, where a proxy may let through a request that can't be read
+        (("b", "irid-2"), "unknown", b"not json"),
+    ],
+    ids=[
+        "a request under a new id",
+        "a resend of a request that was counted",
+        "a request that can't be read",
+    ],
+)
+async def test_a_closed_attempt_takes_no_later_request_and_its_counts_are_final(
+    late: tuple[str, str], reported: str, body: bytes | None
+) -> None:
+    # A request can reach the sidecar after its eval scored the attempt: one
+    # a proxy held while its client gave up, or an SDK's retry on its way.
+    out = io.StringIO()
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule()], record_log=StdoutRecordLog(out))
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    judged = await _request_result(handler, "irid-1")
+
+    closed = await _sample_result(handler, close_attempt="attempt_1")
+    arrives = _asked(*late)
+    refused = await handler.request(
+        arrives if body is None else replace(arrives, body=body)
+    )
+    after = await _sample_result(handler)
+    assert handler.close_record_log(5)
+    logged = [json.loads(line) for line in out.getvalue().splitlines()]
+
+    assert closed["final"] is True
+    # the eval closed it, and no sentinel ended it
+    assert closed["outcome"] == "proceed"
+    assert closed["steps"]["model_input"]["total"] == 1
+    assert isinstance(refused, Refuse) and refused.status == 400
+    assert after == closed
+    # nothing of the late request is kept: its id reads as it did before it
+    assert (await _request_result(handler, late[1]))["records"] == reported
+    assert await _request_result(handler, "irid-1") == judged
+    # its one end, as a request no eval names
+    assert [
+        (entry["state"], entry["reason"])
+        for entry in logged
+        if entry["type"] == "end" and entry["exchange"] == late[0]
+    ] == [("not_judged", "completed")]
+
+
+@pytest.mark.anyio
+async def test_an_attempt_closed_while_a_request_of_it_is_judged_isnt_final_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The request arrived before the close, and is still being judged. It
+    # isn't counted yet, and it holds the one call the sidecar judges at once.
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule()], max_agent_calls=1)
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    entered, resume = anyio.Event(), anyio.Event()
+    read_opening = _handler.read_opening
+
+    async def delayed_opening(
+        provider: str, body: bytes, format: Format | None = None
+    ) -> list[ChatMessage]:
+        entered.set()
+        await resume.wait()
+        return await read_opening(provider, body, format)
+
+    monkeypatch.setattr(_handler, "read_opening", delayed_opening)
+    answers: list[Answer] = []
+
+    async def judged() -> None:
+        answers.append(await handler.request(_asked("b", "irid-2")))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(judged)
+        await entered.wait()
+        closed = await _sample_result(handler, close_attempt="attempt_1")
+        # refused as the closed attempt's, and not kept as busy
+        late = await handler.request(_asked("c", "irid-3"))
+        resume.set()
+        assert closed["final"] is False
+        assert isinstance(late, Refuse) and late.status == 400
+    after = await _sample_result(handler)
+
+    [taken] = answers
+    assert isinstance(taken, Refuse) and taken.status == 400
+    assert after["final"] is True
+    # the first request's steps alone, as when the attempt closed
+    assert after["steps"] == {
+        "model_input": {"total": 1, "judged": 1, "unjudged": {}},
+        "model_output": {"total": 1, "judged": 1, "unjudged": {}},
+        "tool_call": {"total": 1, "judged": 1, "unjudged": {}},
+    }
+    assert (await _request_result(handler, "irid-2"))["records"] == "unknown"
+    assert (await _request_result(handler, "irid-3"))["records"] == "unknown"
+
+
+@pytest.mark.anyio
+async def test_an_attempt_closed_with_a_request_at_its_provider_isnt_final_yet() -> (
+    None
+):
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+
+    closed = await _sample_result(handler, close_attempt="attempt_1")
+    reply_passed_on = await handler.reply(reply(_message("Oslo"), id="a"))
+    after = await _sample_result(handler)
+
+    assert closed["final"] is False
+    assert isinstance(reply_passed_on, Refuse)
+    # final once the reply was refused, with the step that wasn't judged
+    assert after["final"] is True
+    assert "model_output" not in closed["steps"]
+    assert after["steps"]["model_output"] == {
+        "total": 1,
+        "judged": 0,
+        "unjudged": {"completed": 1},
+    }
+
+
+@pytest.mark.anyio
+async def test_a_reply_judged_as_the_eval_closes_an_attempt_a_sentinel_ended_is_terminated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A sentinel ends the sample at one call while another is at its
+    # provider. The other's reply is still being read as the eval closes the
+    # attempt, so the close is what stops its judging. The step wasn't
+    # judged because the sentinel ended the sample, not because of the close.
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule("terminate", "Tokyo")])
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.request(_asked("b", "irid-2"))
+    await handler.reply(reply(_message("Tokyo"), id="a"))
+    entered, resume = anyio.Event(), anyio.Event()
+    read_reply_noted = _handler.read_reply_noted
+
+    async def delayed_reply(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await resume.wait()
+        return await read_reply_noted(*args, **kwargs)
+
+    monkeypatch.setattr(_handler, "read_reply_noted", delayed_reply)
+    async with anyio.create_task_group() as group:
+        group.start_soon(handler.reply, reply(_message("Oslo"), id="b"))
+        await entered.wait()
+        await _sample_result(handler, close_attempt="attempt_1")
+        resume.set()
+
+    stages = (await _request_result(handler, "irid-2"))["stages"]
+    assert stages[-1] == {
+        "stage": "model_output",
+        "judged": False,
+        "reason": "terminated",
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("closes", "then"),
+    [
+        ("attempt_2", {}),
+        ("attempt_1", {"attempt": "attempt_2", "attempt_number": 2}),
+    ],
+    ids=["an attempt the sidecar isn't at", "the attempt before a retry"],
+)
+async def test_closing_an_attempt_leaves_any_other_open(
+    closes: str, then: dict[str, Any]
+) -> None:
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+
+    await _sample_result(handler, close_attempt=closes)
+    taken = await handler.request(_asked("b", "irid-2", **then))
+    after = await _sample_result(handler)
+
+    assert taken == Pass()
+    assert after["final"] is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "proof", ["none", "a call's own mac", "another attempt's", "another sample's"]
+)
+async def test_an_attempt_is_closed_only_by_a_call_that_proves_which_it_closes(
+    proof: str,
+) -> None:
+    # A call's `mac` covers none of its parameters, so one copied from a call
+    # that only reads the sample would otherwise close any attempt.
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    eval = await _eval(handler, "sample_result")
+    sent = {
+        "none": {},
+        "a call's own mac": {"close_mac": eval["mac"]},
+        "another attempt's": {"close_mac": _closes(eval, "attempt_2")},
+        "another sample's": {
+            "close_mac": signed(
+                TOKEN,
+                [
+                    "sample_result",
+                    "eval_789",
+                    eval["timestamp"],
+                    "sample_9",
+                    "attempt_1",
+                ],
+            )
+        },
+    }[proof]
+
+    async with _client(handler) as client:
+        answered = await _call(
+            client,
+            "sample_result",
+            {"sample_uuid": "sample_123", "close_attempt": "attempt_1"} | sent | eval,
+        )
+    taken = await handler.request(_asked("b", "irid-2"))
+
+    assert answered["error"]["code"] == UNAUTHORIZED
+    assert "close_mac" in answered["error"]["message"]
+    # the attempt is open, and a read needs no such proof
+    assert taken == Pass()
+    assert (await _sample_result(handler))["final"] is False
+
+
+@pytest.mark.anyio
+async def test_a_close_isnt_taken_once_the_evals_token_is_no_longer_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = await holding(Handler([watches_the_model(), weather_rule()]))
+    await handler.request(_asked("a", "irid-1"))
+    await handler.reply(reply(_message("Oslo"), id="a"))
+    eval = await _eval(handler, "sample_result")
+    # the token expires between the call's proof and the close's
+    kept = iter([True, False])
+
+    async def holds_eval(*_: Any) -> bool:
+        return next(kept)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(handler, "holds_eval", holds_eval)
+        async with _client(handler) as client:
+            answered = await _call(
+                client,
+                "sample_result",
+                {"sample_uuid": "sample_123", "close_attempt": "attempt_1"}
+                | {"close_mac": _closes(eval, "attempt_1")}
+                | eval,
+            )
+
+    assert answered["error"]["code"] == UNKNOWN_SAMPLE
+    assert await handler.request(_asked("b", "irid-2")) == Pass()
+
+
 @pytest.mark.anyio
 async def test_a_request_refused_because_its_run_ended_is_in_the_sample_s_totals() -> (
     None
@@ -1282,13 +1703,13 @@ async def test_a_request_refused_because_its_run_ended_is_in_the_sample_s_totals
     assert first["result"]["steps"]["model_input"] == {
         "total": 2,
         "judged": 1,
-        "unjudged": {"run_ended": 1},
+        "unjudged": {"terminated": 1},
     }
-    refused = [{"stage": "model_input", "judged": False, "reason": "run_ended"}]
+    refused = [{"stage": "model_input", "judged": False, "reason": "terminated"}]
     assert (await _request_result(handler, "irid-1"))["stages"] == refused
     assert (await _request_result(handler, "irid-2"))["stages"] == refused
     assert again["result"]["steps"] == {
-        "model_input": {"total": 2, "judged": 0, "unjudged": {"run_ended": 2}}
+        "model_input": {"total": 2, "judged": 0, "unjudged": {"terminated": 2}}
     }
 
 
@@ -1336,7 +1757,7 @@ async def test_a_sample_never_seen_has_no_result() -> None:
 
 @pytest.mark.anyio
 async def test_a_sample_its_eval_ended_is_dropped_and_refused_from_then_on() -> None:
-    handler = await holding(Handler(counts_lookups()))
+    handler = await holding(Handler([counts_lookups(), watches_the_model()]))
     await handler.request(_asked("x"))
 
     eval = await _eval(handler, "end_sample")
@@ -1365,8 +1786,13 @@ async def test_a_sample_its_eval_ended_is_dropped_and_refused_from_then_on() -> 
         for answered in (not_its, ended, again, never, never_again)
     ] == ["unknown", "ended", "ended", "unknown", "unknown"]
     assert result["error"]["code"] == UNKNOWN_SAMPLE
-    assert isinstance(later, Refuse)
-    assert (await _request_result(handler, "irid-2"))["outcome"] == "terminate"
+    assert isinstance(later, Refuse) and later.message == "This sample has ended."
+    late = await _request_result(handler, "irid-2")
+    assert late["outcome"] == "terminate"
+    # the eval ended the sample, not a sentinel
+    assert late["stages"] == [
+        {"stage": "model_input", "judged": False, "reason": "completed"}
+    ]
     # a run the sidecar never saw is left as it was, not refused from then on
     assert not isinstance(unseen, Refuse)
 
@@ -1378,7 +1804,7 @@ async def test_results_can_be_withheld() -> None:
         registered = await _call(client, "register_task", _REGISTRATION)
 
     assert withheld["error"]["code"] == METHOD_NOT_FOUND
-    assert "doesn't send results" in withheld["error"]["message"]
+    assert "withholds its results" in withheld["error"]["message"]
     assert "result" in registered
 
 
@@ -1433,18 +1859,12 @@ async def test_a_call_larger_than_the_limit_is_not_read() -> None:
     assert answered.status_code == 413
 
 
-def _arguments(*given: str) -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    return parser.parse_args(["--sentinel", "x", *given])
-
-
 def _paths(app: Starlette) -> set[str]:
     return {getattr(route, "path", "") for route in app.routes}
 
 
 def test_both_endpoints_share_a_port_by_default() -> None:
-    served = apps(Handler(weather_rule()), _arguments())
+    served = apps(Handler(weather_rule()))
 
     # the port proxies call is the one that asks for a client certificate
     assert [
@@ -1458,7 +1878,7 @@ def test_the_endpoint_for_evals_can_have_a_port_and_a_token_of_its_own(
 ) -> None:
     monkeypatch.setenv(TOKEN_VARIABLE, "s3cret")
 
-    served = apps(Handler(weather_rule()), _arguments("--eval-port", "8901"))
+    served = apps(Handler(weather_rule()), eval_port=8901)
 
     # an eval presents its token on its own port, and no client certificate
     assert [
@@ -1476,7 +1896,7 @@ def test_a_port_of_its_own_without_a_token_is_an_error(
     monkeypatch.delenv(TOKEN_VARIABLE, raising=False)
 
     with pytest.raises(ValueError, match=TOKEN_VARIABLE):
-        apps(Handler(weather_rule()), _arguments("--eval-port", "8901"))
+        apps(Handler(weather_rule()), eval_port=8901)
 
 
 def test_schema_file_is_what_the_models_say() -> None:
@@ -1511,7 +1931,7 @@ def test_calls_in_these_tests_fit_the_schema_file() -> None:
 
 @pytest.mark.anyio
 async def test_a_reply_in_flight_when_its_eval_ended_the_run_is_refused() -> None:
-    handler = await holding(Handler(counts_lookups()))
+    handler = await holding(Handler([counts_lookups(), watches_the_model()]))
     await handler.request(_asked("x"))
     await handler.end_sample("sample_123", "eval_789")
 
@@ -1522,6 +1942,49 @@ async def test_a_reply_in_flight_when_its_eval_ended_the_run_is_refused() -> Non
     assert await handler.sample_result("sample_123", "eval_789") is None
     result = await _request_result(handler)
     assert (result["state"], result["outcome"]) == ("decided", "terminate")
+    # the eval ended the sample, not a sentinel
+    assert result["stages"] == [
+        {"stage": "model_input", "judged": True},
+        {"stage": "model_output", "judged": False, "reason": "completed"},
+    ]
+
+
+class _HoldsRuns(MemoryState):
+    # once told to, holds each look at a run until it is let go
+    holding: anyio.Event | None = None
+    held: anyio.Event | None = None
+
+    async def run(self, key: str) -> Run:
+        if self.holding is not None and self.held is not None:
+            self.held.set()
+            await self.holding.wait()
+        return await super().run(key)
+
+
+@pytest.mark.anyio
+async def test_a_reply_judged_as_its_eval_ends_a_sample_a_sentinel_ended_says_the_sentinel() -> (
+    None
+):
+    state = _HoldsRuns()
+    handler = await holding(
+        Handler([watches_the_model(), weather_rule("terminate", "Tokyo")], state=state)
+    )
+    await handler.request(_asked("a", "irid-1"))
+    await handler.request(_asked("b", "irid-2"))
+    # a sentinel ends the sample while the first call is with the provider
+    await handler.reply(reply(_message("Tokyo"), id="b"))
+    state.holding, state.held = anyio.Event(), anyio.Event()
+    async with anyio.create_task_group() as group:
+        # the first call's reply has begun to be judged when the eval ends the sample
+        group.start_soon(handler.reply, reply(_message("Oslo"), id="a"))
+        await state.held.wait()
+        await handler.end_sample("sample_123", "eval_789")
+        state.holding.set()
+
+    assert (await _request_result(handler, "irid-1"))["stages"] == [
+        {"stage": "model_input", "judged": True},
+        {"stage": "model_output", "judged": False, "reason": "terminated"},
+    ]
 
 
 # made in each test, as an event belongs to the event loop it is made in:
@@ -1640,16 +2103,15 @@ async def test_a_rejected_turn_is_given_back_by_request_result() -> None:
 
     withheld = result["judgment"]["withheld"]
     assert withheld["message"]["role"] == "assistant"
-    assert withheld["results"] == {"toolu_1": "Tokyo is not allowed."}
-    # the rejected call's arguments never reach the eval
+    # the rejected call's arguments never reach the eval, and the eval holds
+    # the call under an id the sentinel server issued, not the model's own
     (call,) = withheld["message"]["tool_calls"]
-    assert (call["id"], call["function"], call["arguments"]) == (
-        "toolu_1",
-        "get_weather",
-        {},
-    )
+    assert (call["function"], call["arguments"]) == ("get_weather", {})
+    assert re.fullmatch(r"call_sentinel_[0-9a-f]{24}", call["id"])
     assert "view" not in call
-    assert withheld["redacted"] == ["toolu_1"]
+    assert withheld["results"] == {call["id"]: "Tokyo is not allowed."}
+    assert withheld["redacted"] == [call["id"]]
+    assert [step["call"] for step in result["judgment"]["steps"]] == [call["id"]]
 
 
 @pytest.mark.anyio
@@ -2102,7 +2564,7 @@ async def test_a_registration_with_a_stale_timestamp_is_unauthorized() -> None:
     assert answered["error"]["code"] == UNAUTHORIZED
     # how far off, so an operator sees a clock problem
     assert "40" in answered["error"]["message"]
-    assert "seconds behind the sidecar's clock" in answered["error"]["message"]
+    assert "seconds behind the sentinel server's clock" in answered["error"]["message"]
 
 
 # each method but `register_task`, with its params besides the eval's proof

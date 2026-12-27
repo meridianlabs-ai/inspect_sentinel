@@ -1,9 +1,8 @@
-from ._serve import handler_from_arguments, parse_arguments, serve
+from ._serve import serve_command
 
 
 def main() -> None:
-    arguments = parse_arguments()
-    serve(handler_from_arguments(arguments), arguments)
+    serve_command.main(prog_name="python -m inspect_sentinel.sidecar")
 
 
 if __name__ == "__main__":

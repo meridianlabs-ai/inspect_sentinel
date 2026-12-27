@@ -26,10 +26,18 @@ class TooDeepError(ValueError):
 def read_json(text: bytes | str, limit: int = MAX_DEPTH) -> object:
     """JSON from outside the sidecar, read only up to `limit` deep.
 
+    Bytes are read as UTF-8, and as no other encoding.
+
     Raises:
         TooDeepError: If it nests deeper than `limit`.
-        ValueError: If it is not JSON.
+        ValueError: If it is not JSON, or is bytes that are not UTF-8.
     """
+    if not isinstance(text, str):
+        # json.loads guesses the encoding of bytes: it also reads UTF-16 and
+        # UTF-32, and skips a byte order mark. A reader that takes the same
+        # bytes as UTF-8, as a reply stream's does, would then read a body
+        # other than the one judged here.
+        text = text.decode("utf-8")
     try:
         value: object = json.loads(text)
     except RecursionError:

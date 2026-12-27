@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from inspect_ai.model import (
@@ -14,6 +14,7 @@ from inspect_ai.model import (
     model_output_from_anthropic,
 )
 
+from ._exchange import is_event_stream
 from ._inspect_ai import anthropic_message
 from ._json import ARGUMENTS_DEPTH, deeper_than
 from ._wire import (
@@ -72,7 +73,7 @@ _DELTAS = frozenset(
 
 
 async def read_reply(content_type: str, body: bytes) -> ModelOutput:
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
         message = _stream(body)
     else:
         message = _message(json_object(body, "reply"))
@@ -93,6 +94,7 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     messages = request.get("messages")
     if not isinstance(messages, list):
         raise UnreadableError("The request has no list of messages.")
+    _check_system(request.get("system"))
     texts: list[object] = []
     for entry in cast("list[object]", messages):
         if not isinstance(entry, dict):
@@ -100,6 +102,8 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
         entry = cast("dict[str, Any]", entry)
         if entry.get("role") == "assistant" and isinstance(entry.get("content"), list):
             _check_blocks(entry["content"], "request")
+        if entry.get("role") == "system":
+            _check_system(entry.get("content"))
         _check_documents(entry.get("content"))
         texts.extend(_texts(entry))
     try:
@@ -130,7 +134,7 @@ def edit_reply(content_type: str, body: bytes, edits: Edits) -> bytes:
     Raises:
         UnreadableError: If the reply doesn't hold every call of `edits` as a `tool_use` block, or is a stream whose `message_start` already holds content.
     """
-    if content_type.startswith("text/event-stream"):
+    if is_event_stream(content_type):
         return _edit_stream(written_events(body), edits)
     reply = json_object(body, "reply")
     content: object = reply.get("content")
@@ -179,7 +183,7 @@ def _edit_stream(events: list[StreamEvent], edits: Edits) -> bytes:
             cast("dict[str, Any]", data.get("message") or {}).get("content")
         ):
             raise UnreadableError(
-                "The reply stream holds content in its message_start, which this sidecar can't change."
+                "The reply stream holds content in its message_start, which this sentinel server can't change."
             )
         if data.get("type") != "content_block_start":
             continue
@@ -303,6 +307,25 @@ def results_in(entry: object) -> list[object]:
     ]
 
 
+def renamed(entry: object, ids: Mapping[str, str]) -> object:
+    # the entry with each call's block, and each result's, naming its call by
+    # the id it is renamed to
+    if not isinstance(entry, dict):
+        return entry
+    message = cast("dict[str, Any]", entry)
+    content: object = message.get("content")
+    if not isinstance(content, list):
+        return message
+    blocks: list[object] = []
+    for block in cast("list[object]", content):
+        named = "id" if _tool_use(block) is not None else "tool_use_id"
+        id = _tool_use(block) or result_of(block)[0]
+        if id is not None and id in ids:
+            block = {**cast("dict[str, Any]", block), named: ids[id]}
+        blocks.append(block)
+    return {**message, "content": blocks}
+
+
 def pick(rendered: list[Any], id: str) -> tuple[Any, tuple[Any, ...]]:
     # a call's block, and its result's, from a turn inspect_ai wrote
     blocks = cast("list[Any]", cast("dict[str, Any]", rendered[0])["content"])
@@ -368,6 +391,19 @@ def _check_blocks(content: object, what: str) -> None:
             raise UnreadableError(
                 f"The {what} holds a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep."
             )
+        # A compaction block's tool changes stand in for the system messages
+        # that added or removed tools in the turns it summarizes. inspect_ai's
+        # Anthropic converter keeps the block's summary and drops them without
+        # an error.
+        changes: object = (
+            cast("dict[str, object]", block).get("tool_changes")
+            if isinstance(block, dict)
+            else getattr(block, "tool_changes", None)
+        )
+        if kind == "compaction" and changes:
+            raise UnreadableError(
+                f"The {what} holds a compaction with tool changes, which would not be read."
+            )
 
 
 def _texts(message: dict[str, Any]) -> list[object]:
@@ -400,6 +436,38 @@ def _block_texts(blocks: object) -> list[object]:
                     _block_texts(cast("dict[str, Any]", source).get("content"))
                 )
     return texts
+
+
+def _check_system(system: object) -> None:
+    # The system prompt is a string or a list of text blocks. A system message
+    # among the messages can also hold blocks that add or remove tools.
+    # _system() reads only the `text` of each block, and inspect_ai's Anthropic
+    # converter only the text blocks of a system message. Both drop the rest
+    # without an error, while the model is sent all of it. Both also read a
+    # `text` that is not a string as Python writes it, and a missing one as
+    # nothing. See anthropic_system_to_texts() in inspect_ai's
+    # src/inspect_ai/agent/_bridge/anthropic_api_impl.py.
+    if system is None or isinstance(system, str):
+        return
+    if not isinstance(system, list):
+        raise UnreadableError(
+            "The request holds system content that is neither a string nor a list of blocks, which would not be read."
+        )
+    for block in cast("list[object]", system):
+        kind = _kind(block)
+        if kind != "text":
+            raise UnreadableError(
+                f"The request holds system content of a kind that would not be read: {kind!r}."
+            )
+        text: object = (
+            cast("dict[str, object]", block).get("text")
+            if isinstance(block, dict)
+            else None
+        )
+        if not isinstance(text, str):
+            raise UnreadableError(
+                "The request holds a system text block whose text is not a string."
+            )
 
 
 def _check_documents(content: object) -> None:
@@ -521,6 +589,12 @@ def _stream(body: bytes) -> object:
                         "The reply stream gives a compaction's summary to a block of another kind."
                     )
                 summary = cast("dict[str, Any]", delta)
+                # only the summary's two fields are applied below, so tool
+                # changes given here would reach the client unread
+                if summary.get("tool_changes"):
+                    raise UnreadableError(
+                        "The reply stream holds a compaction with tool changes, which would not be read."
+                    )
             elif delta_kind not in _DELTAS:
                 raise UnreadableError(
                     f"The reply stream holds content of a kind that can't be read: {delta_kind!r}."

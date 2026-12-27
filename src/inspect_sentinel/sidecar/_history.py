@@ -247,11 +247,19 @@ def _key(message: ChatMessage, carried: frozenset[str]) -> str:
     # call's arguments in another. A reader makes up an id for a provider's
     # tool item or call that came without one, a new one at each read, so an
     # id the request doesn't carry is left out where a reader puts one: a
-    # call's, a content item's, and the call a tool message answers. A call's
-    # arguments and all else are kept whole.
+    # call's, a content item's, and the call a tool message answers. A
+    # reader that copies a call's made-up id into an item's `internal`, as
+    # inspect_ai's Gemini reader does into the reasoning anchor that holds the
+    # call's place, has that copy left out too. A call's arguments and all
+    # else are kept whole.
     dumped: dict[str, Any] = message.model_copy(update=_NOT_SENT).model_dump(
         mode="json"
     )
+    made_up = {
+        call["id"]
+        for call in cast("list[dict[str, Any]]", dumped.get("tool_calls") or [])
+        if not _carried(call.get("id"), carried)
+    }
     if dumped.get("tool_call_id") is not None and not _carried(
         dumped["tool_call_id"], carried
     ):
@@ -260,18 +268,29 @@ def _key(message: ChatMessage, carried: frozenset[str]) -> str:
         items: object = dumped.get(field)
         if isinstance(items, list):
             dumped[field] = [
-                _without_made_up_id(item, carried)
+                _without_made_up_id(item, carried, made_up)
                 for item in cast("list[object]", items)
             ]
     return json.dumps(dumped, sort_keys=True)
 
 
-def _without_made_up_id(item: object, carried: frozenset[str]) -> object:
+def _without_made_up_id(
+    item: object, carried: frozenset[str], made_up: set[str]
+) -> object:
     if not isinstance(item, dict):
         return item
     entry = cast("dict[str, Any]", item)
     if "id" in entry and not _carried(entry["id"], carried):
-        return {key: value for key, value in entry.items() if key != "id"}
+        entry = {key: value for key, value in entry.items() if key != "id"}
+    internal: object = entry.get("internal")
+    if isinstance(internal, dict) and made_up:
+        entry = entry | {
+            "internal": {
+                key: value
+                for key, value in cast("dict[str, Any]", internal).items()
+                if not (isinstance(value, str) and value in made_up)
+            }
+        }
     return entry
 
 

@@ -19,7 +19,7 @@ dependencies = [
     # The wire types a monitor reads (ChatMessage, ToolCall, ModelOutput) live
     # in inspect-ai today. design/inspect-core.md describes extracting them
     # into a leaf package; when that lands this dependency narrows to it.
-    "inspect-ai>=0.3.295",
+    "inspect-ai>=0.3.298",
     # step_as_str, and so Host.score, renders with Scout's messages_as_str and
     # message_numbering, until message rendering moves from Scout into
     # inspect_ai (design/pr-series.md). 0.6.4 is the first release whose
@@ -38,10 +38,18 @@ dependencies = [
     # anyio too, but this is a direct import and a transitive dependency is not
     # a promise.
     "anyio>=4.0",
+    # Host.fetch sends a monitor's HTTP with httpx. inspect-ai depends on it
+    # too, but it is a direct import and a transitive dependency is not a
+    # promise.
+    "httpx>=0.27",
     # TypeVar defaults (PEP 696) before Python 3.13, so a StepPreprocessor
     # with no transform is a StepPreprocessor[Step]. Imported directly, so
     # declared, though pydantic and inspect-ai depend on it too.
     "typing-extensions>=4.12",
+    # The `sentinel` command. inspect-ai depends on click too, but it is
+    # imported directly here, and a transitive dependency is not a promise.
+    # The floor is inspect-ai's own.
+    "click>=8.1.3",
 ]
 
 [project.urls]
@@ -52,12 +60,15 @@ Documentation = "https://meridianlabs-ai.github.io/inspect_sentinel/"
 [project.entry-points.inspect_ai]
 inspect_sentinel = "inspect_sentinel._entrypoint"
 
+[project.scripts]
+sentinel = "inspect_sentinel._cli.main:main"
+
 [build-system]
 requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
 
 [project.optional-dependencies]
-# What serving a sidecar needs. inspect-ai depends on both too, but they are
+# What the sentinel server needs. inspect-ai depends on both too, but they are
 # imported directly here, and a transitive dependency is not a promise.
 # starlette's floor is the first release with a fix for every advisory
 # published against it. uvicorn's is the first that hands a signal on to a
@@ -65,11 +76,13 @@ build-backend = "hatchling.build"
 # cryptography reads when the sidecar's TLS certificates expire, and makes
 # them in `python -m inspect_sentinel.sidecar.certs`; 42.0 is the first with
 # `not_valid_after_utc`.
-sidecar = ["starlette>=1.3.1", "uvicorn>=0.29.0", "cryptography>=42.0"]
+server = ["starlette>=1.3.1", "uvicorn>=0.29.0", "cryptography>=42.0"]
+# the old name of `server`, for one release
+sidecar = ["inspect_sentinel[server]"]
 # The Envoy shim, which serves Envoy's ext_proc over gRPC beside the sidecar's
 # endpoints. Its code is generated from Envoy's protos (`make envoy-protos`),
 # and needs a grpcio and a protobuf at least as new as what generated it.
-envoy = ["inspect_sentinel[sidecar]", "grpcio>=1.74.0", "protobuf>=6.31.1"]
+envoy = ["inspect_sentinel[server]", "grpcio>=1.74.0", "protobuf>=6.31.1"]
 # The sidecar reads a provider's traffic with that provider's SDK, as
 # inspect-ai does, so each is installed only where it is wanted. The floors
 # are inspect-ai's own.
@@ -84,6 +97,9 @@ anthropic = ["anthropic>=2.0.0"]
 # higher, so the extra names it too.
 scout = ["inspect-scout>=0.6.4"]
 openai = ["openai>=3.4.0"]
+# inspect-ai's Gemini converters read a reply with google-genai's types. 3.3.0
+# is the floor of inspect-ai's own Google provider.
+google = ["google-genai>=3.3.0"]
 # The docs tools are in `doc`, which `dev` leaves out: CI installs `dev` and
 # never builds the docs, and quarto-cli has no wheel, so installing it builds it
 # from source.
@@ -95,10 +111,10 @@ dev = [
     "pytest-timeout>=2.4.0",
     # async tests run on both anyio backends (tests/conftest.py)
     "trio",
-    # the sidecar's tests read recorded Anthropic and OpenAI traffic, call its
-    # server through httpx and its Envoy shim through grpcio, and hold its
-    # answers to its schema file
-    "inspect_sentinel[anthropic,envoy,openai,sidecar]",
+    # the sidecar's tests read recorded Anthropic, OpenAI and Gemini traffic,
+    # call its server through httpx and its Envoy shim through grpcio, and
+    # hold its answers to its schema file
+    "inspect_sentinel[anthropic,envoy,google,openai,server]",
     # the Envoy shim's generated code is typed against these
     "types-grpcio",
     "types-protobuf",
@@ -121,8 +137,20 @@ dist = ["twine", "build"]
 
 [tool.hatch.build]
 only-packages = true
-exclude = ["docs/", "tests/", "design/"]
-artifacts = ["src/**/py.typed"]
+exclude = [
+    "docs/",
+    "tests/",
+    "design/",
+    "src/inspect_sentinel/_view/ts-mono",
+    "src/inspect_sentinel/_view/.gitignore",
+]
+# The built health UI, but not its source maps, which stay in git only: an
+# `exclude` entry alone would not drop them, as `artifacts` wins over it.
+artifacts = [
+    "src/**/py.typed",
+    "src/inspect_sentinel/_view/dist",
+    "!src/inspect_sentinel/_view/dist/**/*.map",
+]
 
 [tool.hatch.version]
 source = "vcs"
@@ -151,8 +179,14 @@ inspect-scout = false
 openai = "6 hours"
 
 [tool.ruff]
-# generated code, from `make envoy-protos`
-extend-exclude = ["docs", "design", "src/inspect_sentinel/sidecar/envoy/_proto"]
+# generated code, from `make envoy-protos`; and the mounted frontend monorepo,
+# whose Python fixture scripts are not this package's code
+extend-exclude = [
+    "docs",
+    "design",
+    "src/inspect_sentinel/sidecar/envoy/_proto",
+    "src/inspect_sentinel/_view/ts-mono",
+]
 src = [".", "src"]
 
 [tool.ruff.lint]
@@ -182,8 +216,12 @@ timeout = 120
 # of its own.
 include = ["src/inspect_sentinel", "tests", "examples", "benchmarks"]
 # generated code, from `make envoy-protos`, which is read for its types but
-# not checked
-exclude = ["src/inspect_sentinel/sidecar/envoy/_proto"]
+# not checked. The mounted frontend monorepo holds Python fixture scripts that
+# are not this package's code.
+exclude = [
+    "src/inspect_sentinel/sidecar/envoy/_proto",
+    "src/inspect_sentinel/_view/ts-mono",
+]
 typeCheckingMode = "strict"
 pythonPlatform = "All"
 pythonVersion = "3.11"

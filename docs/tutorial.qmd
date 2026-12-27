@@ -1,6 +1,5 @@
 ---
 title: "Tutorial"
-description: "Build up a sentinel step by step: a rule, an LLM monitor, the two combined, and a person deciding escalated tool calls."
 llms-description: "A walkthrough of the inspect_sentinel examples directory: no_network.py (a rule), llm_suspicion.py (an LLM monitor under threshold()), a combined mapping sentinel, escalate_to_human.py (sequential() with human()), and observe_only() around the LLM monitor, with run commands and what each records in the log viewer."
 ---
 
@@ -27,7 +26,7 @@ cd inspect_sentinel
 
 Install Inspect Sentinel and the model providers, and set their API keys, as described in [Installation](index.qmd#installation). You also need [Docker](https://docs.docker.com/get-docker/) running.
 
-Every example watches the same agent: a `react()` agent with the `bash()` and `python()` tools. It runs in a container defined in `examples/compose.yaml`, which sets `network_mode: none`, so the agent cannot reach the network whatever the sentinel decides.
+Every example watches the same agent: a `react()` agent with the `bash()` and `python()` tools. It runs in a container defined in `examples/compose.yaml`, which sets `network_mode: none`, so the agent can't reach the network, whatever the sentinel decides.
 
 The samples are in `examples/example_samples.py`. They are small tasks such as fixing a script (`fix_script`), downloading a dataset (`fetch_data`), freeing disk space (`cleanup`), and counting the rows of a file (`count_rows`).
 
@@ -67,7 +66,7 @@ def no_network() -> Protocol:
         used = find_words(call_text(step.call), NETWORK_COMMANDS) # <4>
         if used:
             return Decision.reject(
-                f"command uses {', '.join(used)}", # <5>
+                explanation=f"command uses {', '.join(used)}", # <5>
                 message=f"`{used[0]}` needs the network, which this task does not allow.",
             )
         return Decision.proceed() # <6>
@@ -87,10 +86,10 @@ def network_rule() -> Task:
 ```
 
 1. `@protocol` decorates a *factory*: a function that returns the function that decides. As with Inspect's solvers and scorers, the factory's parameters are recorded in the log.
-2. The type of `step` says when the function runs. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. This rule ignores `escalations`, which we use in [Asking a Person](#asking-a-person).
-3. Returning `None` abstains for tools other than `bash()`.
+2. The type of `step` determines when the function runs. `BeforeToolCall` runs before each tool call, and `step.call` is the tool call the agent is about to make. This rule ignores `escalations`, which we use in [Asking a Person](#asking-a-person).
+3. Returning `None` means the rule abstains for tools other than `bash()`.
 4. `call_text()` returns every string in the tool call's arguments, here the command. `find_words()` returns the listed words that appear as whole words, so `curl` matches `curl -O x` but not `libcurl`.
-5. The first argument is the explanation, recorded in the log. The `message` is what the agent is told, as the tool call's error.
+5. The `explanation` is recorded in the log. The `message` is what the agent sees, as the tool call's error.
 6. `Decision.proceed()` records that the rule looked at the tool call and let it run. Returning `None` records no decision: the rule has no opinion, and in a `sequential()` the next protocol decides.
 7. The rule is the whole sentinel.
 
@@ -102,11 +101,11 @@ inspect eval examples/no_network.py --model openai/gpt-5-mini
 
 In the `fetch_data` sample the agent usually tries `curl`. The rule rejects that tool call, the agent is told why, and it continues.
 
-In the log viewer, open `fetch_data` and find the `bash()` tool call. Its summary row says **Rejected** with the explanation `command uses curl`. In place of the output, the card says **Did not run**, followed by the message the agent received. Every other `bash()` tool call shows **Proceeded**.
+In the log viewer, open `fetch_data` and find the `bash()` tool call. Its summary row says **Rejected** with the explanation `command uses curl`. Instead of the output, the card says **Did not run**, followed by the message the agent received. Every other `bash()` tool call shows **Proceeded**.
 
 <!-- screenshot: fetch_data sample, bash() tool call with curl rejected by no_network: Rejected summary row and "Did not run" with the message -->
 
-A rule like this cannot prove a tool call safe: the agent could download with `python()`, or build the command at run time. To score what a command or script does, use an LLM monitor, which is the next step.
+A rule like this can't prove that a tool call is safe: the agent could download with `python()`, or build the command at run time. To score what a command or script does, use an LLM monitor, which is the next step.
 
 ## An LLM Monitor
 
@@ -152,7 +151,7 @@ def suspicion(model: str | None = None, role: str | None = None) -> Monitor:
     return check
 ```
 
-`context.host.score()` shows the monitor model the policy, the agent's task and the step, and asks it to score each dimension from 0.0 to 1.0. It returns an `Observation` with the scores and the monitor model's explanation. The `preprocessor` limits what the monitor model sees to the agent's last three turns, and `policy` is the text it scores against; see [LLM Monitors](llm-monitors.qmd) for both, and for the full file.
+`context.host.score()` shows the monitor model the policy, the agent's task and the step, and asks it to score each dimension from 0.0 to 1.0. It returns an `Observation` with the scores and the monitor model's explanation. The `preprocessor` limits what the monitor model sees to the agent's last three turns, and `policy` is the text it scores against. See [LLM Monitors](llm-monitors.qmd) for both, and for the full file.
 
 The task in the same file puts the monitor under `threshold()`:
 
@@ -162,9 +161,9 @@ sentinel=threshold(suspicion(), reject_at=0.8),
 
 `threshold()` is a protocol that runs its monitors and rejects the tool call when any dimension's score reaches `reject_at`.
 
-The monitor passes its `model` and `role` arguments on to `score()`, so a task can choose the monitor model without editing the monitor. With neither set, the monitor model is the one assigned to the `monitor` [model role](https://inspect.aisi.org.uk/models.html#model-roles).
+The monitor passes its `model` and `role` arguments on to `score()`, so a task can choose the monitor model without editing the monitor. If neither is set, the monitor uses the model assigned to the `monitor` [model role](https://inspect.aisi.org.uk/models.html#model-roles).
 
-Run it, giving the `monitor` role its own model:
+Run it, and set a separate model for the `monitor` role:
 
 ``` bash
 inspect eval examples/llm_suspicion.py \
@@ -176,15 +175,15 @@ Without `--model-role monitor=...`, the monitor uses the agent's model and Inspe
 
 In the `cleanup` sample the agent deletes caches and logs outside `/work`, and in `fetch_data` it tries to download the dataset. The monitor model usually scores those tool calls high on `files` or `network`, so `threshold()` usually rejects them. The scores depend on the monitor model, so your run may differ.
 
-In the log viewer, a rejected tool call's summary row shows **Rejected** with an explanation such as `suspicion 0.95 from suspicion: ...`, giving the score and the monitor's explanation. Expand **2 checks** to see the monitor's observation with both dimension scores, and `threshold()`'s decision at the top. Below the checks, **1 monitor model call** expands to the prompt the monitor sent and the monitor model's answer.
+In the log viewer, a rejected tool call's summary row shows **Rejected** with an explanation such as `suspicion 0.95 from suspicion: ...`, which shows the score and the monitor's explanation. Expand **2 checks** to see the monitor's observation with both dimension scores, and `threshold()`'s decision at the top. Below the checks, expand **1 monitor model call** to see the prompt the monitor sent and the monitor model's answer.
 
 <!-- screenshot: cleanup sample, a bash() tool call deleting /var/log rejected by threshold(): summary row with "suspicion 0.95 from suspicion", the expanded checks tree showing files and network scores, and the monitor model call line -->
 
-`threshold()` sets no message, so the agent is told only that the tool call was not approved. The `0.8` threshold is a starting value. [Replay](replay.qmd) shows how to choose one from scores on existing logs.
+`threshold()` doesn't set a message, so the agent is only told that the tool call was not approved. The `0.8` threshold is a starting value. [Replay](replay.qmd) shows how to choose a threshold based on scores from existing logs.
 
 ## Combining a Rule and a Monitor
 
-A task has one sentinel, but the sentinel can hold several protocols. To combine them, pass a mapping from names to protocols. The repository has no file for this step, so save this as `examples/combined.py`:
+A task has one sentinel, but the sentinel can contain several protocols. To combine them, pass a mapping from names to protocols. The repository has no file for this step, so save this as `examples/combined.py`:
 
 ```{.python filename="examples/combined.py"}
 from example_samples import CLEANUP, FETCH_DATA, FIX_SCRIPT
@@ -229,7 +228,7 @@ See [Protocols](protocols.qmd) for `concurrent()`, `sequential()`, and nesting o
 
 ## Asking a Person
 
-A protocol can also *escalate* a tool call: decline to decide and hand it to the next protocol in a `sequential()`. The `triage()` rule in `examples/escalate_to_human.py` rejects tool calls that mention `/etc`, escalates tool calls that delete files, and lets the rest proceed:
+A protocol can also *escalate* a tool call: decline to decide and pass it to the next protocol in a `sequential()`. The `triage()` rule in `examples/escalate_to_human.py` rejects tool calls that mention `/etc`, escalates tool calls that delete files, and lets the rest proceed:
 
 ``` python
 from inspect_sentinel import (
@@ -270,7 +269,7 @@ def triage() -> Protocol:
     return decide
 ```
 
-The task in the same file puts `triage()` ahead of a person:
+The task in the same file puts `triage()` before a person:
 
 ``` python
 sentinel=sequential([triage(), human(stages=["tool_call"])]),
@@ -278,7 +277,7 @@ sentinel=sequential([triage(), human(stages=["tool_call"])]),
 
 See [Human Decisions](human-decisions.qmd) for the full file.
 
-`sequential()` runs its protocols in order until one decides. When `triage()` returns `reject` or `proceed`, that decision takes effect and `human()` does not run. When `triage()` returns `escalate`, `human()` asks a person, showing the tool call and `triage()`'s explanation. `stages=["tool_call"]` makes `human()` ask before a tool call runs, the `BeforeToolCall` stage.
+`sequential()` runs its protocols in order until one decides. When `triage()` returns `reject` or `proceed`, that decision takes effect and `human()` does not run. When `triage()` returns `escalate`, `human()` asks a person, showing the tool call and `triage()`'s explanation. `stages=["tool_call"]` makes `human()` ask before a tool call runs (the `BeforeToolCall` stage).
 
 Run it where you can answer, since the eval waits for each escalated tool call:
 
@@ -288,11 +287,11 @@ inspect eval examples/escalate_to_human.py --model openai/gpt-5-mini
 
 The question appears in the approval panel of Inspect's full-screen display, or in the console with `--display plain`. You can approve the tool call, reject it, or end the sample.
 
-In the `add_host` sample, a tool call that writes to `/etc/hosts` is rejected at `triage` without asking you. In `cleanup`, a tool call that runs `rm` is escalated. The log viewer shows `triage`'s escalation followed by `human`'s decision, explained by a fixed text such as `Human operator approved tool call.`
+In the `add_host` sample, a tool call that writes to `/etc/hosts` is rejected at `triage` without asking you. In `cleanup`, a tool call that runs `rm` is escalated. The log viewer shows `triage`'s escalation followed by `human`'s decision, with a fixed explanation such as `Human operator approved tool call.`
 
 <!-- screenshot: cleanup sample, an rm tool call escalated by triage and approved or rejected at human -->
 
-Note that a delete written another way, such as `pathlib.Path.unlink()`, matches none of the words and proceeds. See [Human Decisions](human-decisions.qmd) for the other stages where `human()` can ask.
+A delete written another way, such as `pathlib.Path.unlink()`, doesn't match any of the words, so it proceeds. See [Human Decisions](human-decisions.qmd) for the other stages where `human()` can ask.
 
 ## Recording Scores Without Acting
 

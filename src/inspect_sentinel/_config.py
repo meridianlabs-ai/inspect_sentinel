@@ -323,7 +323,7 @@ def _config_entry(recorded: RegistryDict, version: int) -> SentinelEntry:
             params[key] = value
         else:
             nested[key] = _config_layer(layer)
-    fields: dict[str, Any] = {"name": _config_name(recorded["name"]), "params": params}
+    fields: dict[str, Any] = {"name": config_name(recorded["name"]), "params": params}
     if version != 0:
         fields[VERSION] = version
     return SentinelEntry.model_validate({**fields, **nested})
@@ -349,7 +349,8 @@ def _is_sentinel_dict(value: object) -> bool:
     return is_registry_dict(value) and value["type"] in ("monitor", "protocol")
 
 
-def _config_name(name: str) -> str:
+def config_name(name: str) -> str:
+    # a registry name as a configuration records it
     prefix = f"{PACKAGE}/"
     if name.startswith(prefix):
         bare = name[len(prefix) :]

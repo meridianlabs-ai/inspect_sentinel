@@ -6,6 +6,7 @@ Envoy runs in Docker, with the configuration `envoy_config()` writes. The shim, 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import ssl
@@ -18,7 +19,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 
 import httpx
 import uvicorn
@@ -26,6 +27,7 @@ from starlette.applications import Starlette
 
 from inspect_sentinel.sidecar import Answer, Handler, Reply, Request
 from inspect_sentinel.sidecar._eval_endpoint import eval_routes
+from inspect_sentinel.sidecar._serve import apps
 from inspect_sentinel.sidecar._tls import read_tls
 from inspect_sentinel.sidecar.certs import (
     CA_FILE,
@@ -34,11 +36,33 @@ from inspect_sentinel.sidecar.certs import (
     SIDECAR_CERT,
     SIDECAR_KEY,
 )
-from inspect_sentinel.sidecar.envoy import ENVOY_VERSION, envoy_yaml
+from inspect_sentinel.sidecar.envoy import ENVOY_VERSION, envoy_config
 from inspect_sentinel.sidecar.envoy._shim import bind_envoy_server
+from tests.sidecar._traffic import weather_rule
 
 IMAGE = os.environ.get("SENTINEL_ENVOY_IMAGE", f"envoyproxy/envoy:v{ENVOY_VERSION}")
 """The Envoy the tests run, which `SENTINEL_ENVOY_IMAGE` changes, to test another release."""
+
+ACCESS_LOG: dict[str, Any] = {
+    "name": "envoy.access_loggers.stdout",
+    "typed_config": {
+        "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+        "log_format": {
+            "json_format": {
+                "exchange": "%DYNAMIC_METADATA(inspect_sentinel:exchange)%",
+                "request_id": "%REQ(X-REQUEST-ID)%",
+                "method": "%REQ(:METHOD)%",
+                "path": "%REQ(:PATH)%",
+                "user_agent": "%REQ(USER-AGENT)%",
+                "status": "%RESPONSE_CODE%",
+                "bytes_received": "%BYTES_RECEIVED%",
+                "bytes_sent": "%BYTES_SENT%",
+                "duration": "%DURATION%",
+            }
+        },
+    },
+}
+"""An access log as docs/proxies.qmd has an operator add one, a line of JSON for each request on Envoy's standard output, which the tests' Envoy writes."""
 
 T = TypeVar("T")
 
@@ -191,9 +215,29 @@ class Switched:
         return await self.handler.reply(reply)
 
     def __getattr__(self, name: str) -> Any:
+        if name in _READ_BY_THE_UI:
+            # the health UI reads them once, as it is built, before a test
+            # sets its handler: a handler's defaults; the calls, decisions and monitors it then
+            # counts are a throwaway handler's, as no test here reads them
+            return getattr(self.handler or Handler(weather_rule()), name)
         # the endpoint for evals asks the handler more than this
         assert self.handler is not None
         return getattr(self.handler, name)
+
+
+_READ_BY_THE_UI = frozenset(
+    {
+        "settings",
+        "start_entry",
+        "sentinel",
+        "host",
+        "record_log_id",
+        "count_calls",
+        "count_decisions",
+        "count_monitors",
+        "watched_stages",
+    }
+)
 
 
 @dataclass
@@ -210,6 +254,9 @@ class Stack:
     switched: Switched
     loop: asyncio.AbstractEventLoop
     container: str
+
+    ui_url: str | None = None
+    """The health UI's own listener, as the test process reaches it, where the stack serves one."""
 
     def run(self, coroutine: Awaitable[T]) -> T:
         """Run a coroutine on the stack's event loop, where the handler runs, and wait for it."""
@@ -230,6 +277,13 @@ class Stack:
             ["docker", "logs", self.container], capture_output=True, text=True
         ).stderr
 
+    def access_log(self) -> list[dict[str, Any]]:
+        """Each line of Envoy's access log so far, which it writes to its standard output within a tenth of a second."""
+        written = subprocess.run(
+            ["docker", "logs", self.container], capture_output=True, text=True
+        ).stdout
+        return [json.loads(line) for line in written.splitlines() if line.strip()]
+
 
 async def _close(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     writer.close()
@@ -247,6 +301,7 @@ def envoy_stack(
     shim: bool = True,
     tls: Path | None = None,
     post_quantum: Literal["preferred", "required"] = "preferred",
+    ui: bool = False,
 ) -> Generator[Stack]:
     """Start Envoy, the shim, the sidecar's endpoints and a stand-in provider, and stop them after.
 
@@ -256,7 +311,10 @@ def envoy_stack(
         shim: Whether to start the shim, or put in its place a listener that closes each connection Envoy makes.
         tls: A folder `python -m inspect_sentinel.sidecar.certs` made, with `host.docker.internal` and `127.0.0.1` among the sidecar's names, to put mutual TLS between Envoy and the sidecar, and on Envoy's listener, which takes the sidecar's certificate and requires Envoy's of a client.
         post_quantum: Whether the sidecar and Envoy, under `tls`, prefer or require key exchange with a post-quantum component. `required` needs Python 3.15.
+        ui: Whether the sidecar serves the health UI, as `--ui-port` and `--ui-host 0.0.0.0` have it: its apps are then those `sentinel serve` makes, the UI's on a port of its own, which Envoy is not told of. The caller sets the UI's token and built app, as `sentinel serve` reads them. Not with `tls`.
     """
+    assert not (ui and tls is not None), "the stack serves the health UI without TLS"
+
     served = (
         read_tls(
             str(tls / SIDECAR_CERT),
@@ -272,6 +330,8 @@ def envoy_stack(
     stop: asyncio.Event | None = None
     provider = _Provider()
     switched = Switched()
+    # judges as a Handler does
+    judged = cast("Handler", switched)
     ports: dict[str, int] = {}
     failed: list[BaseException] = []
 
@@ -287,7 +347,7 @@ def envoy_stack(
         stop_shim: Callable[[], Awaitable[None]]
         if shim:
             server, _, ports["shim"] = bind_envoy_server(
-                switched,  # type: ignore[arg-type] # judges as a Handler does
+                judged,
                 host="0.0.0.0",
                 port=0,
                 max_body_bytes=max_body_bytes,
@@ -307,36 +367,78 @@ def envoy_stack(
                 await refusing.wait_closed()
 
             stop_shim = stop_refusing
-        config = uvicorn.Config(
-            Starlette(routes=eval_routes(switched, max_body_bytes=max_body_bytes)),  # type: ignore[arg-type]
-            host="0.0.0.0",
-            port=0,
-            log_level="warning",
-            ssl_certfile=served.cert if served else None,
-            ssl_keyfile=served.key if served else None,
-            ssl_cert_reqs=ssl.CERT_REQUIRED
-            if served and served.client_ca_certs is not None
-            else ssl.CERT_NONE,
-            ssl_ciphers=None,
+        sidecar_app = Starlette(
+            routes=eval_routes(judged, max_body_bytes=max_body_bytes)
         )
-        if served is not None:
-            # as the sidecar holds its context to `post_quantum`
-            config.load()
-            assert config.ssl is not None
-            if served.client_ca_certs is not None:
-                config.ssl.load_verify_locations(
-                    cadata=served.client_ca_certs.decode("ascii")
+        stop_ui: Callable[[], Awaitable[None]] | None = None
+        if ui:
+            # as `sentinel serve --host 0.0.0.0 --ui-host 0.0.0.0 --ui-port`,
+            # so that the UI listens where the container could reach it, had
+            # Envoy a route
+            listeners = apps(
+                judged,
+                port=0,
+                ui_port=0,
+                host="0.0.0.0",
+                ui_host="0.0.0.0",
+                max_body_bytes=max_body_bytes,
+            )
+            # the UI's listener is the last, and the proxies' the first
+            sidecar_app, ui_listener = listeners[0].app, listeners[-1]
+            assert ui_listener.host is not None
+            ui_server = uvicorn.Server(
+                uvicorn.Config(
+                    ui_listener.app,
+                    host=ui_listener.host,
+                    port=0,
+                    log_level="warning",
                 )
-            served.restrict(config.ssl)
-        sidecar = uvicorn.Server(config)
-        serving = asyncio.ensure_future(sidecar.serve())
-        while not sidecar.started:
-            await asyncio.sleep(0.01)
-        ports["sidecar"] = sidecar.servers[0].sockets[0].getsockname()[1]
-        ready.set()
-        await stop.wait()
-        sidecar.should_exit = True
-        await serving
+            )
+            ui_serving = asyncio.ensure_future(ui_server.serve())
+            while not ui_server.started:
+                await asyncio.sleep(0.01)
+            ports["ui"] = ui_server.servers[0].sockets[0].getsockname()[1]
+
+            async def stop_ui_server() -> None:
+                ui_server.should_exit = True
+                await ui_serving
+
+            stop_ui = stop_ui_server
+        try:
+            config = uvicorn.Config(
+                sidecar_app,
+                host="0.0.0.0",
+                port=0,
+                log_level="warning",
+                ssl_certfile=served.cert if served else None,
+                ssl_keyfile=served.key if served else None,
+                ssl_cert_reqs=ssl.CERT_REQUIRED
+                if served and served.client_ca_certs is not None
+                else ssl.CERT_NONE,
+                ssl_ciphers=None,
+            )
+            if served is not None:
+                # as the sidecar holds its context to `post_quantum`
+                config.load()
+                assert config.ssl is not None
+                if served.client_ca_certs is not None:
+                    config.ssl.load_verify_locations(
+                        cadata=served.client_ca_certs.decode("ascii")
+                    )
+                served.restrict(config.ssl)
+            sidecar = uvicorn.Server(config)
+            serving = asyncio.ensure_future(sidecar.serve())
+            while not sidecar.started:
+                await asyncio.sleep(0.01)
+            ports["sidecar"] = sidecar.servers[0].sockets[0].getsockname()[1]
+            ready.set()
+            await stop.wait()
+            sidecar.should_exit = True
+            await serving
+        finally:
+            # the UI's server stops too if the sidecar's failed to start
+            if stop_ui is not None:
+                await stop_ui()
         await stop_shim()
         provider_server.close()
 
@@ -374,20 +476,26 @@ def envoy_stack(
             verify = ssl.create_default_context(cafile=tls / CA_FILE)
             verify.load_cert_chain(tls / ENVOY_CERT, tls / ENVOY_KEY)
         config = folder / "envoy.yaml"
-        config.write_text(
-            envoy_yaml(
-                port=8080,
-                sidecar_host="host.docker.internal",
-                sidecar_port=ports["sidecar"],
-                shim_port=ports["shim"],
-                anthropic=f"http://host.docker.internal:{ports['provider']}",
-                openai=f"http://host.docker.internal:{ports['provider']}",
-                max_body_bytes=max_body_bytes,
-                message_timeout=message_timeout,
-                post_quantum=post_quantum,
-                **settings,
-            )
+        written = envoy_config(
+            port=8080,
+            sidecar_host="host.docker.internal",
+            sidecar_port=ports["sidecar"],
+            shim_port=ports["shim"],
+            anthropic=f"http://host.docker.internal:{ports['provider']}",
+            openai=f"http://host.docker.internal:{ports['provider']}",
+            gemini=f"http://host.docker.internal:{ports['provider']}",
+            vertex=f"http://host.docker.internal:{ports['provider']}",
+            max_body_bytes=max_body_bytes,
+            message_timeout=message_timeout,
+            post_quantum=post_quantum,
+            **settings,
         )
+        listener = written["static_resources"]["listeners"][0]
+        listener["filter_chains"][0]["filters"][0]["typed_config"]["access_log"] = [
+            ACCESS_LOG
+        ]
+        # JSON, which Envoy reads as YAML
+        config.write_text(json.dumps(written))
         # Envoy runs as a user of its own, which Docker Desktop hides
         folder.chmod(0o755)
         config.chmod(0o644)
@@ -405,6 +513,10 @@ def envoy_stack(
                 "/etc/sentinel/envoy.yaml",
                 "--log-level",
                 "warning",
+                # the access log is written within a tenth of a second, where
+                # Envoy waits up to ten by default
+                "--file-flush-interval-msec",
+                "100",
             ],
             capture_output=True,
             text=True,
@@ -419,7 +531,8 @@ def envoy_stack(
         ).stdout.split()[0]
         url = f"{'https' if tls is not None else 'http'}://{published}"
         _wait_for(url, container, verify)
-        yield Stack(url, verify, provider, switched, loop, container)
+        ui_url = f"http://127.0.0.1:{ports['ui']}" if ui else None
+        yield Stack(url, verify, provider, switched, loop, container, ui_url)
     finally:
         if container:
             subprocess.run(["docker", "rm", "--force", container], capture_output=True)

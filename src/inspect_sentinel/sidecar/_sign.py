@@ -68,6 +68,13 @@ def answer_values(
     ]
 
 
+def close_values(
+    eval_id: str, timestamp: int, sample_uuid: str, attempt: str
+) -> list[object]:
+    """The values that the `close_mac` of a `sample_result` call signs: the values every call signs, then the sample and the attempt the call closes. Because the `close_mac` covers them, a `mac` copied from a call that only reads a sample can't close an attempt, and one copied from a call that closes an attempt can't close another."""
+    return [*call_values("sample_result", eval_id, timestamp), sample_uuid, attempt]
+
+
 def unproven(
     token: str,
     values: Sequence[object],
@@ -97,7 +104,7 @@ def unproven(
     if abs(behind) > window:
         way = "behind" if behind > 0 else "ahead of"
         far = f"{abs(behind)} seconds" if abs(behind) < 10**12 else "far"
-        return f"{what} timestamp is {far} {way} the sidecar's clock, more than the {window:g} seconds allowed. If the eval sent it just now, the eval's clock and the sidecar's differ."
+        return f"{what} timestamp is {far} {way} the sentinel server's clock, more than the {window:g} seconds allowed. If the eval sent it just now, the eval's clock and the sentinel server's differ."
 
     # A mac is hex, so anything else is refused before it is compared. The
     # comparison fails closed: if the sent values can't be signed at all, the

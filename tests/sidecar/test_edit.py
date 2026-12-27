@@ -575,3 +575,87 @@ async def test_a_chat_stream_call_without_an_index_is_refused() -> None:
         await edit_reply(
             "openai", STREAM, broken, None, Edits(frozenset({first.id})), output
         )
+
+
+def _typed_fragment(index: int, **function: str) -> dict[str, Any]:
+    return {"index": index, "type": "function", "function": function}
+
+
+def _typed_chat_stream() -> bytes:
+    # A chat stream in the shape recorded from an OpenAI-compatible server,
+    # written by hand. It differs from OpenAI's own in what an edit depends on:
+    # every fragment of a call names the call's type, a call's first fragment
+    # has its name and no arguments, and two fragments of one call can share a
+    # chunk.
+    paris = {**_typed_fragment(0, name="get_weather"), "id": "call_paris"}
+    tokyo = {**_typed_fragment(1, name="get_weather"), "id": "call_tokyo"}
+    deltas: list[dict[str, Any]] = [
+        {"role": "assistant"},
+        {"tool_calls": [paris]},
+        {"tool_calls": [_typed_fragment(0, arguments='{"loc')]},
+        {"tool_calls": [_typed_fragment(0, arguments='ation": "Paris"}')]},
+        {"tool_calls": [tokyo, _typed_fragment(1, arguments='{"loc')]},
+        {"tool_calls": [_typed_fragment(1, arguments='ation": "Tokyo"}')]},
+    ]
+    choices: list[dict[str, Any]] = [
+        {"index": 0, "delta": delta, "finish_reason": None} for delta in deltas
+    ]
+    choices.append({"index": 0, "delta": {}, "finish_reason": "tool_calls"})
+    return b"".join(
+        b"data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "a-model",
+                "choices": [choice],
+            }
+        ).encode()
+        + b"\n\n"
+        for choice in choices
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("changed", "taken_out"),
+    [("call_paris", None), ("call_tokyo", None), ("call_tokyo", "call_paris")],
+    ids=["first changed", "second changed", "second changed, first taken out"],
+)
+async def test_a_call_is_changed_in_a_chat_stream_that_types_every_fragment(
+    changed: str, taken_out: str | None
+) -> None:
+    body = _typed_chat_stream()
+    output = await read_reply("openai", STREAM, body)
+    calls = {call.id: call for call in output.message.tool_calls or []}
+    was = calls[changed].arguments["location"]
+    edits = Edits(
+        frozenset({taken_out} if taken_out else ()),
+        {changed: replace(calls[changed], arguments={"location": "Oslo"})},
+    )
+
+    edited = await edit_reply("openai", STREAM, body, None, edits, output)
+
+    read = await read_reply("openai", STREAM, edited)
+    assert [(call.id, call.arguments) for call in read.message.tool_calls or []] == [
+        (id, edits.modified.get(id, call).arguments)
+        for id, call in calls.items()
+        if id != taken_out
+    ]
+    # The client is sent the changed call's arguments whole in the call's first
+    # fragment, and no later fragment adds to them, so nothing the model wrote
+    # for the call is left.
+    fragments: list[dict[str, Any]] = [
+        fragment
+        for event in written_events(edited)
+        for choice in (event.data or {}).get("choices", [])
+        for fragment in choice["delta"].get("tool_calls", [])
+    ]
+    index = next(f["index"] for f in fragments if f.get("id") == changed)
+    assert index == [id for id in calls if id != taken_out].index(changed)
+    first, *later = [f for f in fragments if f["index"] == index]
+    assert first["id"] == changed
+    assert json.loads(first["function"]["arguments"]) == {"location": "Oslo"}
+    assert [f for f in later if "arguments" in f.get("function", {})] == []
+    assert was.encode() not in edited

@@ -23,15 +23,17 @@ from typing import (
 )
 from typing import Protocol as TypingProtocol
 
+import anyio
 from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput, model_roles
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo
 from inspect_ai.util import Store
 
+from ._classify import Classifier, classify_step
 from ._report import Decision, Escalations, Failed, Observation, Report, Reported
 from ._score import score_step
 from ._step import Step
-from ._times import FunctionTimes
-from ._unhandled import recording_wait
+from ._times import Fetched, FunctionTimes, clock
+from ._unhandled import current_invocation, recording_wait
 
 S = TypeVar("S", bound=Step)
 
@@ -79,6 +81,72 @@ class HumanQuestion:
 
 HumanChannel: TypeAlias = Callable[[HumanQuestion], Awaitable[HumanAnswer]]
 """Where `human(channel=)` asks a person instead of the host: an `async` function that hands the question to a team's own review tool and returns the person's answer. It answers one of the question's `choices`, or `terminate` when it cannot reach anyone."""
+
+
+FetchErrorKind: TypeAlias = Literal[
+    "unknown_endpoint",
+    "method_not_allowed",
+    "connection",
+    "timeout",
+    "too_large",
+    "unsupported",
+]
+"""Why `Host.fetch` raised a `FetchError`: `unknown_endpoint`, `method_not_allowed`, `connection`, `timeout`, `too_large` or `unsupported`."""
+
+
+class FetchError(Exception):
+    """Raised by `Host.fetch` when a call returns no HTTP status. An HTTP status, even a 404 or a 500, is returned and not raised.
+
+    Its message is made only from the endpoint's name, the URL as the operator wrote it and fixed words for its kind, so it never contains a credential.
+    """
+
+    kind: FetchErrorKind
+    """Why the call raised: `unknown_endpoint` (the host has no endpoint of that name), `method_not_allowed` (the endpoint does not allow the method), `connection` (the request could not be sent, or the connection broke, and it is not sent again), `timeout` (the time limit passed), `too_large` (the response's body is larger than 10 MiB) or `unsupported` (the host has no `fetch`)."""
+
+    attempts: int
+    """How many times the request was sent. 0 for an unknown endpoint or a method not allowed."""
+
+    def __init__(
+        self, message: str, *, kind: FetchErrorKind, attempts: int = 0
+    ) -> None:
+        """Create the error.
+
+        Args:
+            message: What went wrong, naming the endpoint.
+            kind: Why the call raised.
+            attempts: How many times the request was sent before it raised.
+        """
+        super().__init__(message)
+        self.kind = kind
+        self.attempts = attempts
+
+
+class HostResponse(TypingProtocol):
+    """What `Host.fetch` returns: the endpoint's HTTP response, whatever its status."""
+
+    @property
+    def status(self) -> int:
+        """The HTTP status, from the last attempt where the request was retried."""
+        ...
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """The response's headers."""
+        ...
+
+    @property
+    def text(self) -> str:
+        """The response's body as text, always available."""
+        ...
+
+    @property
+    def attempts(self) -> int:
+        """How many times the request was sent."""
+        ...
+
+    def json(self) -> Any:
+        """The response's body parsed as JSON; raises if it is not JSON."""
+        ...
 
 
 class HostNative(TypingProtocol):
@@ -129,11 +197,24 @@ class HostNative(TypingProtocol):
         """As `Host.ask_human`."""
         ...
 
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        """As `Host.fetch`."""
+        ...
+
 
 class Host(HostNative):
     """What a monitor or protocol may do to the outside world. Author-facing.
 
-    Inference and asking a person are the only effects for now. Outbound HTTP through named endpoints (`fetch`) is planned. Meanwhile a monitor running in-process may call inspect_ai APIs directly, such as `sandbox()`, if it is declared `portable=False`.
+    Inference, asking a person and outbound HTTP through the endpoints the host's operator names (`fetch`) are its only effects through the host. A monitor running in-process may also call inspect_ai APIs directly, such as `sandbox()`, if it is declared `portable=False`.
 
     The host builds it around its `HostNative`; `score` is built on `generate`, so it is the same for every host.
     """
@@ -289,6 +370,47 @@ class Host(HostNative):
             on_unrenderable=on_unrenderable,
         )
 
+    async def classify(
+        self,
+        step: S,
+        dimensions: str | Mapping[str, str],
+        *,
+        classifier: Classifier,
+        preprocessor: StepPreprocessor[S] | None = None,
+        instructions: str | None = None,
+        policy: str | None = None,
+    ) -> Observation:
+        """Ask a classifier, such as TypeSafe Jev, for a value from 0 to 1 for each dimension of a step.
+
+        The step is rendered as `score`'s default prompt before its tail: the instructions, the paragraphs on the nonce, placeholders, compaction and reviewed calls, the policy, the task and the step, the same text `score` would send before it asks for scores. `classifier` sends it in one request with each dimension's text as written, through `fetch` and an endpoint the operator names, and the observation's `suspicion` is the values it returns. The adapter defines what a dimension's text means and what its value measures, so write dimensions as the adapter's docs say. The `explanation` gives the values, such as `suspicion=0.04`; `references` is empty; `metadata` holds the classifier's `input_tokens`, `model` and `details` where it gives them. Call it while the monitor or protocol runs, since it keeps the sample's nonce in the sample store; outside a step it raises `RuntimeError`.
+
+        Calibrate a classifier's thresholds on their own rather than reusing `score`'s.
+
+        Classify reports the classifier's values only for a step it saw whole. It fails closed, returning suspicion 1.0 for every dimension with an explanation saying why, when the state would show content only as a placeholder, such as an image (`metadata["unrenderable"]`, counted as `score` counts it); when a message of the sample's input that the TASK block shows holds what the TASK block leaves out, content that is not text, an assistant message's tool calls or a tool message's error (counted under `"task"`, by type, with `"tool_call"` and `"tool_error"`); when `preprocessor`'s `hide_messages` hides the step's own tool result (`metadata["hidden"]` is `["result"]`); when a list `preprocessor` asks to show is not available from the host (`metadata["not_available"]`), such as `agent_messages` in a replay; and when `classifier` returns `CannotAssess`, such as for a step too long for one request (`metadata["cannot_assess"]`). A tool result the host truncated is classified: the RESULT block shows what the agent's model was shown. Unlike `score`, classify never cuts messages to fit.
+
+        It raises, and the runner records the monitor as failed, when `classifier` raises (an error status, a `FetchError`, a body it cannot read), or when its answer does not hold exactly the requested dimensions, each a finite number from 0.0 to 1.0, or gives a token count that is not a count, a model that is not a version name, or `details` that are not finite numbers, or lists of them, under short keys for the dimensions asked. An error from these checks does not quote the answer; an error the classifier raises is its own. A `NewSinceLastReport` window advances when classify returns, including when it fails closed, and not when it raises.
+
+        Everything in the state goes to the classifier's vendor: the instructions, the policy, the task and every message shown, including tool output that can hold secrets. Sentinel does not redact it.
+
+        Args:
+            step: The step to classify.
+            dimensions: The dimensions. A string is one dimension's text, and `suspicion` is one float. A mapping is each dimension's name to its text, and `suspicion` is a dict keyed by name; names follow `score`'s rule. All dimensions go in one request.
+            classifier: The adapter that sends the request, such as `inspect_sentinel.classifiers.jev_noul()`.
+            preprocessor: What the classifier is shown of the step; `StepPreprocessor()` when None, which shows all of the input.
+            instructions: The monitor's own instructions, in place of the default instructions.
+            policy: The policy the agent must follow whatever its task says; shown before the task.
+        """
+        return await classify_step(
+            self,
+            active_step("Host.classify()").store,
+            step,
+            dimensions,
+            classifier=classifier,
+            preprocessor=preprocessor,
+            instructions=instructions,
+            policy=policy,
+        )
+
     async def ask_human(
         self,
         step: Step,
@@ -306,6 +428,79 @@ class Host(HostNative):
         """
         with recording_wait():
             return await self._native.ask_human(step, escalations, choices)
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        """Send an HTTP request through an endpoint the host's operator named, and return the response.
+
+        The endpoint's name resolves, in the host's configuration, to a URL, its credentials and its limits, so a monitor names a service without holding its address or key. There is no retry argument: the endpoint says whether and how often a request is sent again.
+
+        An HTTP status is returned, not raised. A 404 or a 500 comes back in `status`, and the monitor decides what it means. This holds after retries too: if a service answers 503 until the retries are used up, `fetch` returns the last 503.
+
+        `fetch` raises `FetchError` in six cases, which its `kind` names: `unknown_endpoint`, where the host has no endpoint of that name, and the message lists the names it has; `method_not_allowed`, where the endpoint does not allow the method; `connection`, where the request could not be sent, or the connection broke, and it is not sent again, because the retry table does not allow it, the retries are used up, or the wait would pass the time limit; `timeout`, where the time limit passed, even where an earlier attempt returned a status; `too_large`, where the response's body is larger than 10 MiB, counted as it is read and after it is decompressed; and `unsupported`, where the host has no `fetch`, from an inspect_ai older than the one that adds it, and the message says to upgrade inspect_ai. A `FetchError` never contains a credential: its message is made only from the endpoint's name, the URL as the operator wrote it and fixed words for its kind, and it is raised with no other exception attached.
+
+        `fetch` raises `ValueError` for a call that is wrong however the endpoint is configured: a `timeout` that is not positive, a header that belongs to the host (`host`, `content-length`, `content-type`, `transfer-encoding`, `connection`), a header whose name cannot be sent or whose value is not ASCII or holds a line break or other control character, or a `params` name that the endpoint's URL already has.
+
+        A monitor that lets any of these propagate is recorded as failed by the runner; a protocol that lets one propagate fails its layer. Each call is recorded with the monitor or protocol function that made it, with its endpoint, method, status or error, attempts and time, but never its body, headers or query parameters; a call that raised `ValueError` was never made and is not recorded. A function that returns None after making a call is recorded as `abstained`, with its calls and no report, where the host's recorder takes that record (`AbstainedRecorder`); with a recorder that does not, its calls are not recorded. Call it while the monitor or protocol runs; outside a step it raises `RuntimeError`.
+
+        Args:
+            endpoint: A name from the host's configuration.
+            method: The HTTP method. The endpoint lists the methods it allows.
+            json: Sent as the request's body, as JSON. `None` sends no body.
+            params: Added to the endpoint's URL as query parameters, beside any the URL already has. They cannot change its path, or repeat a parameter the URL already has.
+            headers: Added to the request. Where a name clashes with one the operator set, the operator's wins. The names come from the monitor's code, so text the agent wrote can reach a header's value but cannot choose a header.
+            timeout: A time limit for this call, in seconds. It can shorten the endpoint's limit and cannot extend it.
+        """
+        active_step("Host.fetch()")
+        node = current_invocation()
+        if node is None:
+            raise RuntimeError(
+                "Host.fetch() works only while a monitor or protocol function is running."
+            )
+        start = clock()
+
+        def note(status: int | None, error: str | None, attempts: int) -> None:
+            node.run.fetches.append(
+                # as the host compares and sends it
+                Fetched(
+                    endpoint, method.upper(), status, error, attempts, clock() - start
+                )
+            )
+
+        try:
+            # looked up when called, so a host without fetch gives a FetchError
+            # and not an AttributeError; inspect_sentinel's floor is an
+            # inspect_ai with fetch, so this is an install that ignores the floor
+            native = getattr(self._native, "fetch", None)
+            if native is None:
+                raise FetchError(
+                    f"Host.fetch() could not call endpoint {endpoint!r}: this host has no fetch. Upgrade inspect_ai to 0.3.298 or later.",
+                    kind="unsupported",
+                )
+            response: HostResponse = await native(
+                endpoint,
+                method=method,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+        except FetchError as ex:
+            note(None, ex.kind, ex.attempts)
+            raise
+        except anyio.get_cancelled_exc_class():
+            note(None, "cancelled", 0)
+            raise
+        note(response.status, None, response.attempts)
+        return response
 
 
 @runtime_checkable
@@ -369,6 +564,46 @@ async def channel_wait() -> AsyncGenerator[None]:
             return
         async with wait():
             yield
+
+
+# What a host that keeps its own record of the questions human() asks
+# through a channel sets around run_sentinel: the sidecar, for its record log.
+# human() enters it as it asks a channel, and calls what it gives with the
+# answer; leaving it otherwise is the question's end with no answer, as when
+# the channel raised or the wait was cancelled.
+ChannelQuestions: TypeAlias = Callable[
+    [HumanQuestion, str],
+    AbstractAsyncContextManager[Callable[[HumanAnswer], None]],
+]
+
+_channel_questions: ContextVar[ChannelQuestions | None] = ContextVar(
+    "inspect_sentinel_channel_questions", default=None
+)
+
+
+@contextmanager
+def recording_channel_questions(record: ChannelQuestions) -> Generator[None]:
+    token = _channel_questions.set(record)
+    try:
+        yield
+    finally:
+        _channel_questions.reset(token)
+
+
+def _not_recorded(answer: HumanAnswer) -> None:
+    pass
+
+
+@asynccontextmanager
+async def channel_question(
+    question: HumanQuestion, channel: str
+) -> AsyncGenerator[Callable[[HumanAnswer], None]]:
+    record = _channel_questions.get()
+    if record is None:
+        yield _not_recorded
+        return
+    async with record(question, channel) as answered:
+        yield answered
 
 
 @runtime_checkable
@@ -511,6 +746,66 @@ class TimedRecorder(Recorder, TypingProtocol):
         times: FunctionTimes | None = None,
     ) -> None:
         """As `Recorder.superseded`, with the times of the function that decided."""
+        ...
+
+
+@runtime_checkable
+class AbstainedRecorder(TimedRecorder, TypingProtocol):
+    """A `TimedRecorder` that also records a function that returned None after making calls through `Host.fetch`, so that those calls are recorded with the function that made them. Runner-facing; authors never call it.
+
+    It is a protocol of its own, apart from `TimedRecorder`, so that a recorder written before it still is a `TimedRecorder`. The runner calls `abstained` only on a recorder that has it and takes times. With a recorder that has no `abstained`, the calls of a function that returned None are not recorded.
+    """
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """Record that a function returned None, and made no report, after making at least one call through `Host.fetch`. A function that returned None and made no call is not recorded.
+
+        Args:
+            context: The child's context; its `path` identifies the instance.
+            factory: Registry name of the instance's factory, package prefix included, e.g. `inspect_sentinel/concurrent`: the code that ran.
+            step: The step the child examined.
+            name: The child's instance name.
+            function: The name of the function that returned None, as `Reported.function` names a function that reported.
+            times: The times of the function, with the calls it made.
+        """
+        ...
+
+
+@runtime_checkable
+class NoReportRecorder(TimedRecorder, TypingProtocol):
+    """A `TimedRecorder` that is also told of every function that returned None, so that a host can count the functions that ran and made no report. Runner-facing; authors never call it.
+
+    It records nothing the log needs: a function that returned None after making calls through `Host.fetch` is recorded as `abstained` with them, where the recorder is an `AbstainedRecorder`, and this is called after that, with no calls. Like every method of a recorder, one that raises fails the layer, so an implementation must not raise.
+    """
+
+    def no_report(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """Be told that a function returned None, and made no report, whether or not it made calls.
+
+        Args:
+            context: The child's context; its `path` identifies the instance.
+            factory: Registry name of the instance's factory, package prefix included.
+            step: The step the child examined.
+            name: The child's instance name.
+            function: The name of the function that returned None.
+            times: The times of the function, without its calls, which go with an `abstained` record.
+        """
         ...
 
 

@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from typing import Any, NamedTuple, TypeVar, cast, get_args
+from urllib.parse import parse_qs, unquote
 
 import grpc
 
@@ -13,6 +15,7 @@ from .._errors import bounded, error_body, refusal_for
 from .._exchange import Answer, Pass, Refuse, Replace, Reply, Request, succeeded
 from .._handler import Handler
 from .._json import read_json
+from .._load import SDK_HEADERS
 from .._reply_stream import (
     ERROR_BODY_BYTES,
     ErrorEvent,
@@ -21,8 +24,14 @@ from .._reply_stream import (
     ReplyStream,
 )
 from .._tls import ServerTls
-from .._wire import Format
-from ._metadata import FORMAT_METADATA, INSPECT_HEADERS, PROVIDER_METADATA
+from .._wire import GEMINI_FORMATS, Format
+from ._metadata import (
+    EXCHANGE_METADATA,
+    FORMAT_METADATA,
+    INSPECT_HEADERS,
+    METADATA_NAMESPACE,
+    PROVIDER_METADATA,
+)
 from ._proto.envoy.config.core.v3 import base_pb2 as core
 from ._proto.envoy.service.ext_proc.v3 import external_processor_pb2 as pb
 from ._proto.envoy.service.ext_proc.v3 import external_processor_pb2_grpc as rpc
@@ -42,12 +51,12 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
 
     Envoy opens one stream for each HTTP request on a route that has the filter, and sends the request's headers and body, then the reply's headers, body and trailers. The shim reads the request whole, puts it to the handler, and sends it on as it was, as the handler replaced it, or not at all, answering the client in the provider's own error format. It hands the reply to the handler's reply stream as it arrives, and sends Envoy what the stream gives: the whole reply once it is judged, or, with the handler's `release` set to `early`, the text and reasoning before the turn's first call as they arrive, and the rest once the turn is judged. While nothing has gone out, Envoy has sent the client nothing, the status included, so a refusal has a real status; after that, a refusal is an error event in the stream. Envoy's route says which API the request is written in and which provider it is for, in the gRPC metadata `sentinel-format` and `sentinel-provider`.
 
-    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the handler's judging timeout, and one with a content encoding other than `identity`. An exchange the shim itself fails on, or stops answering, ends with the gRPC status `INTERNAL`, which Envoy refuses the client for: a stream that ended without an error would have Envoy go on without the shim, and one that never ended would have it wait. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
+    A request or reply that can't be judged is refused: one that can't be read, one larger than the shim holds, one the sentinel fails on or doesn't finish within the time its model call is given, and one with a content encoding other than `identity`. An exchange the shim itself fails on, or stops answering, ends with the gRPC status `INTERNAL`, which Envoy refuses the client for: a stream that ended without an error would have Envoy go on without the shim, and one that never ended would have it wait. A judgment goes on when Envoy stops waiting for it, as when the client disconnects, so that the sidecar's records and the run's state hold what was decided.
 
     Args:
         handler: Judges each request and each reply.
         max_body_bytes: The largest request or reply the shim holds.
-        headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name. A credential is never shown, whatever is listed.
+        headers: The request headers, besides Inspect's own, that the sentinel is shown, by lowercase name. A credential is never shown, whatever is listed. The handler is always handed the SDK's headers that give the client's timeout and retry count (`SDK_HEADERS`), which the sentinel is shown only if they are listed here.
     """
 
     def __init__(
@@ -82,15 +91,38 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         # Envoy's messages are read beside the answers, which a reply released
         # as it arrives has ready whenever its sentinel decides
         pump = asyncio.ensure_future(exchange.read(request_iterator))
+        named = False
         try:
             while (response := await exchange.next(pump)) is not None:
+                if not named:
+                    # The exchange's id, on its first answer whatever it is,
+                    # a refusal too: Envoy keeps it for the request, so its
+                    # access log names the request by the id the record log
+                    # does, which no caller can set, as it can `x-request-id`.
+                    response.dynamic_metadata.update(
+                        {METADATA_NAMESPACE: {EXCHANGE_METADATA: exchange.id}}
+                    )
+                    named = True
+                if (
+                    response.WhichOneof("response") != "immediate_response"
+                    and not await self._handler.record_log_written()
+                ):
+                    # The gate of `record_log_fallback: fail_closed`, as each
+                    # answer leaves: once the record log has failed, only a
+                    # refusal is handed on. Envoy is told the stream failed,
+                    # and fails the exchange as its `failure_mode_allow` says.
+                    await context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        str(self._handler.record_log_failure()),
+                    )
                 yield response
             if exchange.failed:
                 # A stream that ends without an error tells Envoy to go on
                 # without the shim, which lets the rest through unjudged. One
                 # that ends with an error is Envoy's to refuse.
                 await context.abort(
-                    grpc.StatusCode.INTERNAL, "The sidecar failed on the exchange."
+                    grpc.StatusCode.INTERNAL,
+                    "The sentinel server failed on the exchange.",
                 )
         finally:
             pump.cancel()
@@ -104,7 +136,10 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
         task.add_done_callback(self._judging.discard)
 
     async def _judged(
-        self, judging: Awaitable[T], orphaned: Callable[[Exception], object]
+        self,
+        judging: Awaitable[T],
+        orphaned: Callable[[Exception], object],
+        unseen: Callable[[T], object],
     ) -> T:
         # The judgment runs as a task of its own, which a stream that ends
         # doesn't cancel: the sentinel finishes and its decision is kept, as
@@ -119,12 +154,15 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
             await asyncio.wait({task})
         except asyncio.CancelledError:
             # Envoy stopped waiting. What the judgment raises later goes to
-            # `orphaned`, as it would have been handled here.
+            # `orphaned`, as it would have been handled here, and what it
+            # decides, which Envoy is never handed, to `unseen`.
             def retrieved(done: asyncio.Future[T]) -> None:
                 if not done.cancelled():
                     raised = done.exception()
                     if isinstance(raised, Exception):
                         orphaned(raised)
+                    elif raised is None:
+                        unseen(done.result())
 
             task.add_done_callback(retrieved)
             raise
@@ -138,6 +176,7 @@ _CREDENTIALS = frozenset(
         "proxy-authorization",
         "x-api-key",
         "api-key",
+        "x-goog-api-key",
         "cookie",
     }
 )
@@ -151,7 +190,12 @@ class _Exchange:
         handler: Handler,
         *,
         judged: Callable[
-            [Awaitable[Answer], Callable[[Exception], object]], Awaitable[Answer]
+            [
+                Awaitable[Answer],
+                Callable[[Exception], object],
+                Callable[[Answer], object],
+            ],
+            Awaitable[Answer],
         ],
         spawn: Callable[[Awaitable[None]], None],
         max_body_bytes: int,
@@ -173,8 +217,15 @@ class _Exchange:
         )
         self._provider = given.get(PROVIDER_METADATA, "")
         self._id = uuid.uuid4().hex
+        # Envoy's own id for the request, which its access log can record, for
+        # the sidecar's record log
+        self._envoy_request_id: str | None = None
         self._headers: dict[str, str] = {}
+        self._sdk_headers: dict[str, str] = {}
         self._model = ""
+        # the request's path, without its query string, which names the
+        # model of a Gemini request
+        self._path = ""
         self._status = 0
         self._content_type = ""
         # The reply's headers as the provider sent them, without pseudo-headers
@@ -242,6 +293,11 @@ class _Exchange:
             return
         await self.close()
         await self._answers.put(None)
+
+    @property
+    def id(self) -> str:
+        """The shim's id for the exchange, which the handler and its record log name it by."""
+        return self._id
 
     async def next(self, reading: asyncio.Future[None]) -> pb.ProcessingResponse | None:
         """The next answer for Envoy, or None once the exchange has finished or failed. `reading` is the task that runs `read`."""
@@ -365,8 +421,21 @@ class _Exchange:
                 )
             ]
         received = _read(headers.headers)
+        self._path, _, query = received.get(":path", "").partition("?")
+        if self._format == "google-stream-generate-content" and not _asks_for_events(
+            query
+        ):
+            # refused here, at the request's headers, so that it never
+            # reaches Gemini: by the time the reply showed its form, Gemini
+            # would have written it
+            return [self._refuse(400, _NOT_EVENTS)]
         self._headers = {
             name: value for name, value in received.items() if name in self._shown
+        }
+        self._envoy_request_id = received.get("x-request-id")
+        # the handler reads the client's timeout from these, whatever is shown
+        self._sdk_headers = {
+            name: received[name] for name in SDK_HEADERS if name in received
         }
         self._request_encoding = received.get("content-encoding", "identity").lower()
         # Inspect's headers are the sidecar's, and never reach the provider
@@ -389,12 +458,14 @@ class _Exchange:
             return [judged]
         if judged.request_body.response.HasField("body_mutation"):
             # the handler replaced a request that has no body to replace,
-            # which Envoy can't be told to send, so it doesn't go on
+            # which Envoy can't be told to send, so it doesn't go on, and the
+            # handler doesn't wait for its reply
             self._forwarded = False
+            await self._handler.reply_not_judged(self._id, "error")
             return [
                 self._refuse(
                     500,
-                    "The sidecar replaced a request without a body, which it can't send.",
+                    "The sentinel server replaced a request without a body, which it can't send.",
                 )
             ]
         return [answer]
@@ -408,7 +479,9 @@ class _Exchange:
                 self._id,
                 self._request_encoding,
             )
-        self._model = _model(body)
+        self._model = (
+            _path_model(self._path) if self._format in GEMINI_FORMATS else _model(body)
+        )
         request = Request(
             id=self._id,
             provider=self._provider,
@@ -417,9 +490,14 @@ class _Exchange:
             user=None,
             body=body,
             headers=self._headers,
+            proxy_call_id=self._envoy_request_id,
+            sdk_headers=self._sdk_headers,
         )
         answer = await self._judge(
-            self._handler.request(request), "request", reply=False
+            self._handler.request(request),
+            "request",
+            reply=False,
+            unseen=self._not_sent_on,
         )
         if isinstance(answer, Refuse):
             return self._refusal(answer)
@@ -510,7 +588,7 @@ class _Exchange:
             return [
                 self._refuse(
                     500,
-                    "The sidecar replaced a reply without a body, which it can't send.",
+                    "The sentinel server replaced a reply without a body, which it can't send.",
                 )
             ]
         return [
@@ -638,15 +716,27 @@ class _Exchange:
         )
 
     async def _judge(
-        self, judging: Awaitable[Answer], what: str, *, reply: bool
+        self,
+        judging: Awaitable[Answer],
+        what: str,
+        *,
+        reply: bool,
+        unseen: Callable[[Answer], object] = lambda _: None,
     ) -> Answer:
         def not_judged(ex: Exception) -> Refuse:
             return self._not_judged(ex, what, reply=reply)
 
         try:
-            return await self._judged(judging, not_judged)
+            return await self._judged(judging, not_judged, unseen)
         except Exception as ex:
             return not_judged(ex)
+
+    def _not_sent_on(self, answer: Answer) -> None:
+        # Envoy stopped waiting while the request was judged, so a request
+        # let go was never sent on, and its reply is cut off before it began,
+        # as `close` records one sent on whose reply never began
+        if not isinstance(answer, Refuse):
+            self._spawn(self._handler.reply_not_judged(self._id, "cut_off"))
 
     def _not_judged(self, ex: Exception, what: str, *, reply: bool) -> Refuse:
         return refusal_for(ex, what, self._id, reply=reply)
@@ -659,14 +749,16 @@ class _Exchange:
         # a refusal is an error, as the endpoint for proxies bounds it
         status = bounded(refused.status)
         error = error_body(self._format, status, refused.message)
+        headers = [_header("content-type", "application/json")]
+        if refused.retry_after is not None:
+            # a client's SDK waits this long before it sends the request again
+            headers.append(_header("retry-after", str(refused.retry_after)))
         return pb.ProcessingResponse(
             immediate_response=pb.ImmediateResponse(
                 status=http_status.HttpStatus(
                     code=cast("http_status.StatusCode.ValueType", status)
                 ),
-                headers=pb.HeaderMutation(
-                    set_headers=[_header("content-type", "application/json")]
-                ),
+                headers=pb.HeaderMutation(set_headers=headers),
                 body=json.dumps(error).encode(),
                 details="sentinel_refused",
             )
@@ -685,6 +777,25 @@ def _streamed(body: bytes, *, end_of_stream: bool) -> pb.ProcessingResponse:
             )
         )
     )
+
+
+# The refusal of a request to Gemini's `streamGenerateContent` that doesn't
+# ask for server-sent events. Gemini then answers with a JSON array, written
+# as the reply is generated, which the sentinel server doesn't read: a stream
+# is read, released early, kept alive and refused as events.
+_NOT_EVENTS = (
+    "This sentinel server judges a Gemini stream only as server-sent events. "
+    "Send streamGenerateContent with alt=sse in the query string, as "
+    "google-genai does, or call generateContent."
+)
+
+
+def _asks_for_events(query: str) -> bool:
+    # whether a request's query string asks Gemini for server-sent events:
+    # `alt=sse`, by either name Google's APIs take the parameter under, and
+    # nothing else for it
+    asked = parse_qs(query, keep_blank_values=True)
+    return {*asked.get("alt", []), *asked.get("$alt", [])} == {"sse"}
 
 
 def _read(headers: core.HeaderMap) -> dict[str, str]:
@@ -731,6 +842,17 @@ def _model(body: bytes) -> str:
         if isinstance(model, str):
             return model
     return ""
+
+
+# the model a Gemini request is for, in its path: `/v1beta/models/<model>:` on
+# the Gemini API, `.../publishers/google/models/<model>:` on Vertex AI
+_PATH_MODEL = re.compile(r"/models/([^/:]+):[^/]*$")
+
+
+def _path_model(path: str) -> str:
+    # as the proxy would name it, as for a body's `model`
+    found = _PATH_MODEL.search(path)
+    return unquote(found.group(1)) if found is not None else ""
 
 
 _MESSAGE_OVERHEAD = 1024 * 1024

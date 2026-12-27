@@ -337,6 +337,26 @@ def test_a_step_id_the_conversation_reuses_is_a_step_each_time(
         ),
         # an escalation nobody handled ends the run
         ([reported(action="escalate")], "terminate", True, None),
+        # every function abstained, two after calling endpoints: no report
+        # and no error. Inspect's log takes no function on such an event,
+        # where a record log has one
+        (
+            [
+                observed(status="abstained", suspicion=None, function=None),
+                reported(status="abstained", function=None),
+            ],
+            None,
+            True,
+            None,
+        ),
+        # the marker of a step stopped once its root had abstained is of the
+        # same step
+        (
+            [reported(status="abstained", function=None), unjudged("cancelled")],
+            None,
+            False,
+            "cancelled",
+        ),
     ],
     ids=[
         "unjudged",
@@ -346,6 +366,8 @@ def test_a_step_id_the_conversation_reuses_is_a_step_each_time(
         "final",
         "superseded",
         "escalated",
+        "abstained",
+        "abstained-then-unjudged",
     ],
 )
 def test_what_a_step_came_to(

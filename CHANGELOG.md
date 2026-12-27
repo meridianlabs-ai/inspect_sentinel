@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.5.1](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.5.0...0.5.1) (2026-12-20)
+
+
+### Security
+
+* **litellm:** require LiteLLM 1.105.0 or later ([#383](https://github.com/meridianlabs-ai/inspect_sentinel/issues/383)) ([4de0e7d](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4de0e7deb040b3e1be04a982e7ee02c16e8829ce))
+* **sidecar:** refuse a reply in another mode than its request asked for ([#374](https://github.com/meridianlabs-ai/inspect_sentinel/issues/374)) ([066ca89](https://github.com/meridianlabs-ai/inspect_sentinel/commit/066ca8935ea7e70fae4b7b724ca13103465cb96d))
+
+
+### Features
+
+* say "sample" or "session", not "run", in the record log, the eval endpoint and the docs ([#376](https://github.com/meridianlabs-ai/inspect_sentinel/issues/376)) ([b6d086c](https://github.com/meridianlabs-ai/inspect_sentinel/commit/b6d086c4c24bef87a615bb8db37f9065394c64a9))
+* **sidecar:** an eval can close an attempt, so a late request can't change counts it logged as complete ([#386](https://github.com/meridianlabs-ai/inspect_sentinel/issues/386)) ([9c6f25d](https://github.com/meridianlabs-ai/inspect_sentinel/commit/9c6f25db9a405480a2b9a90bdb4936091189e9fd))
+* the record log writes times as ISO 8601 in UTC ([#375](https://github.com/meridianlabs-ai/inspect_sentinel/issues/375)) ([05601aa](https://github.com/meridianlabs-ai/inspect_sentinel/commit/05601aa07e0f5cdb0f0dafe6b812dc75cff6407a))
+
+
+### Bug Fixes
+
+* **litellm:** refuse calls the LiteLLM guardrail doesn't judge ([#401](https://github.com/meridianlabs-ai/inspect_sentinel/issues/401)) ([e14c8ef](https://github.com/meridianlabs-ai/inspect_sentinel/commit/e14c8ef72673a67e52c90e3b50de6595402da5c8))
+* **sidecar:** changing or rejecting a tool call works for models on OpenAI-compatible providers ([#384](https://github.com/meridianlabs-ai/inspect_sentinel/issues/384)) ([f705908](https://github.com/meridianlabs-ai/inspect_sentinel/commit/f70590842d2cefed3d877805a2b7c5836e90b62e))
+* **sidecar:** recognise a rejected turn an eval sends back, by an id the server issues ([#400](https://github.com/meridianlabs-ai/inspect_sentinel/issues/400)) ([ea13bd9](https://github.com/meridianlabs-ai/inspect_sentinel/commit/ea13bd950cd7211f5901984925af0dba34c2d8fd))
+
+## [0.5.0](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.1...0.5.0) (2026-12-15)
+
+
+### Breaking Changes
+
+* **sidecar:** cope with heavy load ([#339](https://github.com/meridianlabs-ai/inspect_sentinel/issues/339))
+
+### Features
+
+* a `sentinel` command, in place of `python -m inspect_sentinel.sidecar` ([#358](https://github.com/meridianlabs-ai/inspect_sentinel/issues/358)) ([6b198f9](https://github.com/meridianlabs-ai/inspect_sentinel/commit/6b198f97c2fff79f4078f4e364dfcde7bee7c794))
+* a record log of what each sentinel did, written as it happens ([#308](https://github.com/meridianlabs-ai/inspect_sentinel/issues/308)) ([1bc8466](https://github.com/meridianlabs-ai/inspect_sentinel/commit/1bc84660ccf81a23975691c2106fbacf2e783f98))
+* call the sidecar "sentinel server" in its public interface, and rename settings to Inspect's terms ([#366](https://github.com/meridianlabs-ai/inspect_sentinel/issues/366)) ([f3bcd06](https://github.com/meridianlabs-ai/inspect_sentinel/commit/f3bcd062ebe79ea629028df2a3ad9307ffc3206f))
+* Host.fetch through named endpoints, in the sidecar and in replay ([#362](https://github.com/meridianlabs-ai/inspect_sentinel/issues/362)) ([89bce89](https://github.com/meridianlabs-ai/inspect_sentinel/commit/89bce89d2ca7ada69a206be3ca1586c3f948bb92))
+* mark tool results a person's decisions cover in a monitor's prompt ([#325](https://github.com/meridianlabs-ai/inspect_sentinel/issues/325)) ([89952c6](https://github.com/meridianlabs-ai/inspect_sentinel/commit/89952c648524dc40088192fe402d0b25e9dd11e4))
+* measure what sentinels did from eval logs ([#303](https://github.com/meridianlabs-ai/inspect_sentinel/issues/303)) ([4ba1624](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4ba1624bc535057f265c2d922300ace33b786ac8))
+* **sidecar:** cope with heavy load ([#339](https://github.com/meridianlabs-ai/inspect_sentinel/issues/339)) ([913e256](https://github.com/meridianlabs-ai/inspect_sentinel/commit/913e256539d0181bd73dc255e6fdda0c3b4a59ba))
+* **sidecar:** TLS on every port the sidecar listens on ([#316](https://github.com/meridianlabs-ai/inspect_sentinel/issues/316)) ([4922d2e](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4922d2e966a2fcfa56c2e3f813ca061ac575a08b))
+
+
+### Bug Fixes
+
+* refuse an exchange the Envoy shim fails on, instead of letting it through unjudged ([#312](https://github.com/meridianlabs-ai/inspect_sentinel/issues/312)) ([5c9573c](https://github.com/meridianlabs-ai/inspect_sentinel/commit/5c9573ca6162005cc8815f9d0762592343ca1b8d))
+* **sidecar:** keep each tool call's request as refs into a message pool, not as a copy ([#336](https://github.com/meridianlabs-ai/inspect_sentinel/issues/336)) ([5cc1481](https://github.com/meridianlabs-ai/inspect_sentinel/commit/5cc1481e90e734eb93ced485f81fa69db292e259))
+* **sidecar:** OpenAI's native compaction works behind a sentinel ([#344](https://github.com/meridianlabs-ai/inspect_sentinel/issues/344)) ([a8d5c0e](https://github.com/meridianlabs-ai/inspect_sentinel/commit/a8d5c0ee31da267d4e4aa26041fdce207c085ef1))
+* **sidecar:** read a streamed Anthropic compaction with its summary ([#340](https://github.com/meridianlabs-ai/inspect_sentinel/issues/340)) ([182832d](https://github.com/meridianlabs-ai/inspect_sentinel/commit/182832dd0c61532a50306c3c76b713d66da7a502))
+* **sidecar:** read Claude's advisor tool blocks ([#313](https://github.com/meridianlabs-ai/inspect_sentinel/issues/313)) ([2a6e9fa](https://github.com/meridianlabs-ai/inspect_sentinel/commit/2a6e9fac9bb930540c2fa6eb51c6e96e66c6f159))
+* **sidecar:** read JSON bodies as UTF-8 only ([#360](https://github.com/meridianlabs-ai/inspect_sentinel/issues/360)) ([4578b9c](https://github.com/meridianlabs-ai/inspect_sentinel/commit/4578b9cc95e5d642861ae5d8c32589bf91b92242))
+* **sidecar:** sample_result says which attempt its state belongs to ([#350](https://github.com/meridianlabs-ai/inspect_sentinel/issues/350)) ([2a66ef6](https://github.com/meridianlabs-ai/inspect_sentinel/commit/2a66ef6390d727d1e6079dbb36c79f2c14793de9))
+* the record log's start entry writes the settings under their new names ([#373](https://github.com/meridianlabs-ai/inspect_sentinel/issues/373)) ([587025a](https://github.com/meridianlabs-ai/inspect_sentinel/commit/587025acb8c3ae1081ff7489e2ad0d695bdfe825))
+
 ## [0.4.1](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.4.0...0.4.1) (2026-12-01)
 
 

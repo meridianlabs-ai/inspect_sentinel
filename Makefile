@@ -24,10 +24,10 @@ test:
 # environment has no cooldown. CI builds the same environment with the shared
 # install-python-dependencies action (build.yaml, litellm-guardrail).
 #
-# Raising this version, or the ones in build.yaml, takes a review that no test
+# Raising this version, or the one in build.yaml, takes a review that no test
 # makes: read what the new LiteLLM changed in how it reads a request on its
 # chat, Responses and Messages routes, add any field it rewrites the request
-# from to `_REWRITTEN_FROM` in the guardrail, and name the versions in the
+# from to `_REWRITTEN_FROM` in the guardrail, and name the version in the
 # guardrail's README and design/sidecar.md (#119).
 LITELLM ?= 1.105.0
 # opentelemetry-api 1.46 made get_logger()'s arguments after the name

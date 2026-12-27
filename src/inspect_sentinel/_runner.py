@@ -13,7 +13,15 @@ from inspect_ai.util import LimitExceededError
 from ._context import Context, validate_instance_name
 from ._decorators import invoke, members
 from ._final import Final, Origin
-from ._host import HostContext, enter_layer, layer, running_step, timed
+from ._host import (
+    AbstainedRecorder,
+    HostContext,
+    NoReportRecorder,
+    enter_layer,
+    layer,
+    running_step,
+    timed,
+)
 from ._report import Decision, Escalations, Failed, Observation, Report, Reported
 from ._results import Decisions, Observations, Reports
 from ._step import Step
@@ -316,14 +324,15 @@ async def _run_named(
             for index, (name, child) in enumerate(named):
                 tg.start_soon(run_one, index, name, child, tg.cancel_scope.cancel)
     except Final:
-        # a decide_final() outran a terminate already recorded as a decision
+        # a decide_final() outran a terminate already recorded as a decision;
+        # its calls went with that record
         for factory, (reported, times) in terminated:
             timed(recorder).superseded(
                 _child_context(context, reported.name),
                 factory,
                 step,
                 reported,
-                times=times,
+                times=replace(times, fetches=()),
             )
         raise
 
@@ -477,6 +486,32 @@ async def _run_member(
             f"{kind} {label} returned a {type(report).__name__}; a {kind} must return {report_type.__name__} or None."
         )
     if report is None:
+        # no report, but the calls it made are recorded with it, by a
+        # recorder that can take them
+        if node.run.fetches and not node.run.handed_over:
+            if isinstance(recorder, AbstainedRecorder) and recorder.takes_times:
+                recorder.abstained(
+                    child_context,
+                    factory,
+                    step,
+                    child_name,
+                    function.__name__,
+                    times=_times_of([node]),
+                )
+            else:
+                # another recorder records them nowhere: not with a later
+                # record of the instance either, such as a cancelled one
+                node.run.handed_over = True
+        if isinstance(recorder, NoReportRecorder) and recorder.takes_times:
+            # its calls were handed over above, so these times carry none
+            recorder.no_report(
+                child_context,
+                factory,
+                step,
+                child_name,
+                function.__name__,
+                times=_times_of([node]),
+            )
         _succeeded(node)
         return None
     if isinstance(report, Decision):

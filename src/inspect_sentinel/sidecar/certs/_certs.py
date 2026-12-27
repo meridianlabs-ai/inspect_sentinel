@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import ipaddress
 import os
 import sys
@@ -9,11 +8,13 @@ from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import click
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from ..._cli.util import refuse_swallowed_options
 from . import CA_FILE, ENVOY_CERT, ENVOY_KEY, SIDECAR_CERT, SIDECAR_KEY
 
 DAYS = 365
@@ -29,42 +30,39 @@ _MAX_DAYS = 36500
 _ENVOY_NAME = "envoy"
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        prog="python -m inspect_sentinel.sidecar.certs",
-        description=f"Make a CA, the sidecar's certificate and Envoy's client certificate, for a deployment with no CA of its own. Writes {CA_FILE}, {SIDECAR_CERT}, {SIDECAR_KEY}, {ENVOY_CERT} and {ENVOY_KEY} to FOLDER, as the sidecar's `tls` settings and `python -m inspect_sentinel.sidecar.envoy --sidecar-tls` name them. The CA's own key is not kept: to rotate, make a new folder and trust both CAs until every certificate is from the new one.",
-        allow_abbrev=False,
-    )
-    parser.add_argument(
-        "folder",
-        metavar="FOLDER",
-        help="Where to write the files. It is made if it doesn't exist, and none of the files may be in it already.",
-    )
-    parser.add_argument(
-        "--name",
-        action="append",
-        default=[],
-        metavar="NAME",
-        help=f"A host name or IP address Envoy reaches the sidecar at, its --sidecar-host, which the sidecar's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
-    )
-    parser.add_argument(
-        "--days",
-        type=int,
-        default=DAYS,
-        metavar="DAYS",
-        help=f"How many days the CA and the certificates are valid for, from 1 to {_MAX_DAYS}. {DAYS} by default. The sidecar warns of the expiry of its own certificate and the CAs it trusts 30 days before.",
-    )
-    arguments = parser.parse_args(argv)
-    if not 1 <= arguments.days <= _MAX_DAYS:
-        parser.error(f"--days is from 1 to {_MAX_DAYS}.")
+@click.command(
+    "certs",
+    context_settings={"show_default": True},
+    short_help="Make a CA and certificates for the sentinel server and Envoy.",
+    help="Make a CA, the sentinel server's certificate and Envoy's client certificate in FOLDER, for a deployment with no CA of its own.",
+)
+@click.argument("folder", metavar="FOLDER")
+@click.option(
+    "--name",
+    multiple=True,
+    metavar="NAME",
+    help=f"A host name or IP address that the sentinel server's certificate carries. May be repeated. {' and '.join(_NAMES)} if none is given.",
+)
+@click.option(
+    "--days",
+    type=int,
+    default=DAYS,
+    metavar="DAYS",
+    help=f"How many days the CA and the certificates are valid for, from 1 to {_MAX_DAYS}.",
+)
+@click.pass_context
+def envoy_certs_command(
+    ctx: click.Context, folder: str, name: tuple[str, ...], days: int
+) -> None:
+    refuse_swallowed_options(ctx)
+    if not 1 <= days <= _MAX_DAYS:
+        raise click.UsageError(f"--days is from 1 to {_MAX_DAYS}.", ctx)
     try:
         written = write_certificates(
-            Path(arguments.folder),
-            names=arguments.name or list(_NAMES),
-            days=arguments.days,
+            Path(folder), names=list(name) or list(_NAMES), days=days
         )
     except (ValueError, OSError) as ex:
-        parser.error(str(ex))
+        raise click.UsageError(str(ex), ctx) from None
     for path in written:
         sys.stdout.write(f"{path}\n")
 
@@ -95,7 +93,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
     end = start + timedelta(days=days)
     ca_key = ec.generate_private_key(ec.SECP384R1())
     ca_name = x509.Name(
-        [x509.NameAttribute(NameOID.COMMON_NAME, "inspect_sentinel sidecar CA")]
+        [x509.NameAttribute(NameOID.COMMON_NAME, "inspect_sentinel CA")]
     )
     ca = (
         x509.CertificateBuilder()
@@ -130,7 +128,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
         ca,
         ca_key,
         # a host name may be longer than a common name may be
-        "inspect_sentinel sidecar",
+        "inspect_sentinel server",
         names,
         ExtendedKeyUsageOID.SERVER_AUTH,
         start,

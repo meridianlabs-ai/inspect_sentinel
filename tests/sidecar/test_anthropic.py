@@ -85,6 +85,21 @@ async def test_unknown_field_value_is_not_an_error() -> None:
     assert len(output.message.tool_calls or []) == 1
 
 
+# a signed compaction of turns that changed the tools, as the Anthropic API
+# returns it and a client sends it back, first in the messages
+_COMPACTION_OF_TOOL_CHANGES: dict[str, Any] = {
+    "type": "compaction",
+    "content": "Oslo had a storm.",
+    "signature": "sig_1",
+    "tool_changes": [
+        {
+            "type": "tool_removal",
+            "tool": {"type": "tool_reference", "name": "get_weather"},
+        }
+    ],
+}
+
+
 def _stream(*events: dict[str, Any]) -> bytes:
     return "".join(
         f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
@@ -448,6 +463,55 @@ def _summary(output: ModelOutput) -> object:
             id="a compaction's summary streamed to a text block",
         ),
         pytest.param(
+            JSON,
+            message(_COMPACTION_OF_TOOL_CHANGES, stop_reason="compaction"),
+            "compaction with tool changes",
+            id="a compaction with tool changes",
+        ),
+        pytest.param(
+            STREAM,
+            _stream(
+                _START,
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": _COMPACTION_OF_TOOL_CHANGES | {"content": None},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "compaction_delta",
+                        "content": "Oslo had a storm.",
+                    },
+                },
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_stop"},
+            ),
+            "compaction with tool changes",
+            id="a streamed compaction with tool changes",
+        ),
+        pytest.param(
+            STREAM,
+            _stream(
+                _START,
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "compaction", "content": None},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": _COMPACTION_OF_TOOL_CHANGES | {"type": "compaction_delta"},
+                },
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_stop"},
+            ),
+            "compaction with tool changes",
+            id="a streamed compaction whose summary comes with tool changes",
+        ),
+        pytest.param(
             STREAM, _stream(_START), "not a complete message", id="stream cut short"
         ),
         pytest.param(
@@ -493,7 +557,11 @@ async def test_reply_that_cannot_be_read(
         pytest.param(
             [
                 {"type": "text", "text": "Be brief."},
-                {"type": "text", "text": "Be kind."},
+                {
+                    "type": "text",
+                    "text": "Be kind.",
+                    "cache_control": {"type": "ephemeral"},
+                },
             ],
             "Be brief.\n\nBe kind.",
             id="system as blocks",
@@ -529,6 +597,89 @@ def _asked(*content: dict[str, Any]) -> bytes:
     return json.dumps(
         {"messages": [{"role": "user", "content": list(content)}]}
     ).encode()
+
+
+_IMAGE: dict[str, Any] = {
+    "type": "image",
+    "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+}
+
+
+def _system_of(system: object) -> bytes:
+    return json.dumps(
+        {"system": system, "messages": [{"role": "user", "content": "Hello"}]}
+    ).encode()
+
+
+def _system_message(content: object) -> bytes:
+    return json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": content},
+            ]
+        }
+    ).encode()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param("Be brief.", ["Be brief."], id="a string"),
+        pytest.param(
+            [
+                {"type": "text", "text": "Be brief."},
+                {
+                    "type": "text",
+                    "text": "Be kind.",
+                    "cache_control": {"type": "ephemeral"},
+                },
+            ],
+            ["Be brief.", "Be kind."],
+            id="blocks",
+        ),
+    ],
+)
+async def test_a_system_message_of_text_is_read(
+    content: object, expected: list[str]
+) -> None:
+    messages = await read_request("anthropic", _system_message(content))
+
+    system = [m.text for m in messages if isinstance(m, ChatMessageSystem)]
+    assert system == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({}, id="absent"),
+        pytest.param({"tool_changes": None}, id="null"),
+        pytest.param({"tool_changes": []}, id="empty"),
+    ],
+)
+async def test_a_compaction_with_no_tool_changes_is_read(
+    changes: dict[str, Any],
+) -> None:
+    block = {"type": "compaction", "content": "Oslo had a storm.", **changes}
+    body = json.dumps(
+        {
+            "messages": [
+                {"role": "assistant", "content": [block]},
+                {"role": "user", "content": "Go on."},
+            ]
+        }
+    ).encode()
+
+    messages = await read_request("anthropic", body)
+
+    summary = messages[0].content[0]
+    assert isinstance(summary, ContentData)
+    assert summary.data["compaction_metadata"] == {
+        "type": "anthropic_compact",
+        "content": "Oslo had a storm.",
+    }
 
 
 @pytest.mark.anyio
@@ -596,6 +747,18 @@ async def test_document_of_one_block_is_read() -> None:
             id="earlier turn of a kind inspect_ai doesn't read",
         ),
         pytest.param(
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "assistant", "content": [_COMPACTION_OF_TOOL_CHANGES]},
+                        {"role": "user", "content": "Go on."},
+                    ]
+                }
+            ).encode(),
+            "compaction with tool changes",
+            id="earlier compaction with tool changes",
+        ),
+        pytest.param(
             _asked({"type": "future_block"}),
             "message that can't be read",
             id="input of a kind inspect_ai doesn't read",
@@ -604,6 +767,48 @@ async def test_document_of_one_block_is_read() -> None:
             _asked({"type": "image", "source": {"type": "file", "file_id": "file_1"}}),
             "message that can't be read",
             id="image from a file the provider keeps",
+        ),
+        pytest.param(
+            _system_of([{"type": "text", "text": "Be brief."}, _IMAGE]),
+            "system content of a kind that would not be read: 'image'",
+            id="system prompt with an image",
+        ),
+        pytest.param(
+            _system_of([{"type": "text", "text": "Be brief."}, "Be kind."]),
+            "system content of a kind that would not be read: None",
+            id="system prompt with an entry that is not a block",
+        ),
+        pytest.param(
+            _system_of({"type": "text", "text": "Be brief."}),
+            "neither a string nor a list of blocks",
+            id="system prompt that is not a string or a list",
+        ),
+        pytest.param(
+            _system_of([{"type": "text", "text": ["Be brief."]}]),
+            "system text block whose text is not a string",
+            id="system prompt with text that is not a string",
+        ),
+        pytest.param(
+            _system_message(
+                [
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "get_weather",
+                                "description": "The weather at a location.",
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {"location": {"type": "string"}},
+                                },
+                            },
+                        },
+                    }
+                ]
+            ),
+            "system content of a kind that would not be read: 'tool_addition'",
+            id="system message that defines a tool",
         ),
     ],
 )

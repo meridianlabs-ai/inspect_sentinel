@@ -8,18 +8,19 @@ from typing import TYPE_CHECKING, TypeAlias
 import anyio
 
 from ._errors import error_event, not_judged, refusal_for
-from ._exchange import Refuse, Replace, Reply, succeeded
+from ._exchange import Refuse, Replace, Reply, is_event_stream, succeeded
 from ._release import (
     AnthropicTurn,
     ChatTurn,
     ClientCheck,
     EventReader,
+    GeminiTurn,
     ResponsesTurn,
     Role,
     Turn,
 )
 from ._state import NotJudged
-from ._wire import Format, StreamEvent, TooLargeError, write_events
+from ._wire import GEMINI_FORMATS, Format, StreamEvent, TooLargeError, write_events
 
 if TYPE_CHECKING:
     from ._handler import Handler
@@ -33,7 +34,16 @@ KEEPALIVE_SECONDS = 15.0
 """How long a client of a reply released early is sent nothing, by default, before it is sent a keepalive."""
 
 KEEPALIVE = b": keepalive\n\n"
-"""A keepalive: an SSE comment, which every provider SDK skips."""
+"""A keepalive: an SSE comment, which the Anthropic and OpenAI SDKs skip."""
+
+BLANK_KEEPALIVE = b"\n"
+"""A keepalive for a Gemini stream: a blank line, which google-genai skips. It reads an SSE comment as JSON, and fails on it."""
+
+
+def keepalive_for(format: Format) -> bytes:
+    """The keepalive a client of a stream in `format` skips."""
+    return BLANK_KEEPALIVE if format in GEMINI_FORMATS else KEEPALIVE
+
 
 ERROR_BODY_BYTES = 1024 * 1024
 """The largest body of a provider's error that the sidecar copies for an eval whose model call was paused for a person. A larger body still passes to the client whole, and the eval then gets the error without its body."""
@@ -105,7 +115,7 @@ class ReplyStream:
 
     Feeding waits only for output that can drain: while more than `max_pending_bytes` of a reply that goes out as it arrives is waiting for the proxy to collect it. It never waits on what is held back to judge, which can only go out once more has been fed. Once the output has ended, bytes still fed are dropped.
 
-    A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status.
+    Under early release, only a stream whose request is held and asked for a stream is released as it arrives: any other is held whole, with no keepalives, and judged at its end. A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, or `BLANK_KEEPALIVE` for Gemini, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status.
 
     If the proxy stops before the end, it calls `abort`. A judgment already running goes on to the end, and its decision is kept for the run. A reply that ended before it was judged is recorded as cut off.
 
@@ -145,10 +155,15 @@ class ReplyStream:
         self._early = (
             succeeded(start.status)
             and handler.release == "early"
-            and start.content_type.startswith("text/event-stream")
+            and is_event_stream(start.content_type)
+            # a compaction's reply is never a turn, and is held whole to be
+            # refused if it is a stream
+            and start.format != "openai-responses-compact"
         )
         self._consumed = 0
         self._sent = False
+        # whether the handler was told that part of the reply has gone out
+        self._told = False
         self._events = _Released(start)
         self._keepalive = keepalive if self._early else None
         # one output at a time, so that whether anything has gone out, which
@@ -181,14 +196,14 @@ class ReplyStream:
             self._over = True
             self._arrived.set()
             return
-        if self._early or not succeeded(self._start.status):
-            # output that goes out as it arrives drains, so feeding waits for it
-            while True:
-                self._drained = anyio.Event()
-                backlog = len(self._held) - self._consumed
-                if self._closed() or backlog < self._max_pending_bytes:
-                    break
-                await self._drained.wait()
+        # output that goes out as it arrives drains, so feeding waits for it,
+        # for as long as the reply is one that goes out so
+        while self._early or not succeeded(self._start.status):
+            self._drained = anyio.Event()
+            backlog = len(self._held) - self._consumed
+            if self._closed() or backlog < self._max_pending_bytes:
+                break
+            await self._drained.wait()
         if self._closed():
             return
         self._held += data
@@ -209,6 +224,7 @@ class ReplyStream:
     async def run(self) -> None:
         """Judge the reply as it is handed over, until its output has ended."""
         try:
+            await self._hold_unless_asked_for()
             await self._kept_alive()
         except Exception as ex:
             if self._aborted:
@@ -232,6 +248,20 @@ class ReplyStream:
                 yield output
         if self._raised is not None:
             raise self._raised
+
+    async def _hold_unless_asked_for(self) -> None:
+        # Only a stream that a known request asked for goes out as it arrives.
+        # The client of a request for a whole reply reads its reply whole, so a
+        # stream is never what it reads. A stream whose request isn't known,
+        # such as one no longer kept, can't be said to have been asked for.
+        # Each is held whole, and refused as unreadable when it is judged.
+        if not self._early:
+            return
+        if not await self._handler.asked_for_stream(self._start.id):
+            self._early = False
+            self._keepalive = None
+            # a feed that waits for output to drain has none to wait for now
+            self._drained.set()
 
     async def _kept_alive(self) -> None:
         # judging, with keepalives beside it until the output ends
@@ -263,7 +293,9 @@ class ReplyStream:
                 # is known, so until then nothing may send the status
                 await anyio.sleep(every)
                 continue
-            await self._out(Release(KEEPALIVE), keepalive=every)
+            await self._out(
+                Release(keepalive_for(self._events.format)), keepalive=every
+            )
 
     async def _run(self) -> None:
         start = self._start
@@ -452,7 +484,7 @@ class ReplyStream:
 
     def _too_large(self) -> TooLargeError:
         return TooLargeError(
-            f"The provider's reply is larger than the {self._max_held_bytes} bytes the sidecar holds, so it was not judged."
+            f"The provider's reply is larger than the {self._max_held_bytes} bytes the sentinel server holds, so it was not judged."
         )
 
     def _closed(self) -> bool:
@@ -487,15 +519,27 @@ class ReplyStream:
                 self._sent = True
             # only the delivery is cut short by an abort: a judgment never runs
             # inside this scope, so it goes on to the end
+            handed_over = False
             with anyio.CancelScope() as self._delivering:
                 if self._aborted:
                     return
                 try:
                     await self._send.send(output)
+                    handed_over = True
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     # the proxy stopped reading without saying so
                     pass
             self._last_out = anyio.current_time()
+            if (
+                handed_over
+                and self._early
+                and isinstance(output, Release)
+                and not self._told
+            ):
+                # the client now waits on a reply it is being sent, so its own
+                # timeout no longer limits the try
+                self._told = True
+                await self._handler.reply_released(self._start.id)
 
     def _reply(self, body: bytes, *, body_follows: bool = False) -> Reply:
         start = self._start
@@ -548,6 +592,10 @@ class _Released:
         if self.format is None:
             if self.start.provider == "anthropic":
                 self.format = "anthropic-messages"
+            elif self.start.provider == "google":
+                # a Gemini stream is read only where the proxy names its
+                # format, so nothing of one that names none goes out early
+                return None
             elif event.data is None:
                 return None
             else:
@@ -557,6 +605,8 @@ class _Released:
             self.turn = AnthropicTurn()
         elif self.format == "openai-chat":
             self.turn = ChatTurn()
+        elif self.format in GEMINI_FORMATS:
+            self.turn = GeminiTurn()
         else:
             self.turn = ResponsesTurn()
         self.check = ClientCheck(self.format)

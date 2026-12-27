@@ -12,9 +12,11 @@ from inspect_ai.model import (
 from inspect_sentinel.sidecar import UnreadableError, read_reply, read_request
 from inspect_sentinel.sidecar._wire import check_internal_kept, stream_events
 from tests.sidecar._traffic import (
+    JSON,
     OPENAI_RECORDED,
     STREAM,
     anthropic_recorded,
+    message,
     openai_recorded,
     openai_request,
 )
@@ -102,6 +104,36 @@ async def test_provider_with_no_reader() -> None:
         await read_request("somebody", b"{}")
     with pytest.raises(UnreadableError, match="no reader for provider 'somebody'"):
         await read_reply("somebody", STREAM, b"")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "encoding",
+    [
+        pytest.param("utf-16", id="UTF-16"),
+        pytest.param("utf-32-le", id="UTF-32 with no byte order mark"),
+        pytest.param("utf-8-sig", id="UTF-8 behind a byte order mark"),
+    ],
+)
+async def test_body_is_read_only_as_utf8(encoding: str) -> None:
+    # json.loads reads bytes in each of these, where a reader that takes the
+    # same bytes as UTF-8 reads something else
+    request = json.dumps({"messages": [{"role": "user", "content": "Hello"}]})
+    reply = message({"type": "text", "text": "Hello"}, stop_reason="end_turn").decode()
+
+    with pytest.raises(UnreadableError, match="The request body is not JSON"):
+        await read_request("anthropic", request.encode(encoding))
+    with pytest.raises(UnreadableError, match="The reply body is not JSON"):
+        await read_reply("anthropic", JSON, reply.encode(encoding))
+
+
+@pytest.mark.anyio
+async def test_body_that_is_not_utf8_is_not_read() -> None:
+    # json.loads reads a surrogate that bytes encode, which UTF-8 never holds
+    request = b'{"messages": [{"role": "user", "content": "\xed\xa0\x80"}]}'
+
+    with pytest.raises(UnreadableError, match="The request body is not JSON"):
+        await read_request("anthropic", request)
 
 
 _SPAN = (

@@ -5,7 +5,6 @@ The sidecar's servers run in this process, with certificates the command makes f
 
 from __future__ import annotations
 
-import argparse
 import logging
 import os
 import re
@@ -33,18 +32,19 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed448
 from cryptography.x509.oid import NameOID
+from uvicorn.config import LOGGING_CONFIG
 
-from inspect_sentinel.sidecar import Handler
+from inspect_sentinel.sidecar import Handler, _ui
 from inspect_sentinel.sidecar._eval_endpoint import INFO_PATH, PATH, TOKEN_VARIABLE
 from inspect_sentinel.sidecar._serve import (
     _config,
     _envoy_shim,
     _serve_all,
-    add_arguments,
     apps,
-    parse_arguments,
+    serve,
 )
 from inspect_sentinel.sidecar._tls import ServerTls, read_tls
+from inspect_sentinel.sidecar._ui_auth import UI_TOKEN_VARIABLE
 from inspect_sentinel.sidecar.certs import (
     CA_FILE,
     ENVOY_CERT,
@@ -52,9 +52,10 @@ from inspect_sentinel.sidecar.certs import (
     SIDECAR_CERT,
     SIDECAR_KEY,
 )
-from inspect_sentinel.sidecar.certs._certs import main as make_certificates
+from inspect_sentinel.sidecar.certs._certs import envoy_certs_command
 from inspect_sentinel.sidecar.envoy import envoy_config
 from inspect_sentinel.sidecar.envoy._shim import bind_envoy_server
+from tests.sidecar._cli import exit_status, serve_options
 from tests.sidecar._envoy import Stack, docker_missing, envoy_stack
 from tests.sidecar._traffic import weather_rule
 from tests.sidecar.test_envoy import _answer_with, _body, _path
@@ -65,6 +66,7 @@ from tests.sidecar.test_serve import _RULE
 _NAMES = ["localhost", "127.0.0.1", "host.docker.internal"]
 
 _TOKEN = "a-token-of-the-endpoint-for-evals"
+_UI_TOKEN = "a-token-of-the-health-ui"
 
 
 @dataclass(frozen=True)
@@ -96,11 +98,17 @@ def issued(tmp_path_factory: pytest.TempPathFactory) -> _Issued:
 
 
 def _make(folder: Path, days: int | None = None) -> Path:
-    names = [option for name in _NAMES for option in ("--name", name)]
-    make_certificates(
-        [str(folder), *names, *(["--days", str(days)] if days is not None else [])]
-    )
+    assert make_certificates(_given(folder, days)) == 0
     return folder
+
+
+def _given(folder: Path, days: int | None = None) -> list[str]:
+    names = [option for name in _NAMES for option in ("--name", name)]
+    return [str(folder), *names, *(["--days", str(days)] if days is not None else [])]
+
+
+def make_certificates(given: list[str]) -> int:
+    return exit_status(envoy_certs_command, given)
 
 
 def _tls(
@@ -136,19 +144,11 @@ def _sidecar(
     # health check on ports of their own, and the Envoy shim, with `log`
     # taking what the sidecar logs
     monkeypatch.setenv(TOKEN_VARIABLE, _TOKEN)
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    arguments = parser.parse_args(
-        [
-            "--sentinel",
-            "weather_rule",
-            *("--port", "0", "--eval-port", "0", "--health-port", "0"),
-        ]
-    )
     handler = Handler(weather_rule())
-    listeners = apps(handler, arguments, tls)
+    listeners = apps(handler, port=0, eval_port=0, health_port=0, tls=tls)
     servers = [
-        uvicorn.Server(_config(listener, "127.0.0.1", tls)) for listener in listeners
+        uvicorn.Server(_config(listener, "127.0.0.1", tls, LOGGING_CONFIG))
+        for listener in listeners
     ]
     shim_port: list[int] = []
     # added once uvicorn has configured its logging, which drops a handler
@@ -383,7 +383,7 @@ def test_a_certificate_about_to_expire_is_warned_of_in_the_log_and_the_health_ch
     # a probe still passes, since a restart wouldn't renew the certificate
     assert answered.status_code == 200
     assert answered.text.startswith(
-        "ok\nA TLS certificate the sidecar serves or trusts expires at "
+        "ok\nA TLS certificate that the sentinel server serves or trusts expires at "
     )
     # anyone who reaches /health reads it, so it names no file
     assert str(soon) not in answered.text
@@ -400,7 +400,7 @@ def test_a_trusted_ca_about_to_expire_is_warned_of(
     assert warning is not None
     assert f"The TLS certificate in {soon / CA_FILE} expires at" in warning
     # the CAs are read at startup: a new one needs a restart
-    assert "Restart the sidecar" in warning
+    assert "Restart the sentinel server" in warning
     assert served.warning(datetime.now(timezone.utc) - timedelta(days=30)) is None
     expired = served.warning(datetime.now(timezone.utc) + timedelta(days=6)) or ""
     assert "expired at" in expired
@@ -780,25 +780,24 @@ def test_the_tls_stanza_names_files_beside_the_configuration(tmp_path: Path) -> 
         "    client_ca: /etc/ca.crt\n    post_quantum: required\n"
     )
 
-    arguments = parse_arguments(["--sentinel", str(config), "--tls-key", "given.key"])
+    arguments = serve_options("--sentinel", str(config), "--tls-key", "given.key")
 
     folder = tmp_path.resolve()
-    assert arguments.tls_cert == str(folder / "tls" / "sidecar.crt")
+    assert arguments["tls_cert"] == str(folder / "tls" / "sidecar.crt")
     # an option given wins over the stanza
-    assert arguments.tls_key == "given.key"
-    assert arguments.tls_client_ca == "/etc/ca.crt"
-    assert arguments.health_port == 9003
-    assert arguments.tls_post_quantum == "required"
+    assert arguments["tls_key"] == "given.key"
+    assert arguments["tls_client_ca"] == "/etc/ca.crt"
+    assert arguments["health_port"] == 9003
+    assert arguments["tls_post_quantum"] == "required"
 
 
 def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     folder = _make(tmp_path / "made")
-    written = capsys.readouterr().out.split()
+    written = capsys.readouterr().out.splitlines()
 
-    with pytest.raises(SystemExit):
-        _make(folder)
+    again = make_certificates(_given(folder))
 
     assert sorted(Path(path).name for path in written) == sorted(
         [CA_FILE, SIDECAR_CERT, SIDECAR_KEY, ENVOY_CERT, ENVOY_KEY]
@@ -809,6 +808,7 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
         for path in folder.iterdir()
         if path.name in (SIDECAR_KEY, ENVOY_KEY)
     } == {SIDECAR_KEY: 0, ENVOY_KEY: 0}
+    assert again == 2
     assert "already holds" in capsys.readouterr().err
     # P-384 keys and SHA-384 signatures, as CNSA 1.0 asks
     for name in (CA_FILE, SIDECAR_CERT, ENVOY_CERT):
@@ -831,9 +831,7 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
 def test_the_command_refuses_days_it_cant_write(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], given: list[str], error: str
 ) -> None:
-    with pytest.raises(SystemExit):
-        make_certificates([str(tmp_path / "made"), *given])
-
+    assert make_certificates([str(tmp_path / "made"), *given]) == 2
     assert error in capsys.readouterr().err
 
 
@@ -843,9 +841,7 @@ def test_the_command_reports_a_folder_it_cant_make(
     a_file = tmp_path / "a-file"
     a_file.write_text("")
 
-    with pytest.raises(SystemExit):
-        make_certificates([str(a_file)])
-
+    assert make_certificates([str(a_file)]) == 2
     assert "File exists" in capsys.readouterr().err
 
 
@@ -861,9 +857,7 @@ def test_the_command_leaves_nothing_behind_when_a_write_fails(
 
     monkeypatch.setattr(os, "open", full_disk)
 
-    with pytest.raises(SystemExit):
-        make_certificates([str(tmp_path / "made")])
-
+    assert make_certificates([str(tmp_path / "made")]) == 2
     assert "No space left on device" in capsys.readouterr().err
     assert list((tmp_path / "made").iterdir()) == []
 
@@ -895,9 +889,7 @@ def test_the_command_leaves_nothing_behind_when_the_disk_fills_mid_file(
 
     monkeypatch.setattr(os, "fdopen", third_fills)
 
-    with pytest.raises(SystemExit):
-        make_certificates([str(tmp_path / "made")])
-
+    assert make_certificates([str(tmp_path / "made")]) == 2
     assert "No space left on device" in capsys.readouterr().err
     assert list((tmp_path / "made").iterdir()) == []
 
@@ -906,7 +898,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
     tmp_path: Path,
 ) -> None:
     long = f"{'a' * 60}.sidecar.example"
-    make_certificates([str(tmp_path / "long"), "--name", long])
+    assert make_certificates([str(tmp_path / "long"), "--name", long]) == 0
 
     issued = x509.load_pem_x509_certificate(
         (tmp_path / "long" / SIDECAR_CERT).read_bytes()
@@ -932,8 +924,9 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
                 "post_quantum": "required",
                 "anthropic": "http://provider",
                 "openai": None,
+                "gemini": None,
             },
-            "none of them uses it",
+            "None of them uses it",
         ),
         ({"post_quantum": "require"}, "preferred or required"),
     ],
@@ -954,7 +947,9 @@ def test_envoy_tls_settings_that_cant_be_written(
         envoy_config(**settings)  # type: ignore[arg-type] # each a file's path
 
 
-@pytest.mark.parametrize("option", ["--sidecar-tls", "--sidecar-ca"])
+@pytest.mark.parametrize(
+    "option", ["--server-tls", "--server-ca", "--sidecar-tls", "--sidecar-ca"]
+)
 def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
     generated = subprocess.run(
         [sys.executable, "-m", "inspect_sentinel.sidecar.envoy", option, ""],
@@ -964,6 +959,8 @@ def test_envoys_generator_refuses_an_empty_tls_path(option: str) -> None:
 
     assert generated.returncode == 2
     assert f"{option} is empty" in generated.stderr
+    # an old name refused is still told its new one
+    assert option.replace("--sidecar-", "--server-") in generated.stderr
     assert generated.stdout == ""
 
 
@@ -1107,13 +1104,14 @@ def test_requiring_post_quantum_key_exchange_without_tls_is_refused() -> None:
 def test_requiring_post_quantum_key_exchange_of_the_envoy_shim_needs_envoys_certificate(
     issued: _Issued,
 ) -> None:
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    arguments = parser.parse_args(["--sentinel", "weather_rule", "--envoy-port", "0"])
-
     with pytest.raises(ValueError, match="needs --tls-client-ca"):
         _envoy_shim(
-            Handler(weather_rule()), arguments, _tls(issued.first, None, "required")
+            Handler(weather_rule()),
+            _tls(issued.first, None, "required"),
+            host="127.0.0.1",
+            port=0,
+            max_body_bytes=64 * 1024 * 1024,
+            headers=[],
         )
 
 
@@ -1391,3 +1389,64 @@ def test_the_sidecar_serves_tls_as_its_command_line_says(
 
     assert (served.text, probed.text) == ("ok", "ok")
     assert serving.returncode == 0
+
+
+@pytest.fixture
+def ui_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!DOCTYPE html><title>UI</title>\n")
+    (dist / "content-security-policy.json").write_text(
+        '{"version": 1, "directives": {"default-src": ["\'none\'"]}}\n'
+    )
+    monkeypatch.setattr(_ui, "DIST", dist)
+    monkeypatch.setenv(UI_TOKEN_VARIABLE, _UI_TOKEN)
+
+
+def test_the_ui_asks_for_no_client_certificate_where_the_proxy_requires_one(
+    issued: _Issued, ui_environment: None
+) -> None:
+    tls = _tls(issued.first, issued.first / CA_FILE)
+
+    proxy, ui = apps(Handler(weather_rule()), tls=tls, ui_port=8910)
+    verify: dict[int, ssl.VerifyMode] = {}
+    for listener in (proxy, ui):
+        # the config is loaded, with the context it serves with
+        context = _config(listener, "127.0.0.1", tls, LOGGING_CONFIG).ssl
+        assert context is not None
+        verify[listener.port] = context.verify_mode
+
+    assert verify == {8900: ssl.CERT_REQUIRED, 8910: ssl.CERT_NONE}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("secure", [True, False], ids=["tls", "plain"])
+async def test_the_ui_cookie_is_secure_only_under_tls(
+    secure: bool, issued: _Issued, ui_environment: None
+) -> None:
+    tls = _tls(issued.first, None) if secure else None
+
+    ui = apps(Handler(weather_rule()), tls=tls, ui_port=8910)[-1]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ui.app), base_url="http://sidecar"
+    ) as client:
+        signed = await client.post("/login", data={"token": _UI_TOKEN})
+
+    cookie = signed.headers["set-cookie"]
+    assert ("Secure" in cookie.split("; ")) is secure
+
+
+def test_the_ui_port_may_not_be_the_envoy_shims() -> None:
+    with pytest.raises(ValueError, match="--ui-port and --envoy-port are both 8910"):
+        serve(Handler(weather_rule()), ui_port=8910, envoy_port=8910)
+
+
+def test_port_zero_for_the_ui_and_the_envoy_shim_is_not_a_clash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # with no token and the UI beyond loopback, serving stops at the token,
+    # after the check for a clash and before any port is bound
+    monkeypatch.delenv(UI_TOKEN_VARIABLE, raising=False)
+
+    with pytest.raises(ValueError, match=UI_TOKEN_VARIABLE):
+        serve(Handler(weather_rule()), ui_port=0, ui_host="0.0.0.0", envoy_port=0)

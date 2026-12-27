@@ -7,6 +7,9 @@ import pytest
 # docker doesn't, and they log at every fork. Set before gRPC is imported.
 os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "false")
 
+# the local HTTP servers `Host.fetch` is tested against
+pytest_plugins = ["tests._http"]
+
 
 @pytest.fixture(params=["asyncio", "trio"])
 def anyio_backend(request: pytest.FixtureRequest) -> str:

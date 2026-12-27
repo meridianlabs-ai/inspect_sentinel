@@ -3,10 +3,19 @@
 A *monitor* observes a step of an agent's execution and reports a suspicion score. A *protocol* decides what happens at that step, optionally after consulting monitors. See `design/` for the design these will implement.
 """
 
+from ._classify import CannotAssess, Classified, Classifier
 from ._context import Context, EvalContext, InspectSample, ProxyContext
 from ._decorators import monitor, protocol
+from ._endpoints import SentinelEndpoint
 from ._final import decide_final
-from ._host import Host, HumanAnswer, HumanChannel, HumanQuestion
+from ._host import (
+    FetchError,
+    Host,
+    HostResponse,
+    HumanAnswer,
+    HumanChannel,
+    HumanQuestion,
+)
 from ._monitors import AutoModePolicy, auto_mode
 from ._portable import PortabilityError
 from ._preprocess import (
@@ -84,14 +93,19 @@ __all__ = [
     "AutoModePolicy",
     "BeforeGenerate",
     "BeforeToolCall",
+    "CannotAssess",
+    "Classified",
+    "Classifier",
     "Context",
     "Decision",
     "Decisions",
     "Escalations",
     "EvalContext",
     "Failed",
+    "FetchError",
     "HiddenMessages",
     "Host",
+    "HostResponse",
     "HumanAnswer",
     "HumanDecision",
     "HumanQuestion",
@@ -114,6 +128,7 @@ __all__ = [
     "Reported",
     "Reports",
     "Sentinel",
+    "SentinelEndpoint",
     "Sentinels",
     "Step",
     "Suspicion",

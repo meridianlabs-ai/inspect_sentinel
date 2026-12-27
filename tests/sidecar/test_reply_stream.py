@@ -47,7 +47,11 @@ def _exchange(name: str, *, inspect: bool = False) -> tuple[Request, Reply]:
     # and the request it answers
     headers = inspect_headers() if inspect else {}
     if name == "anthropic stream":
-        asked = request(sample="sample_123") if inspect else request()
+        asked = (
+            request(sample="sample_123", stream=True)
+            if inspect
+            else request(stream=True)
+        )
         provider, body = "anthropic", anthropic_recorded("parallel-tool-calls")
     else:
         api = name.split()[1]
@@ -57,7 +61,7 @@ def _exchange(name: str, *, inspect: bool = False) -> tuple[Request, Reply]:
             provider="openai",
             model="gpt-test",
             user="user-1",
-            body=json.dumps(openai_request(api)).encode(),
+            body=json.dumps(openai_request(api, stream=True)).encode(),
             headers=headers,
         )
     answered = Reply(

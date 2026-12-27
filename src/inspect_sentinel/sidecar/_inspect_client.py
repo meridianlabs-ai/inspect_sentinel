@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
+from inspect_ai._util.registry import registry_lookup
 from inspect_ai.model import ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolCall
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .._context import InspectSample
-from .._report import Decision, Failed, Reported
-from ._host import ModelUsed, Record, Stage
+from .._report import Decision, Failed, Report, Reported
+from .._times import Fetched
+from ._host import Abstained, ModelUsed, Record, Stage
+from ._inspect_ai import renamed_anchors
 from ._wire import UnreadableError
 
 INSPECT_CONTEXT = "x-inspect-context"
@@ -66,7 +70,7 @@ def signed_sample(headers: Mapping[str, str]) -> SignedSample | None:
         header = _Header.model_validate_json(value)
     except ValidationError:
         raise UnreadableError(
-            f"The request's {INSPECT_CONTEXT} header isn't one this sidecar can read."
+            f"The request's {INSPECT_CONTEXT} header isn't one this sentinel server can read."
         ) from None
 
     # the mac signs the request's id, so a request without one can't be checked
@@ -178,11 +182,11 @@ class SentinelStep(BaseModel):
     )
     recorded: list[dict[str, Any]] | None = Field(
         default=None,
-        description="What each monitor and protocol recorded for the step. Left out of a trimmed field.",
+        description="What each monitor and protocol recorded for the step. A function that returned None after calling endpoints with `Host.fetch` has an `abstained` record, which holds its calls and no report. Left out of a trimmed field.",
     )
     models: list[SentinelModel] | None = Field(
         default=None,
-        description="The models the step's monitors and protocols called, each once, in the order first called. The sidecar takes a role's model from its own configuration, not from the eval's. Left out where none was called, and of a trimmed field.",
+        description="The models the step's monitors and protocols called, each once, in the order first called. The sentinel server takes a role's model from its own configuration, not from the eval's. Left out where none was called, and of a trimmed field.",
     )
     reviews: list[str] | None = Field(
         default=None,
@@ -194,14 +198,14 @@ class WithheldTurn(BaseModel):
     """The model's turn, which the client was refused or handed with calls taken out or changed."""
 
     message: dict[str, Any] = Field(
-        description="The model's message, as Inspect writes a `ChatMessageAssistant`, every call in it included, each redacted call with its id and function only, and each changed call as it ran."
+        description="The model's message, as Inspect writes a `ChatMessageAssistant`, every call in it included, each redacted call with its id and function only, and each changed call as it ran. Where the outcome is `reject`, the turn holds each call under an id the sentinel server issued, not the model's own id, and everything else in the answer names the call by that id."
     )
     results: dict[str, str] = Field(
-        description="What the model is told happened to each call taken out, by call id. The sidecar adds the turn and these results to each later request of the conversation that doesn't already hold them."
+        description="What the model is told happened to each call taken out, by call id. The sentinel server adds the turn and these results to each later request of the conversation that doesn't already hold them."
     )
     redacted: list[str] = Field(
         default_factory=list[str],
-        description="The calls a decision acted on, by id, whose arguments an eval is never handed. Each is in `message` with no arguments and no view. An eval holds it that way, and the sidecar puts the model's own call back in each later request of the conversation.",
+        description="The calls a decision acted on, by id, whose arguments an eval is never handed. Each is in `message` with no arguments and no view. An eval holds it that way, and the sentinel server puts the model's own call back in each later request of the conversation.",
     )
 
 
@@ -210,22 +214,22 @@ class Judgment(BaseModel):
 
     version: Literal[1] = Field(default=1, description="The version of the judgment.")
     outcome: Literal["proceed", "reject", "terminate"] = Field(
-        description="What the exchange came to: `proceed` when the reply goes on, `reject` when the model's turn was refused and the run goes on, and `terminate` when the run has ended, in this exchange or before it."
+        description="What the exchange came to: `proceed` when the reply goes on, `reject` when the model's turn was refused and the sample goes on, and `terminate` when the sample has ended, in this exchange or before it."
     )
     trimmed: bool | None = Field(
         default=None,
-        description="True when the sidecar was told not to send results, so each step holds only what Inspect acts on: its stage, its call, and its decision's action, message and modified call.",
+        description="True when the sentinel server was told not to send results, so each step holds only what Inspect acts on: its stage, its call, and its decision's action, message and modified call.",
     )
     steps: list[SentinelStep] = Field(
-        description="Every step judged during the exchange, in the order they were judged. A step that ended the run is the last. Empty when the run had already ended."
+        description="Every step judged during the exchange, in the order they were judged. A step that ended the sample is the last. Empty when the sample had already ended."
     )
     withheld: WithheldTurn | None = Field(
         default=None,
-        description="The model's turn, when the client was refused it because a call in it was rejected, or because a sentinel ended the run at the reply or at a call in it.",
+        description="The model's turn, when the client was refused it because a call in it was rejected, or because a sentinel ended the sample at the reply or at a call in it.",
     )
     proposed: WithheldTurn | None = Field(
         default=None,
-        description="The model's turn, when the client was handed it with calls taken out because they were rejected, or changed. Each call taken out is redacted, each changed call is as it ran, and `results` holds what the model is told of each call taken out. The sidecar puts those calls and results back in each later request of the conversation that doesn't already hold them.",
+        description="The model's turn, when the client was handed it with calls taken out because they were rejected, or changed. Each call taken out is redacted, each changed call is as it ran, and `results` holds what the model is told of each call taken out. The sentinel server puts those calls and results back in each later request of the conversation that doesn't already hold them.",
     )
     usage: dict[str, Any] | None = Field(
         default=None,
@@ -238,6 +242,7 @@ def judgment(
     outcome: Literal["proceed", "reject", "terminate"],
     *,
     trimmed: bool,
+    issued: Mapping[str, str] | None = None,
 ) -> Judgment:
     """What was decided during an exchange, for the eval.
 
@@ -245,33 +250,46 @@ def judgment(
         exchange: What was decided during the exchange.
         outcome: What the exchange came to.
         trimmed: Whether to keep only what Inspect acts on, leaving out explanations, references, metadata and records.
+        issued: The id the eval holds a call under, for each call of the exchange the sidecar issued an id for, by the model's own id. Such a call is named by that id in everything the eval is told of it, as the eval names the call.
     """
+    withheld, proposed = exchange.withheld, exchange.proposed
+    issued = issued or {}
     steps: list[SentinelStep] = []
     for step in exchange.judged:
         decision = step.decision if step.decision is not None else Decision.proceed()
         steps.append(
             SentinelStep(
                 stage=step.stage,
-                call=step.call,
-                decision=decision.model_dump(
-                    mode="json",
-                    exclude_defaults=True,
-                    include={"action", "message", "modified"} if trimmed else None,
+                call=issued.get(step.call, step.call)
+                if step.call is not None
+                else None,
+                decision=as_handed(
+                    decision.model_dump(
+                        mode="json",
+                        exclude_defaults=True,
+                        include={"action", "message", "modified"},
+                    )
+                    if trimmed
+                    else report_json(decision),
+                    issued,
                 ),
-                recorded=None if trimmed else [record_json(r) for r in step.records],
+                recorded=None
+                if trimmed
+                else [
+                    as_handed(record, issued) for record in records_json(step.records)
+                ],
                 models=None
                 if trimmed or not step.models
                 else [SentinelModel(role=m.role, model=m.model) for m in step.models],
                 reviews=list(step.reviews) or None,
             )
         )
-    withheld, proposed = exchange.withheld, exchange.proposed
     return Judgment(
         outcome=outcome,
         trimmed=True if trimmed else None,
         steps=steps,
-        withheld=withheld_turn(withheld) if withheld is not None else None,
-        proposed=withheld_turn(proposed) if proposed is not None else None,
+        withheld=withheld_turn(withheld, issued) if withheld is not None else None,
+        proposed=withheld_turn(proposed, issued) if proposed is not None else None,
         # a reply that goes on carries its own usage
         usage=(
             exchange.usage.model_dump(mode="json", exclude_none=True)
@@ -281,27 +299,90 @@ def judgment(
     )
 
 
-def withheld_turn(withheld: Withheld) -> WithheldTurn:
-    """A turn as an eval is handed it: each redacted call with its id and function only, and each changed call as it ran."""
+def as_handed(written: dict[str, Any], issued: Mapping[str, str]) -> dict[str, Any]:
+    """A decision or a record as an eval is sent it, with each call the eval holds under an id the sidecar issued named by that id: the call a record is about, and the call a decision changed.
+
+    Args:
+        written: The decision or the record, as the endpoint for evals writes it.
+        issued: The id the sidecar issued for a call, by the model's own id.
+    """
+    if not issued:
+        return written
+    handed = dict(written)
+    call: object = handed.get("call")
+    if isinstance(call, str):
+        handed["call"] = issued.get(call, call)
+    modified: object = handed.get("modified")
+    if isinstance(modified, dict):
+        changed = cast("dict[str, Any]", modified)
+        id: object = changed.get("id")
+        if isinstance(id, str):
+            handed["modified"] = {**changed, "id": issued.get(id, id)}
+    report: object = handed.get("report")
+    if isinstance(report, dict):
+        handed["report"] = as_handed(cast("dict[str, Any]", report), issued)
+    return handed
+
+
+def withheld_turn(
+    withheld: Withheld, issued: Mapping[str, str] | None = None
+) -> WithheldTurn:
+    """A turn as an eval is handed it: each redacted call with its id and function only, each changed call as it ran, and each call the sidecar issued an id for under that id.
+
+    Args:
+        withheld: The turn.
+        issued: The id the sidecar issued for a call, by the model's own id.
+    """
+    issued = issued or {}
     calls = [
-        redacted(call)
-        if call.id in withheld.redacted
-        else withheld.ran.get(call.id, call)
+        replace(
+            redacted(call)
+            if call.id in withheld.redacted
+            else withheld.ran.get(call.id, call),
+            id=issued.get(call.id, call.id),
+        )
         for call in withheld.message.tool_calls or []
     ]
     message = withheld.message.model_copy(
         update={"tool_calls": calls} if withheld.message.tool_calls else {}
     )
+    # and a Gemini turn's second copy of each id, in the reasoning anchor
+    # that keeps the call's place and signature
+    message = renamed_anchors(message, issued)
     return WithheldTurn(
         message=message.model_dump(mode="json", exclude_none=True),
-        results=dict(withheld.told),
-        redacted=[call.id for call in calls if call.id in withheld.redacted],
+        results={issued.get(id, id): told for id, told in withheld.told.items()},
+        redacted=[
+            issued.get(call.id, call.id)
+            for call in withheld.message.tool_calls or []
+            if call.id in withheld.redacted
+        ],
     )
 
 
 def redacted(call: ToolCall) -> ToolCall:
     """A call as an eval holds one a decision acted on: its id and function, with no arguments and nothing made from them."""
     return replace(call, arguments={}, parse_error=None, view=None)
+
+
+def report_json(report: Report) -> dict[str, Any]:
+    """A report, as the endpoint for evals writes it. A report whose `metadata` can't be written as JSON is written without it, and its `metadata` says why, so that the call's answer, and its record log entry lost for the same reason, can still be told of."""
+    try:
+        written = report.model_dump(mode="json", exclude_defaults=True)
+        # As the endpoint and the record log write it, which take less than
+        # pydantic does: no NaN, no integer too long to write, and no text
+        # that isn't UTF-8, as a file's name read with a byte that isn't.
+        json.dumps(written, allow_nan=False, ensure_ascii=False).encode()
+        return written
+    except (TypeError, ValueError, RecursionError) as ex:
+        # PydanticSerializationError is a ValueError
+        written = report.model_dump(
+            mode="json", exclude_defaults=True, exclude={"metadata"}
+        )
+        written["metadata"] = {
+            "unwritable": f"The report's metadata can't be written as JSON: {type(ex).__name__}: {ex}"
+        }
+        return written
 
 
 def record_json(record: Record) -> dict[str, Any]:
@@ -315,11 +396,20 @@ def record_json(record: Record) -> dict[str, Any]:
     if isinstance(detail, Reported):
         written["name"] = detail.name
         written["function"] = detail.function
-        written["report"] = detail.report.model_dump(mode="json", exclude_defaults=True)
+        written["report"] = report_json(detail.report)
     elif isinstance(detail, Failed):
         written["name"] = detail.name
         written["function"] = detail.function
         written["error"] = f"{type(detail.error).__name__}: {detail.error}"
+    elif isinstance(detail, Abstained):
+        # no report, so its family is its factory's, as the record log gives it
+        written["name"] = detail.name
+        written["function"] = detail.function
+        written["family"] = (
+            "decision"
+            if registry_lookup("protocol", record.factory) is not None
+            else "observation"
+        )
     else:
         written["name"] = detail
     if record.call is not None:
@@ -328,4 +418,26 @@ def record_json(record: Record) -> dict[str, Any]:
         written["timestamp"] = record.timestamp
         written["completed"] = record.completed
         written["working_time"] = record.working_time
+    if record.fetches:
+        written["fetches"] = fetches_json(record.fetches)
     return written
+
+
+def records_json(records: Sequence[Record]) -> list[dict[str, Any]]:
+    """The records an eval is sent, as the endpoint for evals writes them."""
+    return [record_json(record) for record in records]
+
+
+def fetches_json(fetches: Sequence[Fetched]) -> list[dict[str, Any]]:
+    """The calls a record's function made through `Host.fetch`, as the endpoint for evals and the record log write them: a status or an error only where it is set."""
+    return [
+        {
+            "endpoint": fetched.endpoint,
+            "method": fetched.method,
+            **({"status": fetched.status} if fetched.status is not None else {}),
+            **({"error": fetched.error} if fetched.error is not None else {}),
+            "attempts": fetched.attempts,
+            "time": fetched.time,
+        }
+        for fetched in fetches
+    ]
