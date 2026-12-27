@@ -493,6 +493,33 @@ def test_files_the_stanza_names_are_found_beside_it_and_shown_as_configured(
     assert answered["certificate_expires"] == _expiry(certs / SIDECAR_CERT)
 
 
+def test_a_location_given_as_a_url_is_shown_without_what_can_hold_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    given = "https://user:URL_USER@files.example/folder/config.yaml?access_token=URL_MARKER#URL_PART"
+
+    def built(config: object) -> Protocol:
+        # the file itself isn't read here: the sentinel is built as if it had been
+        return lets_settings_through()
+
+    monkeypatch.setattr(_serve, "sentinel_from_config", built)
+
+    answered = _served(
+        monkeypatch,
+        lambda: serve_command.main(
+            ["--sentinel", given, "--ui-port", "8910"], standalone_mode=False
+        ),
+    )
+
+    shown = "https://files.example/config.yaml"
+    configuration = answered.json()
+    assert _rows(configuration)["sentinel"]["value"] == shown
+    assert configuration["process"]["command_line"][1:3] == ["--sentinel", shown]
+    assert not any(
+        marker in answered.text for marker in ("URL_USER", "URL_MARKER", "URL_PART")
+    )
+
+
 def test_no_token_file_content_or_secret_is_ever_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -503,7 +530,9 @@ def test_no_token_file_content_or_secret_is_ever_sent(
     tasks.mkdir()
     (tasks / "weather.yaml").write_text(
         "tasks:\n"
-        "  - task: a-task-in-a-file\n    samples: [{sample_id: 1, sample_input: Hi.}]\n"
+        "  - task: a-task-in-a-file\n"
+        "    task_description: task-description-marker\n"
+        "    samples: [{sample_id: sample-id-marker, sample_input: sample-input-marker}]\n"
     )
     generate = tmp_path / "generate.yaml"
     generate.write_text(
@@ -553,11 +582,14 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         str(generate),
         "lets_settings_through",
         "mockllm/model",
-        "https://endpoint-host.internal/v1/${CLASSIFIER_PATH}?query=endpoint-query",
+        "https://endpoint-host.internal/v1/${CLASSIFIER_PATH}?query=…",
         "x-literal",
         # the settings for every judge model that are limits, and header names
         '"timeout","value":61',
         "x-every",
+        # a role's own header names, as those for every judge model are
+        "x-cli",
+        '"tasks_loaded":1',
     ):
         assert shown in answered
     pem = [
@@ -571,14 +603,19 @@ def test_no_token_file_content_or_secret_is_ever_sent(
         EVAL_TOKEN,
         ENDPOINT_KEY,
         "url-variable-marker",
+        "endpoint-query",
         "literal-header-marker",
         "role-config-marker",
         "x-role",
         "generate-config-marker",
         "cli-role-marker",
         "cli-equals-marker",
-        "x-cli",
+        # the tasks registered beforehand are counted here, and shown by the
+        # routes of their own
         "a-task-in-a-file",
+        "task-description-marker",
+        "sample-id-marker",
+        "sample-input-marker",
         *pem,
     ):
         assert secret not in answered

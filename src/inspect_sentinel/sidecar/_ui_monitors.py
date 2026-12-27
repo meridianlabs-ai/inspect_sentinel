@@ -2,13 +2,13 @@ import math
 import time
 from array import array
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Final, cast
+from typing import Final, NamedTuple, cast
 
 from .._context import Context
-from .._host import AbstainedRecorder, NoReportRecorder
+from .._host import AbstainedRecorder, NoReportRecorder, ran_at
 from .._report import Decision, Failed, Observation, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
@@ -30,27 +30,61 @@ def score_bin(score: float) -> int:
     return bisect_right(SCORE_EDGES, score)
 
 
-def _peak(observation: Observation) -> float:
+def peak(observation: Observation) -> float:
     # the score a protocol reads of an observation, as `max_suspicion` reads
     # it: the highest dimension of a structured one. Observation's own
     # validation makes it a finite number; one built without it is NaN here,
     # and counted as out of range, rather than raised on
-    suspicion: object = getattr(observation, "suspicion", None)
-    values: list[object] = (
-        list(cast(dict[object, object], suspicion).values())
+    return peak_of(getattr(observation, "suspicion", None))
+
+
+def peak_of(suspicion: object) -> float:
+    # one pass over a structured score's dimensions, of which nothing is kept
+    highest = -math.inf
+    for value in (
+        cast(dict[object, object], suspicion).values()
         if isinstance(suspicion, dict)
-        else [suspicion]
-    )
-    # an int too large for a float is out of range whichever way, so it is
-    # brought near the range first
-    numbers = [
-        v if isinstance(v, float) else float(min(max(v, -1), 2))
-        for v in values
-        if isinstance(v, int | float)
-    ]
-    if not numbers or len(numbers) != len(values) or any(map(math.isnan, numbers)):
-        return math.nan
-    return max(numbers)
+        else (suspicion,)
+    ):
+        if isinstance(value, float):
+            number = value
+        elif isinstance(value, int):
+            # an int too large for a float is no finite score, whichever way
+            number = (
+                float(value)
+                if abs(value) < _HUGE
+                else (math.inf if value > 0 else -math.inf)
+            )
+        else:
+            return math.nan
+        if math.isnan(number):
+            return math.nan
+        highest = max(highest, number)
+    return highest if highest != -math.inf else math.nan
+
+
+_HUGE: Final = 1 << 1000
+
+
+class Seen(NamedTuple):
+    """What the health UI notes of one report as the runner records it, since a protocol above may change the decision or observation itself afterwards."""
+
+    ran: int | None
+    """The `id()` of the monitor, protocol or group the runner ran at the report's path; None where more than one ran there in the step. No reference to it is kept, so one made for a single run is freed as it would be without the UI."""
+
+    action: str | None
+    """A decision's action as it was recorded; None for an observation."""
+
+    score: float
+    """An observation's score as it was recorded, the highest dimension of a structured one, and NaN where it is no number; NaN for a decision, and for an observation of a monitor that isn't the configured one at its path, whose score is never read."""
+
+
+def is_configured(known: Mapping[str, object], path: str, ran: int | None) -> bool:
+    """Whether the runner ran at `path` the very instance `known` has there. `ran` is an `id()`: the configured instance is alive as long as `known` is, so no other object can have its id."""
+    if ran is None:
+        return False
+    configured = known.get(path)
+    return configured is not None and id(configured) == ran
 
 
 @dataclass(frozen=True)
@@ -142,14 +176,17 @@ class MonitorCounts:
         self,
         rows: Sequence[MonitorRow],
         *,
+        known: Mapping[str, object] | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         """Start counting now, with nothing counted.
 
         Args:
             rows: The rows, in the order they are shown. A row whose path and stage are another's before it is left out: the two are one instance, and their runs can't be told apart.
+            known: Each monitor and protocol of the configured sentinel, by its path, so that a run is counted only where the runner ran that very instance there: a protocol may run another monitor under a name it makes from the request it is judging, which may be a row's. None to count every run at a row's path.
             wall: The wall clock, in seconds since the epoch: read once for when counting began, and for the time of a failure that comes without its times, which the runner always gives.
         """
+        self.known = known
         self._wall = wall
         self._since = wall()
         self._tallies: dict[tuple[str, Stage], _Tally] = {}
@@ -182,12 +219,17 @@ class MonitorCounts:
         times: FunctionTimes | None,
     ) -> None:
         """Count a run that returned an observation, with its score and working time."""
+        self.scored(path, stage, peak(observation), times)
+
+    def scored(
+        self, path: str, stage: Stage, score: float, times: FunctionTimes | None
+    ) -> None:
+        """Count a run that returned an observation of the score, NaN where it is no number, with its working time."""
         tally = self._tallies.get((path, stage))
         if tally is None:
             return
         tally.reported += 1
         self._worked(tally, times)
-        score = _peak(observation)
         if math.isnan(score):
             tally.out_of_range += 1
             return
@@ -254,13 +296,33 @@ class MonitorCounts:
 
 
 class CountingRecorder:
-    """Hands everything the runner records to `recorder`, as it would have been handed, and then counts each run of a monitor in `counts`: a report, a failure, a cancellation, and, as a `NoReportRecorder`, a function that returned None. It is every recorder protocol `recorder` is, and a `NoReportRecorder` whether or not `recorder` is one: `no_report` is handed on only to a `recorder` that has it. A `recorder` that raises fails the layer as it would unwrapped, and the record is not counted."""
+    """Hands everything the runner records to `recorder`, as it would have been handed, and then counts each run of a monitor in `counts`: a report, a failure, a cancellation, and, as a `NoReportRecorder`, a function that returned None. It is every recorder protocol `recorder` is, and a `NoReportRecorder` whether or not `recorder` is one: `no_report` is handed on only to a `recorder` that has it. A `recorder` that raises fails the layer as it would unwrapped, and the record is not counted.
+
+    A run is counted only where the runner ran the instance `counts` knows at its path, where `counts` knows the configured instances. With `seen`, it also notes of each report, by the identity of the `Reported` recorded, which instance ran, a decision's action and an observation's score, as they were when recorded. An observation's score is read once, for both.
+    """
 
     takes_times = True
 
-    def __init__(self, recorder: AbstainedRecorder, counts: MonitorCounts) -> None:
+    def __init__(
+        self,
+        recorder: AbstainedRecorder,
+        counts: MonitorCounts | None,
+        seen: dict[int, Seen] | None = None,
+    ) -> None:
         self._recorder = recorder
         self._counts = counts
+        self._seen = seen
+
+    def _configured(self, path: str, ran: int | None) -> bool:
+        counts = self._counts
+        return (
+            counts is None
+            or counts.known is None
+            or is_configured(counts.known, path, ran)
+        )
+
+    def _counted(self, path: str, ran: int | None) -> MonitorCounts | None:
+        return self._counts if self._configured(path, ran) else None
 
     def record(
         self,
@@ -273,8 +335,19 @@ class CountingRecorder:
     ) -> None:
         self._recorder.record(context, factory, step, reported, times=times)
         report = reported.report
-        if isinstance(report, Observation):
-            self._counts.reported(context.path, stage(step), report, times)
+        ran = ran_at(context.path)
+        if isinstance(report, Decision):
+            if self._seen is not None:
+                self._seen[id(reported)] = Seen(ran, report.action, math.nan)
+            return
+        # a monitor that isn't a configured one is neither counted nor shown,
+        # so its score is not read: it costs what it does without the UI
+        configured = self._configured(context.path, ran)
+        score = peak(report) if configured else math.nan
+        if self._seen is not None:
+            self._seen[id(reported)] = Seen(ran, None, score)
+        if configured and self._counts is not None:
+            self._counts.scored(context.path, stage(step), score, times)
 
     def failed(
         self,
@@ -286,7 +359,9 @@ class CountingRecorder:
         times: FunctionTimes | None = None,
     ) -> None:
         self._recorder.failed(context, factory, step, failed, times=times)
-        self._counts.failed(context.path, stage(step), failed.error, times)
+        counts = self._counted(context.path, ran_at(context.path))
+        if counts is not None:
+            counts.failed(context.path, stage(step), failed.error, times)
 
     def cancelled(
         self,
@@ -298,7 +373,9 @@ class CountingRecorder:
         times: FunctionTimes | None = None,
     ) -> None:
         self._recorder.cancelled(context, factory, step, name, times=times)
-        self._counts.cancelled(context.path, stage(step))
+        counts = self._counted(context.path, ran_at(context.path))
+        if counts is not None:
+            counts.cancelled(context.path, stage(step))
 
     def bypassed(
         self,
@@ -349,4 +426,6 @@ class CountingRecorder:
         inner = self._recorder
         if isinstance(inner, NoReportRecorder) and inner.takes_times:
             inner.no_report(context, factory, step, name, function, times=times)
-        self._counts.abstained(context.path, stage(step), times)
+        counts = self._counted(context.path, ran_at(context.path))
+        if counts is not None:
+            counts.abstained(context.path, stage(step), times)

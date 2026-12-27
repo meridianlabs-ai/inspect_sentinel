@@ -9,7 +9,7 @@ import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
@@ -26,6 +26,9 @@ from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
+
+if TYPE_CHECKING:
+    from ._ui_ended import CallDetail
 
 V = TypeVar("V")
 
@@ -135,6 +138,10 @@ class Tried:
         default_factory=dict[ModelUsed, ModelUsage]
     )
     """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
+    detail: CallDetail | None = None
+    """For the health UI's page of a call, what it keeps of each step judged, from the first step judged until the call ends, when `EndedCalls` takes it. None with no UI, and before a step is judged."""
+    paused_call: bool = False
+    """Whether the attempt is of a model call paused for a person whose request went on to the provider. Such a call keeps its own copy of the request past the state's expiry and ends in its own time, so `detail` is kept until it does."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
         """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
@@ -385,7 +392,12 @@ class Attempt:
 
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
+        replaced = [s for s in self.stages if s.stage in REPLY_STAGES]
         self.stages[:] = [s for s in self.stages if s.stage not in REPLY_STAGES]
+        if self.tried.detail is not None:
+            self.tried.detail.reply_replaced(
+                REPLY_STAGES, [s.stage for s in replaced if not s.judged]
+            )
 
 
 SAMPLE_ENDED = Refuse(400, "This sample has ended.")
@@ -827,6 +839,51 @@ class Pinned:
     """The proxy's ids for the exchanges of every attempt at the request. Their records are kept, because `request_result` reads them all, including those of tries before the one that asked the person."""
 
 
+@dataclass(frozen=True)
+class KeptTask:
+    """A task an eval registered, as the state keeps it at one moment."""
+
+    eval_id: str
+    """The eval that registered it."""
+
+    task: str
+    """The task's name."""
+
+    registered: RegisteredTask
+    """What the registration holds."""
+
+    generation: int = 0
+    """Which keeping of the task by its eval this is, a number no other keeping has: it stays the same while the registration is kept, the eval registering the task again included, and one made after the registration expired has another."""
+
+
+@dataclass(frozen=True)
+class HeldCounts:
+    """How many requests are kept until their reply is handed over, by whose they are. Both are the state's own counts, read and not changed."""
+
+    runs: Mapping[str, int]
+    """For the requests no eval names, how many of each run, by the run's key."""
+
+    tasks: Mapping[tuple[str, str], int]
+    """For the requests an eval names, how many of each eval's task, by the eval's id and the task's name."""
+
+
+@dataclass(frozen=True)
+class RunStanding:
+    """Where a run an eval names stands, as the handler left it: read from the run, and never worked out from how its calls ended."""
+
+    eval_id: str | None
+    """The eval the run is of."""
+
+    attempt_number: int
+    """The number of the attempt at the sample that the run is at, or was at as its eval ended it, or 0 for a run that ended before any request of it came."""
+
+    closed: bool
+    """Whether the eval ended the sample."""
+
+    ended_by_sentinel: bool
+    """Whether a sentinel ended the attempt the run is at. A later attempt begins without it, and a run its eval ended keeps it."""
+
+
 class State(Protocol):
     """Where the sidecar keeps runs, the requests awaiting a reply, and what was recorded for each request.
 
@@ -864,6 +921,14 @@ class State(Protocol):
 
     def held_count(self) -> int:
         """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them. Synchronous, so that it can be read in one step with the handler's own counts."""
+        ...
+
+    def kept_tasks(self) -> list[KeptTask]:
+        """Each task an eval registered that is kept now, in no order. Asking renews none of them and drops none: what the state keeps is the same after as before, so that a reader never decides what a later request finds. Synchronous, so that they are read in one step."""
+        ...
+
+    def held_counts(self) -> HeldCounts:
+        """How many requests are kept until their reply is handed over, by the run of each that no eval names and by the eval and task of each that one does. Asking renews none of them and takes no longer however many are kept. Synchronous, so that they are read in one step."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -922,6 +987,10 @@ class State(Protocol):
 
         Every check of which eval a run belongs to reads the run this way first, and renews it only once the check passes. So a caller refused for naming another eval's run keeps nothing of it alive, whether the run is still kept or its eval ended it.
         """
+        ...
+
+    def run_standing(self, key: str) -> RunStanding | None:
+        """Where a run stands, kept or ended, or None if neither is kept. Asking renews nothing and drops nothing: what the state keeps is the same after as before, of this run and of every other, so that a reader never decides what a later request finds. Synchronous, so that it is read in one step, as a call ends."""
         ...
 
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:
@@ -1012,7 +1081,12 @@ class MemoryState:
         """
         self._run_expiry = expiry
         self._runs = _Expiring[Run](expiry)
-        self._held = _Expiring[Held](expiry)
+        self._held = _Expiring[Held](expiry, dropped=self._held_expired)
+        # whose each held request is, as it was when held, and how many each
+        # has, so that neither is counted by reading every request
+        self._held_of: dict[str, tuple[str, tuple[str, str] | None]] = {}
+        self._held_runs: Counter[str] = Counter()
+        self._held_tasks: Counter[tuple[str, str]] = Counter()
         self._recorders = _Expiring[ListRecorder](expiry)
         # what is left of a run its eval ended: only that it ended
         self._ended = _Expiring[Run](expiry)
@@ -1031,6 +1105,10 @@ class MemoryState:
         # they are swept whole
         self._tasks: dict[tuple[str, str], tuple[float, float, RegisteredTask]] = {}
         self._pinned_tasks: Counter[tuple[str, str]] = Counter()
+        # numbers each keeping of a task, from the first registration of it
+        # until it expires
+        self._task_generations: dict[tuple[str, str], int] = {}
+        self._tasks_kept = itertools.count(1)
         self._tokens = _Expiring[str](expiry)
 
     @property
@@ -1049,16 +1127,73 @@ class MemoryState:
         return run
 
     async def hold(self, id: str, held: Held) -> None:
+        self._uncount_held(id)
         self._held.put(id, held)
+        sample = held.where.sample
+        of = (held.run, (sample.eval_id, sample.task) if sample is not None else None)
+        self._held_of[id] = of
+        if of[1] is None:
+            self._held_runs[of[0]] += 1
+        else:
+            self._held_tasks[of[1]] += 1
 
     async def release(self, id: str) -> Held | None:
-        return self._held.pop(id)
+        held = self._held.pop(id)
+        self._uncount_held(id)
+        return held
+
+    def _uncount_held(self, id: str) -> None:
+        of = self._held_of.pop(id, None)
+        if of is None:
+            return
+        run, task = of
+        if task is None:
+            self._held_runs[run] -= 1
+            if self._held_runs[run] <= 0:
+                del self._held_runs[run]
+        else:
+            self._held_tasks[task] -= 1
+            if self._held_tasks[task] <= 0:
+                del self._held_tasks[task]
+
+    def _held_expired(self, id: str, held: Held) -> None:
+        self._uncount_held(id)
+        # No end of the call takes what the health UI noted of its steps, and
+        # the sample's run keeps the try for as long as the sample is live.
+        # A model call paused for a person keeps its own copy of the request
+        # and may yet be answered: its end takes what was noted.
+        if not held.tried.paused_call:
+            held.tried.detail = None
 
     async def peek_held(self, id: str) -> Held | None:
         return self._held.peek(id)
 
     def held_count(self) -> int:
         return self._held.count()
+
+    def held_counts(self) -> HeldCounts:
+        # Dropping the requests past their expiry here changes nothing a
+        # later request finds: a request awaiting its reply is never pinned,
+        # so one past its expiry is gone to whatever asks for it next,
+        # whenever it is dropped. A run isn't so (`run_standing`).
+        self._held.sweep()
+        return HeldCounts(runs=self._held_runs, tasks=self._held_tasks)
+
+    def kept_tasks(self) -> list[KeptTask]:
+        # Read and nothing more: a registration past its expiry is left for
+        # the next request that names a task to drop. One a paused call pins
+        # before then is kept, and a reader must not decide that it isn't.
+        now = time.monotonic()
+        return [
+            KeptTask(
+                eval_id=eval_id,
+                task=task,
+                registered=registered,
+                generation=self._task_generations[(eval_id, task)],
+            )
+            for (eval_id, task), (used, expiry, registered) in self._tasks.items()
+            if now - used < expiry or (eval_id, task) in self._pinned_tasks
+        ]
 
     async def pin(self, pinned: Pinned) -> None:
         self._runs.pin(pinned.run)
@@ -1112,6 +1247,8 @@ class MemoryState:
             return refused
         if (eval_id, task) not in self._tasks and len(self._tasks) >= limit:
             return "full"
+        if (eval_id, task) not in self._tasks:
+            self._task_generations[(eval_id, task)] = next(self._tasks_kept)
         self._tasks[(eval_id, task)] = (time.monotonic(), expiry, facts)
         if token is not None:
             self._tokens.put(eval_id, token)
@@ -1136,6 +1273,23 @@ class MemoryState:
         kept = self._runs.peek(key)
         return kept if kept is not None else self._ended.peek(key)
 
+    def run_standing(self, key: str) -> RunStanding | None:
+        # Looked at and nothing more. `peek` drops every run past its expiry,
+        # and one of them may be a run that a judgment still under way is
+        # about to pin for a person: a reader must not decide that it isn't
+        # kept.
+        run = self._runs.look(key)
+        if run is None:
+            run = self._ended.look(key)
+        if run is None:
+            return None
+        return RunStanding(
+            eval_id=run.eval_id,
+            attempt_number=run.attempt_number,
+            closed=run.closed,
+            ended_by_sentinel=run.refusal not in (None, SAMPLE_ENDED),
+        )
+
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:
         # a run never seen is left as it is, rather than refused from then
         # on; and another eval ending the run keeps nothing alive
@@ -1152,8 +1306,16 @@ class MemoryState:
             # held by any request or reply of the run still being judged
             run.refusal = SAMPLE_ENDED
         if self._ended.get(key) is None:
+            # with the number of the attempt it ended at, which nothing reads
+            # of an ended run but the health UI, through `run_standing`
             self._ended.put(
-                key, Run(refusal=run.refusal, closed=True, eval_id=run.eval_id)
+                key,
+                Run(
+                    refusal=run.refusal,
+                    closed=True,
+                    eval_id=run.eval_id,
+                    attempt_number=run.attempt_number,
+                ),
             )
         return True
 
@@ -1232,6 +1394,7 @@ class MemoryState:
         for key, (used, expiry, _) in list(self._tasks.items()):
             if now - used >= expiry and key not in self._pinned_tasks:
                 del self._tasks[key]
+                del self._task_generations[key]
 
 
 def _eval_key(id: str, eval_id: str) -> str:
@@ -1330,6 +1493,18 @@ class _Expiring(Generic[V]):
         self.sweep()
         kept = self._kept.get(key)
         return kept[1] if kept is not None else None
+
+    def look(self, key: str) -> V | None:
+        # What `peek` would give, with nothing dropped, renewed or moved: an
+        # entry past its expiry that isn't pinned reads as not kept, and is
+        # left for the next use of the store to drop.
+        kept = self._kept.get(key)
+        if kept is None:
+            return None
+        used, value = kept
+        if time.monotonic() - used >= self._expiry and key not in self._pinned:
+            return None
+        return value
 
     def put(self, key: str, value: V) -> None:
         # swept here too: what is only ever put, such as a request whose reply

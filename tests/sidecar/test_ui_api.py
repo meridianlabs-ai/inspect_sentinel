@@ -28,6 +28,7 @@ from inspect_sentinel.sidecar._ui_api import (
     read_in_flight,
     read_monitors,
     read_status,
+    task_routes,
 )
 from inspect_sentinel.sidecar._ui_calls import CallCounts
 from inspect_sentinel.sidecar._ui_decisions import DecisionCounts
@@ -35,10 +36,14 @@ from inspect_sentinel.sidecar._ui_details import monitor_rows
 from inspect_sentinel.sidecar._ui_models import (
     API_PREFIX,
     ROUTES,
+    CallResponse,
     CallsBucket,
     CallsResponse,
+    CallStep,
     ConfigurationResponse,
     DecisionsResponse,
+    EndedCall,
+    EndedCallsResponse,
     EndpointInfo,
     EndpointsResponse,
     EndpointUse,
@@ -51,10 +56,16 @@ from inspect_sentinel.sidecar._ui_models import (
     ModelUse,
     MonitorFailureInfo,
     MonitorInfo,
+    MonitorScoreInfo,
     MonitorsResponse,
     ProcessInfo,
+    SampleResponse,
+    SeenSample,
     SentinelChildrenInfo,
     SentinelNodeInfo,
+    SessionInfo,
+    SessionResponse,
+    SessionsResponse,
     SettingGroup,
     SettingInfo,
     StageDecisions,
@@ -63,6 +74,7 @@ from inspect_sentinel.sidecar._ui_models import (
     Window,
 )
 from inspect_sentinel.sidecar._ui_monitors import MonitorCounts
+from inspect_sentinel.sidecar._ui_tasks import FileTasks
 from tests.sidecar._traffic import (
     Gate,
     holding,
@@ -136,6 +148,7 @@ CONFIGURATION = ConfigurationResponse(
         SentinelNodeInfo(
             name="threshold",
             registry_name="threshold",
+            path="threshold",
             kind="protocol",
             stages=["tool_call"],
             version=None,
@@ -147,6 +160,7 @@ CONFIGURATION = ConfigurationResponse(
                         SentinelNodeInfo(
                             name="suspicion",
                             registry_name="security_rules/suspicion",
+                            path="suspicion",
                             kind="monitor",
                             stages=["tool_call"],
                             version=2,
@@ -158,7 +172,7 @@ CONFIGURATION = ConfigurationResponse(
             ],
         )
     ],
-    model_roles=[ModelRoleInfo(role="monitor", model="mockllm/model")],
+    model_roles=[ModelRoleInfo(role="monitor", model="mockllm/model", settings=[])],
     generate_config=[
         GenerateSettingInfo(key="timeout", value=60, withheld=False),
         GenerateSettingInfo(key="extra_headers", value=["x-team"], withheld=False),
@@ -210,6 +224,157 @@ CALLS = CallsResponse(
             judging_p95=None,
         ),
     ],
+)
+ENDED = EndedCallsResponse(
+    since=STARTED,
+    capacity=500,
+    total=2,
+    calls=[
+        EndedCall(
+            number=2,
+            ended=STARTED + timedelta(minutes=4),
+            named_by="eval",
+            session=None,
+            session_number=2,
+            sample_number=7,
+            eval_id="eval_789",
+            task="philadelphia",
+            sample_id="1",
+            epoch=2,
+            attempt=1,
+            stage="tool_call",
+            outcome="proceed",
+            reason=None,
+            mark="reject",
+            judging_time=0.4,
+            call_id="irid-a",
+            rejected_steps=1,
+            stopped_at="tool_call",
+            decided_by="gate",
+            top_score=0.9,
+        ),
+        EndedCall(
+            number=1,
+            ended=STARTED + timedelta(minutes=3),
+            named_by=None,
+            session=None,
+            session_number=None,
+            sample_number=None,
+            eval_id=None,
+            task=None,
+            sample_id=None,
+            epoch=None,
+            attempt=None,
+            stage=None,
+            outcome=None,
+            reason="busy",
+            mark="errors",
+            judging_time=None,
+            call_id="exchange-1",
+            rejected_steps=0,
+            stopped_at=None,
+            decided_by=None,
+            top_score=None,
+        ),
+    ],
+)
+SESSION = SessionInfo(
+    number=2,
+    kind="eval",
+    named_by="eval",
+    session=None,
+    eval_id="eval_789",
+    task="philadelphia",
+    samples=3,
+    samples_seen=1,
+    recounted=False,
+    sample_runs=6,
+    calls=5,
+    rejected=1,
+    terminated=0,
+    errors=0,
+    in_progress=1,
+    started=STARTED + timedelta(minutes=1),
+    last_call=STARTED + timedelta(minutes=4),
+)
+SESSIONS = SessionsResponse(
+    since=STARTED,
+    capacity=250,
+    total=2,
+    sessions=[
+        SESSION,
+        SessionInfo(
+            number=1,
+            kind="agent",
+            named_by="opening",
+            session="0123abcd",
+            eval_id=None,
+            task=None,
+            samples=None,
+            samples_seen=0,
+            recounted=False,
+            sample_runs=None,
+            calls=2,
+            rejected=0,
+            terminated=1,
+            errors=0,
+            in_progress=0,
+            started=STARTED,
+            last_call=STARTED + timedelta(minutes=1),
+        ),
+    ],
+)
+ONE_SESSION = SessionResponse(
+    since=STARTED,
+    session=SESSION,
+    samples=[
+        SeenSample(
+            number=1,
+            sample_id="1",
+            epoch=2,
+            attempt=1,
+            calls=5,
+            rejected=1,
+            terminated=0,
+            errors=0,
+            judging_time=3.5,
+            first_call=STARTED + timedelta(minutes=2),
+            last_call=STARTED + timedelta(minutes=4),
+            state="open",
+        )
+    ],
+    calls=[],
+)
+ONE_SAMPLE = SampleResponse(
+    since=STARTED,
+    sample=ONE_SESSION.samples[0],
+    session=SESSION,
+    calls=[ENDED.calls[0]],
+)
+ONE_CALL = CallResponse(
+    since=STARTED,
+    call=ENDED.calls[0],
+    steps=[
+        CallStep(
+            stage="tool_call",
+            judged=True,
+            action="reject",
+            decided_by="gate",
+            monitors=[MonitorScoreInfo(path="gate/suspicion", score=0.9)],
+            judging_time=0.4,
+            replaced=False,
+        ),
+        CallStep(
+            stage="tool_call",
+            judged=False,
+            action=None,
+            decided_by=None,
+            monitors=[],
+            judging_time=None,
+            replaced=False,
+        ),
+    ],
+    steps_begun=2,
 )
 DECISIONS = DecisionsResponse(
     since=STARTED,
@@ -321,12 +486,21 @@ ENDPOINTS = EndpointsResponse(
 
 
 def _routes() -> list[Route]:
+    return _api_routes() + task_routes(FileTasks({}))
+
+
+def _api_routes() -> list[Route]:
     return api_routes(
         lambda: STATUS,
         CONFIGURATION,
         lambda: IN_FLIGHT,
         lambda window: CALLS.model_copy(update={"window": window}),
         lambda: DECISIONS,
+        lambda: SESSIONS,
+        lambda number: ONE_SESSION,
+        lambda number: ONE_SAMPLE,
+        lambda number: ONE_CALL,
+        lambda: ENDED,
         lambda: MONITORS,
         lambda: MODEL_ROLES,
         lambda: ENDPOINTS,
@@ -359,13 +533,18 @@ def _handler(*, failed: bool) -> Handler:
         ("/in-flight", IN_FLIGHT),
         ("/calls", CALLS),
         ("/decisions", DECISIONS),
+        ("/sessions", SESSIONS),
+        ("/session?number=2", ONE_SESSION),
+        ("/sample?number=1", ONE_SAMPLE),
+        ("/call?number=2", ONE_CALL),
+        ("/calls/recent", ENDED),
         ("/monitors", MONITORS),
         ("/model-roles", MODEL_ROLES),
         ("/endpoints", ENDPOINTS),
     ],
 )
 async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) -> None:
-    app = Starlette(routes=_routes())
+    app = Starlette(routes=_api_routes())
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
     ) as client:
@@ -374,7 +553,7 @@ async def test_each_route_answers_what_it_is_given(path: str, given: BaseModel) 
     assert answered.status_code == 200
     assert answered.headers["cache-control"] == "no-store"
     assert answered.json() == given.model_dump(mode="json")
-    assert ROUTES[path].model_validate(answered.json()) == given
+    assert ROUTES[path.partition("?")[0]].model_validate(answered.json()) == given
 
 
 def test_every_route_in_the_document_is_served_and_no_other() -> None:
@@ -664,6 +843,11 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             lambda: read_in_flight(handler),
             lambda window: CALLS,
             lambda: DECISIONS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
+            lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -723,6 +907,11 @@ async def test_the_calls_route_answers_for_the_window_asked(
             lambda: IN_FLIGHT,
             calls,
             lambda: DECISIONS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
+            lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -766,6 +955,11 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
             lambda: IN_FLIGHT,
             calls,
             lambda: DECISIONS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
+            lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -798,6 +992,11 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
             lambda: IN_FLIGHT,
             lambda window: read_calls(counts, window),
             lambda: DECISIONS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
+            lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -892,6 +1091,11 @@ async def test_the_decisions_route_answers_counts_and_nothing_else() -> None:
             lambda: IN_FLIGHT,
             lambda window: CALLS,
             lambda: read_decisions(counts),
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
+            lambda: ENDED,
             lambda: MONITORS,
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -949,6 +1153,11 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
             lambda: IN_FLIGHT,
             lambda window: CALLS,
             lambda: DECISIONS,
+            lambda: SESSIONS,
+            lambda number: ONE_SESSION,
+            lambda number: ONE_SAMPLE,
+            lambda number: ONE_CALL,
+            lambda: ENDED,
             lambda: read_monitors(counts),
             lambda: MODEL_ROLES,
             lambda: ENDPOINTS,
@@ -993,3 +1202,74 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
     assert set(row["last_failure"]) == {"exception", "at"}
     assert row["last_failure"]["exception"] == "ValueError"
     assert "secret" not in answered.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query", "asked_for"),
+    [
+        ("?number=7", [7]),
+        ("?number=007", [7]),
+        ("?other=1&number=12", [12]),
+        ("", None),
+        ("?number=", None),
+        ("?number=0", None),
+        ("?number=-1", None),
+        ("?number=1.0", None),
+        ("?number=+1", None),
+        ("?number=%201", None),
+        ("?number=seven", None),
+        ("?number=٧", None),
+        ("?number=" + "9" * 13, None),
+        ("?number=1&number=1", None),
+    ],
+)
+@pytest.mark.parametrize("route", ["session", "sample", "call"])
+async def test_a_numbered_route_answers_for_one_whole_number_and_refuses_the_rest(
+    query: str, asked_for: list[int] | None, route: str
+) -> None:
+    asked: list[int] = []
+
+    def session(number: int) -> SessionResponse:
+        asked.append(number)
+        return ONE_SESSION
+
+    def sample(number: int) -> SampleResponse:
+        asked.append(number)
+        return ONE_SAMPLE
+
+    def call(number: int) -> CallResponse:
+        asked.append(number)
+        return ONE_CALL
+
+    app = Starlette(
+        routes=api_routes(
+            lambda: STATUS,
+            CONFIGURATION,
+            lambda: IN_FLIGHT,
+            lambda window: CALLS,
+            lambda: DECISIONS,
+            lambda: SESSIONS,
+            session if route == "session" else lambda number: ONE_SESSION,
+            sample if route == "sample" else lambda number: ONE_SAMPLE,
+            call if route == "call" else lambda number: ONE_CALL,
+            lambda: ENDED,
+            lambda: MONITORS,
+            lambda: MODEL_ROLES,
+            lambda: ENDPOINTS,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        answered = await client.get(f"{API_PREFIX}/{route}{query}")
+
+    assert answered.headers["cache-control"] == "no-store"
+    if asked_for is None:
+        assert (answered.status_code, asked) == (400, [])
+        # the refusal says whose number it is, and repeats nothing it was sent
+        assert (
+            f"a {route}'s number" in ErrorResponse.model_validate(answered.json()).error
+        )
+    else:
+        assert (answered.status_code, asked) == (200, asked_for)

@@ -1,10 +1,11 @@
 import json
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote
 
 import anyio
@@ -15,16 +16,28 @@ from starlette.applications import Starlette
 from starlette.types import Message
 from uvicorn.config import LOGGING_CONFIG
 
+from inspect_sentinel import run_monitors
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import monitor
+from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._protocols import observe_only
-from inspect_sentinel._report import Observation
+from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._step import BeforeGenerate
-from inspect_sentinel._types import Monitor
-from inspect_sentinel.sidecar import Handler, Pass, SidecarHost, _serve, _ui
+from inspect_sentinel._types import Monitor, Protocol
+from inspect_sentinel.sidecar import (
+    Handler,
+    Pass,
+    Reply,
+    Request,
+    SidecarHost,
+    _serve,
+    _state,
+    _ui,
+)
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._host import RunHost
+from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
 from inspect_sentinel.sidecar._serve import _serve_all, _servers, apps
+from inspect_sentinel.sidecar._state import MemoryState
 from inspect_sentinel.sidecar._ui import built_app, ui_app
 from inspect_sentinel.sidecar._ui_auth import (
     COOKIE,
@@ -42,6 +55,8 @@ from tests._fakes import FakeHost
 from tests._http import Server
 from tests.sidecar._traffic import (
     asks_judge,
+    holding,
+    inspect_headers,
     message,
     reply,
     request,
@@ -88,9 +103,19 @@ API = [
     "/api/in-flight",
     "/api/calls",
     "/api/decisions",
+    "/api/sessions",
+    "/api/session?number=1",
+    "/api/calls/recent",
+    "/api/sample?number=1",
+    "/api/call?number=1",
     "/api/monitors",
     "/api/model-roles",
     "/api/endpoints",
+    "/api/tasks",
+    "/api/task?number=1",
+    "/api/task/sample?task=1&number=1",
+    "/api/eval-task?number=1",
+    "/api/eval-task/sample?task=1&number=1",
 ]
 
 
@@ -158,7 +183,9 @@ async def _raw(
     headers: dict[str, str] | None = None,
     hosts: Sequence[bytes] = (b"sidecar",),
 ) -> tuple[int, dict[str, str], bytes]:
-    # as a server sends it: `path` percent-decoded but not normalised, `raw_path` as received
+    # as a server sends it: `path` percent-decoded but not normalised, `raw_path`
+    # as received, and what follows a `?` apart from both
+    raw_path, _, query = raw_path.partition(b"?")
     scope: dict[str, Any] = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -167,7 +194,7 @@ async def _raw(
         "scheme": "http",
         "path": unquote(raw_path.decode("ascii")),
         "raw_path": raw_path,
-        "query_string": b"",
+        "query_string": query,
         "root_path": "",
         "headers": [(b"host", host) for host in hosts]
         + [(k.encode(), v.encode()) for k, v in (headers or {}).items()],
@@ -703,6 +730,11 @@ _PATHS = [
     ("GET", "/api/in-flight"),
     ("GET", "/api/calls"),
     ("GET", "/api/decisions"),
+    ("GET", "/api/sessions"),
+    ("GET", "/api/session?number=1"),
+    ("GET", "/api/sample?number=1"),
+    ("GET", "/api/call?number=1"),
+    ("GET", "/api/calls/recent"),
     ("GET", "/api/monitors"),
     ("GET", "/api/model-roles"),
     ("GET", "/api/endpoints"),
@@ -1382,6 +1414,32 @@ async def test_the_ui_counts_the_judge_model_calls_made_once_it_is_built(
 
 
 @pytest.mark.anyio
+async def test_a_model_named_with_a_url_is_counted_without_its_credentials(
+    tmp_path: Path,
+) -> None:
+    named = "mockllm/https://user:url-secret@files.example/f/other?t=url-secret"
+    app = ui_app(
+        Handler(weather_rule(), host=SidecarHost({"grader": named})),
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = await client.get("/api/model-roles", headers=SIGNED_IN)
+
+    assert answered.status_code == 200
+    assert "url-secret" not in answered.text
+    (row,) = answered.json()["roles"]
+    assert row["model"] == "mockllm/https://files.example/other"
+
+
+@pytest.mark.anyio
 async def test_the_ui_counts_no_judge_model_call_of_another_host(
     tmp_path: Path,
 ) -> None:
@@ -1471,3 +1529,229 @@ async def test_the_ui_counts_no_call_to_an_endpoint_of_another_host(
 
     assert answered.status_code == 200
     assert answered.json() == {"since": "2026-01-02T03:04:05Z", "endpoints": None}
+
+
+@pytest.mark.anyio
+async def test_every_answer_that_gives_a_number_began_at_one_instant(
+    open_app: Starlette,
+) -> None:
+    # a server that started again numbers from 1 again, and the app tells it by
+    # the `since` of any one of these: so they must all be the same
+    async with _client(open_app, base_url=LOCAL) as client:
+        since = {
+            path: (await client.get(path)).json()["since"]
+            for path in (
+                "/api/sessions",
+                "/api/session?number=1",
+                "/api/calls/recent",
+                "/api/sample?number=1",
+                "/api/call?number=1",
+                "/api/tasks",
+                "/api/task?number=1",
+                "/api/task/sample?task=1&number=1",
+                "/api/eval-task?number=1",
+                "/api/eval-task/sample?task=1&number=1",
+            )
+        }
+
+    assert len(set(since.values())) == 1, since
+
+
+TENANT = "tenant_the_request_named"
+
+
+@protocol
+def _names_by_request(checks: Monitor) -> Protocol:
+    # runs its monitor under a name the request chose
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert context.proxy is not None
+        named = {context.proxy.headers["x-tenant"]: checks}
+        await run_monitors(named, context, step)
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_the_ui_names_only_what_the_configured_sentinel_has(
+    tmp_path: Path,
+) -> None:
+    handler = Handler(_names_by_request(_scores()))
+    app = ui_app(
+        handler,
+        token=TOKEN,
+        listen=lambda: "127.0.0.1:8901",
+        secure=False,
+        configuration=CONFIGURATION,
+        dist=_dist(tmp_path),
+    )
+    sent = replace(request("a"), headers={"x-tenant": TENANT})
+    assert await handler.request(sent) == Pass()
+    await handler.reply(reply(message(weather("Paris")), id="a"))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://sidecar",
+    ) as client:
+        answered = [
+            await client.get(path, headers=SIGNED_IN)
+            for path in ["/api/call?number=1", "/api/calls/recent", "/api/monitors"]
+        ]
+
+    assert [each.status_code for each in answered] == [200, 200, 200]
+    (step, *_) = answered[0].json()["steps"]
+    assert (step["decided_by"], step["monitors"]) == ("_names_by_request", [])
+    # the score of a monitor that isn't a configured one is never read
+    assert answered[0].json()["call"]["top_score"] is None
+    assert all(TENANT not in each.text for each in answered)
+
+
+class _StateClock:
+    now = 0.0
+
+    @classmethod
+    def monotonic(cls) -> float:
+        return cls.now
+
+
+def _kept(state: MemoryState) -> dict[str, object]:
+    # All that the state keeps, by where it keeps it: each key and when it was
+    # last used, in the order kept, and what is pinned. Of the requests
+    # awaiting a reply only those not yet past their expiry: they are never
+    # pinned, so one past it is gone to every reader whenever it is dropped.
+    now = _StateClock.now
+    kept: dict[str, object] = {}
+    for name, store in vars(state).items():
+        if isinstance(store, _state._Expiring):
+            store = cast("_state._Expiring[object]", store)
+            entries = [
+                (key, used)
+                for key, (used, _) in store._kept.items()
+                if name != "_held" or now - used < store._expiry
+            ]
+            kept[name] = (entries, dict(store._pinned))
+    kept["runs"] = [
+        (key, run.attempt_number, run.refusal, run.closed)
+        for store in (state._runs, state._ended)
+        for key, (_, run) in store._kept.items()
+    ]
+    kept["tasks"] = (
+        [
+            (
+                key,
+                used,
+                expiry,
+                sorted(map(str, task.sample_ids)),
+                sorted(map(str, task.samples)),
+                {str(id): sorted(runs) for id, runs in task.runs.items()},
+                sorted(map(str, task.freed)),
+                sorted(map(str, task.until_expiry)),
+                (task.changed, task.held, task.in_progress),
+            )
+            for key, (used, expiry, task) in state._tasks.items()
+        ],
+        dict(state._pinned_tasks),
+    )
+    return kept
+
+
+async def _judged(
+    tmp_path: Path, *, ui: bool
+) -> list[tuple[object, dict[str, object]]]:
+    # One course of judging, by each answer of the handler and what its state
+    # keeps after each step. With the `ui`, every route of it is read after
+    # each step, as an open page reads them.
+    _StateClock.now = 0.0
+    state = MemoryState(expiry=10)
+    handler = await holding(Handler(weather_rule(action="terminate"), state=state))
+    client: httpx.AsyncClient | None = None
+    if ui:
+        app = ui_app(
+            handler,
+            token=TOKEN,
+            listen=lambda: "127.0.0.1:8901",
+            secure=False,
+            configuration=CONFIGURATION,
+            dist=_dist(tmp_path),
+        )
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+        )
+
+    def sent(id: str, sample: str, attempt: int = 1) -> Request:
+        headers = inspect_headers(
+            irid=f"irid-{id}",
+            sample_uuid=sample,
+            sample_id=sample,
+            attempt=f"attempt_{attempt}",
+            attempt_number=attempt,
+        )
+        return replace(request(id), headers=headers)
+
+    def answered(id: str, city: str = "Paris") -> Reply:
+        return reply(message(weather(city)), id=id)
+
+    task = TaskRegistration.model_validate(
+        {
+            "task": "philadelphia",
+            "sample_ids": ["one", "two", "three", "four"],
+            "epochs": 2,
+        }
+    )
+    facts = SampleFacts(sample_id="one", sample_input="What is the weather?")
+    steps: list[tuple[float, Callable[[], Awaitable[object]]]] = [
+        (0, lambda: handler.register_task("eval_789", task)),
+        (
+            0,
+            lambda: handler.complete_registration(
+                "eval_789", "philadelphia", facts, "one"
+            ),
+        ),
+        (0, lambda: handler.request(sent("a", "one"))),
+        (0, lambda: handler.request(sent("idle", "three"))),
+        (1, lambda: handler.reply(answered("a"))),
+        (3, lambda: handler.request(sent("b", "two"))),
+        (3, lambda: handler.request(sent("c1", "four"))),
+        (3, lambda: handler.request(sent("c2", "four", 2))),
+        (6, lambda: handler.request(sent("d", "one", 2))),
+        # past the expiry of the third sample's run, which nothing named since
+        (11, lambda: handler.reply_not_judged("b", "cut_off")),
+        (11, lambda: handler.request(sent("c3", "four", 2))),
+        (12, lambda: handler.request(sent("late", "three"))),
+        (12, lambda: handler.reply(answered("d", "Tokyo"))),
+        (12, lambda: handler.request(sent("e", "one", 2))),
+        # which frees what the registration held of the sample
+        (13, lambda: handler.end_sample("one", "eval_789", "philadelphia")),
+        (13, lambda: handler.request(sent("f", "one", 3))),
+        (13, lambda: handler.reply(answered("c3"))),
+        (14, lambda: handler.end_sample("two", "eval_789")),
+        (40, lambda: handler.end_sample("three", "eval_789")),
+        (40, lambda: handler.request(sent("g", "four", 2))),
+    ]
+    course: list[tuple[object, dict[str, object]]] = []
+    for at, step in steps:
+        _StateClock.now = float(at)
+        course.append((await step(), _kept(state)))
+        if client is not None:
+            for path in API:
+                assert (await client.get(path, headers=SIGNED_IN)).status_code == 200
+    if client is not None:
+        await client.aclose()
+    return course
+
+
+@pytest.mark.anyio
+async def test_serving_the_ui_changes_no_answer_and_nothing_the_state_keeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_state, "time", _StateClock)
+
+    without = await _judged(tmp_path / "without", ui=False)
+    with_ui = await _judged(tmp_path / "with", ui=True)
+
+    assert with_ui == without
+    # and the course did reach the ends it is there for
+    answers = [type(answer).__name__ for answer, _ in without]
+    assert {"Pass", "Refuse"} <= set(answers)

@@ -288,6 +288,24 @@ async def test_the_most_specific_setting_of_a_call_wins(
     assert settings_of(config, *expected) == expected
 
 
+def test_a_roles_own_settings_are_read_as_given_without_the_shared_ones() -> None:
+    host = SidecarHost(
+        {
+            "monitor": "noting/judge",
+            "grader": ModelConfig(
+                model="noting/other",
+                config=GenerateConfig(timeout=30, max_connections=4),
+            ),
+        },
+        generate_config=GenerateConfig(max_retries=3),
+    )
+
+    assert {
+        name: settings.model_dump(exclude_none=True)
+        for name, settings in host.role_settings.items()
+    } == {"monitor": {}, "grader": {"timeout": 30, "max_connections": 4}}
+
+
 _UP_TO_300 = {
     "max_connections": None,
     "adaptive_connections": AdaptiveConcurrency(max=300),

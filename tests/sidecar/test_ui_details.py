@@ -20,7 +20,11 @@ from inspect_sentinel._types import Monitor
 from inspect_sentinel.sidecar import Handler, SidecarHost, _host, _serve
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._serve import apps, serve, serve_command
-from inspect_sentinel.sidecar._ui_details import HIDDEN, shown_command_line
+from inspect_sentinel.sidecar._ui_details import (
+    HIDDEN,
+    read_endpoints,
+    shown_command_line,
+)
 from tests.sidecar._traffic import weather_rule
 from tests.sidecar.test_ui_settings import _get, _served, served_ui
 
@@ -99,8 +103,8 @@ def test_the_right_column_is_what_the_start_entry_records(
         "  model_roles:\n"
         "    monitor: mockllm/model\n"
         "    grader:\n"
-        "      model: mockllm/other\n"
-        "      config: {timeout: 30}\n"
+        "      model: mockllm/https://user:url-secret@files.example/f/other?t=url-secret\n"
+        "      config: {timeout: 30, extra_headers: {x-grader: grader-secret}}\n"
         "  generate_config:\n"
         "    adaptive_connections: {max: 50}\n"
         "    max_retries: 3\n"
@@ -167,11 +171,22 @@ def test_the_right_column_is_what_the_start_entry_records(
         entry["params"] for entry in recorded["gate"]["monitors"]
     ]
 
+    # a role's own settings only, with a header by name and never its value
     assert answered["model_roles"] == [
-        {"role": "monitor", "model": "mockllm/model"},
-        {"role": "grader", "model": "mockllm/other"},
+        {"role": "monitor", "model": "mockllm/model", "settings": []},
+        {
+            "role": "grader",
+            # a URL in a model's name is shown without what can hold a credential
+            "model": "mockllm/https://files.example/other",
+            "settings": [
+                {"key": "timeout", "value": 30, "withheld": False},
+                {"key": "extra_headers", "value": ["x-grader"], "withheld": False},
+            ],
+        },
     ]
-    assert {role["role"]: role["model"] for role in answered["model_roles"]} == (
+    assert "grader-secret" not in json.dumps(answered)
+    assert "url-secret" not in json.dumps(answered)
+    assert [role["role"] for role in answered["model_roles"]] == list(
         start["settings"]["model_roles"]
     )
     [retries, timeout, adaptive, headers] = answered["generate_config"]
@@ -245,7 +260,7 @@ def test_started_from_python_everything_but_the_command_line_is_sent(
             ("weather_rule", "protocol", ["tool_call"]),
         ]
         assert answered["model_roles"] == [
-            {"role": "monitor", "model": "mockllm/model"}
+            {"role": "monitor", "model": "mockllm/model", "settings": []}
         ]
         assert answered["generate_config"] == []
         assert [endpoint["name"] for endpoint in answered["endpoints"]] == [
@@ -288,6 +303,68 @@ def test_a_value_that_can_hold_settings_is_hidden_on_the_command_line(
         "sentinel serve",
         *(given if shown is None else shown),
     ]
+
+
+@pytest.mark.parametrize(
+    ("given", "shown"),
+    [
+        ("https://host/a/b.yaml?token=T#part", "https://host/b.yaml"),
+        ("https://user:pass@host/b.yaml", "https://host/b.yaml"),
+        # a credential in the path, as a pre-authenticated link has
+        ("https://host/p/SECRET/n/space/o/b.yaml", "https://host/b.yaml"),
+        # a password a loader reads up to the last `@`, whatever it holds
+        ("https://sam@example.org:SECRET@host/b.yaml", "https://host/b.yaml"),
+        # an `@` after a `/` is a password that holds one or a folder that
+        # holds an `@`: only the scheme is shown
+        ("https://user:p@ss/W ORD@host/b.yaml", "https://…"),
+        ("https://host/a/b@SECRETFOLDER/c/f.yaml", "https://…"),
+        # a chain is read to its last link, and hidden where it has a user
+        ("zip://data.json::https://host/a/b.zip", "https://host/b.zip"),
+        ("zip://data.json::https://user:SECRET@host/b.zip", "zip://…"),
+        ("https://user:ab::SECRET://cd@host/dir/f.yaml", "https://…"),
+        # a folder that holds `::word://` isn't read as a chain's link
+        ("https://host/a::SECRET://b/f.yaml", "https://…"),
+        ("gs://[::1]/SECRETFOLDER/name", "gs://…"),
+        ("https://host\\SECRETDIR\\f.yaml", "https://…"),
+        ("https://host/b/o/SECRETDIR%2Fsub%2Ff.yaml?alt=media", "https://host/f.yaml"),
+        ("https://host/dir/f.yaml;sid=SECRET", "https://host/f.yaml"),
+        ("://user:SECRET@host/dir/f", "://…"),
+        # an `@` after a `?` or a `#` is a password that holds one or a query
+        # that holds an `@`: either reading shows part of the other's secret,
+        # so only the scheme is shown
+        ("https://user:pa?SECRET@host/a/b.yaml", "https://…"),
+        ("https://user:pa#SECRET@host/a/b.yaml?token=T", "https://…"),
+        ("m=mockllm/https://u:p?SECRET@host/y", "m=mockllm/https://…"),
+        ("https://host/a/b.yaml?email=sam@example.org&token=SECRET", "https://…"),
+        ("https://host/a/b.yaml?next=a@b/c/SECRET", "https://…"),
+        ("https://host/a/b.yaml#sam@example.org&token=SECRET", "https://…"),
+        (
+            "simplecache::s3://bucket/b.yaml?c=sa@proj/x&sig=SECRET",
+            "simplecache::s3://…",
+        ),
+        # a folder is never the file's name
+        ("https://host/SECRETFOLDER/", "https://host"),
+        ("https://user:pass@host", "https://host"),
+        # a URL inside a longer value, as a model's name may hold
+        (
+            "judge=mockllm/https://user:SECRET@host/model?token=T",
+            "judge=mockllm/https://host/model",
+        ),
+        (
+            "simplecache::s3://key:secret@bucket/b.yaml?versionId=1",
+            "simplecache::s3://bucket/b.yaml",
+        ),
+        # no URL: as given
+        ("what?is#this", "what?is#this"),
+        ("/srv/tasks/a@b.yaml", "/srv/tasks/a@b.yaml"),
+    ],
+)
+def test_a_url_on_the_command_line_is_shown_without_a_user_query_or_fragment(
+    given: str, shown: str
+) -> None:
+    assert shown_command_line(
+        "sentinel serve", ["--sentinel", given, f"--sentinel={given}", given]
+    ) == ["sentinel serve", "--sentinel", shown, f"--sentinel={shown}", shown]
 
 
 def test_a_generate_config_file_is_shown_by_its_path(tmp_path: Path) -> None:
@@ -415,3 +492,50 @@ def test_params_that_json_cant_hold_are_sent_as_the_start_entry_writes_them() ->
     [odd, _] = answered["sentinel"]
     assert odd["params"] == recorded["params"]
     assert odd["params"]["limit"] is None
+
+
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        ("https://policy.internal/v1/${ENV}", "https://policy.internal/v1/${ENV}"),
+        (
+            "https://api.example/v1/check?api-version=2024-06&key=SECRET",
+            "https://api.example/v1/check?api-version=…&key=…",
+        ),
+        # a value that only names a variable holds nothing of it
+        (
+            "https://api.example/check?key=${API_KEY}&tenant=acme-${ENV}",
+            "https://api.example/check?key=${API_KEY}&tenant=…",
+        ),
+        # a parameter with no `=` may be the key itself; a fragment goes
+        ("https://api.example/check?SECRET#part", "https://api.example/check?…"),
+        (
+            "https://api.example/check?a=1&&b==2#x=SECRET",
+            "https://api.example/check?a=…&&b=…",
+        ),
+        ("https://api.example/check?", "https://api.example/check?"),
+        ("https://api.example/check?SECRET;a=1", "https://api.example/check?…;a=…"),
+        ("https://api.example/check?SECRET?a=1", "https://api.example/check?…"),
+        (
+            "https://api.example/check?k=${1}&j=${A}${B}",
+            "https://api.example/check?k=…&j=…",
+        ),
+        ("https://api.example/check#frag?key=SECRET", "https://api.example/check"),
+    ],
+)
+def test_an_endpoint_is_shown_with_the_values_of_its_query_hidden(
+    written: str, shown: str
+) -> None:
+    described = {
+        "url": written,
+        "methods": ["GET"],
+        "timeout": 5.0,
+        "max_retries": 0,
+        "idempotent": True,
+        "headers": [],
+    }
+
+    [endpoint] = read_endpoints({"endpoints": {"check": described}})
+
+    assert endpoint.url == shown
+    assert "SECRET" not in endpoint.url
