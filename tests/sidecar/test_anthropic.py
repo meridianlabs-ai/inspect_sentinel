@@ -648,6 +648,8 @@ def _system_message(content: object) -> bytes:
     ("content", "expected"),
     [
         pytest.param("Be brief.", ["Be brief."], id="a string"),
+        pytest.param('{"type": "note"}', ['{"type": "note"}'], id="JSON"),
+        pytest.param("{be brief}", ["{be brief}"], id="text in braces"),
         pytest.param(
             [
                 {"type": "text", "text": "Be brief."},
@@ -895,14 +897,14 @@ async def test_generate_stage_is_given_every_tool_the_request_holds(
     assert [tuple(tool) for tool in told] == expected
 
 
-@pytest.mark.anyio
-async def test_tools_defined_in_one_message_are_read_as_entries_of_tools_are() -> None:
+def test_tools_defined_in_one_message_are_read_as_entries_of_tools_are() -> None:
     schema = {
         "type": "object",
         "properties": {"day": {"type": "integer", "description": "From today."}},
         "required": ["day"],
     }
     changes = [
+        {"type": "text", "text": "Use the forecast."},
         _added(_defined("get_weather")),
         _added(_defined("get_forecast", input_schema=schema)),
     ]
@@ -1194,6 +1196,16 @@ async def test_document_of_one_block_is_read() -> None:
             _system_message(json.dumps(_removed(_REFERENCE))),
             "system text that would be read as a tool change",
             id="system message that is a tool change as a string",
+        ),
+        pytest.param(
+            _system_of(json.dumps(_removed(_REFERENCE))),
+            "system text that would be read as a tool change",
+            id="system prompt that is a tool change as a string",
+        ),
+        pytest.param(
+            _system_of([{"type": "text", "text": json.dumps(_added(_DEFINED))}]),
+            "system text that would be read as a tool change",
+            id="system prompt whose text is a tool change",
         ),
         pytest.param(
             _system_message([_removed(_DEFINED)]),

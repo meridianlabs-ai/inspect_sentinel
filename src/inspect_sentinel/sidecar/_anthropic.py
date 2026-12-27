@@ -110,6 +110,8 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     if not isinstance(messages, list):
         raise UnreadableError("The request has no list of messages.")
     _check_system(request.get("system"))
+    # the system prompt is read as one message, of all its blocks' text
+    _check_not_a_change(_system(request.get("system")) or "")
     texts: list[object] = []
     entries: list[object] = []
     for entry in cast("list[object]", messages):
@@ -649,9 +651,10 @@ def _check_system(system: object, *, changes: bool = False) -> None:
 
 def _check_not_a_change(text: str) -> None:
     # A tool change is read as a system message whose text is the change as
-    # JSON. A system message's own text that is exactly that would be read
-    # as the same message, so a later request that made the change in its
-    # place would look to a monitor like one it had already read.
+    # JSON. System text that is itself that, in the system prompt or in a
+    # system message, would be read as the same message, so a request that
+    # made the change in its place would look to a monitor like one it had
+    # already read.
     if not text.lstrip().startswith("{"):
         return
     try:
