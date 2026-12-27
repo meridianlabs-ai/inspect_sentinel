@@ -858,7 +858,7 @@ class SeenSample(BaseModel):
     """When a call of it last ended."""
 
     state: Literal["open", "terminated", "finished"]
-    """`terminated` while the latest of its calls to end was ended by the sentinel; `finished` once the eval ended the sample; otherwise `open`."""
+    """`terminated` where the sentinel ended the latest attempt at it, whether or not the eval ended the sample after; otherwise `finished` once the eval ended the sample; otherwise `open`."""
 
 
 class EndedCall(BaseModel):
@@ -942,7 +942,7 @@ class EndedCall(BaseModel):
     """How many steps of the call the sentinel rejected, counting any past the 32 the call's page shows."""
 
     stopped_at: StageName | None
-    """The stage of the first step the sentinel rejected or ended the run at. None for a call with no such step."""
+    """The stage of the step the sentinel ended the run at, or else of the first step it rejected. None for a call with no such step."""
 
     decided_by: str | None
     """Who decided the step `stopped_at` names: the path of the first protocol that returned that decision, or its name for the sentinel's top protocol, which has no path. None with no such step, and where no protocol returned it."""

@@ -77,9 +77,20 @@ def supersedes(path: str, reported: Reported[Decision], kept: HumanDecision) -> 
         reported: The decision passed to `Recorder.superseded`.
         kept: A record `kept_human_decision()` returned at the same step.
     """
-    own = kept.decided.path
+    return withdraws(path, reported.report, kept.decided.path, kept.decided.report)
+
+
+def withdraws(path: str, superseded: Decision, own: str, recorded: Decision) -> bool:
+    """Whether a decision superseded at `path` withdraws `recorded`, a decision recorded at the same step at the path `own`: `recorded` has its action, and was made at `path` or passed up to it from a layer below. The one rule `supersedes()` and the health UI's record of who decided a step apply.
+
+    Args:
+        path: The path of the context passed to `Recorder.superseded`.
+        superseded: The decision passed to `Recorder.superseded`.
+        own: The path of the instance that returned `recorded`.
+        recorded: A decision recorded at the same step.
+    """
     above = path == "" or own == path or own.startswith(path + "/")
-    return above and kept.decided.report.action == reported.report.action
+    return above and recorded.action == superseded.action
 
 
 _HUMAN = registry_info(human).name

@@ -124,6 +124,9 @@ class RegisteredTask:
     freed: set[str | int] = field(default_factory=set[str | int])
     """The samples whose facts were freed, until the sample's registration is complete again. A sample whose facts never arrived is in neither this nor `samples`."""
 
+    changed: int = field(default=0, init=False)
+    """How many times the facts held of its samples changed: a sample's registration completed, or its facts freed. A reader that kept what it made of them tells by it that they are as they were."""
+
     _sample_of: dict[str, str | int] = field(default_factory=dict[str, str | int])
 
     def __post_init__(self) -> None:
@@ -187,6 +190,7 @@ class RegisteredTask:
             self.sample_ids.add(id)
             self.added.append(id)
         self.samples[id] = sample
+        self.changed += 1
         self.freed.discard(id)
         counted = self._counted(id, run)
         if counted is None:
@@ -236,6 +240,7 @@ class RegisteredTask:
             return True
         facts = self.samples.pop(id, None)
         if facts is not None:
+            self.changed += 1
             self.freed.add(id)
             self.held += _size(id) - _bytes(facts)
         return True

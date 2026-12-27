@@ -23,6 +23,10 @@ SESSION_DIGITS: Final = 8
 
 _HEX: Final = re.compile(r"[0-9a-f]+", re.ASCII)
 
+_MAX_INT_BITS: Final = 2**16
+# more bits than a whole number in a header's JSON can have, as Python reads
+# no more than 4,300 digits of one
+
 NamedBy = Literal["eval", "header", "opening"]
 """What tells a run apart: an Inspect eval named its sample; the caller named its session in the run header; or nothing named it, and it is known by how its conversation opens."""
 
@@ -146,7 +150,8 @@ class SeenSamples:
         # the samples an eval ended before any call of theirs was counted, by
         # the digest of their uuid and eval, the oldest making way
         self._ended_early: OrderedDict[str, None] = OrderedDict()
-        self._begun: OrderedDict[str, str] = OrderedDict()
+        # each run's latest sample, with the highest attempt of it that began
+        self._begun: OrderedDict[str, tuple[str, int]] = OrderedDict()
 
     @property
     def since(self) -> float:
@@ -227,7 +232,8 @@ class SeenSamples:
                 task=task_name(sample.task),
                 sample_id=_sample_id(sample.sample_id),
                 epoch=sample.epoch,
-                attempt=sample.attempt_number,
+                # a later attempt may have begun before any call ended
+                attempt=max(sample.attempt_number, self._attempt_begun(key)),
                 calls=0,
                 rejected=0,
                 terminated=0,
@@ -238,18 +244,20 @@ class SeenSamples:
                 state=_state(ended_early, False),
                 ended=ended_early,
             )
-        # what the sentinel did to an earlier attempt is not a later one's
-        sentinel_ended = (
-            kept.sentinel_ended if sample.attempt_number <= kept.attempt else False
-        )
-        # an earlier attempt's call that ends late says nothing of the latest,
-        # and neither does one its eval ended, or one that ends after the eval
-        # ended the sample: that one was refused because the sample had ended
-        if sample.attempt_number >= kept.attempt:
-            if outcome != "terminate":
-                sentinel_ended = False
-            elif not ended_by_eval and not kept.ended:
-                sentinel_ended = True
+        # whether the sentinel ended the sample at this call: not where its
+        # eval ended the call, or where it ends after the eval ended the
+        # sample, as that one was refused because the sample had ended
+        by_sentinel = outcome == "terminate" and not ended_by_eval and not kept.ended
+        if sample.attempt_number > kept.attempt:
+            # what the sentinel did to an earlier attempt is not a later one's
+            sentinel_ended = by_sentinel
+        elif sample.attempt_number == kept.attempt:
+            # only a later attempt takes the sentinel's ending away: a call of
+            # the same attempt sent before it can end in any way after it
+            sentinel_ended = kept.sentinel_ended or by_sentinel
+        else:
+            # an earlier attempt's call that ends late says nothing of the latest
+            sentinel_ended = kept.sentinel_ended
         self._kept[key] = replace(
             kept,
             # a session that made way and was kept again has a new number
@@ -278,7 +286,7 @@ class SeenSamples:
             del self._kept[key]
 
     def began(self, sample: InspectSample) -> None:
-        """Note the sample a run's latest call is of, so that the eval's end of the run is that sample's.
+        """Note the sample a run's latest call is of, so that the eval's end of the run is that sample's, and the highest attempt of it that began, so that its row shows that attempt whichever attempt's call ends first.
 
         A run id an eval used before for another sample has that sample's row still. No more are noted than rows are held, and nothing in it can raise.
 
@@ -287,7 +295,9 @@ class SeenSamples:
         """
         run = _run_digest(sample)
         key = _sample_key(sample)
-        self._begun[run] = key
+        # kept whether or not the sample has a row yet, so that the row a call
+        # of an earlier attempt makes shows the latest attempt
+        self._begun[run] = (key, max(sample.attempt_number, self._attempt_begun(key)))
         self._begun.move_to_end(run)
         if len(self._begun) > self._capacity:
             self._begun.popitem(last=False)
@@ -317,7 +327,8 @@ class SeenSamples:
             by_sentinel: Whether the sentinel had ended the sample before its eval did.
         """
         run = _digest_of(sample_uuid, eval_id)
-        key = self._begun.get(run)
+        begun = self._begun.get(run)
+        key = begun[0] if begun is not None else None
         early = key if key is not None else run
         if key is None:
             key = next((at for at in reversed(self._kept) if at.startswith(run)), None)
@@ -333,6 +344,12 @@ class SeenSamples:
         self._ended_early.move_to_end(early)
         if len(self._ended_early) > self._capacity:
             self._ended_early.popitem(last=False)
+
+    def _attempt_begun(self, key: str) -> int:
+        # the highest attempt of a sample that began, where its run's latest
+        # sample is still that one, and 0 otherwise
+        begun = self._begun.get(key.partition(":")[0])
+        return begun[1] if begun is not None and begun[0] == key else 0
 
     def read(self) -> list[SeenSample]:
         """The samples held, the one whose call ended latest first."""
@@ -430,11 +447,18 @@ def _digest_of(*parts: str | int) -> str:
     ).hexdigest()
 
 
-def _part(part: str | int) -> str | int:
-    # a whole number too long to print is told by its size and its last
-    # bits, so that no id or epoch makes a digest of it raise or take long
+def _part(part: str | int) -> str | int | dict[str, str | int]:
+    # a whole number too long to print is told by a digest of its bytes, so
+    # that no id or epoch makes a digest raise, and two numbers are never one
+    # sample. It is kept apart from any text an id can be, as no text is an
+    # object. One longer than any header's JSON can carry is told by its size
+    # and its last bits, so that none takes long
     if isinstance(part, int) and part.bit_length() > 4 * MAX_ID_DIGITS:
-        return f"int:{part.bit_length()}:{part % 2**256}"
+        bits = part.bit_length()
+        if bits > _MAX_INT_BITS:
+            return {"bits": bits, "last": part % 2**256}
+        whole = part.to_bytes(bits // 8 + 1, "big", signed=True)
+        return {"int": hashlib.sha256(whole).hexdigest()}
     return part
 
 

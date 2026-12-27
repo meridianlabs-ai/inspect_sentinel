@@ -1135,14 +1135,24 @@ def _ends_requests_for_good() -> Protocol:
 
 
 @pytest.mark.anyio
-async def test_the_protocol_whose_decision_stood_is_who_decided() -> None:
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(lambda: _ends_requests(), id="alone"),
+        # the decision of a protocol it runs, passed up, is withdrawn with it
+        pytest.param(lambda: concurrent({"leaf": _ends_requests()}), id="nested"),
+        pytest.param(
+            lambda: sequential({"inner": concurrent({"leaf": _ends_requests()})}),
+            id="nested twice",
+        ),
+    ],
+)
+async def test_the_protocol_whose_decision_stood_is_who_decided(
+    first: Callable[[], Protocol],
+) -> None:
     kept = _Kept(
         await holding(
-            Handler(
-                concurrent(
-                    {"first": _ends_requests(), "final": _ends_requests_for_good()}
-                )
-            )
+            Handler(concurrent({"first": first(), "final": _ends_requests_for_good()}))
         )
     )
     kept.serve()

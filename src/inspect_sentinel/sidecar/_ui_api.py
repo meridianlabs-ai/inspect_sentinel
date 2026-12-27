@@ -6,7 +6,7 @@ from typing import get_args
 
 from pydantic import BaseModel
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ._handler import Handler
@@ -75,6 +75,7 @@ from ._ui_tasks import (
     MAX_TOOLS,
     EvalTasks,
     FileTasks,
+    KeptPages,
     Once,
     bounded_text,
     browser_int,
@@ -738,13 +739,19 @@ def _number(given: str) -> int | None:
     return int(given) or None
 
 
+def _written(answer: BaseModel) -> bytes:
+    # an answer as `UiJson` sends it, to keep and send again
+    return wire_json(answer.model_dump(mode="json")).encode("utf-8")
+
+
 def _numbered(
-    read: Callable[[int], BaseModel], what: str, given_by: str
-) -> Callable[[Request], Awaitable[JSONResponse]]:
-    # a route that answers what is held under one number
+    read: Callable[[int], BaseModel | bytes], what: str, given_by: str
+) -> Callable[[Request], Awaitable[Response]]:
+    # a route that answers what is held under one number: an answer, or one
+    # kept as it is sent (`_written`)
     bad = _bad_number(what, given_by)
 
-    async def get(request: Request) -> JSONResponse:
+    async def get(request: Request) -> Response:
         given = request.query_params.getlist("number")
         # given twice is refused rather than one of them taken
         number = _number(given[0]) if len(given) == 1 else None
@@ -754,8 +761,15 @@ def _numbered(
                 status_code=400,
                 headers={"cache-control": "no-store"},
             )
+        answer = read(number)
+        if isinstance(answer, bytes):
+            return Response(
+                answer,
+                media_type=UiJson.media_type,
+                headers={"cache-control": "no-store"},
+            )
         return UiJson(
-            read(number).model_dump(mode="json"),
+            answer.model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
@@ -890,7 +904,7 @@ def task_routes(
 ) -> list[Route]:
     """The routes for the tasks the server holds: those registered beforehand, which don't change while the server runs, and those evals registered, as they are when asked.
 
-    What is shown of a task registered beforehand is made once and kept, so that asking again costs nothing however large the file made it: the rows of the list, each task's page as it is first asked for, and the latest samples asked for.
+    What is shown of a task registered beforehand is made once and kept, so that asking again costs nothing however large the file made it: the rows of the list, each task's page as it is first asked for, kept as it is sent, and the latest samples asked for. The page of a task an eval registered is kept as it is sent too (`KeptPages`), for as long as the server holds its registration with the facts of its samples unchanged, so that an open page, which asks every few seconds, takes no work that grows with the task's samples: the server answers the health UI where it judges calls.
 
     Args:
         tasks: The tasks registered beforehand.
@@ -899,16 +913,38 @@ def task_routes(
     """
     evals = EvalTasks()
     rows = file_rows(tasks)
-    # one for each task there is, at most: a number no task has is never kept
-    pages: dict[int, TaskDetail] = {}
+    # one for each task there is, at most, as it is sent: a number no task
+    # has is never kept
+    pages: dict[int, bytes] = {}
+    no_task = _written(TaskResponse(since=_at(since), task=None))
 
-    def page(number: int) -> TaskDetail | None:
+    def page(number: int) -> bytes:
         if number not in pages:
             made = file_task(tasks, number)
             if made is None:
-                return None
-            pages[number] = made
+                return no_task
+            pages[number] = _written(TaskResponse(since=_at(since), task=made))
         return pages[number]
+
+    eval_pages = KeptPages()
+
+    def held() -> list[tuple[int, KeptTask]]:
+        # the tasks evals registered, and no page kept of one that is gone
+        numbered = evals.read(live())
+        eval_pages.keep_only({number for number, _ in numbered})
+        return numbered
+
+    def eval_page(number: int) -> bytes:
+        numbered = held()
+        found = next((task for given, task in numbered if given == number), None)
+        if found is None:
+            return no_task
+        kept = [task for _, task in numbered]
+        return eval_pages.read(
+            number,
+            found.registered,
+            lambda: _written(read_eval_task(evals, kept, number, since)),
+        )
 
     @lru_cache(maxsize=_KEPT_SAMPLES)
     def sample_page(number: int, place: int) -> TaskSampleDetail | None:
@@ -929,8 +965,9 @@ def task_routes(
         )
 
     async def get_tasks(request: Request) -> JSONResponse:
+        kept = [task for _, task in held()]
         return UiJson(
-            read_tasks(tasks, evals, live(), since, files=rows).model_dump(mode="json"),
+            read_tasks(tasks, evals, kept, since, files=rows).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
@@ -960,21 +997,13 @@ def task_routes(
         Route(f"{API_PREFIX}/tasks", get_tasks, methods=["GET"]),
         Route(
             f"{API_PREFIX}/task",
-            _numbered(
-                lambda number: TaskResponse(since=_at(since), task=page(number)),
-                "task",
-                "/tasks",
-            ),
+            _numbered(page, "task", "/tasks"),
             methods=["GET"],
         ),
         Route(f"{API_PREFIX}/task/sample", sample_route(file_sample), methods=["GET"]),
         Route(
             f"{API_PREFIX}/eval-task",
-            _numbered(
-                lambda number: read_eval_task(evals, live(), number, since),
-                "task",
-                "/tasks",
-            ),
+            _numbered(eval_page, "task", "/tasks"),
             methods=["GET"],
         ),
         Route(

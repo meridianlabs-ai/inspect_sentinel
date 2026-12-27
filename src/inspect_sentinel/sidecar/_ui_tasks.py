@@ -4,7 +4,8 @@ import json
 import math
 import re
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Sized
 from typing import Any, Final, Generic, TypeVar, cast
 
 from inspect_ai.model import ChatMessage
@@ -73,7 +74,7 @@ MAX_DEPTH: Final = 64
 def bounded_text(value: object, most: int = MAX_TASK_NAME) -> str:
     """A value an eval or a tasks file gave, as no more than `most` characters of text, for any value that reaches an answer: a sample's id, a name, a metadata key.
 
-    It is decided from what costs nothing to ask before any text is made, so a value of any size takes a bounded time, and nothing makes it raise. A whole number of more than `most` digits is `[cannot be shown]`, told from its bits without printing it; so is anything else that holds more than `most` items, as a run of bytes, and anything that can't be printed.
+    It is decided from what costs nothing to ask before any text is made, so a value of any size takes a bounded time, and nothing makes it raise. A whole number of more than `most` characters is `[cannot be shown]` and never cut, as a number cut reads as another, and one far longer is told from its bits without printing it; so is anything else that holds more than `most` items, as a run of bytes, and anything that can't be printed.
     """
     if isinstance(value, str):
         return value[:most]
@@ -82,7 +83,10 @@ def bounded_text(value: object, most: int = MAX_TASK_NAME) -> str:
             # more bits than four a digit is more digits than `most`
             if value.bit_length() > 4 * most:
                 return _UNSHOWN
-        elif isinstance(value, Sized) and len(value) > most:
+            # a number is shown whole or not at all: cut, it is another number
+            digits = str(value)
+            return digits if len(digits) <= most else _UNSHOWN
+        if isinstance(value, Sized) and len(value) > most:
             return _UNSHOWN
         return str(value)[:most]
     except Exception:
@@ -218,6 +222,10 @@ def _key(key: object, budget: _Budget) -> str:
     elif isinstance(key, int) and not isinstance(key, bool):
         name = _number_text(key, budget) if abs(key) > MAX_BROWSER_INT else str(key)
     else:
+        if isinstance(key, Sized) and len(key) > budget.left:
+            # as a run of bytes, whose text is longer than it is: turned away
+            # before any of it is printed
+            raise _TooLarge
         name = str(key)
     budget.take(len(name) + 1)
     return name
@@ -559,3 +567,62 @@ class EvalTasks:
         ids = [*first, *added]
         self._ids[number] = (weakref.ref(registered), named, ids)
         return ids
+
+
+MAX_KEPT_PAGES: Final = 8
+"""The most pages of tasks evals registered that are kept made."""
+
+
+class KeptPages:
+    """The pages of the tasks evals registered, kept as they are sent, so that a page asked for again, as an open page is every few seconds, takes no work that grows with the task's samples.
+
+    A page is kept under its task's number for as long as the server holds the registration it was made from with the facts of its samples unchanged (`RegisteredTask.changed`), and is let go of as that registration is: it holds no registration in memory. No more than `capacity` are kept, the one asked for longest ago making way.
+    """
+
+    def __init__(self, capacity: int = MAX_KEPT_PAGES) -> None:
+        self._capacity = capacity
+        self._pages: OrderedDict[
+            int, tuple[weakref.ReferenceType[RegisteredTask], int, bytes]
+        ] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._pages)
+
+    def read(
+        self, number: int, registered: RegisteredTask, make: Callable[[], bytes]
+    ) -> bytes:
+        """The page of a task, made with `make` only where the one kept isn't of this registration as it is now.
+
+        Args:
+            number: The task's number.
+            registered: The task's registration, as the server holds it now.
+            make: Makes the page, as the bytes sent.
+        """
+        kept = self._pages.get(number)
+        if (
+            kept is not None
+            and kept[0]() is registered
+            and kept[1] == registered.changed
+        ):
+            self._pages.move_to_end(number)
+            return kept[2]
+        # read before the page is made, so that a change made meanwhile, were
+        # there ever one, makes it again
+        changed = registered.changed
+        page = make()
+
+        def gone(of: weakref.ReferenceType[RegisteredTask]) -> None:
+            now = self._pages.get(number)
+            if now is not None and now[0] is of:
+                del self._pages[number]
+
+        self._pages[number] = (weakref.ref(registered, gone), changed, page)
+        self._pages.move_to_end(number)
+        while len(self._pages) > self._capacity:
+            self._pages.popitem(last=False)
+        return page
+
+    def keep_only(self, numbers: Collection[int]) -> None:
+        """Let go of each page whose number isn't one of `numbers`, the numbers of the tasks the server holds now."""
+        for number in [number for number in self._pages if number not in numbers]:
+            del self._pages[number]

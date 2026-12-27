@@ -2,7 +2,6 @@ import gc
 import json
 import weakref
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,6 +19,7 @@ from inspect_ai.tool import ToolCall
 from pydantic import BaseModel
 from starlette.applications import Starlette
 
+from inspect_sentinel.sidecar import _state
 from inspect_sentinel.sidecar._handler import Handler
 from inspect_sentinel.sidecar._registration import (
     FileTask,
@@ -28,7 +28,7 @@ from inspect_sentinel.sidecar._registration import (
     TaskRegistration,
     read_tasks_folder,
 )
-from inspect_sentinel.sidecar._state import KeptTask
+from inspect_sentinel.sidecar._state import KeptTask, MemoryState
 from inspect_sentinel.sidecar._ui_api import (
     read_eval_task,
     read_eval_task_sample,
@@ -68,6 +68,7 @@ from inspect_sentinel.sidecar._ui_tasks import (
     MAX_TOOLS,
     EvalTasks,
     FileTasks,
+    KeptPages,
     bounded_text,
     browser_int,
     capped_int,
@@ -612,6 +613,108 @@ async def test_what_is_shown_of_a_file_task_is_made_once(
     assert made == ["metadata", "metadata"]
 
 
+@pytest.mark.anyio
+async def test_a_task_page_asked_for_again_is_answered_without_being_made_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_sentinel.sidecar import _ui_api
+
+    work: list[str] = []
+    preview, written = _ui_api.input_preview, _ui_api.wire_json
+
+    def previewed(sample: SampleFacts) -> Any:
+        work.append("preview")
+        return preview(sample)
+
+    def wrote(content: object) -> str:
+        work.append("written")
+        return written(content)
+
+    monkeypatch.setattr(_ui_api, "input_preview", previewed)
+    monkeypatch.setattr(_ui_api, "wire_json", wrote)
+    kept = _kept("eval-one", "weather", ["oslo", "rome", "lima"])
+    registered = kept.registered
+    for id in ["oslo", "rome"]:
+        registered.complete(_sample(id), f"run-{id}")
+    app = Starlette(routes=task_routes(_tasks(_task("audit", 2)), lambda: [kept]))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+
+        async def read(path: str) -> tuple[Any, list[str]]:
+            work.clear()
+            answered = await client.get(f"{API_PREFIX}/{path}?number=1")
+            assert answered.headers["cache-control"] == "no-store"
+            assert answered.headers["content-type"] == "application/json"
+            return answered.json()["task"], list(work)
+
+        file_first, file_work = await read("task")
+        file_again, file_none = await read("task")
+        first, made = await read("eval-task")
+        again, none = await read("eval-task")
+        # each change to what is held of the task's samples makes it again
+        registered.complete(_sample("lima", sample_input="another"), "run-lima")
+        added, added_work = await read("eval-task")
+        registered.end("run-oslo")
+        freed, freed_work = await read("eval-task")
+        registered.complete(_sample("cairo"), "run-cairo")
+        more, _ = await read("eval-task")
+        unchanged, last = await read("eval-task")
+
+    assert file_work == ["preview", "preview", "written"]
+    assert (file_again, file_none) == (file_first, [])
+    assert made == ["preview", "preview", "written"]
+    # asked again, unchanged: no sample is read and nothing is written
+    assert (again, none) == (first, [])
+    assert [sample["details"] for sample in first["samples"]] == [True, True, False]
+    assert added["samples"][2]["input"] == {"text": "another", "cut": False}
+    assert added_work == ["preview", "preview", "preview", "written"]
+    assert [sample["details"] for sample in freed["samples"]] == [False, True, True]
+    assert freed_work == ["preview", "preview", "written"]
+    assert [sample["sample_id"] for sample in more["samples"]][3:] == ["cairo"]
+    assert (unchanged, last) == (more, [])
+
+
+def test_a_page_is_kept_made_only_while_its_registration_is() -> None:
+    pages = KeptPages(capacity=2)
+    made: list[int] = []
+
+    def make(number: int) -> Callable[[], bytes]:
+        def page() -> bytes:
+            made.append(number)
+            return b"%d" % number
+
+        return page
+
+    held = {
+        number: _kept("eval-one", f"task-{number}", []).registered
+        for number in [1, 2, 3]
+    }
+    for number in [1, 2, 1, 2]:
+        assert pages.read(number, held[number], make(number)) == b"%d" % number
+    assert (made, len(pages)) == ([1, 2], 2)
+
+    # no more are kept than the most: the one asked for longest ago makes way
+    pages.read(1, held[1], make(1))
+    pages.read(3, held[3], make(3))
+    assert (made, len(pages)) == ([1, 2, 3], 2)
+    pages.read(2, held[2], make(2))
+    assert made == [1, 2, 3, 2]
+
+    # another registration under the number is read for itself
+    replaced = _kept("eval-one", "task-2", []).registered
+    pages.read(2, replaced, make(2))
+    assert made == [1, 2, 3, 2, 2]
+
+    # one the server no longer holds is let go of without being asked for
+    del held[3]
+    gc.collect()
+    assert len(pages) == 1
+    # and so is one whose number no task has any more
+    pages.keep_only({7})
+    assert len(pages) == 0
+
+
 def _kept(
     eval_id: str,
     task: str,
@@ -1003,18 +1106,38 @@ def test_a_samples_input_is_previewed_as_its_first_text(
     assert input_preview(_sample("one", sample_input=given)) == expected
 
 
-def test_a_registration_made_again_after_it_expired_has_a_new_number() -> None:
-    evals = EvalTasks()
-    first = _kept("eval-one", "weather", ["a"])
-    evals.read([first])
-    # the eval registers the task again: the same keeping, so the same number
-    again = KeptTask("eval-one", "weather", _kept("eval-one", "weather", []).registered)
-    # the registration expired and was made again, with no read between
-    later = replace(again, generation=1)
+@pytest.mark.anyio
+@pytest.mark.parametrize("read_between", [False, True])
+async def test_a_registration_made_again_after_it_expired_has_a_new_number(
+    monkeypatch: pytest.MonkeyPatch, read_between: bool
+) -> None:
+    now = [0.0]
 
-    assert [number for number, _ in evals.read([again])] == [1]
-    assert [number for number, _ in evals.read([later])] == [2]
-    assert evals.find(1, [later]) is None
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now[0]
+
+    monkeypatch.setattr(_state, "time", Clock)
+    state = MemoryState()
+    evals = EvalTasks()
+
+    async def register() -> list[int]:
+        facts = _kept("eval-one", "weather", []).registered
+        assert await state.register("eval-one", "weather", facts, 10.0, 5) == "kept"
+        return [number for number, _ in evals.read(state.kept_tasks())]
+
+    first = await register()
+    # the eval registers the task again: the same keeping, so the same number
+    again = await register()
+    # the registration expired and was made again
+    now[0] += 11.0
+    if read_between:
+        assert evals.read(state.kept_tasks()) == []
+    later = await register()
+
+    assert (first, again, later) == ([1], [1], [2])
+    assert evals.find(1, state.kept_tasks()) is None
 
 
 def test_a_sample_an_eval_adds_keeps_the_place_it_was_listed_at() -> None:
@@ -1369,6 +1492,11 @@ def test_a_value_is_made_text_without_printing_more_than_is_shown() -> None:
     assert bounded_text(long) == "[cannot be shown]"
     assert _CountedInt.printed == 0
     assert bounded_text(10**150) == str(10**150)
+    # a number of a few digits too many is withheld whole, never cut: cut, it
+    # would read as another number
+    assert bounded_text(10**199) == str(10**199)
+    assert bounded_text(10**200) == "[cannot be shown]"
+    assert bounded_text(-(10**199)) == "[cannot be shown]"
     assert bounded_text("a" * 500) == "a" * MAX_TASK_NAME
     assert bounded_text(b"x" * 1_000_000) == "[cannot be shown]"
     assert bounded_text(7) == "7"
@@ -1456,6 +1584,24 @@ def test_bytes_too_long_to_show_are_not_printed() -> None:
         __repr__ = __str__
 
     entries, total = metadata_entries({"blob": Counted(b"x" * 1_050_000), "after": 1})
+
+    assert (entries, total, printed) == ([], 2, 0)
+
+
+def test_a_key_of_bytes_too_long_to_show_is_not_printed() -> None:
+    printed = 0
+
+    class Counted(bytes):
+        def __str__(self) -> str:
+            nonlocal printed
+            printed += 1
+            return super().__str__()
+
+        __repr__ = __str__
+
+    # as a YAML file's binary key, in a mapping inside the metadata
+    nested = {"inner": {Counted(b"x" * 1_050_000): 1}, "after": 1}
+    entries, total = metadata_entries(nested)
 
     assert (entries, total, printed) == ([], 2, 0)
 

@@ -101,16 +101,37 @@ def test_a_terminate_no_protocol_returned_names_no_decider() -> None:
     assert decided_by is None
 
 
-def test_a_superseded_decision_is_not_the_decider() -> None:
+@pytest.mark.parametrize(
+    ("superseded", "action", "decided"),
+    [
+        # a decision passed up through the superseded layer went with it
+        ("first", "reject", "second"),
+        # the sentinel's top protocol, at the empty path, is above them all
+        ("", "reject", None),
+        # one of another action was no copy of the superseded one, and stood
+        ("first", "terminate", "first/leaf"),
+        # a path that only starts with the same letters is another protocol's
+        ("fir", "reject", "first/leaf"),
+        ("first/leaf/deeper", "reject", "first/leaf"),
+    ],
+)
+def test_a_superseded_decision_and_those_passed_up_to_it_are_not_the_decider(
+    superseded: str, action: str, decided: str | None
+) -> None:
+    withdrawn = Decision.reject("a") if action == "reject" else Decision.terminate("a")
     decided_by, _, _ = step_reports(
         "reject",
         [
-            _decision("first", Decision.reject("a"), kind="superseded"),
+            # as the runner records them: each decision as it is returned, and
+            # then that another's final decision took its place
+            _decision("first/leaf", Decision.reject("a")),
+            _decision("first", Decision.reject("a")),
+            _decision(superseded, withdrawn, kind="superseded"),
             _decision("second", Decision.reject("b")),
         ],
     )
 
-    assert decided_by == "second"
+    assert decided_by == decided
 
 
 def test_a_score_that_is_no_number_is_none() -> None:
