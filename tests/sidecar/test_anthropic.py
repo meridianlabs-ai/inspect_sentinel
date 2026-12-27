@@ -26,6 +26,7 @@ from inspect_sentinel.sidecar import (
     read_reply,
     read_request,
 )
+from inspect_sentinel.sidecar._anthropic import settled
 from inspect_sentinel.sidecar._wire import offered
 from tests.sidecar._traffic import (
     JSON,
@@ -698,6 +699,10 @@ def _named(name: str, **fields: Any) -> dict[str, Any]:
     return _WEATHER_TOOL | {"name": name} | fields
 
 
+def _enum(value: object) -> dict[str, Any]:
+    return {"type": "object", "properties": {"sunny": {"enum": [value]}}}
+
+
 def _referenced(name: str) -> dict[str, Any]:
     return {"type": "tool_reference", "name": name}
 
@@ -717,7 +722,9 @@ async def test_a_system_messages_tool_changes_are_read_where_they_are() -> None:
             [
                 {"type": "text", "text": "Use the forecast."},
                 _added(_defined("get_weather", **marked), **marked),
+                _added(_defined("get_time")),
                 _removed(_referenced("file_report"), **marked),
+                _added(_referenced("file_report")),
                 {"type": "text", "text": "Be brief."},
             ]
         ),
@@ -725,11 +732,38 @@ async def test_a_system_messages_tool_changes_are_read_where_they_are() -> None:
 
     system = [m.text for m in messages if isinstance(m, ChatMessageSystem)]
     assert system[0] == "Use the forecast."
-    assert [json.loads(text) for text in system[1:3]] == [
-        _added(_DEFINED),
+    assert [json.loads(text) for text in system[1:5]] == [
+        _added(_defined("get_weather")),
+        _added(_defined("get_time")),
         _removed(_referenced("file_report")),
+        _added(_referenced("file_report")),
     ]
-    assert system[3] == "Be brief."
+    assert system[5] == "Be brief."
+
+
+@pytest.mark.anyio
+async def test_a_tool_change_reads_the_same_however_a_request_writes_it() -> None:
+    marked = {"cache_control": {"type": "ephemeral"}}
+    turned = dict(reversed(list(_named("get_weather", description="Météo.").items())))
+    written = [
+        _added(_defined("get_weather", description="Météo.")),
+        _added({"definition": turned | marked, "type": "tool_definition"}, **marked),
+    ]
+
+    first, second = [
+        (await read_request("anthropic", _system_message([change])))[-1].text
+        for change in written
+    ]
+
+    assert first == second
+    assert "Météo." in first
+    # a later request is matched to a turn by its entries, without their marks
+    assert settled({"role": "system", "content": [written[1]]}) == settled(
+        {
+            "role": "system",
+            "content": [_added({"definition": turned, "type": "tool_definition"})],
+        }
+    )
 
 
 @protocol
@@ -762,13 +796,24 @@ def _reports_tools() -> Protocol:
         ),
         pytest.param(
             [_named("get_time")],
+            [_added(_defined("get_weather")), _added(_defined("get_date"))],
+            [("get_time", _SAID), ("get_weather", _SAID), ("get_date", _SAID)],
+            id="two tools defined in messages",
+        ),
+        # the request still holds each definition of a tool defined again
+        pytest.param(
+            [_named("get_time")],
             [
                 _added(_defined("get_weather")),
                 _added(_defined("get_weather", description="Tomorrow's.")),
                 _added(_defined("get_weather", description="Tomorrow's.")),
             ],
-            [("get_time", _SAID), ("get_weather", "Tomorrow's.")],
-            id="a tool defined again in a message is as it was last defined",
+            [
+                ("get_time", _SAID),
+                ("get_weather", _SAID),
+                ("get_weather", "Tomorrow's."),
+            ],
+            id="a tool defined again in a message is told as each definition",
         ),
         pytest.param(
             [_named("get_weather"), _named("get_time")],
@@ -785,6 +830,18 @@ def _reports_tools() -> Protocol:
             [_added(_defined("get_weather"))],
             [("get_weather", _SAID)],
             id="a declared tool defined again the same is told once",
+        ),
+        pytest.param(
+            [_named("get_weather", input_schema=_enum(True))],
+            [_added(_defined("get_weather", input_schema=_enum(1)))],
+            [("get_weather", _SAID), ("get_weather", _SAID)],
+            id="a tool defined again with 1 for true is another definition",
+        ),
+        pytest.param(
+            [_named("get_time"), _named("get_weather", defer_loading=True)],
+            [_added(_referenced("get_weather"))],
+            [("get_time", _SAID), ("get_weather", _SAID)],
+            id="a declared tool added by its name",
         ),
         # the request still holds a removed tool's definition
         pytest.param(

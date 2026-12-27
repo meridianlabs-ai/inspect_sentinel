@@ -143,14 +143,13 @@ def offered(
 
 
 def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
-    # The request's `tools`, and after them each tool its system messages
-    # define, as it was last defined there. A removal takes nothing out: the
-    # request still holds the tool's definition, and a later message or a
-    # compaction can offer it again, so a step is told of every tool the
-    # request holds rather than of fewer than the model may be offered. A
-    # tool of `tools` that a message defines again is listed as both, since
-    # the request holds both. The removals, and the order of it all, are read
-    # in the messages.
+    # The request's `tools`, and after them every tool its system messages
+    # define, each definition once. A removal takes nothing out, and neither
+    # does a later definition of the same name: the request still holds the
+    # earlier one, and a later message or a compaction can offer a removed
+    # tool again, so a step is told of every definition the request holds
+    # rather than of fewer tools than the model may be offered. Which are in
+    # effect, and in what order they changed, is read in the messages.
     messages: object = request.get("messages")
     changes = [
         cast("dict[str, Any]", block)
@@ -169,23 +168,33 @@ def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
     if declared is not None and not isinstance(declared, list):
         raise UnreadableError("The request's tools are not a list.")
     tools = list(cast("list[object]", declared or []))
-    defined: list[dict[str, Any]] = []
+    # told apart as JSON, where Python takes `true` and `1` for equal
+    held = {
+        _written(cast("dict[str, Any]", tool))
+        for tool in tools
+        if isinstance(tool, dict)
+    }
     for block in changes:
         name, definition = _changed(block)
         if definition is not None:
-            name = _name(definition)
-            defined = [
-                tool for tool in defined if name is None or _name(tool) != name
-            ] + [definition]
+            if _written(definition) not in held:
+                held.add(_written(definition))
+                tools.append(definition)
         elif block["type"] == "tool_addition" and not any(
-            _name(tool) == name for tool in [*tools, *defined]
+            _name(tool) == name for tool in tools
         ):
             # the API refuses it, and a provider that didn't would offer the
             # model a tool this request doesn't show
             raise UnreadableError(
                 f"The request adds a tool it doesn't declare: {name!r}."
             )
-    return {"tools": tools + [tool for tool in defined if tool not in tools]}
+    return {"tools": tools}
+
+
+def _written(value: dict[str, Any]) -> str:
+    # one writing of a tool or a tool change, whatever order its keys were
+    # sent in, and with its text as it is rather than escaped
+    return json.dumps(_unmarked(value), sort_keys=True, ensure_ascii=False)
 
 
 def _is_change(block: object) -> bool:
@@ -236,20 +245,26 @@ def _changes_as_text(message: dict[str, Any]) -> dict[str, Any]:
     # the others: a monitor then reads the change where the model is sent it,
     # with the name, description and schema of a tool it defines. The cache
     # marks are left out, which the model is not sent and which a client
-    # moves from one request to the next.
+    # moves from one request to the next, and the keys are written in one
+    # order, so that the same change reads the same in every request.
     content: object = message.get("content")
     if not isinstance(content, list):
         return message
     blocks: list[object] = []
     for block in cast("list[object]", content):
         if _is_change(block):
-            change = _unmarked(block)
-            _, definition = _changed(change)
-            if definition is not None:
-                change["tool"] = change["tool"] | {"definition": _unmarked(definition)}
-            block = {"type": "text", "text": json.dumps(change, ensure_ascii=False)}
+            block = {"type": "text", "text": _written(_settled_change(block))}
         blocks.append(block)
     return {**message, "content": blocks}
+
+
+def _settled_change(block: object) -> dict[str, Any]:
+    # a tool change without its cache mark, or its definition's
+    change = _unmarked(block)
+    _, definition = _changed(change)
+    if definition is not None:
+        change["tool"] = change["tool"] | {"definition": _unmarked(definition)}
+    return change
 
 
 def _unmarked(block: object) -> dict[str, Any]:
@@ -502,7 +517,25 @@ def settled(entry: object) -> object:
             else block
             for block in cast("list[object]", content)
         ]
+        if message.get("role") == "system":
+            # a tool a system message defines can hold a mark of its own
+            content = [
+                _unmarked_definition(block) for block in cast("list[object]", content)
+            ]
     return {**message, "content": content}
+
+
+def _unmarked_definition(block: object) -> object:
+    if not _is_change(block):
+        return block
+    change = cast("dict[str, Any]", block)
+    tool: object = change.get("tool")
+    if not isinstance(tool, dict):
+        return block
+    found = cast("dict[str, Any]", tool)
+    if not isinstance(found.get("definition"), dict):
+        return block
+    return change | {"tool": found | {"definition": _unmarked(found["definition"])}}
 
 
 def _kind(block: object) -> object:
