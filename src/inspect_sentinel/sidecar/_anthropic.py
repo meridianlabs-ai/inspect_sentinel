@@ -143,13 +143,15 @@ def offered(
 
 
 def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
-    # The request's `tools`, and after them every tool its system messages
-    # define, each definition once. A removal takes nothing out, and neither
-    # does a later definition of the same name: the request still holds the
-    # earlier one, and a later message or a compaction can offer a removed
-    # tool again, so a step is told of every definition the request holds
-    # rather than of fewer tools than the model may be offered. Which are in
-    # effect, and in what order they changed, is read in the messages.
+    # The request's `tools`, and after them each tool its system messages
+    # define, in the order they define them. Nothing is taken out or told
+    # once for twice: not a tool a message removes, nor an earlier definition
+    # of a tool defined again, nor one defined the same as another. The
+    # request still holds each of them, and a later message or a compaction
+    # can offer a removed tool again, so a step is told of every definition
+    # the request holds rather than of fewer tools than the model may be
+    # offered. Which are in effect, and in what order they changed, is read
+    # in the messages.
     messages: object = request.get("messages")
     changes = [
         cast("dict[str, Any]", block)
@@ -168,18 +170,10 @@ def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
     if declared is not None and not isinstance(declared, list):
         raise UnreadableError("The request's tools are not a list.")
     tools = list(cast("list[object]", declared or []))
-    # told apart as JSON, where Python takes `true` and `1` for equal
-    held = {
-        _written(cast("dict[str, Any]", tool))
-        for tool in tools
-        if isinstance(tool, dict)
-    }
     for block in changes:
         name, definition = _changed(block)
         if definition is not None:
-            if _written(definition) not in held:
-                held.add(_written(definition))
-                tools.append(definition)
+            tools.append(definition)
         elif block["type"] == "tool_addition" and not any(
             _name(tool) == name for tool in tools
         ):
@@ -192,9 +186,9 @@ def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _written(value: dict[str, Any]) -> str:
-    # one writing of a tool or a tool change, whatever order its keys were
-    # sent in, and with its text as it is rather than escaped
-    return json.dumps(_unmarked(value), sort_keys=True, ensure_ascii=False)
+    # one writing of a tool change, whatever order its keys were sent in,
+    # and with its text as it is rather than escaped
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
 def _is_change(block: object) -> bool:

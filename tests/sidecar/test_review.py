@@ -1573,6 +1573,22 @@ def _cached(
                     }
                 ],
             },
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "forecast",
+                                "input_schema": {"type": "object"},
+                                "cache_control": control,
+                            },
+                        },
+                    }
+                ],
+            },
         ],
     }
     return replace(_from_eval(id, "irid-2"), body=json.dumps(body).encode())

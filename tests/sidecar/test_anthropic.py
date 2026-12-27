@@ -699,10 +699,6 @@ def _named(name: str, **fields: Any) -> dict[str, Any]:
     return _WEATHER_TOOL | {"name": name} | fields
 
 
-def _enum(value: object) -> dict[str, Any]:
-    return {"type": "object", "properties": {"sunny": {"enum": [value]}}}
-
-
 def _referenced(name: str) -> dict[str, Any]:
     return {"type": "tool_reference", "name": name}
 
@@ -812,6 +808,7 @@ def _reports_tools() -> Protocol:
                 ("get_time", _SAID),
                 ("get_weather", _SAID),
                 ("get_weather", "Tomorrow's."),
+                ("get_weather", "Tomorrow's."),
             ],
             id="a tool defined again in a message is told as each definition",
         ),
@@ -824,18 +821,6 @@ def _reports_tools() -> Protocol:
                 ("get_weather", "Tomorrow's."),
             ],
             id="a declared tool defined again is told as both",
-        ),
-        pytest.param(
-            [_named("get_weather")],
-            [_added(_defined("get_weather"))],
-            [("get_weather", _SAID)],
-            id="a declared tool defined again the same is told once",
-        ),
-        pytest.param(
-            [_named("get_weather", input_schema=_enum(True))],
-            [_added(_defined("get_weather", input_schema=_enum(1)))],
-            [("get_weather", _SAID), ("get_weather", _SAID)],
-            id="a tool defined again with 1 for true is another definition",
         ),
         pytest.param(
             [_named("get_time"), _named("get_weather", defer_loading=True)],
@@ -891,6 +876,38 @@ async def test_generate_stage_is_given_every_tool_the_request_holds(
     [record] = records
     told = json.loads(cast(Any, record.detail).report.explanation)
     assert [tuple(tool) for tool in told] == expected
+
+
+@pytest.mark.anyio
+async def test_tools_defined_in_one_message_are_read_as_entries_of_tools_are() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"day": {"type": "integer", "description": "From today."}},
+        "required": ["day"],
+    }
+    changes = [
+        _added(_defined("get_weather")),
+        _added(_defined("get_forecast", input_schema=schema)),
+    ]
+    body = json.loads(_system_message(changes))
+
+    told = offered("anthropic", json.dumps(body).encode()).tools
+    declared = offered(
+        "anthropic",
+        json.dumps(
+            {
+                "messages": [],
+                "tools": [
+                    _named("get_weather"),
+                    _named("get_forecast", input_schema=schema),
+                ],
+            }
+        ).encode(),
+    ).tools
+
+    assert [tool.name for tool in told] == ["get_weather", "get_forecast"]
+    assert told == declared
+    assert told[1].parameters.properties["day"].description == "From today."
 
 
 _KEY = "sk-live-0123456789"
@@ -1125,6 +1142,21 @@ async def test_document_of_one_block_is_read() -> None:
             ),
             "tool_addition of a kind that would not be read: 'mcp_toolset_reference'",
             id="system message that adds an MCP server's tools",
+        ),
+        pytest.param(
+            _system_message(
+                [
+                    _removed(
+                        {
+                            "type": "mcp_tool_reference",
+                            "server_name": "calendar",
+                            "name": "get_weather",
+                        }
+                    )
+                ]
+            ),
+            "tool_removal of a kind that would not be read: 'mcp_tool_reference'",
+            id="system message that removes an MCP server's tool",
         ),
         pytest.param(
             _system_message([_removed(_DEFINED)]),
