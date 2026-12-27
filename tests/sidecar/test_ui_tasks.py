@@ -1531,6 +1531,17 @@ def test_metadata_nested_deep_is_answered_whatever_its_depth(depth: int) -> None
             "https://files.example/test.yaml",
             "test.yaml",
         ),
+        # or a `?` or a `#`, which doesn't begin the query there
+        (
+            "https://user:pa?ss@files.example/suite/test.yaml?sig=EXAMPLE",
+            "https://files.example/test.yaml",
+            "test.yaml",
+        ),
+        (
+            "simplecache::https://user:pa#ss@files.example/suite/test.yaml",
+            "https://files.example/test.yaml",
+            "test.yaml",
+        ),
         # a folder of the path may be a credential, as a link made to share
         (
             "https://storage.example/p/SECRET/n/ns/b/bucket/o/tasks.yaml",

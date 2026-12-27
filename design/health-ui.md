@@ -523,7 +523,7 @@ The server's fixed word for why a call was not judged is shown in ordinary words
 | Server's `reason` | Shown |
 |---|---|
 | `unreadable` | request or reply unreadable |
-| `unregistered` | eval didn't register the sample |
+| `unregistered` | request not from a registered sample |
 | `judging_timeout` | judging timed out |
 | `client_timeout` | client timed out |
 | `error` | sentinel error |
@@ -859,7 +859,7 @@ The page reads `GET /api/call?number=N`, served under the rules of every route h
 
 **Never sent.** Anything that was said: a message, a tool call or its id, name or arguments, a tool's result, an explanation or a monitor's reasoning, a reference, metadata, what the agent was told, an exception. A model's name, a header, an environment value, a token, a run's uuid, a file's path, a session's name. Every string in the answer is one of the server's own fixed words, a name from the configuration the operator wrote (a monitor's or a protocol's path, cut to 200 characters), or passed a shape check that prose can't pass.
 
-**Memory and cost.** Steps are kept only for the 500 calls held, and for calls in progress, and only while the UI is served. A try that is discarded because it joined another try's call is no call of its own, and what was noted of its steps is dropped as it is discarded. A call keeps its first 32 steps judged, each with its first 20 monitors; past those, a step is counted for the Decisions table and for the call's row in the Calls list and not noted, and `steps_begun` says how many there were. A call's notes make way with its row. The steps are most of what the health UI holds: at the very most 500 × 32 × 20 scores, 320,000 small values or some tens of megabytes, and that only if every call held judged 32 steps with 20 monitors reporting on each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. A monitor's path is one string shared by its scores. Noting a step is a few comparisons over what the runner recorded, with nothing awaited and no lock, and nothing in it can raise. Reading a call finds it among the 500.
+**Memory and cost.** Steps are kept only for the 500 calls held, and for calls in progress, and only while the UI is served. A try that is discarded because it joined another try's call is no call of its own, and what was noted of its steps is dropped as it is discarded. A call keeps its first 32 steps judged, each with its first 20 monitors; past those, a step is counted for the Decisions table and for the call's row in the Calls list and not noted, and `steps_begun` says how many there were. A call's notes make way with its row. The steps are most of what the health UI holds: at the very most 500 × 32 × 20 scores, 320,000 small values or some tens of megabytes, and that only if every call held judged 32 steps with 20 monitors reporting on each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. Noting a step is a few comparisons over what the runner recorded, with nothing awaited and no lock, and nothing in it can raise. Reading a call finds it among the 500.
 
 ### What the server does not hold today
 

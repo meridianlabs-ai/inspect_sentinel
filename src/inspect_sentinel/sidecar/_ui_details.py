@@ -111,8 +111,9 @@ def without_credentials(text: str) -> str:
     if found is None:
         return text
     # all after the last `@` is the host and path, as a loader reads it, so a
-    # password that holds an `@`, a `/` or a space goes with the user
-    rest = re.split(r"[?#]", text[found.end() :], maxsplit=1)[0].rpartition("@")[2]
+    # password that holds an `@`, a `/`, a `?`, a `#` or a space goes with the
+    # user. The query and the fragment are cut after that, not before
+    rest = re.split(r"[?#]", text[found.end() :].rpartition("@")[2], maxsplit=1)[0]
     host, _, path = rest.partition("/")
     name = path.rstrip("/").rpartition("/")[2]
     return (

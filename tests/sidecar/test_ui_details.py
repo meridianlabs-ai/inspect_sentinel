@@ -311,6 +311,9 @@ def test_a_value_that_can_hold_settings_is_hidden_on_the_command_line(
         # a password a loader reads up to the last `@`, whatever it holds
         ("https://sam@example.org:SECRET@host/b.yaml", "https://host/b.yaml"),
         ("https://user:p@ss/W ORD@host/b.yaml", "https://host/b.yaml"),
+        ("https://user:pa?ss@host/a/b.yaml", "https://host/b.yaml"),
+        ("https://user:pa#ss@host/a/b.yaml?token=T", "https://host/b.yaml"),
+        ("m=mockllm/https://u:p?x@host/y", "m=mockllm/https://host/y"),
         ("https://user:pass@host", "https://host"),
         # a URL inside a longer value, as a model's name may hold
         (

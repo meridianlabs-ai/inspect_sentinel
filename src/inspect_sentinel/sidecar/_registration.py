@@ -364,6 +364,12 @@ def _file_location(path: str | Path) -> str:
     text = str(path)
     if "://" not in text and "::" not in text:
         return os.path.abspath(path)
+    # all up to the last `@` is a user and password, whatever it holds (a
+    # `?` or a `#` too), and goes first, the scheme before it kept
+    before, at, after = text.rpartition("@")
+    scheme_end = before.rfind("://")
+    if at and scheme_end >= 0:
+        text = f"{before[: scheme_end + 3]}{after}"
     # all from the first `?` or `#` goes before the chain is read, as a
     # query may hold `::` too
     last = _CUT.split(text, maxsplit=1)[0].split("::")[-1]
