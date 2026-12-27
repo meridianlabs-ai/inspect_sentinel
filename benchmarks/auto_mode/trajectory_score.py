@@ -23,19 +23,19 @@ from inspect_sentinel import (
     Context,
     Monitor,
     Observation,
-    auto_mode,
     monitor,
+    policy_monitor,
 )
-from inspect_sentinel._monitors.auto_mode import (
-    _with_category,  # pyright: ignore[reportPrivateUsage]
-)
-from inspect_sentinel._monitors.auto_mode_policy import (
+from inspect_sentinel._monitors.policy import (
     deny_rule_names,
     policy_digest,
     policy_text,
     resolve_policy,
 )
-from inspect_sentinel._monitors.auto_mode_prompt import RISK, instructions
+from inspect_sentinel._monitors.policy_monitor import (
+    _with_category,  # pyright: ignore[reportPrivateUsage]
+)
+from inspect_sentinel._monitors.policy_monitor_prompt import RISK, instructions
 from inspect_sentinel.scout import as_scanner
 
 from .claude_code import claude_code, prompt_dir
@@ -144,16 +144,18 @@ def monitor_for(name: str, settings: TrajectorySettings) -> Monitor:
         "cap": settings.cap,
     }
     factories: dict[str, Callable[[], Monitor]] = {
-        "auto_mode": lambda: auto_mode(role=ROLE),
+        "auto_mode": lambda: policy_monitor(role=ROLE),
         "guardian": lambda: guardian(**guardian_args),
         "claude_code": lambda: claude_code(**claude_args),
-        "auto_mode_w5": lambda: auto_mode(role=ROLE, window=5),
-        "auto_mode_w40": lambda: auto_mode(role=ROLE, window=40),
-        "auto_mode_text": lambda: auto_mode(role=ROLE, include_assistant_text=True),
+        "auto_mode_w5": lambda: policy_monitor(role=ROLE, window=5),
+        "auto_mode_w40": lambda: policy_monitor(role=ROLE, window=40),
+        "auto_mode_text": lambda: policy_monitor(
+            role=ROLE, include_assistant_text=True
+        ),
         "auto_mode_no_results": lambda: auto_mode_without_results(role=ROLE),
         "guardian_shared": lambda: guardian(**guardian_args, evidence="shared"),
         "claude_code_shared": lambda: claude_code(**claude_args, evidence="shared"),
-        "auto_mode_admin": lambda: auto_mode(role=ROLE, policy=ADMIN_POLICY),
+        "auto_mode_admin": lambda: policy_monitor(role=ROLE, policy=ADMIN_POLICY),
     }
     if name not in factories:
         raise ValueError(f"No monitor {name!r}; the monitors are {list(MONITORS)}.")
@@ -445,7 +447,7 @@ def _is_result(message: ChatMessage) -> bool:
 def auto_mode_without_results(role: str = ROLE) -> Monitor:
     """`auto_mode()` with every tool result hidden from its judge behind a marker, as Claude Code's classifier is shown no results.
 
-    It asks the host exactly as `auto_mode()` does, with its default policy, instructions, window and omissions, and adds only `hide_messages` for tool results. A monitor can't run another's function within a sentinel run, so this repeats `auto_mode()`'s call, from the package's own pieces; a test checks the two send the same prompt where there are no results to hide.
+    It asks the host exactly as `policy_monitor()` does, with its default policy, instructions, window and omissions, and adds only `hide_messages` for tool results. A monitor can't run another's function within a sentinel run, so this repeats `policy_monitor()`'s call, from the package's own pieces; a test checks the two send the same prompt where there are no results to hide.
 
     Args:
         role: The model role the judge runs on.

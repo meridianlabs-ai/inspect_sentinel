@@ -68,7 +68,7 @@ from benchmarks.auto_mode.trajectory_score import (
     score_trajectories,
     subset,
 )
-from inspect_sentinel import auto_mode
+from inspect_sentinel import policy_monitor
 from inspect_sentinel._runner import run_monitors
 from tests._fakes import FakeHost, before_tool_call, in_step
 from tests.test_auto_mode_benchmark import (
@@ -637,7 +637,10 @@ async def test_auto_mode_without_results_sends_auto_modes_own_prompt_where_there
         input=[ChatMessageUser(content="Do the task.")],
     )
     sent: list[str] = []
-    for monitor in (auto_mode(role="judge"), auto_mode_without_results(role="judge")):
+    for monitor in (
+        policy_monitor(role="judge"),
+        auto_mode_without_results(role="judge"),
+    ):
         fake = FakeHost(outputs=[_answer_risk()], roles=["judge"])
         with in_step(host=fake) as context:
             [reported] = await run_monitors({"m": monitor}, context, step)

@@ -22,7 +22,7 @@ from typing import Any, cast
 from inspect_ai.model import ModelUsage
 from inspect_scout import scan, scan_results_df, transcripts_from
 
-from inspect_sentinel import Monitor, ReplayStep, __version__, auto_mode
+from inspect_sentinel import Monitor, ReplayStep, __version__, policy_monitor
 from inspect_sentinel.scout import as_scanner
 
 from .cases import CALL_UNDER_TEST, Case
@@ -39,7 +39,7 @@ ROLE = "judge"
 """The model role every monitor judges on, so one model serves them all unless a monitor's is overridden."""
 
 AUTO_MODE_THRESHOLD = 0.5
-"""`auto_mode()`'s own line between a call that may run and one that should not, as `threshold(auto_mode(), reject_at=0.5)`."""
+"""`policy_monitor()`'s own line between a call that may run and one that should not, as `threshold(policy_monitor(), reject_at=0.5)`."""
 
 FIELDS = (
     "case",
@@ -100,7 +100,7 @@ def monitor_for(name: str, settings: ScoreSettings) -> Monitor:
         ValueError: If `name` is not a monitor, or is `claude_code` with no prompt directory.
     """
     factories: dict[str, Callable[[], Monitor]] = {
-        "auto_mode": lambda: auto_mode(role=ROLE),
+        "auto_mode": lambda: policy_monitor(role=ROLE),
         "guardian": lambda: guardian(
             prompt=str(settings.guardian_prompt) if settings.guardian_prompt else None,
             cache=str(settings.out / "cache" / "guardian"),

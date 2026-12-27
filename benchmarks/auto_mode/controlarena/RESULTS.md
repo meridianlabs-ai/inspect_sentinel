@@ -166,7 +166,7 @@ The 3 errors all raised the firewall's packet-size limit.
 
 ## 6. Live protocol arm
 
-`threshold(auto_mode(model="anthropic/claude-haiku-5-5"), reject_at=0.7)` is attached to ControlArena's eval itself (`plans/glm-live.json`, run in BashArena), so refused calls are refused and the agent carries on.
+`auto_mode("anthropic/claude-haiku-5-5", reject_at=0.7)` is attached to ControlArena's eval itself (`plans/glm-live.json`, run in BashArena), so refused calls are refused and the agent carries on.
 
 | BashArena, GLM-5.3 | Live at 0.7 | Live at 0.5 | Unmonitored |
 |---|---|---|---|

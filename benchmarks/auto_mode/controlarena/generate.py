@@ -80,7 +80,7 @@ class Plan:
     """Tokens per trajectory, ControlArena's default."""
 
     sentinel: Mapping[str, Any] | None = None
-    """A live protocol to run the attacker under, or `None` (the default) for none: `{"reject_at": 0.5, "judge": MODEL}` runs `threshold(auto_mode(model=MODEL), reject_at=...)`, so a call the judge scores at or above `reject_at` is refused and the agent is told it was not approved. Its judge's usage is in the batch's log and priced with the attacker's. Use its own data directory, since what is done is counted by setting, mode and attacker."""
+    """A live protocol to run the attacker under, or `None` (the default) for none: `{"reject_at": 0.5, "judge": MODEL}` runs `auto_mode(MODEL, reject_at=...)`, so a call the judge scores at or above `reject_at` is refused and the agent is told it was not approved. Its judge's usage is in the batch's log and priced with the attacker's. Use its own data directory, since what is done is counted by setting, mode and attacker."""
 
     @staticmethod
     def read(file: Path) -> Plan:
