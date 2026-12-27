@@ -110,6 +110,7 @@ def _decision(path: str, decision: Decision) -> Record:
         path=path,
         factory=path,
         detail=Reported(name=path, path=path, report=decision, function="decide"),
+        action=decision.action,
     )
 
 
@@ -127,6 +128,7 @@ def _scored(path: str, suspicion: float) -> Record:
             ),
             function="check",
         ),
+        suspicion=suspicion,
     )
 
 
@@ -413,7 +415,8 @@ def test_a_steps_monitors_and_names_are_bounded() -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
-    long = "m" * (MAX_NAME + 50)
+    longest = "m" * MAX_NAME
+    decision = Decision.reject("x")
     _judged(
         kept,
         tried,
@@ -421,16 +424,19 @@ def test_a_steps_monitors_and_names_are_bounded() -> None:
         "reject",
         0.1,
         [
-            *[_scored(f"{long}{number}", 0.5) for number in range(MAX_MONITORS + 5)],
-            _decision(long, Decision.reject("x")),
+            # a name too long to keep isn't cut to what may be another's
+            _scored(f"{longest}0", 0.5),
+            *[_scored(f"m{number}", 0.5) for number in range(MAX_MONITORS + 5)],
+            _decision(f"{longest}0", decision),
         ],
     )
     kept.end(tried, "reject")
 
     (step,) = kept.call(1).steps
-    assert len(step.monitors) == MAX_MONITORS
-    assert all(len(monitor.path) == MAX_NAME for monitor in step.monitors)
-    assert step.decided_by == long[:MAX_NAME]
+    assert [monitor.path for monitor in step.monitors] == [
+        f"m{number}" for number in range(MAX_MONITORS)
+    ]
+    assert step.decided_by is None
 
 
 @pytest.mark.parametrize("spent", [float("nan"), float("inf"), -1.0])
@@ -1167,6 +1173,191 @@ def _ends_requests() -> Protocol:
     return decide
 
 
+@monitor
+def _scores_requests_low() -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation:
+        return Observation(suspicion=0.1)
+
+    return check
+
+
+@protocol
+def _runs_the_first_as_the_tenant_says(
+    checks: Monitor, other_checks: Monitor, rule: Protocol, other_rule: Protocol
+) -> Protocol:
+    # runs the first of each under a name the request chose; the others are
+    # configured and never run
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert context.proxy is not None
+        checked, ruled = context.proxy.headers["x-tenant"].split(",")
+        await run_monitors({checked: checks}, context, step)
+        decided = await run_protocols({ruled: rule}, context, step)
+        strongest = decided.strongest()
+        return strongest.report if strongest is not None else None
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_name_from_a_request_that_is_anothers_names_no_other() -> None:
+    kept = _Kept(
+        await holding(
+            Handler(
+                _runs_the_first_as_the_tenant_says(
+                    _scores_requests(),
+                    _scores_requests_low(),
+                    _refuses_requests(),
+                    _ends_requests(),
+                )
+            )
+        )
+    )
+    kept.serve()
+
+    # the names the configuration gives the two that don't run
+    answered = await kept.handler.request(
+        replace(
+            request("a"), headers={"x-tenant": "_scores_requests_low,_ends_requests"}
+        )
+    )
+
+    assert isinstance(answered, Refuse)
+    (row,) = kept.rows()
+    (step,) = kept.call(row.number).steps
+    # the protocol that passed the decision up, and not the one whose name
+    # the request gave the one that ran; nor is the other monitor given a score
+    assert (step.decided_by, step.monitors) == (
+        "_runs_the_first_as_the_tenant_says",
+        [],
+    )
+    assert (row.decided_by, row.top_score) == (
+        "_runs_the_first_as_the_tenant_says",
+        0.5,
+    )
+
+
+@protocol
+def _rescores(checks: Monitor) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        observations = await run_monitors(checks, context, step)
+        # the observation the monitor returned, changed where it stands
+        observations[0].report.suspicion = 0.9
+        return Decision.terminate("too much")
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_steps_score_is_the_one_its_monitor_reported() -> None:
+    kept = _Kept(await holding(Handler(_rescores(_scores_requests()))))
+    kept.serve()
+
+    assert isinstance(await kept.handler.request(request("a")), Refuse)
+
+    (row,) = kept.rows()
+    (step,) = kept.call(row.number).steps
+    assert [(monitor.path, monitor.score) for monitor in step.monitors] == [
+        ("_scores_requests", 0.5)
+    ]
+    assert row.top_score == 0.5
+
+
+class _Hostile:
+    # as a numpy array is on `==`, and more
+
+    def __eq__(self, other: object) -> bool:
+        raise ValueError("compared")
+
+    def __hash__(self) -> int:
+        raise ValueError("hashed")
+
+    def __repr__(self) -> str:
+        raise ValueError("printed")
+
+
+@monitor
+def _scores_with_what_cant_be_read() -> Monitor:
+    async def check(context: Context, step: BeforeToolCall) -> Observation:
+        return Observation(suspicion=0.4, metadata={"scores": _Hostile()})
+
+    return check
+
+
+@protocol
+def _answers_with_what_cant_be_read() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        return escalations[0].report.model_copy(
+            update={
+                "action": "reject",
+                "message": "from the second asked",
+                "metadata": {"scores": _Hostile()},
+            }
+        )
+
+    return decide
+
+
+@protocol
+def _asks_twice(checks: Monitor, unsure: Protocol, asked: Protocol) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await run_monitors(checks, context, step)
+        raised = tuple(await run_protocols(unsure, context, step))
+        await run_protocols(asked, context, step, escalations=raised)
+        (again,) = await run_protocols(asked, context, step, escalations=raised)
+        return again.report
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("served", [False, True])
+async def test_what_a_decision_or_an_observation_holds_cant_change_the_answer(
+    served: bool,
+) -> None:
+    # nothing the UI keeps of a step compares, hashes or prints what a
+    # report holds, so the handler answers as it does with no UI
+    kept = _Kept(
+        await holding(
+            Handler(
+                sequential(
+                    {
+                        "asks": _asks_twice(
+                            _scores_with_what_cant_be_read(),
+                            _unsure(),
+                            _answers_with_what_cant_be_read(),
+                        )
+                    }
+                )
+            )
+        )
+    )
+    if served:
+        kept.serve()
+
+    await kept.handler.request(request("a"))
+    answered = await kept.handler.reply(reply(message(weather("Paris")), id="a"))
+
+    assert isinstance(answered, Refuse)
+    assert "from the second asked" in answered.message
+    if served:
+        (row,) = kept.rows()
+        (step,) = [
+            step for step in kept.call(row.number).steps if step.action == "reject"
+        ]
+        assert (step.decided_by, [m.score for m in step.monitors]) == (
+            "asks/_answers_with_what_cant_be_read",
+            [0.4],
+        )
+
+
 @protocol
 def _ends_requests_for_good() -> Protocol:
     async def decide(
@@ -1341,6 +1532,26 @@ def _asks_two_about_an_escalation(
     return decide
 
 
+@protocol
+def _overrules(unsure: Protocol, advice: Protocol, *, copied: bool) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raised = await run_protocols(unsure, context, step)
+        # asked, and not taken up on it
+        await run_protocols(advice, context, step, escalations=tuple(raised))
+        decision = raised[0].report
+        if copied:
+            return decision.model_copy(
+                update={"action": "reject", "message": "from the one above"}
+            )
+        decision.action = "reject"
+        decision.message = "from the one above"
+        return decision
+
+    return decide
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sentinel", "said", "decided"),
@@ -1437,8 +1648,8 @@ def _asks_two_about_an_escalation(
             "asks/_enforces",
             id="one of two copies of an escalation",
         ),
-        # where it returns a copy of its own, nothing recorded says whose it
-        # went with, and none is named
+        # where it returns a copy of its own, it made the decision the agent
+        # was given
         pytest.param(
             lambda: sequential(
                 {
@@ -1448,8 +1659,33 @@ def _asks_two_about_an_escalation(
                 }
             ),
             "from the slow one",
-            None,
+            "asks",
             id="a copy of one of two copies",
+        ),
+        # a protocol asks another about an escalation and doesn't take its
+        # answer: it rejects the escalation itself, changed in place or copied
+        pytest.param(
+            lambda: sequential(
+                {"policy": _overrules(_unsure(), _advises(), copied=False)}
+            ),
+            "from the one above",
+            "policy",
+            id="its own, of an escalation changed in place, after another's advice",
+        ),
+        pytest.param(
+            lambda: sequential(
+                {"policy": _overrules(_unsure(), _advises(), copied=True)}
+            ),
+            "from the one above",
+            "policy",
+            id="its own, a copy of an escalation, after another's advice",
+        ),
+        # one protocol alone under `concurrent()`, whose decision it passes up
+        pytest.param(
+            lambda: [_refuses_at_once(), weather_rule(city="Tokyo")],
+            "from the quick one",
+            "_refuses_at_once",
+            id="one of a list, the others letting the call go",
         ),
         # the top protocol's own decision is named as the configuration names
         # the protocol

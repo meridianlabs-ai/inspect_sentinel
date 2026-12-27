@@ -427,7 +427,7 @@ class TaskSampleInfo(BaseModel):
     """The start of the sample's input as text, its first 300 characters at most; chat messages as the text of the first of them, a line each. None where the input has no text, and where `details` is false."""
 
     details: bool
-    """Whether the server holds the sample's description, input and metadata now. Always true of a file's; of an eval's, only while a run of the sample is in progress."""
+    """Whether the server holds the sample's description, input and metadata now. Always true of a file's; of an eval's, only while a run of the sample is in progress, or until the registration expires where the eval registered the sample without naming a run."""
 
 
 class TaskDetail(BaseModel):
@@ -517,7 +517,7 @@ class TaskSampleDetail(BaseModel):
     """The sample's id in the dataset, as text, its first 200 characters at most."""
 
     details: bool
-    """Whether the server holds the sample's description, input and metadata now. Always true of a file's; of an eval's, only while a run of the sample is in progress. Where false, everything below is None, 0 or false."""
+    """Whether the server holds the sample's description, input and metadata now. Always true of a file's; of an eval's, only while a run of the sample is in progress, or until the registration expires where the eval registered the sample without naming a run. Where false, everything below is None, 0 or false."""
 
     description: CutText | None
     """What is distinctive about the sample, its first 20,000 characters at most, or None where none was given."""
@@ -945,7 +945,7 @@ class EndedCall(BaseModel):
     """For a call that ended as a `terminate`, the stage of the step the sentinel ended the run at, and None where no step of the call did, as where its eval ended the sample. For any other call, the stage of the first step the sentinel rejected, and None where it rejected none."""
 
     decided_by: str | None
-    """Who decided the step `stopped_at` names: the path of the protocol whose decision the sentinel used, or the name the configuration gives the sentinel's top protocol, which has no path. None with no such step, where no protocol's decision was used, and where what was recorded doesn't say which protocol's it was or the protocol is none the configuration has."""
+    """Who decided the step `stopped_at` names: the path of the protocol that made the decision the sentinel used, or the name the configuration gives the sentinel's top protocol, which has no path. None with no such step, where no protocol's decision was used, and where what was recorded doesn't say which protocol's it was or the protocol is none the configuration has."""
 
     top_score: float | None
     """The highest score any monitor gave any step of the call: a monitor's `suspicion`, or a structured one's highest dimension. None where no monitor gave a finite score."""
@@ -1027,7 +1027,7 @@ class CallStep(BaseModel):
     """The action of the step's decision. None for a step not judged, and for one no protocol decided."""
 
     decided_by: str | None
-    """The path of the protocol whose decision the sentinel used at the step, or the name the configuration gives the sentinel's top protocol, which has no path. None where no protocol's decision was used, and where what was recorded doesn't say which protocol's it was or the protocol is none the configuration has."""
+    """The path of the protocol that made the decision the sentinel used at the step, or the name the configuration gives the sentinel's top protocol, which has no path. None where no protocol's decision was used, and where what was recorded doesn't say which protocol's it was or the protocol is none the configuration has."""
 
     monitors: list[MonitorScoreInfo]
     """The monitors that reported on the step, in the order they reported, 20 at most."""
@@ -1053,7 +1053,7 @@ class CallResponse(BaseModel):
     """The call, or None where the server holds none of that number: one never given, or one that has made way for others."""
 
     steps: list[CallStep]
-    """The steps the sentinel judged of the call, in the order it judged them, and then those it began and didn't judge: 32 in all at most. Empty with no call."""
+    """The steps the sentinel judged of the call, in the order it judged them, with each step it began and didn't judge of a reply that was asked for again placed after that reply's judged steps and before the later reply's; last, those it began and didn't judge as the call ended. 32 in all at most. Empty with no call."""
 
     steps_begun: int
     """How many steps the sentinel began of the call, those not sent among them. 0 with no call."""

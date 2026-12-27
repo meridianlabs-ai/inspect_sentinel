@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
 import anyio
 from inspect_ai.model import (
@@ -845,6 +845,20 @@ class Record:
     action: str | None = None
     """The action of the decision in `detail` as it was when recorded, which a protocol above may since have changed on the decision itself. None for a record of no decision."""
 
+    suspicion: object = None
+    """The suspicion of the observation in `detail` as it was when recorded, which a protocol above may since have changed on the observation itself: a number, or a copy of a structured one's dimensions. None for a record of no observation."""
+
+
+def _suspicion(
+    detail: Reported[Report] | Reported[Decision] | Failed | Abstained | str,
+) -> object:
+    if not isinstance(detail, Reported) or isinstance(detail.report, Decision):
+        return None
+    suspicion: object = getattr(detail.report, "suspicion", None)
+    if isinstance(suspicion, dict):
+        return dict(cast(dict[object, object], suspicion))
+    return suspicion
+
 
 class ListRecorder:
     """Keeps what the runner records, in order, each with when its monitor or protocol ran, as the runner timed it."""
@@ -948,5 +962,6 @@ class ListRecorder:
                 action=detail.report.action
                 if isinstance(detail, Reported) and isinstance(detail.report, Decision)
                 else None,
+                suspicion=_suspicion(detail),
             )
         )

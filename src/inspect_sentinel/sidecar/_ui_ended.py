@@ -1,6 +1,6 @@
 import time
 from collections import deque
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
@@ -238,7 +238,7 @@ class EndedCalls:
         session_of: Callable[[str | None, InspectSample | None], int | None]
         | None = None,
         sample_of: Callable[[InspectSample], int | None] | None = None,
-        known: Collection[str] | None = None,
+        known: Mapping[str, str] | None = None,
         top_protocol: str | None = None,
         wall: Callable[[], float] = time.time,
         since: float | None = None,
@@ -249,7 +249,7 @@ class EndedCalls:
             capacity: The most calls held.
             session_of: Gives the number of the session a call's run and sample are of, where it is kept, or None to keep no call's session. It is asked as the call is kept, after the call was counted under its session, so the session is there to find.
             sample_of: Gives the number of a sample's row, where it is kept, or None to keep no call's sample. It is asked as the call is kept, after the call was counted under its sample.
-            known: The path of each monitor and protocol of the configured sentinel, so that a step names no other: a protocol may run one under a name it makes from the request it is judging. None to keep any path that was recorded.
+            known: The registry name of the factory of each monitor and protocol of the configured sentinel, by its path, so that a step names no other: a protocol may run one under a name it makes from the request it is judging. None to keep any path that was recorded.
             top_protocol: With `known`, the name the configuration gives the sentinel's top protocol, or None where the configuration has no such protocol, so that a step names it only where the configuration does.
             wall: The wall clock, in seconds since the epoch.
             since: When keeping began, where the caller read the clock itself so that all it keeps began at one instant; None to read it now.

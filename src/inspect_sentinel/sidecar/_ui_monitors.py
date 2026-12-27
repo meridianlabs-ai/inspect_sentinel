@@ -35,7 +35,10 @@ def peak(observation: Observation) -> float:
     # it: the highest dimension of a structured one. Observation's own
     # validation makes it a finite number; one built without it is NaN here,
     # and counted as out of range, rather than raised on
-    suspicion: object = getattr(observation, "suspicion", None)
+    return peak_of(getattr(observation, "suspicion", None))
+
+
+def peak_of(suspicion: object) -> float:
     values: list[object] = (
         list(cast(dict[object, object], suspicion).values())
         if isinstance(suspicion, dict)

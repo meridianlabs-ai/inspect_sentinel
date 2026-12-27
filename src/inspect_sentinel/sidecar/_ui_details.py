@@ -134,16 +134,16 @@ def monitor_rows(handler: Handler) -> list[MonitorRow]:
     return rows
 
 
-def instance_paths(handler: Handler) -> frozenset[str]:
-    """The path the runner records each monitor and protocol of the running sentinel at, as its configuration gives them: the paths the sentinel tree of `/api/configuration` has. A protocol may run others under names it makes as it runs, which are not among them."""
-    paths: set[str] = set()
+def instance_paths(handler: Handler) -> dict[str, str]:
+    """The registry name of the factory of each monitor and protocol of the running sentinel, by the path the runner records it at, as its configuration gives them: the paths the sentinel tree of `/api/configuration` has. A protocol may run others under names it makes as it runs, which are not among them, or are another's."""
+    paths: dict[str, str] = {}
     given = handler.sentinel
     if _given_root(given):
         _instance_paths(given, "", paths)
     else:
         for name, child in _named(given):
             _instance_paths(child, name, paths)
-    return frozenset(paths)
+    return paths
 
 
 def top_protocol(handler: Handler) -> str | None:
@@ -154,9 +154,9 @@ def top_protocol(handler: Handler) -> str | None:
     return registry_unqualified_name(registry_info(given))
 
 
-def _instance_paths(instance: object, path: str, paths: set[str]) -> None:
+def _instance_paths(instance: object, path: str, paths: dict[str, str]) -> None:
     if path:
-        paths.add(path)
+        paths[path] = registry_info(instance).name
     children: Mapping[str, object] = getattr(instance, CHILDREN_ATTR, {})
     for layer in children.values():
         for name, child in _named(layer):
