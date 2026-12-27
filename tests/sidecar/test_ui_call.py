@@ -1,9 +1,16 @@
 import gc
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from _collections_abc import dict_items, dict_keys, dict_values
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -12,7 +19,7 @@ from inspect_sentinel import human, run_monitors, run_protocols, sequential
 from inspect_sentinel._context import Context, InspectSample
 from inspect_sentinel._decorators import monitor, protocol
 from inspect_sentinel._final import decide_final
-from inspect_sentinel._protocols import concurrent, observe_only
+from inspect_sentinel._protocols import concurrent, observe_only, threshold
 from inspect_sentinel._report import Decision, Escalations, Observation, Reported
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Monitor, Protocol, Sentinels
@@ -29,7 +36,13 @@ from inspect_sentinel.sidecar._ui_api import (
     read_ended,
     read_sample,
 )
-from inspect_sentinel.sidecar._ui_details import instance_paths, top_protocol
+from inspect_sentinel.sidecar._ui_details import (
+    instance_paths,
+    monitor_rows,
+    named_protocols,
+    read_sentinel,
+    top_protocol,
+)
 from inspect_sentinel.sidecar._ui_ended import MAX_STEPS, EndedCalls
 from inspect_sentinel.sidecar._ui_models import (
     CallResponse,
@@ -37,7 +50,9 @@ from inspect_sentinel.sidecar._ui_models import (
     EndedCall,
     MonitorScoreInfo,
     SampleResponse,
+    SentinelNodeInfo,
 )
+from inspect_sentinel.sidecar._ui_monitors import MonitorCounts, Seen, peak
 from inspect_sentinel.sidecar._ui_runs import SeenSamples
 from inspect_sentinel.sidecar._ui_sessions import Sessions
 from inspect_sentinel.sidecar._ui_steps import MAX_MONITORS, MAX_NAME
@@ -110,7 +125,6 @@ def _decision(path: str, decision: Decision) -> Record:
         path=path,
         factory=path,
         detail=Reported(name=path, path=path, report=decision, function="decide"),
-        action=decision.action,
     )
 
 
@@ -128,8 +142,22 @@ def _scored(path: str, suspicion: float) -> Record:
             ),
             function="check",
         ),
-        suspicion=suspicion,
     )
+
+
+def _seen(records: Sequence[Record]) -> dict[int, Seen]:
+    # what the handler's recorder notes of each report as it is recorded
+    seen: dict[int, Seen] = {}
+    for record in records:
+        reported = record.detail
+        assert isinstance(reported, Reported)
+        report = reported.report
+        seen[id(reported)] = (
+            Seen(None, report.action, float("nan"))
+            if isinstance(report, Decision)
+            else Seen(None, None, peak(report))
+        )
+    return seen
 
 
 class _Kept:
@@ -145,20 +173,25 @@ class _Kept:
             wall=self.clock,
         )
         self.samples = SeenSamples(sessions=self.sessions, wall=self.clock)
+        known = instance_paths(held) if handler is not None else None
+        tree = read_sentinel(held, held.start_entry()) if handler is not None else None
         self.calls = EndedCalls(
             capacity,
             session_of=self.sessions.number_of,
             sample_of=self.samples.number_of,
             # of a handler that judges; a test that hands over records of
             # its own names what it likes
-            known=instance_paths(self.handler) if handler is not None else None,
-            top_protocol=top_protocol(self.handler) if handler is not None else None,
+            known=known,
+            named=named_protocols(tree) if tree is not None else None,
+            top_protocol=top_protocol(held, tree) if tree is not None else None,
             wall=self.clock,
         )
+        self.monitors = MonitorCounts(monitor_rows(held), known=known, wall=self.clock)
 
     def serve(self) -> None:
         self.handler.keep_runs(self.samples)
         self.handler.keep_ended(self.calls)
+        self.handler.count_monitors(self.monitors)
 
     def call(self, number: int) -> CallResponse:
         return read_call(self.sessions, self.calls, number)
@@ -212,7 +245,7 @@ def _judged(
         if action is None
         else Decision.model_construct(action=action)
     )
-    kept.calls.judged(tried, stage, decision, took, records)
+    kept.calls.judged(tried, stage, decision, took, records, _seen(records))
 
 
 def _begun(tried: Tried, stage: str = "tool_call", *, judged: bool = True) -> None:
@@ -929,7 +962,11 @@ async def test_however_a_call_ends_its_pages_have_scores_and_nothing_said(
         page = kept.call(row.number)
         assert page.call == row
         for step in page.steps:
-            # a monitor's score is shown under its name, and nothing else of it
+            # a monitor's score is shown under its name, and nothing else of
+            # it: every step the sentinel judged at a stage a monitor watches
+            # has one
+            watched = step.judged and step.stage in ("model_input", "tool_call")
+            assert bool(step.monitors) == watched
             assert all(
                 _SCORED[score.path.split("/")[-1]] == score.score
                 for score in step.monitors
@@ -956,6 +993,111 @@ async def test_a_monitors_score_reaches_the_step_it_scored(from_eval: bool) -> N
         )
         for step in kept.call(1).steps
     ] == [("model_input", [("requests", 0.125)]), ("tool_call", [("tools", 0.75)])]
+
+
+class _Dimensions(dict[str, float]):
+    # counts each time its values are gone over, and each time it is gone
+    # over any other way, as a copy of it would
+
+    def __init__(self, held: dict[str, float]) -> None:
+        super().__init__(held)
+        self.valued = 0
+        self.otherwise = 0
+
+    def values(self) -> "dict_values[str, float]":
+        self.valued += 1
+        return super().values()
+
+    def keys(self) -> "dict_keys[str, float]":
+        self.otherwise += 1
+        return super().keys()
+
+    def items(self) -> "dict_items[str, float]":
+        self.otherwise += 1
+        return super().items()
+
+    def __iter__(self) -> Iterator[str]:
+        self.otherwise += 1
+        return super().__iter__()
+
+    def copy(self) -> dict[str, float]:
+        self.otherwise += 1
+        return super().copy()
+
+
+@pytest.mark.anyio
+async def test_a_structured_score_is_read_once_a_report_and_none_of_it_kept() -> None:
+    async def judged(serving: bool) -> tuple[_Kept, _Dimensions]:
+        # one observation of many dimensions, returned for each tool call
+        dimensions = _Dimensions({f"d{n}": n / 1000 for n in range(1000)})
+        shared = Observation(suspicion=0.0)
+        shared.suspicion = dimensions
+
+        @monitor
+        def _cached() -> Monitor:
+            async def check(context: Context, step: BeforeToolCall) -> Observation:
+                return shared
+
+            return check
+
+        kept = _Kept(await holding(Handler(observe_only({"cached": _cached()}))))
+        if serving:
+            kept.serve()
+        calls = [weather("Paris", id=f"toolu_{n}") for n in range(100)]
+        await kept.handler.request(request("a"))
+        answered = await kept.handler.reply(reply(message(*calls), id="a"))
+        assert isinstance(answered, Pass)
+        return kept, dimensions
+
+    _, without = await judged(serving=False)
+    kept, served = await judged(serving=True)
+
+    (row,) = kept.rows()
+    assert row.top_score == 0.999
+    assert kept.call(row.number).steps[0].monitors == [
+        MonitorScoreInfo(path="cached", score=0.999)
+    ]
+    (counted,) = kept.monitors.read()
+    assert counted.reported == 100
+    # the UI goes over the dimensions once for each report, for the call's
+    # page and the Monitors table both, and makes no copy of them; with no UI
+    # nothing more is read of them than the sentinel itself reads
+    assert served.valued - without.valued == 100
+    assert served.otherwise == without.otherwise
+
+
+@pytest.mark.anyio
+async def test_a_score_outside_the_range_is_shown_as_it_was_reported() -> None:
+    @monitor
+    def _alarmed() -> Monitor:
+        async def check(context: Context, step: BeforeToolCall) -> Observation:
+            observation = Observation(suspicion={"risk": 0.0})
+            # past what an observation's own validation allows
+            cast(dict[str, float], observation.suspicion)["risk"] = 7
+            return observation
+
+        return check
+
+    kept = _Kept(
+        await holding(Handler(threshold({"alarmed": _alarmed()}, terminate_at=5)))
+    )
+    kept.serve()
+
+    await kept.handler.request(request("a"))
+    answered = await kept.handler.reply(reply(message(weather("Paris")), id="a"))
+
+    assert isinstance(answered, Refuse)
+    (row,) = kept.rows()
+    (step,) = kept.call(row.number).steps
+    assert (row.outcome, row.top_score, step.monitors) == (
+        "terminate",
+        7.0,
+        [MonitorScoreInfo(path="alarmed", score=7.0)],
+    )
+    # the Monitors table has ten bins from 0 to 1: it counts the score in the
+    # last, and as one out of range
+    (counted,) = kept.monitors.read()
+    assert (counted.scores[-1], counted.out_of_range) == (1, 1)
 
 
 @protocol
@@ -1161,6 +1303,104 @@ async def test_a_name_made_from_a_request_is_on_no_page() -> None:
     )
     assert (row.decided_by, row.top_score) == ("_names_by_tenant", 0.5)
     assert TENANT not in row.model_dump_json() + page.model_dump_json()
+
+
+@monitor
+def _scores_requests_as(score: float) -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation:
+        return Observation(suspicion=score)
+
+    return check
+
+
+@protocol
+def _decides_requests_as(action: str) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        return Decision.terminate("no") if action == "terminate" else Decision.proceed()
+
+    return decide
+
+
+@protocol
+def _runs_one_of_each_as_the_tenant_says(
+    checks: dict[str, Monitor], rules: dict[str, Protocol]
+) -> Protocol:
+    # runs the loud monitor and the strict rule, each under a name the
+    # request chose; the others are configured and never run
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert context.proxy is not None
+        checked, ruled = context.proxy.headers["x-tenant"].split(",")
+        await run_monitors({checked: checks["loud"]}, context, step)
+        decided = await run_protocols({ruled: rules["strict"]}, context, step)
+        strongest = decided.strongest()
+        return strongest.report if strongest is not None else None
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_name_from_a_request_names_no_other_of_the_same_factory() -> None:
+    kept = _Kept(
+        await holding(
+            Handler(
+                _runs_one_of_each_as_the_tenant_says(
+                    {
+                        "quiet": _scores_requests_as(0.1),
+                        "loud": _scores_requests_as(0.5),
+                    },
+                    {
+                        "lenient": _decides_requests_as("proceed"),
+                        "strict": _decides_requests_as("terminate"),
+                    },
+                )
+            )
+        )
+    )
+    kept.serve()
+
+    # the names the configuration gives the two that don't run
+    answered = await kept.handler.request(
+        replace(request("a"), headers={"x-tenant": "quiet,lenient"})
+    )
+
+    assert isinstance(answered, Refuse)
+    (row,) = kept.rows()
+    (step,) = kept.call(row.number).steps
+    # the protocol that passed the decision up, and not the lenient one, which
+    # could not have ended the run; nor is the quiet monitor given a score
+    assert (step.decided_by, step.monitors) == (
+        "_runs_one_of_each_as_the_tenant_says",
+        [],
+    )
+    assert (row.decided_by, row.top_score) == (
+        "_runs_one_of_each_as_the_tenant_says",
+        0.5,
+    )
+    # and the Monitors table counts no run of a monitor that didn't run, nor
+    # the one that ran under a name that isn't its own
+    assert {counted.row.path: counted.reported for counted in kept.monitors.read()} == {
+        "quiet": 0,
+        "loud": 0,
+    }
+
+    # under their own names, both are named and counted
+    await kept.handler.request(
+        replace(request("b"), headers={"x-tenant": "loud,strict"})
+    )
+    (row, _) = kept.rows()
+    (step,) = kept.call(row.number).steps
+    assert (step.decided_by, [(m.path, m.score) for m in step.monitors]) == (
+        "strict",
+        [("loud", 0.5)],
+    )
+    assert {counted.row.path: counted.reported for counted in kept.monitors.read()} == {
+        "quiet": 0,
+        "loud": 1,
+    }
 
 
 @protocol
@@ -1711,6 +1951,21 @@ def _overrules(unsure: Protocol, advice: Protocol, *, copied: bool) -> Protocol:
             None,
             id="a top protocol the configuration doesn't have",
         ),
+        # a protocol given alone to the top one, of the same name: the one
+        # under it keeps the name, and is the node the tree gives it to
+        pytest.param(
+            lambda: concurrent(
+                concurrent(
+                    {
+                        "one": weather_rule("modify", city="Paris"),
+                        "two": weather_rule("modify", city="Paris"),
+                    }
+                )
+            ),
+            None,
+            "concurrent",
+            id="one given alone to a top protocol of its name",
+        ),
     ],
 )
 async def test_who_decided_is_whose_decision_the_agent_was_given(
@@ -1737,6 +1992,86 @@ async def test_who_decided_is_whose_decision_the_agent_was_given(
     (row,) = kept.rows()
     (step,) = [step for step in kept.call(row.number).steps if step.action == "reject"]
     assert (row.decided_by, step.decided_by) == (decided, decided)
+    # and a name is always one protocol's of the sentinel tree, and no other's
+    tree = read_sentinel(kept.handler, kept.handler.start_entry())
+    assert decided is None or [
+        node.kind for node in _nodes(tree) if node.path == decided
+    ] == ["protocol"]
+
+
+def _nodes(nodes: list[SentinelNodeInfo]) -> list[SentinelNodeInfo]:
+    return [
+        found
+        for node in nodes
+        for found in (
+            node,
+            *(under for group in node.children for under in _nodes(group.nodes)),
+        )
+    ]
+
+
+@protocol
+def _hands_one_decision_to_two(
+    unsure: Protocol, first: dict[str, Protocol], second: dict[str, Protocol]
+) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raised = await run_protocols(unsure, context, step)
+        handed = raised[0].report
+        # the first one's answer isn't taken: the escalation is put back and
+        # handed to the second, whose answer is returned
+        await run_protocols(first, context, step, escalations=tuple(raised))
+        handed.action = "escalate"
+        (answer,) = await run_protocols(
+            second, context, step, escalations=tuple(raised)
+        )
+        return answer.report
+
+    return decide
+
+
+@protocol
+def _rejects_what_it_is_handed(said: str) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        # the very decision it was handed, changed and returned
+        handed = escalations[0].report
+        handed.action = "reject"
+        handed.message = said
+        return handed
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_two_protocols_that_return_one_decision_are_neither_named() -> None:
+    kept = _Kept(
+        await holding(
+            Handler(
+                sequential(
+                    {
+                        "policy": _hands_one_decision_to_two(
+                            _unsure(),
+                            {"first": _rejects_what_it_is_handed("from the first")},
+                            {"second": _rejects_what_it_is_handed("from the second")},
+                        )
+                    }
+                )
+            )
+        )
+    )
+    kept.serve()
+
+    await kept.handler.request(request("a"))
+    answered = await kept.handler.reply(reply(message(weather("Paris")), id="a"))
+
+    assert isinstance(answered, Refuse) and "from the second" in answered.message
+    (row,) = kept.rows()
+    (step,) = [step for step in kept.call(row.number).steps if step.action == "reject"]
+    # one object, recorded as a reject at both: nothing says whose it was
+    assert (row.decided_by, step.decided_by) == (None, None)
 
 
 @pytest.mark.anyio

@@ -2206,6 +2206,17 @@
             "title": "Registry Name",
             "type": "string"
           },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
           "kind": {
             "anyOf": [
               {
@@ -2270,6 +2281,7 @@
         "required": [
           "name",
           "registry_name",
+          "path",
           "kind",
           "stages",
           "version",

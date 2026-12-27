@@ -1,6 +1,6 @@
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
@@ -9,6 +9,7 @@ from .._report import Decision
 from ._host import Record, Stage
 from ._state import REPLY_STAGES, Outcome, Tried
 from ._ui_calls import CallMark, call_mark
+from ._ui_monitors import Seen
 from ._ui_runs import RunName, run_name
 from ._ui_steps import MonitorScore, plain_id, step_reports
 
@@ -238,7 +239,8 @@ class EndedCalls:
         session_of: Callable[[str | None, InspectSample | None], int | None]
         | None = None,
         sample_of: Callable[[InspectSample], int | None] | None = None,
-        known: Mapping[str, str] | None = None,
+        known: Mapping[str, object] | None = None,
+        named: Collection[str] | None = None,
         top_protocol: str | None = None,
         wall: Callable[[], float] = time.time,
         since: float | None = None,
@@ -249,12 +251,14 @@ class EndedCalls:
             capacity: The most calls held.
             session_of: Gives the number of the session a call's run and sample are of, where it is kept, or None to keep no call's session. It is asked as the call is kept, after the call was counted under its session, so the session is there to find.
             sample_of: Gives the number of a sample's row, where it is kept, or None to keep no call's sample. It is asked as the call is kept, after the call was counted under its sample.
-            known: The registry name of the factory of each monitor and protocol of the configured sentinel, by its path, so that a step names no other: a protocol may run one under a name it makes from the request it is judging. None to keep any path that was recorded.
-            top_protocol: With `known`, the name the configuration gives the sentinel's top protocol, or None where the configuration has no such protocol, so that a step names it only where the configuration does.
+            known: Each monitor and protocol of the configured sentinel, by its path, so that a step names no other: a protocol may run one under a name it makes from the request it is judging. None to keep any path that was recorded.
+            named: With `known`, the paths a protocol may be named by, those of the sentinel tree the configuration shows, or None for any.
+            top_protocol: With `known`, the name the configuration gives the sentinel's top protocol, or None where it gives it none, so that a step names it only where the configuration does.
             wall: The wall clock, in seconds since the epoch.
             since: When keeping began, where the caller read the clock itself so that all it keeps began at one instant; None to read it now.
         """
         self._known = known
+        self._named = named
         self._top_protocol = top_protocol
         self._session_of = session_of
         self._sample_of = sample_of
@@ -286,6 +290,7 @@ class EndedCalls:
         decision: Decision | None,
         judging_time: float,
         records: Sequence[Record],
+        seen: Mapping[int, Seen],
     ) -> None:
         """Note a step the sentinel judged, on its call's `Tried`, until the call ends.
 
@@ -295,6 +300,7 @@ class EndedCalls:
             decision: The decision the runner returned for it, or None where no protocol decided.
             judging_time: How long the sentinel took to judge the step, in seconds.
             records: What the runner recorded while the step was judged, of which only who decided and each monitor's score are kept.
+            seen: What was noted of each of those reports as it was recorded.
         """
         detail = tried.detail
         # a try discarded for another try of its call is no call of its own,
@@ -308,7 +314,9 @@ class EndedCalls:
         decided_by, monitors, top = step_reports(
             decision if decided is not None else None,
             records,
+            seen,
             self._known,
+            self._named,
             self._top_protocol,
         )
         # counted of every step, one past `MAX_STEPS` too, so the call's row

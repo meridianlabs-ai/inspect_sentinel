@@ -47,7 +47,13 @@ from ._ui_auth import (
 )
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
-from ._ui_details import instance_paths, monitor_rows, top_protocol
+from ._ui_details import (
+    instance_paths,
+    monitor_rows,
+    named_protocols,
+    read_sentinel,
+    top_protocol,
+)
 from ._ui_ended import EndedCalls
 from ._ui_endpoints import EndpointCounts
 from ._ui_models import API_PREFIX, ConfigurationResponse
@@ -247,16 +253,21 @@ def ui_app(
     handler.keep_runs(seen)
     # and the calls that ended latest, each with its session's number
     # naming only the monitors and protocols the configuration has
+    # by the names the sentinel tree of `/api/configuration` gives them, and
+    # only where the runner ran the very instance the configuration has
+    known = instance_paths(handler)
+    tree = read_sentinel(handler, handler.start_entry())
     ended = EndedCalls(
         session_of=sessions.number_of,
         sample_of=seen.number_of,
-        known=instance_paths(handler),
-        top_protocol=top_protocol(handler),
+        known=known,
+        named=named_protocols(tree),
+        top_protocol=top_protocol(handler, tree),
         since=began,
     )
     handler.keep_ended(ended)
     # each monitor instance of the sentinel tree the configuration shows
-    monitors = MonitorCounts(monitor_rows(handler))
+    monitors = MonitorCounts(monitor_rows(handler), known=known)
     handler.count_monitors(monitors)
     # each judge model role of the server's own host; another host's calls
     # aren't the server's to count

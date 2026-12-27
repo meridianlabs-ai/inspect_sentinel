@@ -901,6 +901,13 @@ class StepState:
     # this step; tasks share it through the context var, and no lock is needed
     # since they run on one event loop and each access is one dict operation
     factories: dict[str, str]
+    # instance path -> the monitor, protocol or group that ran there in this
+    # step, or `_SEVERAL` where more than one did, for a host that tells its
+    # configured instances from one run under a name made as the step ran
+    instances: dict[str, object]
+
+
+_SEVERAL = object()
 
 
 class Layer(NamedTuple):
@@ -913,7 +920,7 @@ _step: ContextVar[StepState | None] = ContextVar("inspect_sentinel_step", defaul
 
 @contextmanager
 def running_step(recorder: Recorder, store: Store) -> Generator[None]:
-    token = _step.set(StepState(recorder, store, {}))
+    token = _step.set(StepState(recorder, store, {}, {}))
     try:
         yield
     finally:
@@ -929,13 +936,23 @@ def active_step(caller: str) -> StepState:
     return state
 
 
-def enter_layer(path: str, factory: str) -> None:
-    factories = active_step("The runner").factories
-    running = factories.setdefault(path, factory)
+def enter_layer(path: str, factory: str, instance: object = None) -> None:
+    state = active_step("The runner")
+    running = state.factories.setdefault(path, factory)
     if running != factory:
         raise ValueError(
             f"Instance path {path!r} already ran {running!r} in this step, so {factory!r} cannot run under it too. Give each instance its own name."
         )
+    if state.instances.setdefault(path, instance) is not instance:
+        state.instances[path] = _SEVERAL
+
+
+def ran_at(path: str) -> object:
+    # the monitor, protocol or group the runner ran at the path in the running
+    # step: None outside a step, where none ran there, and where several did
+    state = _step.get()
+    ran = state.instances.get(path) if state is not None else None
+    return None if ran is _SEVERAL else ran
 
 
 def layer(context: Context, caller: str) -> Layer:

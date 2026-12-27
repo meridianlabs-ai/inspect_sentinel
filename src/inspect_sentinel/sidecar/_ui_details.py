@@ -28,6 +28,7 @@ from ._ui_models import (
     VersionsInfo,
 )
 from ._ui_monitors import MonitorRow
+from ._ui_steps import MAX_NAME
 
 HIDDEN = "…"
 """What the command line shows in place of a value that may hold a secret."""
@@ -116,7 +117,52 @@ def read_sentinel(handler: Handler, start: Mapping[str, Any]) -> list[SentinelNo
     # the configuration as the start entry writes it, beside the instances it
     # was recorded from, which alone know what each watches
     config = SentinelConfig.model_validate(start["sentinel_config"])
-    return _layer(config.root, handler.sentinel)
+    given = handler.sentinel
+    root = _given_root(given)
+    nodes = _layer(config.root, given, None if root else "")
+    # A path is one node's alone. Two instances of one name in a list run at
+    # one path, and the one protocol given as the root, which has no path and
+    # goes by its name, may share that name with a protocol under it: neither
+    # of such a pair can be told from the other by the path.
+    paths: dict[str, int] = {}
+    _count_paths(nodes, paths)
+    if root and len(nodes) == 1 and paths.get(nodes[0].path or "", 0) > 1:
+        # the protocol under it keeps the path, which is where it runs
+        paths[nodes[0].path or ""] -= 1
+        nodes[0].path = None
+    _drop_shared_paths(nodes, paths)
+    return nodes
+
+
+def _count_paths(nodes: list[SentinelNodeInfo], paths: dict[str, int]) -> None:
+    for node in nodes:
+        if node.path is not None:
+            paths[node.path] = paths.get(node.path, 0) + 1
+        for group in node.children:
+            _count_paths(group.nodes, paths)
+
+
+def _drop_shared_paths(nodes: list[SentinelNodeInfo], paths: dict[str, int]) -> None:
+    for node in nodes:
+        if node.path is not None and paths[node.path] > 1:
+            node.path = None
+        for group in node.children:
+            _drop_shared_paths(group.nodes, paths)
+
+
+def named_protocols(nodes: list[SentinelNodeInfo]) -> frozenset[str]:
+    """The path of each protocol of the sentinel tree that has one: every name a step may give as who decided it."""
+    found: set[str] = set()
+    _protocol_paths(nodes, found)
+    return frozenset(found)
+
+
+def _protocol_paths(nodes: list[SentinelNodeInfo], found: set[str]) -> None:
+    for node in nodes:
+        if node.path is not None and node.kind == "protocol":
+            found.add(node.path)
+        for group in node.children:
+            _protocol_paths(group.nodes, found)
 
 
 def monitor_rows(handler: Handler) -> list[MonitorRow]:
@@ -134,9 +180,9 @@ def monitor_rows(handler: Handler) -> list[MonitorRow]:
     return rows
 
 
-def instance_paths(handler: Handler) -> dict[str, str]:
-    """The registry name of the factory of each monitor and protocol of the running sentinel, by the path the runner records it at, as its configuration gives them: the paths the sentinel tree of `/api/configuration` has. A protocol may run others under names it makes as it runs, which are not among them, or are another's."""
-    paths: dict[str, str] = {}
+def instance_paths(handler: Handler) -> dict[str, object]:
+    """Each monitor and protocol of the running sentinel, by the path the runner records it at, as its configuration gives them. A protocol may run others under names it makes as it runs, which are not among them, or are another's: only the instance itself tells."""
+    paths: dict[str, object] = {}
     given = handler.sentinel
     if _given_root(given):
         _instance_paths(given, "", paths)
@@ -146,17 +192,17 @@ def instance_paths(handler: Handler) -> dict[str, str]:
     return paths
 
 
-def top_protocol(handler: Handler) -> str | None:
-    """The name the sentinel tree of `/api/configuration` gives the running sentinel's top protocol, or None where the top protocol is no node of that tree: a sentinel given as a list, a mapping or a monitor runs under a `concurrent()` of the runner's own."""
-    given = handler.sentinel
-    if not _given_root(given):
+def top_protocol(handler: Handler, nodes: list[SentinelNodeInfo]) -> str | None:
+    """The path the sentinel tree gives the running sentinel's top protocol, which is its name, or None where it has none: a sentinel given as a list, a mapping or a monitor runs under a `concurrent()` of the runner's own, which is no node of the tree, and a top protocol whose name is the path of a protocol under it is not named."""
+    if not _given_root(handler.sentinel) or len(nodes) != 1:
         return None
-    return registry_unqualified_name(registry_info(given))
+    return nodes[0].path
 
 
-def _instance_paths(instance: object, path: str, paths: dict[str, str]) -> None:
+def _instance_paths(instance: object, path: str, paths: dict[str, object]) -> None:
     if path:
-        paths[path] = registry_info(instance).name
+        # two of one name run at one path, which then tells neither
+        paths[path] = instance if paths.get(path, instance) is instance else None
     children: Mapping[str, object] = getattr(instance, CHILDREN_ATTR, {})
     for layer in children.values():
         for name, child in _named(layer):
@@ -209,9 +255,12 @@ def _instance_rows(instance: object, path: str, rows: list[MonitorRow]) -> None:
 def _layer(
     layer: SentinelEntry | list[SentinelEntry] | dict[str, SentinelEntry],
     given: object,
+    above: str | None,
 ) -> list[SentinelNodeInfo]:
+    # `above` is the path of the instance the layer is under, "" at the top,
+    # and None for the one protocol given as the root, which has no path
     if isinstance(layer, SentinelEntry):
-        return [_node(registry_unqualified_name(layer.name), layer, given)]
+        return [_node(registry_unqualified_name(layer.name), layer, given, above)]
     if isinstance(layer, list):
         items = (
             list(cast(Sequence[object], given))
@@ -221,34 +270,99 @@ def _layer(
         if len(items) != len(layer):
             items = [None] * len(layer)
         return [
-            _node(registry_unqualified_name(entry.name), entry, item)
+            _node(registry_unqualified_name(entry.name), entry, item, above)
             for entry, item in zip(layer, items, strict=True)
         ]
     named: Mapping[str, object] = (
         cast(Mapping[str, object], given) if isinstance(given, Mapping) else {}
     )
-    return [_node(name, entry, named.get(name)) for name, entry in layer.items()]
+    return [_node(name, entry, named.get(name), above) for name, entry in layer.items()]
 
 
-def _node(name: str, entry: SentinelEntry, instance: object) -> SentinelNodeInfo:
+def _node(
+    name: str, entry: SentinelEntry, instance: object, above: str | None
+) -> SentinelNodeInfo:
     known = instance is not None and hasattr(instance, CHILDREN_ATTR)
     children: Mapping[str, object] = getattr(instance, CHILDREN_ATTR) if known else {}
+    # where the runner records it: the root has no path and goes by its name
+    ran_at = "" if above is None else f"{above}/{name}" if above else name
+    path = name if above is None else ran_at
+    groups = [
+        SentinelChildrenInfo(
+            param=param, nodes=_layer(layer.root, children.get(param), ran_at)
+        )
+        for param, layer in entry.nested.items()
+    ]
+    # A monitor or protocol given alone to a param, as in
+    # `threshold(suspicion())`, is written as the param's value. It runs under
+    # this one all the same, so it is drawn under it too.
+    params = dict(entry.params)
+    for param, layer in children.items():
+        if param in entry.nested or param not in params:
+            continue
+        nodes = _written_as_values(params[param], layer, ran_at)
+        if nodes is not None:
+            del params[param]
+            groups.append(SentinelChildrenInfo(param=param, nodes=nodes))
     return SentinelNodeInfo(
         name=name,
+        path=path if known and len(path) <= MAX_NAME else None,
         registry_name=entry.name,
         kind=cast(Literal["monitor", "protocol"], registry_info(instance).type)
         if known
         else None,
         stages=_stages(instance) if known else None,
         version=entry.version,
-        params=entry.params,
-        children=[
-            SentinelChildrenInfo(
-                param=param, nodes=_layer(layer.root, children.get(param))
-            )
-            for param, layer in entry.nested.items()
-        ],
+        params=params,
+        children=groups,
     )
+
+
+def _written(value: object) -> SentinelEntry | None:
+    # a monitor or protocol as a param's value holds it: its kind, its
+    # registry name and its own params
+    if not isinstance(value, dict):
+        return None
+    held = cast(dict[str, Any], value)
+    if held.get("type") not in ("monitor", "protocol"):
+        return None
+    name, params = held.get("name"), held.get("params", {})
+    if not isinstance(name, str) or not isinstance(params, dict):
+        return None
+    version = held.get("version")
+    return SentinelEntry(
+        name=config_name(name),
+        params=cast(dict[str, Any], params),
+        version=version if isinstance(version, int) else None,
+    )
+
+
+def _written_as_values(
+    value: object, layer: object, above: str
+) -> list[SentinelNodeInfo] | None:
+    # the nodes of the instances a param holds, where its value writes one
+    # for each of them and nothing else; None otherwise, and the value stays
+    # a param
+    one = _written(value)
+    values: list[object] = (
+        [value]
+        if one is not None
+        else list(cast(dict[object, object], value).values())
+        if isinstance(value, dict)
+        else cast(list[object], value)
+        if isinstance(value, list)
+        else []
+    )
+    entries = [_written(each) for each in values]
+    instances = _named(layer)
+    if not entries or len(entries) != len(instances):
+        return None
+    nodes: list[SentinelNodeInfo] = []
+    for entry, (name, instance) in zip(entries, instances, strict=True):
+        if entry is None:
+            return None
+        nodes.append(_node(name, entry, instance, above))
+    return nodes
 
 
 def _stages(instance: object) -> list[StageName]:

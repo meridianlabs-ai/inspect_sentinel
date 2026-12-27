@@ -148,6 +148,7 @@ CONFIGURATION = ConfigurationResponse(
         SentinelNodeInfo(
             name="threshold",
             registry_name="threshold",
+            path="threshold",
             kind="protocol",
             stages=["tool_call"],
             version=None,
@@ -159,6 +160,7 @@ CONFIGURATION = ConfigurationResponse(
                         SentinelNodeInfo(
                             name="suspicion",
                             registry_name="security_rules/suspicion",
+                            path="suspicion",
                             kind="monitor",
                             stages=["tool_call"],
                             version=2,

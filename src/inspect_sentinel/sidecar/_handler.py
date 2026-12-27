@@ -190,7 +190,7 @@ from ._state import (
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
 from ._ui_ended import EndedCalls
-from ._ui_monitors import CountingRecorder, MonitorCounts
+from ._ui_monitors import CountingRecorder, MonitorCounts, Seen
 from ._ui_runs import SeenSamples
 from ._wire import (
     GEMINI_FORMATS,
@@ -3725,10 +3725,11 @@ class Handler:
                 ),
             )
         )
-        if self._monitors is not None:
-            # for the health UI: everything is recorded as it would be, then
-            # counted
-            recorder = CountingRecorder(recorder, self._monitors)
+        # for the health UI: everything is recorded as it would be, then
+        # counted, and noted for the call's own page
+        seen: dict[int, Seen] | None = {} if self._ended is not None else None
+        if self._monitors is not None or seen is not None:
+            recorder = CountingRecorder(recorder, self._monitors, seen)
         questions = (
             nullcontext()
             if entries is None
@@ -3791,7 +3792,7 @@ class Handler:
             self._log_stage(where, outcome)
             if self._decisions is not None:
                 self._decisions.judged(outcome.stage, outcome.action, took)
-            if self._ended is not None:
+            if self._ended is not None and seen is not None:
                 # for the call's own page, kept with the call as it ends
                 self._ended.judged(
                     held.tried,
@@ -3799,6 +3800,7 @@ class Handler:
                     decision,
                     took,
                     held.recorder.records[recorded:],
+                    seen,
                 )
         held.exchange.judged.append(
             Judged(

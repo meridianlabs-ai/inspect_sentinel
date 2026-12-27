@@ -225,6 +225,9 @@ class SentinelNodeInfo(BaseModel):
     registry_name: str
     """Its registry name, as the `start` entry writes it: an `inspect_sentinel` one without the package."""
 
+    path: str | None
+    """What the server calls it, and no other node of the tree: for a protocol, exactly what `decided_by` holds where it decided a step, and for a monitor, the `path` of its rows and of its scores on a step. It is its name under the names of those above it, joined by `/`, with the one protocol a sentinel is given as left out of the names under it and called by its own name. None where the server calls it nothing: the server couldn't match it to what it runs, the name is longer than 200 characters, or another node would be called the same."""
+
     kind: Literal["monitor", "protocol"] | None
     """Whether it is a monitor or a protocol, or None where that isn't known."""
 
