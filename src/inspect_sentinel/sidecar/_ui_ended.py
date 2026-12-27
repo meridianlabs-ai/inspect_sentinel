@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
 from .._context import InspectSample
+from .._report import Decision
 from ._host import Record, Stage
 from ._state import REPLY_STAGES, Outcome, Tried
 from ._ui_calls import CallMark, call_mark
@@ -279,7 +280,7 @@ class EndedCalls:
         self,
         tried: Tried,
         stage: Stage,
-        action: str | None,
+        decision: Decision | None,
         judging_time: float,
         records: Sequence[Record],
     ) -> None:
@@ -288,7 +289,7 @@ class EndedCalls:
         Args:
             tried: What the step's call has reached.
             stage: The step's stage.
-            action: The action of its decision, or None where no protocol decided.
+            decision: The decision the runner returned for it, or None where no protocol decided.
             judging_time: How long the sentinel took to judge the step, in seconds.
             records: What the runner recorded while the step was judged, of which only who decided and each monitor's score are kept.
         """
@@ -300,8 +301,10 @@ class EndedCalls:
         if detail is None:
             detail = tried.detail = CallDetail()
         detail.judged += 1
-        decided = _action(action)
-        decided_by, monitors, top = step_reports(decided, records, self._known)
+        decided = _action(decision.action if decision is not None else None)
+        decided_by, monitors, top = step_reports(
+            decision if decided is not None else None, records, self._known
+        )
         # counted of every step, one past `MAX_STEPS` too, so the call's row
         # in the list is right however many steps it had
         detail.note(stage, decided, decided_by, stage in REPLY_STAGES)

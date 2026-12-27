@@ -867,6 +867,23 @@ class HeldCounts:
     """For the requests an eval names, how many of each eval's task, by the eval's id and the task's name."""
 
 
+@dataclass(frozen=True)
+class RunStanding:
+    """Where a run an eval names stands, as the handler left it: read from the run, and never worked out from how its calls ended."""
+
+    eval_id: str | None
+    """The eval the run is of."""
+
+    attempt_number: int
+    """The number of the attempt at the sample that the run is at, or was at as its eval ended it, or 0 for a run that ended before any request of it came."""
+
+    closed: bool
+    """Whether the eval ended the sample."""
+
+    ended_by_sentinel: bool
+    """Whether a sentinel ended the attempt the run is at. A later attempt begins without it, and a run its eval ended keeps it."""
+
+
 class State(Protocol):
     """Where the sidecar keeps runs, the requests awaiting a reply, and what was recorded for each request.
 
@@ -970,6 +987,10 @@ class State(Protocol):
 
         Every check of which eval a run belongs to reads the run this way first, and renews it only once the check passes. So a caller refused for naming another eval's run keeps nothing of it alive, whether the run is still kept or its eval ended it.
         """
+        ...
+
+    def run_standing(self, key: str) -> RunStanding | None:
+        """Where a run stands, kept or ended, or None if neither is kept, renewing nothing. Synchronous, so that it is read in one step, as a call ends."""
         ...
 
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:
@@ -1248,6 +1269,19 @@ class MemoryState:
         kept = self._runs.peek(key)
         return kept if kept is not None else self._ended.peek(key)
 
+    def run_standing(self, key: str) -> RunStanding | None:
+        run = self._runs.peek(key)
+        if run is None:
+            run = self._ended.peek(key)
+        if run is None:
+            return None
+        return RunStanding(
+            eval_id=run.eval_id,
+            attempt_number=run.attempt_number,
+            closed=run.closed,
+            ended_by_sentinel=run.refusal not in (None, SAMPLE_ENDED),
+        )
+
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:
         # a run never seen is left as it is, rather than refused from then
         # on; and another eval ending the run keeps nothing alive
@@ -1264,8 +1298,16 @@ class MemoryState:
             # held by any request or reply of the run still being judged
             run.refusal = SAMPLE_ENDED
         if self._ended.get(key) is None:
+            # with the number of the attempt it ended at, which nothing reads
+            # of an ended run but the health UI, through `run_standing`
             self._ended.put(
-                key, Run(refusal=run.refusal, closed=True, eval_id=run.eval_id)
+                key,
+                Run(
+                    refusal=run.refusal,
+                    closed=True,
+                    eval_id=run.eval_id,
+                    attempt_number=run.attempt_number,
+                ),
             )
         return True
 

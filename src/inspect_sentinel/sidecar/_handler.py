@@ -175,6 +175,7 @@ from ._state import (
     Registered,
     Rejected,
     Run,
+    RunStanding,
     SampleNumbers,
     StageOutcome,
     Standing,
@@ -1142,9 +1143,6 @@ class Handler:
                 or self._ended is not None
             ):
                 attempt.where = where
-            if self._seen is not None:
-                # the sample this run's call is of, for when its eval ends it
-                self._seen.began(signed.sample)
             if (
                 self._entries is not None
                 or self._calls is not None
@@ -1694,6 +1692,14 @@ class Handler:
         ):
             run.requests.setdefault(attempt.request, []).append(attempt.tried)
 
+    def _standing(self, sample_uuid: str, eval_id: str) -> RunStanding | None:
+        # where an eval's run stands, for the health UI, and nothing of a run
+        # of the same uuid that is another eval's
+        standing = self._state.run_standing(_run_key(True, sample_uuid))
+        if standing is None or standing.eval_id != eval_id:
+            return None
+        return standing
+
     def _begin_sample_attempt(self, run: Run, sample: InspectSample) -> Refuse | None:
         # Begin the attempt at its sample that a request names, if the run isn't at
         # it yet, and stop what the attempt before it left waiting, for which nobody
@@ -1702,6 +1708,12 @@ class Handler:
         was = run.attempt
         clash = _begin_attempt(run, sample)
         if run.attempt != was:
+            if self._seen is not None:
+                # the sample's row shows the attempt from here, before any
+                # call of it ends
+                standing = self._standing(sample.sample_uuid, sample.eval_id)
+                if standing is not None:
+                    self._seen.began(sample, standing)
             eval_id, sample_uuid, now, number = (
                 sample.eval_id,
                 sample.sample_uuid,
@@ -2589,7 +2601,9 @@ class Handler:
             kept = await self._state.peek_run(run_key)
             by_sentinel = kept is not None and kept.refusal not in (None, SAMPLE_ENDED)
             if self._seen is not None:
-                self._seen.finished(sample_uuid, eval_id, by_sentinel=by_sentinel)
+                standing = self._standing(sample_uuid, eval_id)
+                if standing is not None:
+                    self._seen.finished(sample_uuid, eval_id, standing)
             # No one is left to answer the sample's questions, or to resend an answer to
             # one.
             self._stop(
@@ -3778,7 +3792,7 @@ class Handler:
                 self._ended.judged(
                     held.tried,
                     outcome.stage,
-                    outcome.action,
+                    decision,
                     took,
                     held.recorder.records[recorded:],
                 )
@@ -4161,9 +4175,12 @@ class Handler:
                 attempt.reason,
                 _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
                 rejected=_rejected_a_step(attempt.tried),
-                # the eval ended the sample, or closed the attempt at it:
-                # the call was ended with it, and by no sentinel
-                ended_by_eval=attempt.stop_cause == "completed",
+                # the sample's attempt and state are its run's, as it stands
+                standing=(
+                    self._standing(where.sample.sample_uuid, where.sample.eval_id)
+                    if where.sample is not None
+                    else None
+                ),
             )
         if self._ended is not None and where is not None:
             self._ended.ended(

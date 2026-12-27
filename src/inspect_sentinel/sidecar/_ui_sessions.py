@@ -21,8 +21,8 @@ MAX_HELD_ID: Final = 1024
 NONE_HELD: Final = HeldCounts(runs={}, tasks={})
 """No call awaiting its reply."""
 
-Live: TypeAlias = Callable[[], tuple[Sequence[KeptTask], HeldCounts]]
-"""Reads what the server holds now: the tasks evals registered that it still keeps, and how many calls await their reply, by whose they are."""
+Live: TypeAlias = tuple[Callable[[], Sequence[KeptTask]], Callable[[], HeldCounts]]
+"""Two reads of what the server holds now, each made only where it is needed: the tasks evals registered that it still keeps, and how many calls await their reply, by whose they are."""
 
 SessionKind = Literal["eval", "agent"]
 """`eval`: an Inspect eval running a task, every sample of it together. `agent`: an agent no eval names, calling by itself."""
@@ -112,7 +112,7 @@ class Sessions:
 
     Its memory is bounded: `capacity` rows of each kind, each a fixed number of counts and short checked strings. Where a kind is full, a new session takes the place of one with nothing in progress whose registration the server no longer holds, the one longest without a call first, a session that has had no call counted from when it started. Where there is none such, one that is still registered and has nothing in progress makes way, and only where every session has something in progress does the one longest without a call among them. So an eval that finished makes way before one that is setting up, and that before one that is running, and neither kind pushes out the other. Each session that made way is handed over by `taken`, so that what is kept of its samples can go with it.
 
-    Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Making way is more, and happens only as a session is first kept while its kind is full, never for a later call of a session kept: it reads what the server holds now, once, which is a pass over the registrations kept and over the kind's `capacity` sessions, still with nothing awaited. It takes no longer however many calls await a reply, or however many evals they are of: the server counts those by whose they are as each begins and ends, and a session's count is looked up. For that, the session of an eval whose task was registered beforehand also holds the eval's id, where it is `MAX_HELD_ID` characters at most; a session with a longer id reads as having no call in progress.
+    Counting a call is a lookup and a few additions, with nothing awaited and no lock, and nothing in it can raise. Making way is more, and happens only as a session is first kept while its kind is full, never for a later call of a session kept: it reads what the server holds now, once, which is a pass over the kind's `capacity` sessions and, for an eval's session only, over the registrations kept, still with nothing awaited. An agent's session making way reads no registration, so it takes no longer however many tasks evals have registered. It takes no longer however many calls await a reply, or however many evals they are of: the server counts those by whose they are as each begins and ends, and a session's count is looked up. For that, the session of an eval whose task was registered beforehand also holds the eval's id, where it is `MAX_HELD_ID` characters at most; a session with a longer id reads as having no call in progress.
     """
 
     def __init__(
@@ -395,9 +395,15 @@ class Sessions:
         if len(kept) <= self._capacity:
             return
         # read once, however many make way: one does, as each is kept by itself
-        held, awaiting_reply = (
-            self._live() if self._live is not None else ((), NONE_HELD)
-        )
+        # an agent's session is of no registration, so those are read only
+        # where an eval's session makes way
+        held: Sequence[KeptTask] = ()
+        awaiting_reply = NONE_HELD
+        if self._live is not None:
+            kept_tasks, held_counts = self._live
+            if kind == "eval":
+                held = kept_tasks()
+            awaiting_reply = held_counts()
         while len(kept) > self._capacity:
             # the newest is the one just kept or counted, and stays
             newest = next(reversed(kept))

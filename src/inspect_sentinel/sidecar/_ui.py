@@ -240,7 +240,7 @@ def ui_app(
     # and each session's totals and each sample's, as its calls end
     sessions = Sessions(
         handler.held_tasks()[0],
-        live=lambda: (handler.held_tasks()[1], handler.calls_awaiting_reply()),
+        live=(lambda: handler.held_tasks()[1], handler.calls_awaiting_reply),
         since=began,
     )
     seen = SeenSamples(sessions=sessions)

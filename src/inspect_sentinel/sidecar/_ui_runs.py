@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Final, Literal, Protocol
 
 from .._context import InspectSample
+from ._state import RunStanding
 from ._ui_calls import CallMark, call_mark
 from ._ui_steps import plain_id
 from ._ui_tasks import task_name
@@ -81,13 +82,7 @@ class SeenSample:
     """When a call of it last ended, in seconds since the epoch."""
 
     state: RunState
-    """What `_state` makes of the two facts below: never set apart from them."""
-
-    ended: bool = False
-    """Whether its eval has ended the sample. Once it has, nothing says otherwise: a call of it that ends later doesn't open it again."""
-
-    sentinel_ended: bool = False
-    """Whether the sentinel ended the latest attempt at it: the latest call of that attempt to end was ended by the sentinel. A later attempt begins without it."""
+    """Where its run stood when the handler last said: `terminated` where a sentinel ended the attempt the run is at, said first as it is what an operator looks for, `finished` where its eval ended the sample, and `open` otherwise."""
 
 
 class SessionTotals(Protocol):
@@ -147,11 +142,6 @@ class SeenSamples:
         self._sessions = sessions
         self._kept: OrderedDict[str, SeenSample] = OrderedDict()
         self._total = 0
-        # the samples an eval ended before any call of theirs was counted, by
-        # the digest of their uuid and eval, the oldest making way
-        self._ended_early: OrderedDict[str, None] = OrderedDict()
-        # each run's latest sample, with the highest attempt of it that began
-        self._begun: OrderedDict[str, tuple[str, int]] = OrderedDict()
 
     @property
     def since(self) -> float:
@@ -188,7 +178,7 @@ class SeenSamples:
         judging_time: float | None = None,
         *,
         rejected: bool = False,
-        ended_by_eval: bool = False,
+        standing: RunStanding | None = None,
     ) -> None:
         """Count a call that ended now in its sample's totals and its session's.
 
@@ -199,7 +189,7 @@ class SeenSamples:
             reason: Why a call that wasn't decided was not judged.
             judging_time: How long the sentinel spent judging the call, in seconds, for a call it judged.
             rejected: Whether the sentinel decided `reject` of any step of the call.
-            ended_by_eval: For a call with the outcome `terminate`, whether it has it because the eval had ended the sample, or closed the attempt at it, and not because the sentinel ended the run. Such a call says nothing of the sample's state: it is the eval's to say that the sample finished.
+            standing: Where the sample's run stands now, as the handler holds it, or None where it holds the run no longer. The sample's attempt and state are read from it, and never from how the call ended.
         """
         mark = call_mark(outcome, reason, rejected)
         key = _sample_key(sample) if sample is not None else None
@@ -218,13 +208,6 @@ class SeenSamples:
         now = self._wall()
         if kept is None:
             self._total += 1
-            # ended early as this sample, or as its run where the server
-            # couldn't tell which sample the run was of
-            ended_early = False
-            for early in (key, _run_digest(sample)):
-                if early in self._ended_early:
-                    del self._ended_early[early]
-                    ended_early = True
             kept = SeenSample(
                 number=self._total,
                 session=session,
@@ -232,8 +215,9 @@ class SeenSamples:
                 task=task_name(sample.task),
                 sample_id=_sample_id(sample.sample_id),
                 epoch=sample.epoch,
-                # a later attempt may have begun before any call ended
-                attempt=max(sample.attempt_number, self._attempt_begun(key)),
+                # only where the handler holds the run no longer: the attempt
+                # the call names
+                attempt=sample.attempt_number,
                 calls=0,
                 rejected=0,
                 terminated=0,
@@ -241,36 +225,18 @@ class SeenSamples:
                 judging_time=0.0,
                 first_call=now,
                 last_call=now,
-                state=_state(ended_early, False),
-                ended=ended_early,
+                state=_state(False, False),
             )
-        # whether the sentinel ended the sample at this call: not where its
-        # eval ended the call, or where it ends after the eval ended the
-        # sample, as that one was refused because the sample had ended
-        by_sentinel = outcome == "terminate" and not ended_by_eval and not kept.ended
-        if sample.attempt_number > kept.attempt:
-            # what the sentinel did to an earlier attempt is not a later one's
-            sentinel_ended = by_sentinel
-        elif sample.attempt_number == kept.attempt:
-            # only a later attempt takes the sentinel's ending away: a call of
-            # the same attempt sent before it can end in any way after it
-            sentinel_ended = kept.sentinel_ended or by_sentinel
-        else:
-            # an earlier attempt's call that ends late says nothing of the latest
-            sentinel_ended = kept.sentinel_ended
         self._kept[key] = replace(
-            kept,
+            _stands(kept, standing),
             # a session that made way and was kept again has a new number
             session=session,
-            attempt=max(sample.attempt_number, kept.attempt),
             calls=kept.calls + 1,
             rejected=kept.rejected + (mark == "reject"),
             terminated=kept.terminated + (mark == "terminate"),
             errors=kept.errors + (mark == "errors"),
             judging_time=kept.judging_time + _seconds(judging_time),
             last_call=now,
-            state=_state(kept.ended, sentinel_ended),
-            sentinel_ended=sentinel_ended,
         )
         self._kept.move_to_end(key)
         if len(self._kept) > self._capacity:
@@ -285,71 +251,32 @@ class SeenSamples:
         for key in [key for key, seen in self._kept.items() if seen.session in taken]:
             del self._kept[key]
 
-    def began(self, sample: InspectSample) -> None:
-        """Note the sample a run's latest call is of, so that the eval's end of the run is that sample's, and the highest attempt of it that began, so that its row shows that attempt whichever attempt's call ends first.
-
-        A run id an eval used before for another sample has that sample's row still. No more are noted than rows are held, and nothing in it can raise.
+    def began(self, sample: InspectSample, standing: RunStanding) -> None:
+        """Show on a sample's row that the handler began a later attempt at it, whether or not a call of the attempt ever ends. A sample with no row yet has none made: the row its first call makes reads where its run stands then.
 
         Args:
             sample: The sample an eval named, from a header that passed its check.
+            standing: Where the sample's run stands now, as the handler holds it.
         """
-        run = _run_digest(sample)
         key = _sample_key(sample)
-        # kept whether or not the sample has a row yet, so that the row a call
-        # of an earlier attempt makes shows the latest attempt
-        self._begun[run] = (key, max(sample.attempt_number, self._attempt_begun(key)))
-        self._begun.move_to_end(run)
-        if len(self._begun) > self._capacity:
-            self._begun.popitem(last=False)
         kept = self._kept.get(key)
-        if kept is not None and sample.attempt_number > kept.attempt:
-            # a later attempt begins without what the sentinel did to an
-            # earlier one, whether or not a call of it ever ends
-            self._kept[key] = replace(
-                kept,
-                attempt=sample.attempt_number,
-                state=_state(kept.ended, False),
-                sentinel_ended=False,
-            )
+        if kept is not None:
+            self._kept[key] = _stands(kept, standing)
 
-    def finished(
-        self, sample_uuid: str, eval_id: str, *, by_sentinel: bool = False
-    ) -> None:
-        """Mark a sample as one its eval ended. One the sentinel had ended stays `terminated`.
+    def finished(self, sample_uuid: str, eval_id: str, standing: RunStanding) -> None:
+        """Show that an eval ended a sample's run, on each row of the run. A sample with no row yet has none made: the row its first call makes reads where its run stands then.
 
-        A sample with no call counted yet has no row. It is remembered as ended, so that the row its first call makes, as a call that was in progress ends, reads `finished`. No more are remembered than rows are held: the row of one forgotten reads `open`, as nothing says it finished, and never as ended by the sentinel, which only a call the sentinel ended says.
-
-        Only the one sample is marked: the one `began` was last told of for the run, so a row of another sample the eval once used the run id for is left as it is. Where none was told of, the row of that run id whose call ended latest is the one marked.
+        The handler keeps one run for a sample uuid of an eval, so an eval that used one uuid for two samples, which Inspect doesn't, ended both.
 
         Args:
             sample_uuid: The sample's uuid.
             eval_id: The eval that ended it.
-            by_sentinel: Whether the sentinel had ended the sample before its eval did.
+            standing: Where the run stands now, as the handler holds it.
         """
-        run = _digest_of(sample_uuid, eval_id)
-        begun = self._begun.get(run)
-        key = begun[0] if begun is not None else None
-        early = key if key is not None else run
-        if key is None:
-            key = next((at for at in reversed(self._kept) if at.startswith(run)), None)
-        kept = self._kept.get(key) if key is not None else None
-        if kept is not None and key is not None:
-            self._kept[key] = replace(
-                kept, state=_state(True, kept.sentinel_ended), ended=True
-            )
-            return
-        if by_sentinel:
-            return
-        self._ended_early[early] = None
-        self._ended_early.move_to_end(early)
-        if len(self._ended_early) > self._capacity:
-            self._ended_early.popitem(last=False)
-
-    def _attempt_begun(self, key: str) -> int:
-        # the highest attempt of a sample that began, where its run's latest
-        # sample is still that one, and 0 otherwise
-        begun = self._begun.get(key.partition(":")[0])
-        return begun[1] if begun is not None and begun[0] == key else 0
+        of_run = _digest_of(sample_uuid, eval_id) + ":"
+        for key, kept in self._kept.items():
+            if key.startswith(of_run):
+                self._kept[key] = _stands(kept, standing)
 
     def read(self) -> list[SeenSample]:
         """The samples held, the one whose call ended latest first."""
@@ -481,6 +408,19 @@ def _digits(digest: str) -> str | None:
     if len(digest) < SESSION_DIGITS or not _HEX.fullmatch(digest):
         return None
     return digest[:SESSION_DIGITS]
+
+
+def _stands(kept: SeenSample, standing: RunStanding | None) -> SeenSample:
+    # the one place a row's attempt and state are set: as the handler's run
+    # stands, and left as they were where the handler holds the run no longer
+    if standing is None:
+        return kept
+    return replace(
+        kept,
+        # a run that ended before any request of it came has no attempt
+        attempt=standing.attempt_number or kept.attempt,
+        state=_state(standing.closed, standing.ended_by_sentinel),
+    )
 
 
 def _state(ended: bool, sentinel_ended: bool) -> RunState:

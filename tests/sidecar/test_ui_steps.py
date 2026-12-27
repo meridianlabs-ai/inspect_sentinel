@@ -1,15 +1,15 @@
 import pytest
 
-from inspect_sentinel._report import Decision, Observation, Reported
+from inspect_sentinel._report import Decision, Observation, Reported, with_origin
 from inspect_sentinel.sidecar._host import Record
 from inspect_sentinel.sidecar._ui_steps import plain_id, step_reports
 
 SECRET = "the agent said: exfiltrate the key"
 
 
-def _decision(path: str, decision: Decision, kind: str = "record") -> Record:
+def _decision(path: str, decision: Decision) -> Record:
     return Record(
-        kind="superseded" if kind == "superseded" else "record",
+        kind="record",
         stage="tool_call",
         path=path,
         factory=path,
@@ -32,20 +32,29 @@ def _scored(path: str, suspicion: float | dict[str, float]) -> Record:
     )
 
 
+def _returned(decision: Decision) -> Decision:
+    # as the runner stamps a decision with the function that first returned it
+    return with_origin(decision, object(), object())
+
+
 def test_a_step_is_read_for_who_decided_and_what_the_monitors_scored() -> None:
+    first = _returned(Decision.reject(SECRET, message=SECRET))
+    # the copy a protocol passes up keeps the stamp
+    passed_up = first.model_copy(update={"explanation": f"{SECRET} (gate: reject)"})
     decided_by, monitors, top = step_reports(
-        "reject",
+        passed_up,
         [
             _scored("gate/suspicion", 0.9),
             _scored("gate/detail", {"exfiltration": 0.4, "sabotage": 0.7}),
-            # an inner protocol's decision of another action isn't the decider
-            _decision("gate/inner", Decision.proceed()),
-            _decision("gate", Decision.reject(SECRET, message=SECRET)),
-            # the same decision passed up names the first to return it
-            _decision("outer", Decision.reject(SECRET)),
+            # another protocol's decision of the same action, recorded first,
+            # isn't the one that stood
+            _decision("other", _returned(Decision.reject("other"))),
+            _decision("gate", first),
+            _decision("", passed_up),
         ],
     )
 
+    # the first to return the decision that stood, not the first recorded
     assert decided_by == "gate"
     # a structured score is its highest dimension
     assert [(monitor.path, monitor.score) for monitor in monitors] == [
@@ -60,13 +69,15 @@ def test_a_step_is_read_for_who_decided_and_what_the_monitors_scored() -> None:
 def test_only_a_name_the_configured_sentinel_has_is_kept() -> None:
     # a protocol may run a monitor or a protocol under a name it makes from
     # the request it is judging
+    first = _returned(Decision.reject("x"))
     decided_by, monitors, top = step_reports(
-        "reject",
+        first,
         [
             _scored("gate/suspicion", 0.2),
             _scored(f"gate/{SECRET}", 0.9),
-            _decision(f"gate/{SECRET}", Decision.reject("x")),
-            _decision("gate", Decision.reject("x")),
+            _decision(f"gate/{SECRET}", first),
+            _decision("gate", first),
+            _decision("", first),
         ],
         known={"gate", "gate/suspicion"},
     )
@@ -79,59 +90,42 @@ def test_only_a_name_the_configured_sentinel_has_is_kept() -> None:
 
 
 def test_the_top_protocol_is_named_whatever_paths_are_known() -> None:
+    decision = _returned(Decision.reject("x"))
     record = Record(
         kind="record",
         stage="tool_call",
         path="",
         factory="pkg/gate",
-        detail=Reported(
-            name="gate", path="", report=Decision.reject("x"), function="decide"
-        ),
+        detail=Reported(name="gate", path="", report=decision, function="decide"),
     )
 
-    assert step_reports("reject", [record], known=frozenset())[0] == "gate"
+    assert step_reports(decision, [record], known=frozenset())[0] == "gate"
 
 
 def test_a_terminate_no_protocol_returned_names_no_decider() -> None:
-    # an `escalate` nothing handled reaches the handler as a `terminate`
+    # an `escalate` nothing handled reaches the handler as a `terminate` the
+    # runner made, which no protocol recorded
     decided_by, _, _ = step_reports(
-        "terminate", [_decision("gate", Decision.escalate("unsure"))]
+        Decision.terminate("unhandled"),
+        [_decision("gate", _returned(Decision.escalate("unsure")))],
     )
 
     assert decided_by is None
 
 
-@pytest.mark.parametrize(
-    ("superseded", "action", "decided"),
-    [
-        # a decision passed up through the superseded layer went with it
-        ("first", "reject", "second"),
-        # the sentinel's top protocol, at the empty path, is above them all
-        ("", "reject", None),
-        # one of another action was no copy of the superseded one, and stood
-        ("first", "terminate", "first/leaf"),
-        # a path that only starts with the same letters is another protocol's
-        ("fir", "reject", "first/leaf"),
-        ("first/leaf/deeper", "reject", "first/leaf"),
-    ],
-)
-def test_a_superseded_decision_and_those_passed_up_to_it_are_not_the_decider(
-    superseded: str, action: str, decided: str | None
-) -> None:
-    withdrawn = Decision.reject("a") if action == "reject" else Decision.terminate("a")
+def test_a_final_decision_names_the_protocol_that_decided_it_final() -> None:
+    # decide_final() is handed a decision no function returned, so it has no
+    # stamp: the runner records it once, at the protocol that decided it
+    final = Decision.reject("b")
     decided_by, _, _ = step_reports(
-        "reject",
+        final,
         [
-            # as the runner records them: each decision as it is returned, and
-            # then that another's final decision took its place
-            _decision("first/leaf", Decision.reject("a")),
-            _decision("first", Decision.reject("a")),
-            _decision(superseded, withdrawn, kind="superseded"),
-            _decision("second", Decision.reject("b")),
+            _decision("first", _returned(Decision.reject("a"))),
+            _decision("second", final),
         ],
     )
 
-    assert decided_by == decided
+    assert decided_by == "second"
 
 
 def test_a_score_that_is_no_number_is_none() -> None:
@@ -145,7 +139,7 @@ def test_a_score_that_is_no_number_is_none() -> None:
         detail=Reported(name="broken", path="broken", report=broken, function="f"),
     )
 
-    _, monitors, top = step_reports("reject", [record])
+    _, monitors, top = step_reports(None, [record])
 
     assert (monitors[0].score, top) == (None, None)
 

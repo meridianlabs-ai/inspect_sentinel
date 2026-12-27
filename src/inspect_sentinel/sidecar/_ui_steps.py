@@ -4,8 +4,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from .._human_decisions import withdraws
-from .._report import Decision, Reported
+from .._report import Decision, Reported, origin
 from ._host import Record
 from ._ui_monitors import peak
 
@@ -42,60 +41,75 @@ def plain_id(id: str | None) -> str | None:
     return id
 
 
+def _who_decided(
+    decision: Decision | None,
+    records: Sequence[Record],
+    known: Collection[str] | None,
+) -> str | None:
+    if decision is None:
+        return None
+    decisions = [
+        (record, record.detail.name, record.detail.report)
+        for record in records
+        if record.kind == "record"
+        and isinstance(record.detail, Reported)
+        and isinstance(record.detail.report, Decision)
+    ]
+    # the runner records the step's decision once, as the object it returns: by
+    # the sentinel's top protocol, or by the protocol that decided it final
+    stood = [found for found in decisions if found[2] is decision]
+    if not stood:
+        # a `terminate` the runner made of an `escalate` nothing handled
+        return None
+    # the runner stamps a decision with the function that first returned it,
+    # and the stamp stays through each copy passed up: the records with the
+    # stamp are of that function, and then of each protocol that passed it up
+    first = origin(decision)[1]
+    passed_up = (
+        [found for found in decisions if origin(found[2])[1] is first]
+        if first is not None
+        else []
+    )
+    for record, name, _ in [*passed_up, stood[-1]]:
+        # the sentinel's top protocol, at the empty path, is always its own,
+        # and has no path, so its name
+        if known is None or not record.path or record.path in known:
+            return _cut(record.path or name)
+    return None
+
+
 def step_reports(
-    action: str | None,
+    decision: Decision | None,
     records: Sequence[Record],
     known: Collection[str] | None = None,
 ) -> tuple[str | None, tuple[MonitorScore, ...], float | None]:
     """What the health UI keeps of what was recorded while a step was judged: who decided it, and what each monitor scored it. Nothing a report said is kept: no explanation, reference or metadata.
 
+    Who decided is read from the runner, never worked out from the order or the actions of what was recorded: the runner records the decision it returns, and stamps each decision with the function that first returned it during the step.
+
     A protocol may run a monitor or a protocol under a name it makes as it runs, from the request it is judging, so a recorded path may hold text of a request. With `known`, only the paths the configured sentinel has are kept: a monitor at another path is left out of the step's monitors, and a protocol at another path isn't named as who decided.
 
     Args:
-        action: The action of the step's decision, or None where no protocol decided.
+        decision: The decision the runner returned for the step, or None where no protocol decided.
         records: What the runner recorded while the step was judged.
         known: The path of each monitor and protocol of the configured sentinel, or None to keep any path.
 
     Returns:
-        The path of the first protocol that returned a decision of `action` that stood, one a final decision took the place of passed over with each decision passed up to it from a protocol it ran, or its name for the sentinel's top protocol, which has no path, and None where none did; and the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` or at a path that isn't kept among them, or None where none gave one.
+        The path of the protocol that first returned `decision`, or of the first protocol above it that passed it up where its own path isn't kept, or of the protocol that decided it final; its name for the sentinel's top protocol, which has no path; and None where no protocol returned it, as for an `escalate` nothing handled. Then the monitors that reported, in the order they reported, `MAX_MONITORS` at most. Last, the highest finite score any monitor gave, those past `MAX_MONITORS` or at a path that isn't kept among them, or None where none gave one.
     """
-    decided_by: str | None = None
     monitors: list[MonitorScore] = []
     top: float | None = None
-    # the decisions that did not stand: the runner records one as any other,
-    # and then that another's final decision took its place
-    # a decision passed up to the superseded layer from one below went with it
-    superseded = [
-        (record.path, record.detail.report)
-        for record in records
-        if record.kind == "superseded"
-        and isinstance(record.detail, Reported)
-        and isinstance(record.detail.report, Decision)
-    ]
     for record in records:
         if record.kind != "record" or not isinstance(record.detail, Reported):
             continue
         report = record.detail.report
-        # the sentinel's top protocol, at the empty path, is always its own
-        shown = known is None or not record.path or record.path in known
         if isinstance(report, Decision):
-            if (
-                shown
-                and decided_by is None
-                and action is not None
-                and report.action == action
-                and not any(
-                    withdraws(path, decision, record.path, report)
-                    for path, decision in superseded
-                )
-            ):
-                # the sentinel's top protocol has no path, so its name
-                decided_by = _cut(record.path or record.detail.name)
-        else:
-            score = peak(report)
-            finite = score if math.isfinite(score) else None
-            if finite is not None and (top is None or finite > top):
-                top = finite
-            if shown and len(monitors) < MAX_MONITORS:
-                monitors.append(MonitorScore(_cut(record.path), finite))
-    return decided_by, tuple(monitors), top
+            continue
+        shown = known is None or record.path in known
+        score = peak(report)
+        finite = score if math.isfinite(score) else None
+        if finite is not None and (top is None or finite > top):
+            top = finite
+        if shown and len(monitors) < MAX_MONITORS:
+            monitors.append(MonitorScore(_cut(record.path), finite))
+    return _who_decided(decision, records, known), tuple(monitors), top

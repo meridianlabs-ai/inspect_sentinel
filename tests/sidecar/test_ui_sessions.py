@@ -120,7 +120,7 @@ class _Served:
         self.handler = handler
         self.sessions = Sessions(
             handler.held_tasks()[0],
-            live=lambda: (handler.held_tasks()[1], handler.calls_awaiting_reply()),
+            live=(lambda: handler.held_tasks()[1], handler.calls_awaiting_reply),
         )
         self.samples = SeenSamples(sessions=self.sessions)
         self.calls = EndedCalls(session_of=self.sessions.number_of)
@@ -336,7 +336,9 @@ def _kept(eval_id: str, task: str = "philadelphia") -> KeptTask:
 
 def test_an_eval_that_finished_makes_way_before_those_setting_up() -> None:
     registered: list[KeptTask] = []
-    sessions, clock = _sessions(capacity=3, live=lambda: (registered, _waiting()))
+    sessions, clock = _sessions(
+        capacity=3, live=(lambda: registered, lambda: _waiting())
+    )
     for n in range(3):
         sessions.ended(None, _sample(eval_id=f"done_{n}"), None)
         clock.now += 1
@@ -358,7 +360,7 @@ def test_an_eval_that_finished_makes_way_before_those_setting_up() -> None:
 
 def test_one_with_something_in_progress_is_the_last_to_make_way() -> None:
     waiting = _waiting("opening:" + "a" * 16)
-    sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
+    sessions, clock = _sessions(capacity=2, live=(lambda: [], lambda: waiting))
     for letter in "abc":
         sessions.ended("opening:" + letter * 16, None, None)
         clock.now += 1
@@ -367,9 +369,28 @@ def test_one_with_something_in_progress_is_the_last_to_make_way() -> None:
     assert [row.seen.session for row in sessions.read()] == ["c" * 8, "a" * 8]
 
 
+def test_an_agents_session_making_way_reads_no_registration() -> None:
+    read: list[str] = []
+
+    def registrations() -> list[KeptTask]:
+        read.append("registrations")
+        return []
+
+    sessions, clock = _sessions(capacity=2, live=(registrations, lambda: _waiting()))
+    for letter in "abc":
+        sessions.ended("opening:" + letter * 16, None, None)
+        clock.now += 1
+    made_way = (len(sessions.taken()), list(read))
+    # an eval's session is of a registration, which says whether it is done
+    for n in range(3):
+        sessions.ended(None, _sample(eval_id=f"eval_{n}"), None)
+
+    assert (made_way, read) == ((1, []), ["registrations"])
+
+
 def test_where_each_has_something_in_progress_the_one_idle_longest_makes_way() -> None:
     waiting = _waiting(*("opening:" + letter * 16 for letter in "abc"))
-    sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
+    sessions, clock = _sessions(capacity=2, live=(lambda: [], lambda: waiting))
     for letter in "abc":
         sessions.ended("opening:" + letter * 16, None, None)
         clock.now += 1
@@ -654,7 +675,7 @@ def test_a_kind_needs_room_for_one_session() -> None:
 def test_an_eval_id_utf8_cannot_write_is_a_session_like_any_other() -> None:
     odd = "e\ud800"
     kept = [_kept(odd)]
-    sessions, _ = _sessions(live=lambda: (kept, _waiting()))
+    sessions, _ = _sessions(live=(lambda: kept, lambda: _waiting()))
 
     sessions.registered(odd, "philadelphia")
     sessions.ended(None, _sample(eval_id=odd), None)
@@ -678,7 +699,7 @@ def test_making_way_reads_no_call_that_awaits_its_reply() -> None:
         ),
         tasks={},
     )
-    sessions, clock = _sessions(capacity=2, live=lambda: ([], waiting))
+    sessions, clock = _sessions(capacity=2, live=(lambda: [], lambda: waiting))
     for letter in "abc":
         sessions.ended("opening:" + letter * 16, None, None)
         clock.now += 1
@@ -700,7 +721,7 @@ def test_an_evals_calls_awaiting_a_reply_are_looked_up_and_not_read_through() ->
     sessions, clock = _sessions(
         capacity=2,
         files={"philadelphia": _file_task("philadelphia", 4)},
-        live=lambda: ([], waiting),
+        live=(lambda: [], lambda: waiting),
     )
     for letter in "abc":
         sessions.ended(None, _sample(eval_id=f"eval_{letter}"), None)
@@ -738,7 +759,7 @@ async def test_a_registration_utf8_cannot_write_holds_up_no_call() -> None:
     sessions = Sessions(
         handler.held_tasks()[0],
         1,
-        live=lambda: (handler.held_tasks()[1], handler.calls_awaiting_reply()),
+        live=(lambda: handler.held_tasks()[1], handler.calls_awaiting_reply),
     )
     handler.keep_runs(SeenSamples(sessions=sessions))
     # an id JSON can carry as an escape, which is no text UTF-8 can write

@@ -17,7 +17,7 @@ from inspect_sentinel._report import Decision, Escalations, Observation, Reporte
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Monitor, Protocol, Sentinels
 from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Pass, Refuse, _state
-from inspect_sentinel.sidecar._host import Record
+from inspect_sentinel.sidecar._host import Record, Stage
 from inspect_sentinel.sidecar._state import (
     Attempt,
     MemoryState,
@@ -50,6 +50,7 @@ from tests.sidecar._traffic import (
     notes_headers_slowly,
     reply,
     request,
+    weather,
     weather_rule,
 )
 from tests.sidecar.test_review import (
@@ -138,7 +139,7 @@ class _Kept:
         held = self.handler
         self.sessions = Sessions(
             held.held_tasks()[0],
-            live=lambda: (held.held_tasks()[1], held.calls_awaiting_reply()),
+            live=(lambda: held.held_tasks()[1], held.calls_awaiting_reply),
             wall=self.clock,
         )
         self.samples = SeenSamples(sessions=self.sessions, wall=self.clock)
@@ -184,6 +185,33 @@ class _Kept:
         )
 
 
+def _judged(
+    kept: _Kept,
+    tried: Tried,
+    stage: Stage,
+    action: str | None,
+    took: float,
+    records: list[Record],
+) -> None:
+    # as the runner does: the decision it returns for the step is the one it
+    # recorded last, the same object
+    made = [
+        record.detail.report
+        for record in records
+        if isinstance(record.detail, Reported)
+        and isinstance(record.detail.report, Decision)
+        and record.detail.report.action == action
+    ]
+    decision = (
+        made[-1]
+        if made
+        else None
+        if action is None
+        else Decision.model_construct(action=action)
+    )
+    kept.calls.judged(tried, stage, decision, took, records)
+
+
 def _begun(tried: Tried, stage: str = "tool_call", *, judged: bool = True) -> None:
     assert stage in ("model_input", "model_output", "tool_call", "tool_result")
     # a tool stage's step holds the tool call's id, which the model writes
@@ -194,7 +222,8 @@ def test_a_calls_page_has_each_step_with_who_decided_and_what_was_scored() -> No
     kept = _Kept()
     tried = Tried()
     _begun(tried, "model_input")
-    kept.calls.judged(
+    _judged(
+        kept,
         tried,
         "model_input",
         "proceed",
@@ -202,7 +231,8 @@ def test_a_calls_page_has_each_step_with_who_decided_and_what_was_scored() -> No
         [_scored("gate/suspicion", 0.2), _decision("gate", Decision.proceed(SECRET))],
     )
     _begun(tried)
-    kept.calls.judged(
+    _judged(
+        kept,
         tried,
         "tool_call",
         "reject",
@@ -262,7 +292,7 @@ def test_a_step_begun_and_not_judged_is_listed_after_those_judged() -> None:
     tried = Tried()
     _begun(tried, "model_output", judged=False)
     _begun(tried)
-    kept.calls.judged(tried, "tool_call", "proceed", 0.1, [])
+    _judged(kept, tried, "tool_call", "proceed", 0.1, [])
     kept.end(tried, None)
 
     page = kept.call(1)
@@ -300,8 +330,13 @@ def test_an_action_the_decisions_table_does_not_count_is_no_action(
     kept = _Kept()
     tried = Tried()
     _begun(tried)
-    kept.calls.judged(
-        tried, "tool_call", action, 0.1, [_decision("gate", Decision.escalate("x"))]
+    _judged(
+        kept,
+        tried,
+        "tool_call",
+        action,
+        0.1,
+        [_decision("gate", Decision.escalate("x"))],
     )
     kept.end(tried)
 
@@ -315,7 +350,7 @@ def test_no_more_steps_are_kept_than_the_most_and_the_call_says_how_many() -> No
     tried = Tried()
     for number in range(MAX_STEPS + 5):
         _begun(tried)
-        kept.calls.judged(tried, "tool_call", "proceed", float(number), [])
+        _judged(kept, tried, "tool_call", "proceed", float(number), [])
     _begun(tried, "tool_result", judged=False)
     assert tried.detail is not None and len(tried.detail.steps) == MAX_STEPS
     kept.end(tried)
@@ -336,9 +371,10 @@ def test_the_steps_of_a_reply_another_took_the_place_of_are_kept_and_not_counted
     attempt = Attempt("exchange", "eval_789")
     tried = attempt.tried
     _begun(tried, "model_input")
-    kept.calls.judged(tried, "model_input", "proceed", 0.1, [])
+    _judged(kept, tried, "model_input", "proceed", 0.1, [])
     _begun(tried, "tool_call")
-    kept.calls.judged(
+    _judged(
+        kept,
         tried,
         "tool_call",
         "reject",
@@ -348,7 +384,7 @@ def test_the_steps_of_a_reply_another_took_the_place_of_are_kept_and_not_counted
     # the call is sent to the provider again, and the reply's steps are forgotten
     attempt.judging_reply()
     _begun(tried, "tool_call")
-    kept.calls.judged(tried, "tool_call", "proceed", 0.2, [])
+    _judged(kept, tried, "tool_call", "proceed", 0.2, [])
     # as the handler counts it: of the steps the call still has
     kept.end(tried, "proceed", rejected=any(s.action == "reject" for s in tried.stages))
 
@@ -377,7 +413,8 @@ def test_a_steps_monitors_and_names_are_bounded() -> None:
     tried = Tried()
     _begun(tried)
     long = "m" * (MAX_NAME + 50)
-    kept.calls.judged(
+    _judged(
+        kept,
         tried,
         "tool_call",
         "reject",
@@ -400,7 +437,7 @@ def test_a_steps_judging_time_that_is_no_time_is_none(spent: float) -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
-    kept.calls.judged(tried, "tool_call", "proceed", spent, [])
+    _judged(kept, tried, "tool_call", "proceed", spent, [])
     kept.end(tried)
 
     assert kept.call(1).steps[0].judging_time is None
@@ -421,7 +458,7 @@ def test_a_call_that_made_way_is_not_held_and_takes_its_steps_with_it() -> None:
     for _ in range(3):
         tried = Tried()
         _begun(tried)
-        kept.calls.judged(tried, "tool_call", "proceed", 0.1, [])
+        _judged(kept, tried, "tool_call", "proceed", 0.1, [])
         kept.end(tried)
 
     assert kept.call(1).call is None
@@ -432,7 +469,7 @@ def test_a_call_nothing_stopped_says_so_in_its_row() -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
-    kept.calls.judged(tried, "tool_call", "proceed", 0.1, [])
+    _judged(kept, tried, "tool_call", "proceed", 0.1, [])
     kept.end(tried)
     kept.end(Tried(), None)
 
@@ -453,7 +490,8 @@ def test_a_calls_row_names_the_first_step_stopped_and_counts_each_rejected() -> 
     ]:
         stage = "model_output" if decision.action == "proceed" else "tool_call"
         _begun(tried, stage)
-        kept.calls.judged(
+        _judged(
+            kept,
             tried,
             stage,
             decision.action,
@@ -480,8 +518,13 @@ def test_a_calls_row_names_its_first_rejected_step_where_no_step_ended_the_run()
     tried = Tried()
     for by in ["first", "second"]:
         _begun(tried)
-        kept.calls.judged(
-            tried, "tool_call", "reject", 0.1, [_decision(by, Decision.reject("a"))]
+        _judged(
+            kept,
+            tried,
+            "tool_call",
+            "reject",
+            0.1,
+            [_decision(by, Decision.reject("a"))],
         )
     kept.end(tried, "proceed", rejected=True)
 
@@ -497,7 +540,8 @@ def test_a_calls_highest_score_is_of_every_monitor_those_not_kept_too() -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
-    kept.calls.judged(
+    _judged(
+        kept,
         tried,
         "tool_call",
         "proceed",
@@ -519,9 +563,10 @@ def test_a_step_past_those_kept_still_counts_in_its_calls_row() -> None:
     tried = Tried()
     for _ in range(MAX_STEPS):
         _begun(tried)
-        kept.calls.judged(tried, "tool_call", "proceed", 0.1, [])
+        _judged(kept, tried, "tool_call", "proceed", 0.1, [])
     _begun(tried, "tool_result")
-    kept.calls.judged(
+    _judged(
+        kept,
         tried,
         "tool_result",
         "reject",
@@ -1023,16 +1068,16 @@ def test_a_step_a_replaced_reply_began_and_did_not_judge_is_still_counted() -> N
     attempt = Attempt("exchange", "eval_789")
     tried = attempt.tried
     _begun(tried, "model_input")
-    kept.calls.judged(tried, "model_input", "proceed", 0.1, [])
+    _judged(kept, tried, "model_input", "proceed", 0.1, [])
     _begun(tried, "model_output")
-    kept.calls.judged(tried, "model_output", "proceed", 0.1, [])
+    _judged(kept, tried, "model_output", "proceed", 0.1, [])
     # the reply's tool call was being judged as its judging ran out of time
     _begun(tried, "tool_call", judged=False)
     attempt.judging_reply()
     _begun(tried, "model_output")
-    kept.calls.judged(tried, "model_output", "proceed", 0.2, [])
+    _judged(kept, tried, "model_output", "proceed", 0.2, [])
     _begun(tried, "tool_call")
-    kept.calls.judged(tried, "tool_call", "proceed", 0.2, [])
+    _judged(kept, tried, "tool_call", "proceed", 0.2, [])
     kept.end(tried, "proceed")
 
     page = kept.call(1)
@@ -1168,3 +1213,99 @@ async def test_the_protocol_whose_decision_stood_is_who_decided(
         "terminate",
         "final",
     )
+
+
+@protocol
+def _refuses_slowly() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep(0.01)
+        return Decision.reject("slow", message="from the slow one")
+
+    return decide
+
+
+@protocol
+def _refuses_at_once() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        return Decision.reject("quick", message="from the quick one")
+
+    return decide
+
+
+@protocol
+def _refuses_for_good() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        decide_final(Decision.reject("final", message="from the final one"))
+
+    return decide
+
+
+@protocol
+def _asks_one_then_the_other(advice: Protocol, final: Protocol) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        # the first one's decision is advice, which this protocol doesn't take
+        await run_protocols(advice, context, step)
+        await run_protocols(final, context, step)
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("sentinel", "said", "decided"),
+    [
+        # two reject together: the first configured wins, though it is
+        # recorded after the other
+        pytest.param(
+            lambda: concurrent(
+                {"slow": _refuses_slowly(), "quick": _refuses_at_once()}
+            ),
+            "from the slow one",
+            "slow",
+            id="the first configured of two",
+        ),
+        # one's reject is advice to the protocol above it, and the next one's
+        # is final
+        pytest.param(
+            lambda: _asks_one_then_the_other(_refuses_at_once(), _refuses_for_good()),
+            "from the final one",
+            "_refuses_for_good",
+            id="a final one after another's",
+        ),
+        # a decision passed up through two layers names who first returned it
+        pytest.param(
+            lambda: sequential({"outer": concurrent({"leaf": _refuses_at_once()})}),
+            "from the quick one",
+            "outer/leaf",
+            id="passed up",
+        ),
+    ],
+)
+async def test_who_decided_is_whose_decision_the_agent_was_given(
+    sentinel: Callable[[], Protocol], said: str, decided: str
+) -> None:
+    kept = _Kept(await holding(Handler(sentinel())))
+    kept.serve()
+
+    await kept.handler.request(request("a"))
+    answered = await kept.handler.reply(reply(message(weather("Paris")), id="a"))
+
+    # the agent is told what the protocol named said, and no other's
+    assert isinstance(answered, Refuse)
+    assert [
+        told
+        for told in ("from the slow one", "from the quick one", "from the final one")
+        if told in answered.message
+    ] == [said]
+    (row,) = kept.rows()
+    (step,) = [step for step in kept.call(row.number).steps if step.action == "reject"]
+    assert (row.decided_by, step.decided_by) == (decided, decided)

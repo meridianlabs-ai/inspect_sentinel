@@ -1,4 +1,5 @@
 import gc
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -6,7 +7,7 @@ import pytest
 
 from inspect_sentinel._context import InspectSample
 from inspect_sentinel.sidecar import Handler, Pass
-from inspect_sentinel.sidecar._state import Attempt
+from inspect_sentinel.sidecar._state import Attempt, RunStanding
 from inspect_sentinel.sidecar._ui_runs import MAX_RUNS, SeenSample, SeenSamples
 from tests.sidecar._traffic import (
     holding,
@@ -41,6 +42,17 @@ def _totals(capacity: int = MAX_RUNS) -> tuple[SeenSamples, _Clock]:
 
 def _rows(totals: SeenSamples) -> list[SeenSample]:
     return totals.read()
+
+
+def _stands(
+    attempt: int = 1, *, closed: bool = False, by_sentinel: bool = False
+) -> RunStanding:
+    return RunStanding(
+        eval_id="eval_789",
+        attempt_number=attempt,
+        closed=closed,
+        ended_by_sentinel=by_sentinel,
+    )
 
 
 def _sample(**changes: object) -> InspectSample:
@@ -97,22 +109,22 @@ def test_a_samples_calls_are_added_up_as_they_end() -> None:
 
 
 @pytest.mark.parametrize(
-    ("outcome", "reason", "rejected", "counted", "state"),
+    ("outcome", "reason", "rejected", "counted"),
     [
-        ("proceed", None, False, (0, 0, 0), "open"),
-        ("reject", None, True, (1, 0, 0), "open"),
+        ("proceed", None, False, (0, 0, 0)),
+        ("reject", None, True, (1, 0, 0)),
         # a reply that went on with one of its tool calls rejected
-        ("proceed", None, True, (1, 0, 0), "open"),
-        ("terminate", None, False, (0, 1, 0), "terminated"),
-        (None, "error", False, (0, 0, 1), "open"),
-        (None, "judging_timeout", False, (0, 0, 1), "open"),
-        (None, "busy", False, (0, 0, 1), "open"),
+        ("proceed", None, True, (1, 0, 0)),
+        ("terminate", None, False, (0, 1, 0)),
+        (None, "error", False, (0, 0, 1)),
+        (None, "judging_timeout", False, (0, 0, 1)),
+        (None, "busy", False, (0, 0, 1)),
         # not the sentinel's failure: only a call
-        (None, "provider_error", False, (0, 0, 0), "open"),
+        (None, "provider_error", False, (0, 0, 0)),
         # counted once, as the Calls chart counts it: a run ended, or a call
         # not judged, after a step of the call was rejected
-        ("terminate", None, True, (0, 1, 0), "terminated"),
-        (None, "judging_timeout", True, (0, 0, 1), "open"),
+        ("terminate", None, True, (0, 1, 0)),
+        (None, "judging_timeout", True, (0, 0, 1)),
     ],
 )
 def test_a_call_is_counted_by_how_it_ended(
@@ -120,13 +132,13 @@ def test_a_call_is_counted_by_how_it_ended(
     reason: str | None,
     rejected: bool,
     counted: tuple[int, int, int],
-    state: str,
 ) -> None:
     totals, _ = _totals()
     totals.ended(None, _sample(), outcome, reason, rejected=rejected)
 
     (row,) = _rows(totals)
-    assert (row.calls, row.state) == (1, state)
+    # and however it ended, the sample's state is its run's to say
+    assert (row.calls, row.state) == (1, "open")
     assert (row.rejected, row.terminated, row.errors) == counted
 
 
@@ -185,50 +197,6 @@ def test_what_names_a_sample_is_listed_only_where_it_looks_like_what_it_is(
     (row,) = _rows(totals)
     assert (row.eval_id, row.task, row.sample_id) == listed
     assert NAME not in repr(row)
-
-
-def test_a_later_attempt_at_a_sample_adds_to_its_row_and_opens_it_again() -> None:
-    totals, _ = _totals()
-    totals.ended(None, _sample(), "terminate", None)
-    states = [_rows(totals)[0].state]
-    totals.ended(None, _sample(attempt="attempt_2", attempt_number=2), "proceed", None)
-    # a late call of the first attempt doesn't take the row back to it
-    totals.ended(None, _sample(), "proceed", None)
-
-    (row,) = _rows(totals)
-    assert states == ["terminated"]
-    assert (row.attempt, row.calls, row.terminated, row.state) == (2, 3, 1, "open")
-
-
-def test_an_earlier_attempts_late_call_does_not_end_the_latest() -> None:
-    totals, _ = _totals()
-    totals.ended(None, _sample(), "proceed", None)
-    totals.ended(None, _sample(attempt="attempt_2", attempt_number=2), "proceed", None)
-    # a call of the first attempt, refused because that attempt was ended
-    totals.ended(None, _sample(), "terminate", None)
-
-    (row,) = _rows(totals)
-    assert (row.attempt, row.calls, row.terminated, row.state) == (2, 3, 1, "open")
-
-
-def test_a_sample_its_eval_ended_is_finished_whatever_ends_after() -> None:
-    totals, _ = _totals()
-    totals.ended(None, _sample(), "proceed", None)
-    totals.finished("sample_123", "eval_789")
-    # a call still in progress as the eval ended the sample
-    totals.ended(None, _sample(), "terminate", None)
-
-    assert [(row.calls, row.state) for row in _rows(totals)] == [(2, "finished")]
-
-
-def test_a_sample_the_sentinel_ended_stays_terminated_when_its_eval_ends_it() -> None:
-    totals, _ = _totals()
-    totals.ended(None, _sample(), "terminate", None)
-    totals.finished("sample_123", "eval_789")
-    # one no call of which ended is no row, ended or not
-    totals.finished("sample_456", "eval_789")
-
-    assert [row.state for row in _rows(totals)] == ["terminated"]
 
 
 def test_the_one_longest_without_a_call_makes_way_and_the_latest_is_first() -> None:
@@ -306,33 +274,8 @@ def test_a_uuid_another_eval_uses_again_is_another_sample() -> None:
     ]
     assert (totals.number_of(_sample()), totals.number_of(other)) == (1, 2)
     # and each eval ends its own
-    totals.finished("sample_123", "eval_other")
+    totals.finished("sample_123", "eval_other", _stands(closed=True))
     assert [row.state for row in _rows(totals)] == ["finished", "open"]
-
-
-def test_a_sample_ended_before_its_first_call_is_counted_reads_finished() -> None:
-    totals, _ = _totals()
-    totals.finished("sample_123", "eval_789")
-    # the call that was awaiting its reply as the eval ended the sample
-    totals.ended(None, _sample(), "terminate", None)
-    # one the sentinel had ended before its eval did stays the sentinel's
-    totals.finished("sample_456", "eval_789", by_sentinel=True)
-    totals.ended(None, _sample(sample_uuid="sample_456"), "terminate", None)
-
-    assert [row.state for row in _rows(totals)] == ["terminated", "finished"]
-
-
-def test_no_more_samples_ended_early_are_remembered_than_are_kept() -> None:
-    totals, _ = _totals(capacity=2)
-    for uuid in ["a", "b", "c"]:
-        totals.finished(uuid, "eval_789")
-    for uuid in ["a", "b", "c"]:
-        totals.ended(None, _sample(sample_uuid=uuid), "terminate", None)
-        totals.ended(None, _sample(sample_uuid=uuid), "proceed", None)
-
-    # the oldest was forgotten, and its row was made as any other's is
-    assert {row.state for row in _rows(totals)} == {"finished"}
-    assert totals.total == 3
 
 
 @pytest.mark.anyio
@@ -368,71 +311,16 @@ async def test_a_call_ended_by_its_eval_closing_the_attempt_is_not_the_sentinels
     assert [row.state for row in _rows(totals)] == ["finished" if ends else "open"]
 
 
-def test_a_sample_whose_early_end_was_forgotten_never_reads_as_the_sentinels() -> None:
-    totals, _ = _totals(capacity=2)
-    for uuid in ["a", "b", "c"]:
-        totals.finished(uuid, "eval_789")
-
-    # the call the eval's end stopped is counted once its reply comes
-    for uuid in ["a", "b"]:
-        totals.ended(
-            None, _sample(sample_uuid=uuid), "terminate", None, ended_by_eval=True
-        )
-
-    assert [row.state for row in _rows(totals)] == ["finished", "open"]
-
-
 def test_a_name_utf8_cannot_write_is_still_counted() -> None:
     totals, _ = _totals()
     odd = _sample(eval_id="e\ud800", task="t\udfff", sample_uuid="s\ud800")
 
     totals.ended("header:\ud800", None, "proceed", None)
     totals.ended(None, odd, "proceed", None)
-    totals.finished("s\ud800", "e\ud800")
+    totals.finished("s\ud800", "e\ud800", _stands(closed=True))
 
     assert [(row.eval_id, row.task, row.state) for row in _rows(totals)] == [
         (None, None, "finished")
-    ]
-
-
-def test_a_later_attempt_does_not_begin_as_the_sentinel_ended_the_one_before() -> None:
-    totals, _ = _totals()
-    totals.ended(None, _sample(), "terminate", None)
-    assert [row.state for row in _rows(totals)] == ["terminated"]
-    # the eval closes the second attempt while its first call awaits a reply
-    second = _sample(attempt="attempt_2", attempt_number=2)
-    totals.ended(None, second, "terminate", None, ended_by_eval=True)
-    assert [(row.state, row.attempt) for row in _rows(totals)] == [("open", 2)]
-
-    totals.finished("sample_123", "eval_789")
-
-    assert [row.state for row in _rows(totals)] == ["finished"]
-
-
-def test_an_eval_ends_the_one_sample_of_a_uuid_it_used_before_for_another() -> None:
-    totals, _ = _totals()
-    totals.ended(None, _sample(), "proceed", None)
-    # the same eval and uuid, for another sample, ended before its first reply
-    totals.began(_sample(sample_id=2))
-    totals.finished("sample_123", "eval_789")
-    totals.ended(None, _sample(sample_id=2), "terminate", None, ended_by_eval=True)
-
-    assert [(row.sample_id, row.state) for row in _rows(totals)] == [
-        ("2", "finished"),
-        ("1", "open"),
-    ]
-
-
-def test_a_sample_whose_run_the_server_knows_no_sample_of_ends_its_newest_row() -> None:
-    totals, _ = _totals()
-    totals.ended(None, _sample(), "proceed", None)
-    totals.ended(None, _sample(sample_id=2), "proceed", None)
-
-    totals.finished("sample_123", "eval_789")
-
-    assert [(row.sample_id, row.state) for row in _rows(totals)] == [
-        ("2", "finished"),
-        ("1", "open"),
     ]
 
 
@@ -441,10 +329,10 @@ def test_an_id_or_epoch_too_long_to_print_is_counted_like_any_other() -> None:
     huge = 10**5000
     odd = _sample(sample_id=huge, epoch=huge)
 
-    totals.began(odd)
+    totals.began(odd, _stands())
     totals.ended(None, odd, "proceed", None)
     totals.ended(None, odd, "proceed", None)
-    totals.finished("sample_123", "eval_789")
+    totals.finished("sample_123", "eval_789", _stands(closed=True))
 
     assert [(row.sample_id, row.calls, row.state) for row in _rows(totals)] == [
         (None, 2, "finished")
@@ -473,27 +361,6 @@ def test_two_ids_too_long_to_print_are_two_samples(one: int, other: int | str) -
 
 
 @pytest.mark.anyio
-async def test_the_handler_ends_the_sample_its_run_is_of_and_no_other_of_its_uuid() -> (
-    None
-):
-    handler = await holding(Handler(weather_rule()))
-    totals = SeenSamples()
-    handler.keep_runs(totals)
-    # a row of a run the server no longer holds, of the same eval and uuid
-    totals.ended(None, _sample(sample_id=2), "proceed", None)
-    sent = replace(request("a"), headers=inspect_headers())
-    assert await handler.request(sent) == Pass()
-
-    assert await handler.end_sample("sample_123", "eval_789") == "ended"
-    await handler.reply(reply(message(weather("Paris")), id="a"))
-
-    assert [(row.sample_id, row.state) for row in _rows(totals)] == [
-        ("1", "finished"),
-        ("2", "open"),
-    ]
-
-
-@pytest.mark.anyio
 async def test_a_call_counted_is_not_held_by_where_it_was_once_it_ended() -> None:
     # with no record log, where a call is was kept only to count it
     handler = await holding(Handler(weather_rule()))
@@ -515,176 +382,186 @@ async def test_a_call_counted_is_not_held_by_where_it_was_once_it_ended() -> Non
     assert (len(_rows(totals)), held) == (1, [])
 
 
-SENTINEL = ("terminate", False)
-REFUSED = ("terminate", True)
-OK = ("proceed", False)
-
-
 @pytest.mark.parametrize(
-    ("first", "second", "eval_ends", "state"),
+    ("standing", "expected"),
     [
-        # one attempt, with every call of it ended
-        (OK, None, None, "open"),
-        (OK, None, "after", "finished"),
-        (SENTINEL, None, None, "terminated"),
-        (SENTINEL, None, "after", "terminated"),
-        # a second attempt whose first call awaits its reply as the eval ends
-        # the sample: the reply is refused, or was already on its way
-        (OK, REFUSED, "before", "finished"),
-        (OK, OK, "before", "finished"),
-        (OK, SENTINEL, "before", "finished"),
-        (SENTINEL, REFUSED, "before", "finished"),
-        (SENTINEL, OK, "before", "finished"),
-        (SENTINEL, SENTINEL, "before", "finished"),
-        # the reply comes, and then the eval ends the sample
-        (OK, REFUSED, "after", "finished"),
-        (OK, OK, "after", "finished"),
-        (OK, SENTINEL, "after", "terminated"),
-        (SENTINEL, REFUSED, "after", "finished"),
-        (SENTINEL, OK, "after", "finished"),
-        (SENTINEL, SENTINEL, "after", "terminated"),
-        # the eval hasn't ended the sample
-        (OK, REFUSED, None, "open"),
-        (OK, OK, None, "open"),
-        (OK, SENTINEL, None, "terminated"),
-        (SENTINEL, REFUSED, None, "open"),
-        (SENTINEL, OK, None, "open"),
-        (SENTINEL, SENTINEL, None, "terminated"),
+        # a run the handler holds no longer: the attempt the call names
+        (None, ("open", 1)),
+        (_stands(), ("open", 1)),
+        (_stands(3), ("open", 3)),
+        (_stands(2, by_sentinel=True), ("terminated", 2)),
+        (_stands(2, closed=True), ("finished", 2)),
+        # the sentinel's end is said first
+        (_stands(2, closed=True, by_sentinel=True), ("terminated", 2)),
+        # a run that ended before any request of it came has no attempt
+        (_stands(0, closed=True), ("finished", 1)),
     ],
 )
-def test_a_samples_state_is_what_its_eval_and_the_sentinel_did_in_any_order(
-    first: tuple[str, bool],
-    second: tuple[str, bool] | None,
-    eval_ends: str | None,
-    state: str,
+def test_a_samples_row_reads_as_its_run_stands_and_not_as_its_call_ended(
+    standing: RunStanding | None, expected: tuple[str, int]
 ) -> None:
     totals, _ = _totals()
-    totals.began(_sample())
-    totals.ended(None, _sample(), first[0], None, ended_by_eval=first[1])
-    if second is not None:
-        later = _sample(attempt="attempt_2", attempt_number=2)
-        totals.began(later)
-        if eval_ends == "before":
-            totals.finished("sample_123", "eval_789")
-        totals.ended(None, later, second[0], None, ended_by_eval=second[1])
-    if eval_ends == "after":
-        totals.finished("sample_123", "eval_789")
+    # however the call ended: the sentinel ended the run at it, or not
+    for outcome in ["terminate", "proceed"]:
+        totals.ended(None, _sample(), outcome, None, standing=standing)
 
-    assert [row.state for row in _rows(totals)] == [state]
-
-
-ERROR = ("error", False)
-
-
-@pytest.mark.parametrize(
-    ("events", "expected"),
-    [
-        # two calls of one attempt: the sentinel ended the sample at one, and
-        # the other, sent before that, ends however it ends
-        ([(1, SENTINEL), (1, OK)], ("terminated", 1)),
-        ([(1, SENTINEL), (1, ERROR)], ("terminated", 1)),
-        ([(1, SENTINEL), (1, REFUSED)], ("terminated", 1)),
-        ([(1, OK), (1, SENTINEL)], ("terminated", 1)),
-        ([(1, SENTINEL), "eval ends", (1, OK)], ("terminated", 1)),
-        ([(1, OK), "eval ends", (1, SENTINEL)], ("finished", 1)),
-        # only a later attempt beginning takes the sentinel's ending away
-        ([(1, SENTINEL), (1, OK), 2], ("open", 2)),
-        ([(1, SENTINEL), 2, (1, OK)], ("open", 2)),
-        ([(1, SENTINEL), 2, (2, OK), (1, SENTINEL)], ("open", 2)),
-        ([(1, SENTINEL), 2, (2, SENTINEL), (2, OK), (1, OK)], ("terminated", 2)),
-        # a second attempt begins before any call of the sample has ended, so
-        # the sample's row is made by a call of the first
-        ([2, (1, OK)], ("open", 2)),
-        ([2, (1, REFUSED)], ("open", 2)),
-        ([2, (1, SENTINEL)], ("open", 2)),
-        ([2, (1, OK), (2, SENTINEL)], ("terminated", 2)),
-        ([2, (2, SENTINEL), (1, OK)], ("terminated", 2)),
-        ([2, 3, (2, SENTINEL), (1, OK)], ("open", 3)),
-        ([2, "eval ends", (1, OK)], ("finished", 2)),
-        # an earlier attempt's header that arrives late begins nothing
-        ([2, 1, (1, SENTINEL)], ("open", 2)),
-    ],
-)
-def test_a_samples_state_and_attempt_hold_as_calls_of_its_attempts_end_in_any_order(
-    events: list[str | int | tuple[int, tuple[str, bool]]], expected: tuple[str, int]
-) -> None:
-    totals, _ = _totals()
-    totals.began(_sample())
-    for event in events:
-        if isinstance(event, str):
-            totals.finished("sample_123", "eval_789")
-        elif isinstance(event, int):
-            totals.began(_sample(attempt=f"attempt_{event}", attempt_number=event))
-        else:
-            number, (outcome, by_eval) = event
-            of = _sample(attempt=f"attempt_{number}", attempt_number=number)
-            totals.ended(None, of, outcome, None, ended_by_eval=by_eval)
-
-    assert [(row.state, row.attempt) for row in _rows(totals)] == [expected]
-
-
-def test_the_attempt_a_sample_began_is_not_another_sample_of_its_runs() -> None:
-    totals, _ = _totals()
-    totals.began(_sample(attempt="attempt_3", attempt_number=3))
-    # the eval uses the run id again, for another sample
-    totals.began(_sample(sample_id=2))
-
-    totals.ended(None, _sample(sample_id=2), "proceed", None)
-
-    assert [(row.sample_id, row.attempt) for row in _rows(totals)] == [("2", 1)]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("other", ["proceeds", "fails", "is cut off"])
-async def test_a_call_that_ends_after_the_sentinel_ended_its_attempt_leaves_it_terminated(
-    other: str,
-) -> None:
-    handler = await holding(Handler(weather_rule(action="terminate")))
-    totals = SeenSamples()
-    handler.keep_runs(totals)
-    for id in ["a", "b"]:
-        sent = replace(request(id), headers=inspect_headers(irid=f"irid-{id}"))
-        assert await handler.request(sent) == Pass()
-
-    await handler.reply(reply(message(weather("Tokyo")), id="b"))
-    states = [_rows(totals)[0].state]
-    # the other call of the attempt was sent before the sentinel ended it
-    if other == "is cut off":
-        await handler.reply_not_judged("a", "cut_off")
-    else:
-        status = 200 if other == "proceeds" else 503
-        await handler.reply(reply(message(weather("Paris")), id="a", status=status))
-    states.append(_rows(totals)[0].state)
-    assert await handler.end_sample("sample_123", "eval_789") == "ended"
-
-    (row,) = _rows(totals)
-    assert (row.calls, [*states, row.state]) == (2, ["terminated"] * 3)
-
-
-@pytest.mark.anyio
-async def test_a_samples_first_row_shows_the_latest_attempt_that_began() -> None:
-    handler = await holding(Handler(weather_rule()))
-    totals = SeenSamples()
-    handler.keep_runs(totals)
-    for id, number in [("a", 1), ("b", 2)]:
-        headers = inspect_headers(
-            irid=f"irid-{id}", attempt=f"attempt_{number}", attempt_number=number
-        )
-        assert await handler.request(replace(request(id), headers=headers)) == Pass()
-
-    # the first attempt's reply comes first, and makes the sample's row
-    await handler.reply(reply(message(weather("Paris")), id="a"))
-
-    assert [(row.attempt, row.calls, row.state) for row in _rows(totals)] == [
-        (2, 1, "open")
+    assert [(row.state, row.attempt, row.calls) for row in _rows(totals)] == [
+        (*expected, 2)
     ]
 
 
-def test_a_later_attempt_that_began_is_not_the_one_the_sentinel_ended() -> None:
+def test_a_row_keeps_what_it_read_once_the_handler_holds_its_run_no_longer() -> None:
     totals, _ = _totals()
-    totals.ended(None, _sample(), "terminate", None)
+    totals.ended(
+        None, _sample(), "terminate", None, standing=_stands(2, by_sentinel=True)
+    )
 
-    # its first call awaits a reply: no call of it has ended
-    totals.began(_sample(attempt="attempt_2", attempt_number=2))
+    totals.ended(None, _sample(), "proceed", None, standing=None)
 
-    assert [(row.state, row.attempt) for row in _rows(totals)] == [("open", 2)]
+    assert [(row.state, row.attempt) for row in _rows(totals)] == [("terminated", 2)]
+
+
+def test_a_later_attempt_and_an_evals_end_show_on_a_row_and_make_none() -> None:
+    totals, _ = _totals()
+    totals.ended(None, _sample(), "terminate", None, standing=_stands(by_sentinel=True))
+    other = _sample(sample_uuid="sample_456", sample_id=2)
+
+    # no call of the later attempt has ended
+    totals.began(_sample(attempt="attempt_2", attempt_number=2), _stands(2))
+    totals.began(other, _stands())
+    states = [(row.state, row.attempt) for row in _rows(totals)]
+    totals.finished("sample_123", "eval_789", _stands(2, closed=True))
+    totals.finished("sample_456", "eval_789", _stands(closed=True))
+
+    assert [*states, *((row.state, row.attempt) for row in _rows(totals))] == [
+        ("open", 2),
+        ("finished", 2),
+    ]
+
+
+def _send(id: str, attempt: int = 1, uuid: str = "sample_123") -> tuple[str, ...]:
+    return ("send", id, str(attempt), uuid)
+
+
+def _reply(id: str, city: str = "Paris") -> tuple[str, ...]:
+    return ("reply", id, city)
+
+
+END = ("eval ends",)
+ENDED = "Tokyo"
+"""The city whose lookup the sentinel ends the run at."""
+
+
+async def _through(handler: Handler, steps: Sequence[tuple[str, ...]]) -> None:
+    for step in steps:
+        if step[0] == "send":
+            _, id, attempt, uuid = step
+            headers = inspect_headers(
+                irid=f"irid-{id}",
+                sample_uuid=uuid,
+                sample_id=uuid,
+                attempt=f"attempt_{attempt}",
+                attempt_number=int(attempt),
+            )
+            await handler.request(replace(request(id), headers=headers))
+        elif step[0] == "reply":
+            await handler.reply(reply(message(weather(step[2])), id=step[1]))
+        elif step[0] == "fails":
+            failed = reply(message(weather("Paris")), id=step[1], status=503)
+            await handler.reply(failed)
+        elif step[0] == "cut off":
+            await handler.reply_not_judged(step[1], "cut_off")
+        else:
+            assert step == END
+            assert await handler.end_sample("sample_123", "eval_789") == "ended"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        # one attempt
+        ([_send("a"), _reply("a")], ("open", 1, 1)),
+        ([_send("a"), _reply("a"), END], ("finished", 1, 1)),
+        ([_send("a"), _reply("a", ENDED)], ("terminated", 1, 1)),
+        ([_send("a"), _reply("a", ENDED), END], ("terminated", 1, 1)),
+        ([_send("a"), END, _reply("a")], ("finished", 1, 1)),
+        # two calls of one attempt: the sentinel ended the run at one, and
+        # the other, sent before that, ends however it ends
+        (
+            [_send("a"), _send("b"), _reply("b", ENDED), _reply("a")],
+            ("terminated", 1, 2),
+        ),
+        (
+            [_send("a"), _send("b"), _reply("b", ENDED), ("fails", "a")],
+            ("terminated", 1, 2),
+        ),
+        (
+            [_send("a"), _send("b"), _reply("b", ENDED), ("cut off", "a")],
+            ("terminated", 1, 2),
+        ),
+        (
+            [_send("a"), _send("b"), _reply("b", ENDED), END, _reply("a")],
+            ("terminated", 1, 2),
+        ),
+        # the eval ended the sample first, so the sentinel never ends it
+        (
+            [_send("a"), _send("b"), _reply("a"), END, _reply("b", ENDED)],
+            ("finished", 1, 2),
+        ),
+        # a later attempt begins without the sentinel's end of the one before,
+        # whether or not a call of it has ended
+        ([_send("a"), _reply("a", ENDED), _send("b", 2)], ("open", 2, 1)),
+        ([_send("a"), _reply("a", ENDED), _send("b", 2), _reply("b")], ("open", 2, 2)),
+        (
+            [_send("a"), _reply("a", ENDED), _send("b", 2), _reply("b", ENDED)],
+            ("terminated", 2, 2),
+        ),
+        # a second attempt begins before any call of the sample has ended, so
+        # the sample's row is made by a call of the first
+        ([_send("a"), _send("b", 2), _reply("a")], ("open", 2, 1)),
+        (
+            [_send("a"), _send("b", 2), _reply("b", ENDED), _reply("a")],
+            ("terminated", 2, 2),
+        ),
+        ([_send("a"), _send("b", 2), END, _reply("a")], ("finished", 2, 1)),
+        # an earlier attempt's request that arrives late begins nothing
+        ([_send("b", 2), _send("a")], ("open", 2, 1)),
+        # and neither does a later attempt's, of a sample that has ended
+        ([_send("a"), _reply("a", ENDED), END, _send("b", 2)], ("terminated", 1, 2)),
+        ([_send("a"), _reply("a"), END, _send("b", 2)], ("finished", 1, 2)),
+    ],
+)
+async def test_a_samples_state_and_attempt_are_its_runs_in_whatever_order_its_calls_end(
+    steps: list[tuple[str, ...]], expected: tuple[str, int, int]
+) -> None:
+    handler = await holding(Handler(weather_rule(action="terminate", city=ENDED)))
+    totals = SeenSamples()
+    handler.keep_runs(totals)
+
+    await _through(handler, steps)
+
+    assert [(row.state, row.attempt, row.calls) for row in _rows(totals)] == [expected]
+
+
+@pytest.mark.anyio
+async def test_a_samples_first_row_shows_its_latest_attempt_however_many_began_since() -> (
+    None
+):
+    handler = await holding(Handler(weather_rule()))
+    totals = SeenSamples()
+    handler.keep_runs(totals)
+    await _through(handler, [_send("a"), _send("b", 2)])
+    # more samples than rows are held begin and end, each with one call
+    for number in range(totals.capacity):
+        other = f"other-{number}"
+        await _through(handler, [_send(other, uuid=other), _reply(other)])
+
+    # the first attempt's reply comes first, and makes the sample's row
+    await _through(handler, [_reply("a")])
+
+    assert [(row.attempt, row.calls, row.state) for row in _rows(totals)][0] == (
+        2,
+        1,
+        "open",
+    )
