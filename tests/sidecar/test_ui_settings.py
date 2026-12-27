@@ -511,7 +511,7 @@ def test_a_location_given_as_a_url_is_shown_without_what_can_hold_a_credential(
         ),
     )
 
-    shown = "https://files.example/folder/config.yaml"
+    shown = "https://files.example/config.yaml"
     configuration = answered.json()
     assert _rows(configuration)["sentinel"]["value"] == shown
     assert configuration["process"]["command_line"][1:3] == ["--sentinel", shown]

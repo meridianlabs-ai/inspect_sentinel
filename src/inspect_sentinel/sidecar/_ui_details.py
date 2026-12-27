@@ -102,14 +102,24 @@ def shown_command_line(command: str, arguments: Sequence[str]) -> list[str]:
     return shown
 
 
-_USER: Final = re.compile(r"(?<=://)[^/@?#\s]*@")
+_URL: Final = re.compile(r"(?:[A-Za-z][\w+.-]*::)*[A-Za-z][\w+.-]*://")
 
 
 def without_credentials(text: str) -> str:
-    """A location as the health UI shows it. One that is a URL, or a chain of them (`simplecache::https://host/file`), is shown without what can hold a credential: a user and password, a query and a fragment. Anything else is as given."""
-    if "://" not in text:
+    """A location as the health UI shows it. Of one that is or ends in a URL, or a chain of them (`simplecache::https://host/folder/file`), only what can't hold a credential is shown: the scheme, the host and the file's name, without a user and password, the folders of its path, a query or a fragment. Anything else is as given."""
+    found = _URL.search(text)
+    if found is None:
         return text
-    return _USER.sub("", re.split(r"[?#]", text, maxsplit=1)[0])
+    # all after the last `@` is the host and path, as a loader reads it, so a
+    # password that holds an `@`, a `/` or a space goes with the user
+    rest = re.split(r"[?#]", text[found.end() :], maxsplit=1)[0].rpartition("@")[2]
+    host, _, path = rest.partition("/")
+    name = path.rstrip("/").rpartition("/")[2]
+    return (
+        f"{text[: found.end()]}{host}/{name}"
+        if name
+        else f"{text[: found.end()]}{host}"
+    )
 
 
 def read_process(
@@ -351,7 +361,7 @@ def _written(value: object) -> SentinelEntry | None:
         version = (
             None
             if factory is None
-            else cast(int, registry_info(factory).metadata.get(VERSION, 0))
+            else cast("int | None", registry_info(factory).metadata.get(VERSION))
         )
     return SentinelEntry(
         name=config_name(name),
@@ -404,7 +414,7 @@ def read_model_roles(
     return [
         ModelRoleInfo(
             role=role,
-            model=model,
+            model=without_credentials(model),
             settings=_generate_settings(own[role]) if own is not None else None,
         )
         for role, model in roles.items()

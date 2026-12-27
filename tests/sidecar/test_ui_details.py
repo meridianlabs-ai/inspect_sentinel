@@ -99,7 +99,7 @@ def test_the_right_column_is_what_the_start_entry_records(
         "  model_roles:\n"
         "    monitor: mockllm/model\n"
         "    grader:\n"
-        "      model: mockllm/other\n"
+        "      model: mockllm/https://user:url-secret@files.example/f/other?t=url-secret\n"
         "      config: {timeout: 30, extra_headers: {x-grader: grader-secret}}\n"
         "  generate_config:\n"
         "    adaptive_connections: {max: 50}\n"
@@ -172,7 +172,8 @@ def test_the_right_column_is_what_the_start_entry_records(
         {"role": "monitor", "model": "mockllm/model", "settings": []},
         {
             "role": "grader",
-            "model": "mockllm/other",
+            # a URL in a model's name is shown without what can hold a credential
+            "model": "mockllm/https://files.example/other",
             "settings": [
                 {"key": "timeout", "value": 30, "withheld": False},
                 {"key": "extra_headers", "value": ["x-grader"], "withheld": False},
@@ -180,7 +181,8 @@ def test_the_right_column_is_what_the_start_entry_records(
         },
     ]
     assert "grader-secret" not in json.dumps(answered)
-    assert {role["role"]: role["model"] for role in answered["model_roles"]} == (
+    assert "url-secret" not in json.dumps(answered)
+    assert [role["role"] for role in answered["model_roles"]] == list(
         start["settings"]["model_roles"]
     )
     [retries, timeout, adaptive, headers] = answered["generate_config"]
@@ -302,8 +304,19 @@ def test_a_value_that_can_hold_settings_is_hidden_on_the_command_line(
 @pytest.mark.parametrize(
     ("given", "shown"),
     [
-        ("https://host/a/b.yaml?token=T#part", "https://host/a/b.yaml"),
+        ("https://host/a/b.yaml?token=T#part", "https://host/b.yaml"),
         ("https://user:pass@host/b.yaml", "https://host/b.yaml"),
+        # a credential in the path, as a pre-authenticated link has
+        ("https://host/p/SECRET/n/space/o/b.yaml", "https://host/b.yaml"),
+        # a password a loader reads up to the last `@`, whatever it holds
+        ("https://sam@example.org:SECRET@host/b.yaml", "https://host/b.yaml"),
+        ("https://user:p@ss/W ORD@host/b.yaml", "https://host/b.yaml"),
+        ("https://user:pass@host", "https://host"),
+        # a URL inside a longer value, as a model's name may hold
+        (
+            "judge=mockllm/https://user:SECRET@host/model?token=T",
+            "judge=mockllm/https://host/model",
+        ),
         (
             "simplecache::s3://key:secret@bucket/b.yaml?versionId=1",
             "simplecache::s3://bucket/b.yaml",
