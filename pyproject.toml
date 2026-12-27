@@ -216,11 +216,14 @@ timeout = 120
 # of its own.
 include = ["src/inspect_sentinel", "tests", "examples", "benchmarks"]
 # generated code, from `make envoy-protos`, which is read for its types but
-# not checked. The mounted frontend monorepo holds Python fixture scripts that
-# are not this package's code.
+# not checked; the mounted frontend monorepo, which holds Python fixture
+# scripts that are not this package's code; and the auto_mode benchmark's
+# ControlArena batch runner, which runs in ControlArena's own environment and
+# imports it, never in this one
 exclude = [
     "src/inspect_sentinel/sidecar/envoy/_proto",
     "src/inspect_sentinel/_view/ts-mono",
+    "benchmarks/auto_mode/controlarena/batch.py",
 ]
 typeCheckingMode = "strict"
 pythonPlatform = "All"
