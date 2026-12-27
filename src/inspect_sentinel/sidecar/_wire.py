@@ -1384,7 +1384,7 @@ def _api_of(format: Format) -> _Api:
             return _Api(
                 "messages",
                 _anthropic.read_request,
-                _inspect_ai.anthropic_offered,
+                _anthropic.offered,
                 _anthropic.rejected_turn,
                 _anthropic.settled,
                 _anthropic.turn_at,
