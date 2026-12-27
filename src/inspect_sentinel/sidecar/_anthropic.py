@@ -172,13 +172,13 @@ def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
     if declared is not None and not isinstance(declared, list):
         raise UnreadableError("The request's tools are not a list.")
     tools = list(cast("list[object]", declared or []))
+    names = {_name(tool) for tool in tools}
     for block in changes:
         name, definition = _changed(block)
         if definition is not None:
             tools.append(definition)
-        elif block["type"] == "tool_addition" and not any(
-            _name(tool) == name for tool in tools
-        ):
+            names.add(_name(definition))
+        elif block["type"] == "tool_addition" and name not in names:
             # the API refuses it, and a provider that didn't would offer the
             # model a tool this request doesn't show
             raise UnreadableError(
@@ -662,10 +662,16 @@ def _check_not_a_change(text: str) -> None:
     except (ValueError, RecursionError):
         # not JSON, or nested deeper than a change this server reads can be
         return
-    if _is_change(found):
-        raise UnreadableError(
-            "The request holds system text that would be read as a tool change."
-        )
+    if not _is_change(found):
+        return
+    try:
+        _changed(cast("dict[str, Any]", found))
+    except UnreadableError:
+        # not a change this server reads, so no change is read as this text
+        return
+    raise UnreadableError(
+        "The request holds system text that would be read as a tool change."
+    )
 
 
 def _check_documents(content: object) -> None:

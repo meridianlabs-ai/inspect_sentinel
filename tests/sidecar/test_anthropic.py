@@ -12,6 +12,7 @@ from inspect_ai.model import (
     ContentText,
     ModelOutput,
 )
+from inspect_ai.tool import ToolFunction
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
@@ -649,6 +650,11 @@ def _system_message(content: object) -> bytes:
     [
         pytest.param("Be brief.", ["Be brief."], id="a string"),
         pytest.param('{"type": "note"}', ['{"type": "note"}'], id="JSON"),
+        pytest.param(
+            '{"type": "tool_addition", "event": "recorded"}',
+            ['{"type": "tool_addition", "event": "recorded"}'],
+            id="JSON that is no tool change this server reads",
+        ),
         pytest.param("{be brief}", ["{be brief}"], id="text in braces"),
         pytest.param(
             [
@@ -972,6 +978,25 @@ def test_tools_defined_in_one_message_are_read_as_entries_of_tools_are() -> None
     assert told[1].parameters.properties["day"].description == "From today."
 
 
+def test_a_request_with_tool_changes_offers_what_else_it_offers() -> None:
+    body = json.loads(_system_message([_added(_defined("get_weather"))])) | {
+        "tools": [_named("get_time")],
+        "mcp_servers": [{"type": "url", "url": "https://example.org", "name": "cal"}],
+        "tool_choice": {"type": "tool", "name": "get_time"},
+        "max_tokens": 64,
+    }
+
+    sends = offered("anthropic", json.dumps(body).encode())
+
+    assert [tool.name for tool in sends.tools] == [
+        "get_time",
+        "get_weather",
+        "mcp_server_cal",
+    ]
+    assert sends.tool_choice == ToolFunction(name="get_time")
+    assert sends.config.max_tokens == 64
+
+
 _KEY = "sk-live-0123456789"
 
 
@@ -1195,6 +1220,13 @@ async def test_document_of_one_block_is_read() -> None:
             _system_of([{"type": "text", "text": ["Be brief."]}]),
             "system text block whose text is not a string",
             id="system prompt with text that is not a string",
+        ),
+        pytest.param(
+            _system_message(
+                [_added(_DEFINED), {"type": "future_block", "text": "Be brief."}]
+            ),
+            "system content of a kind that would not be read: 'future_block'",
+            id="system message with a block it doesn't read after a tool change",
         ),
         pytest.param(
             _system_message([{"type": "future_block", "tool": _REFERENCE}]),
