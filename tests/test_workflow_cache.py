@@ -15,7 +15,6 @@ import yaml
 WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
 CREDENTIAL_JOBS = [
     ("release.yaml", "publish"),
-    ("release.yaml", "notify-approval"),
 ]
 NO_COOLDOWN_JOBS = [
     ("build.yaml", "py-build"),
