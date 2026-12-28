@@ -323,6 +323,7 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
     ]
     assert [where for where, _ in publishers] == ["release.yaml:publish"]
     for where, job in publishers:
+        assert job["permissions"] == {"id-token": "write"}, where
         uses = [step.get("uses", "") for step in job["steps"]]
         assert len(uses) == len(PUBLISH_STEPS), where
         for action, prefix in zip(uses, PUBLISH_STEPS, strict=True):
