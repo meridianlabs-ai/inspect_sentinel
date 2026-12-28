@@ -172,7 +172,7 @@ class CallCounts:
 
     For each call the sentinel judged, it also counts how long the judging took in one of `TIME_BINS` bins of time, so that a window's percentiles can be read from its spans' bins added up.
 
-    Its memory is fixed when it is made: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now, and one of `RING_LENGTH * TIME_BINS` 4-byte unsigned integers for the bins. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise: a bin of one span would need over four billion calls in 15 seconds to overflow.
+    Its memory is bounded: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now, and one of `RING_LENGTH * TIME_BINS` 4-byte unsigned integers for the bins. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. A reason a call wasn't judged for gets an array of `RING_LENGTH` integers of its own the first time it is counted, for at most `MAX_REASONS` reasons. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise: a bin of one span would need over four billion calls in 15 seconds to overflow.
 
     Spans are placed on the clock of the wall, as the chart labels them, but measured on a monotonic clock from the moment the recorder was made, so that a change to the wall clock while the server runs neither moves nor mixes them. A clock that goes back counts what ends meanwhile in the latest span.
     """

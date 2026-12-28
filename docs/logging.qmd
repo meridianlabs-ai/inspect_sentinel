@@ -190,7 +190,7 @@ There are five entry types:
 |-----------|-----------------------------|-------------------------------------|
 | `start` | Once, as the first entry, before the server takes any call. | `versions`, `host`, `sentinel_config`, `settings`, `endpoints` (below). |
 | `record` | For each record a monitor or protocol made. | The record's [`SentinelEvent` fields](transcript.qmd#sentinelevent), such as `factory`, `path`, `kind`, `status`, `suspicion`, `action` and `error`. `timestamp`, `completed` and `working_time`, the same times that a connected eval receives. `fetches`: the calls the function made with [`context.host.fetch()`](services.qmd#what-is-recorded), each with its `endpoint`, `method`, `attempts` and `time`, and its `status` or its `error`; absent if it made none. A monitor or protocol function that returned `None` after making a call has a `record` entry with `status` `abstained`, its `kind` (`observation` for a monitor, `decision` for a protocol), its `function` and its calls in `fetches`, and no report. A connected eval receives it too, and writes it to its log as a sentinel event with status `abstained`. |
-| `stage` | For each stage's outcome. | `judged`; `reason` where not judged; `action` where a protocol decided. `models`: each judge model called, by `model` and `role`, in the order first called. |
+| `stage` | For each stage's outcome. | `judged`; `reason` where not judged, with `unreadable_code` and `unreadable_detail` where the reason is `unreadable` ([below](#unreadable)); `action` where a protocol decided. `models`: each judge model called, by `model` and `role`, in the order first called. |
 | `review` | When a question for a person is asked, and again when it ends. | `id`, `try_number`, `asked`; then `decision`, `reason`, `answered`, `resolution`, `cause` and `resolved`. A question asked through a channel has `channel`, and `try_number` null. |
 | `end` | Once, when a call (or an eval's retry of it) has ended and the sentinel has finished with it. | `state` and the fields below. |
 
@@ -217,7 +217,7 @@ Under `fail_closed`, if the server can't write the `start` entry, the record log
 | `state` | Meaning | Fields |
 |--------------|--------------------------------|--------------------------------------|
 | `decided` | The call was judged and decided. | `outcome`, `judging_time`, `judging_usage`, `reply_usage` |
-| `not_judged` | The call ended not judged. | `reason`, `judging_time`, `judging_usage`, `reply_usage` |
+| `not_judged` | The call ended not judged. | `reason`, `judging_time`, `judging_usage`, `reply_usage`. Where the reason is `unreadable`: `unreadable_code` and `unreadable_detail` ([below](#unreadable)) |
 | `discarded` | A retry whose result the server doesn't report to the eval, such as a retry that joined a call paused for a person. | Usually none. `judging_usage`, and `judging_time` if a person was asked, are filled in only when the call it joined had already ended. |
 
 `judging_time` is how long the sentinel took, in seconds. `judging_usage` is what the provider billed for each judge model. Both are in the same form that a connected eval receives. `reply_usage` is what the provider billed for the call's final reply, in Inspect's `ModelUsage` format, or null if the server read no reply. The `end` entry of the retry in which the call paused for a person has `operation: true`.
@@ -227,6 +227,44 @@ An eval's call can also have `issued_call_ids`. When every tool call in a model'
 If you add up the `end` entries, each judge call, and each second the sentinel took, is counted exactly once.
 
 A call with no `end` entry hasn't ended, or its `end` entry was lost. A call still open when the server stops, such as one waiting for a person, has none.
+
+### Unreadable Requests and Replies {#unreadable}
+
+When the server can't read a request or a reply, it can't judge the call. The reason is `unreadable`, and the `stage` and `end` entries say what couldn't be read:
+
+-   `unreadable_code` is one of the 24 codes below.
+-   `unreadable_detail` says what the code is about, for the codes that have a detail. It is one word from a list built into the server: the name of a provider, or the name a provider's API gives one of its own kinds of content, fields, tools or features. Anything not on the list is written as `unknown`. The field is absent where there is nothing to say.
+
+Neither field ever holds text from the request or the reply, so a credential or a prompt can't reach the log through them. The full sentence, which may quote what was read, is written only to the server's own log, as a warning.
+
+The error the server answers the call with has the same code and detail in its message: `The request couldn't be read, so it was not judged (system_content_kind: tool_addition).`, or `(body_not_json)` for a code with no detail. Three refusals have a message of their own instead: a request whose Inspect header can't be read, a request whose `stream` is not true, false or null, and a reply that is too large.
+
+| Code | Meaning | Detail |
+|----------------|------------------------------------|----------------|
+| `body_not_json` | The body is not JSON, or not a JSON object. |  |
+| `nested_too_deep` | The body, an event of a stream or a tool call's arguments is nested deeper than the server reads. |  |
+| `no_reader` | The server has no reader for the provider or the API. | The provider, or the kind of reply |
+| `malformed` | A part the API requires is missing or is not of the type the API gives it, as a request with no list of messages. |  |
+| `unparseable` | The reader of the provider's format couldn't read the content. |  |
+| `content_kind` | A message holds content of a kind the server doesn't read. | The kind |
+| `system_content_kind` | The system prompt holds content of a kind the server doesn't read. | The kind |
+| `unread_field` | Content holds a field the server doesn't read. | The field |
+| `would_misread` | The content would be read as less than, or other than, what the model is sent. | The kind of content, where one is named |
+| `duplicate_field` | A field is given twice, under two names. | The field |
+| `unsupported_feature` | The request uses a feature of the API the server doesn't read, as a legacy field. | The feature |
+| `tool_unreadable` | The request offers a tool the server can't read. | The kind of tool |
+| `provider_kept_content` | The request names content the provider keeps, which the server is not shown. |  |
+| `multiple_choices` | The reply holds more than one choice or candidate. |  |
+| `call_arguments` | A tool call's arguments can't be read. |  |
+| `inspect_header` | The request's Inspect header can't be read, or came without its request id. |  |
+| `history_mismatch` | The request's conversation doesn't hold together, or doesn't match what the server did to an earlier turn of it. |  |
+| `unknown_request` | The reply answers a request the server was never shown, or no longer keeps. |  |
+| `mode_mismatch` | The reply is not of the kind the request asked for, as a stream where a whole reply was asked for. |  |
+| `provider_stream_error` | The reply ended in an error from the provider. |  |
+| `stream_malformed` | The reply's stream doesn't follow the API's protocol. |  |
+| `stream_incomplete` | The reply's stream ended before its message did. |  |
+| `edit_failed` | The change the sentinel decided couldn't be written into the reply. |  |
+| `reply_too_large` | The reply is larger than the server holds. |  |
 
 ### Example
 
