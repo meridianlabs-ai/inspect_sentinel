@@ -399,7 +399,7 @@ def test_compressed_reply_is_refused(stack: Stack) -> None:
     answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))
 
     assert answered.status_code == 502
-    assert "gzip" in answered.json()["error"]["message"]
+    assert "content-encoding" in answered.json()["error"]["message"]
 
 
 def test_request_the_sidecar_replaces_reaches_the_provider_with_its_own_length(
@@ -615,7 +615,7 @@ def test_unreadable_request_is_refused_before_the_provider_is_called(
 
     assert answered.status_code == 400
     assert answered.json()["error"]["message"] == (
-        "The request couldn't be read, so it was not judged."
+        "The request couldn't be read, so it was not judged (body_not_json)."
     )
     assert stack.provider.received == []
 

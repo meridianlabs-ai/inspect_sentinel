@@ -773,6 +773,13 @@
             },
             "title": "Buckets",
             "type": "array"
+          },
+          "not_judged": {
+            "items": {
+              "$ref": "#/components/schemas/NotJudgedCount"
+            },
+            "title": "Not Judged",
+            "type": "array"
           }
         },
         "required": [
@@ -786,7 +793,8 @@
           "judged",
           "judging_p50",
           "judging_p95",
-          "buckets"
+          "buckets",
+          "not_judged"
         ],
         "title": "CallsResponse",
         "type": "object"
@@ -1106,6 +1114,66 @@
             ],
             "title": "Reason"
           },
+          "unreadable_code": {
+            "anyOf": [
+              {
+                "enum": [
+                  "body_not_json",
+                  "nested_too_deep",
+                  "no_reader",
+                  "malformed",
+                  "unparseable",
+                  "content_kind",
+                  "system_content_kind",
+                  "unread_field",
+                  "would_misread",
+                  "duplicate_field",
+                  "unsupported_feature",
+                  "tool_unreadable",
+                  "provider_kept_content",
+                  "multiple_choices",
+                  "call_arguments",
+                  "inspect_header",
+                  "history_mismatch",
+                  "unknown_request",
+                  "mode_mismatch",
+                  "provider_stream_error",
+                  "stream_malformed",
+                  "stream_incomplete",
+                  "edit_failed",
+                  "reply_too_large"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unreadable Code"
+          },
+          "unreadable_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unreadable Detail"
+          },
+          "request_passed": {
+            "default": false,
+            "title": "Request Passed",
+            "type": "boolean"
+          },
+          "failure": {
+            "default": false,
+            "title": "Failure",
+            "type": "boolean"
+          },
           "mark": {
             "anyOf": [
               {
@@ -1203,6 +1271,10 @@
           "stage",
           "outcome",
           "reason",
+          "unreadable_code",
+          "unreadable_detail",
+          "request_passed",
+          "failure",
           "mark",
           "judging_time",
           "call_id",
@@ -1987,6 +2059,86 @@
           "monitors"
         ],
         "title": "MonitorsResponse",
+        "type": "object"
+      },
+      "NotJudgedCount": {
+        "additionalProperties": false,
+        "description": "How many calls were not judged for one reason. It holds the server's own words and a count, and nothing of any call.",
+        "properties": {
+          "reason": {
+            "enum": [
+              "unreadable",
+              "unregistered",
+              "judging_timeout",
+              "client_timeout",
+              "error",
+              "provider_error",
+              "cut_off",
+              "replaced_attempt",
+              "cancelled",
+              "result_under_review",
+              "expired",
+              "busy",
+              "completed",
+              "terminated",
+              "other"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "unreadable_code": {
+            "anyOf": [
+              {
+                "enum": [
+                  "body_not_json",
+                  "nested_too_deep",
+                  "no_reader",
+                  "malformed",
+                  "unparseable",
+                  "content_kind",
+                  "system_content_kind",
+                  "unread_field",
+                  "would_misread",
+                  "duplicate_field",
+                  "unsupported_feature",
+                  "tool_unreadable",
+                  "provider_kept_content",
+                  "multiple_choices",
+                  "call_arguments",
+                  "inspect_header",
+                  "history_mismatch",
+                  "unknown_request",
+                  "mode_mismatch",
+                  "provider_stream_error",
+                  "stream_malformed",
+                  "stream_incomplete",
+                  "edit_failed",
+                  "reply_too_large"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unreadable Code"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "failure": {
+            "title": "Failure",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reason",
+          "unreadable_code",
+          "count",
+          "failure"
+        ],
+        "title": "NotJudgedCount",
         "type": "object"
       },
       "ProcessInfo": {

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from ._ui_models import Window
+from ._unreadable import UNREADABLE_CODES, Unread
 
 BASE_SECONDS: Final = 15
 """The span of the recorder's own buckets, in seconds. Each window's buckets are made of whole numbers of them."""
@@ -24,8 +25,58 @@ RING_LENGTH: Final = max(count * span for count, span in WINDOWS.values()) // (
 )
 """How many of its own buckets the recorder keeps: enough for the longest window, 5760 for 24 hours of 15 seconds."""
 
-ERRORS: Final = frozenset({"error", "judging_timeout", "busy"})
-"""The reasons a call was not judged that are the sentinel's own failures, which the chart counts as errors. A call not judged for another reason, as the provider failed or the client went, is only a call."""
+ERRORS: Final = frozenset(
+    {"unreadable", "unregistered", "error", "judging_timeout", "busy", "other"}
+)
+"""The reasons a call was not judged that are failures: the server refused a call it was asked to handle, or failed while handling it. The chart counts each as an error.
+
+- `unreadable`: the server couldn't read the request or the reply. Either the client sent something its provider's API doesn't take, or the server's reader has a gap; the client got an error from the server either way.
+- `unregistered`: the request named an eval's sample the server doesn't hold, as after a restart of the server in the middle of an eval.
+- `error`: the sentinel raised.
+- `judging_timeout`: the sentinel didn't finish within the time the operator gives it.
+- `busy`: the server was judging as many calls as it takes at once.
+- `other`: a reason the server has no word for, which is counted so that it is seen.
+
+A call not judged for any other reason ended for a cause outside the server, and is only a call: its client stopped waiting (`client_timeout`), its provider failed or its reply was cut off (`provider_error`, `cut_off`), or its eval or its run had moved on (`replaced_attempt`, `cancelled`, `result_under_review`, `expired`, `completed`, `terminated`).
+"""
+
+MAX_REASONS: Final = 64
+"""The most different reasons the recorder counts apart: more than there are, each of the server's own words for why a call was not judged, and each code of an unreadable one."""
+
+
+REASONS: Final = frozenset(
+    {
+        "unreadable",
+        "unregistered",
+        "judging_timeout",
+        "client_timeout",
+        "error",
+        "provider_error",
+        "cut_off",
+        "replaced_attempt",
+        "cancelled",
+        "result_under_review",
+        "expired",
+        "busy",
+        "completed",
+        "terminated",
+        "other",
+    }
+)
+"""Every reason a call is counted as not judged for: the server's own words for it, and `other` for anything else."""
+
+
+@dataclass(frozen=True)
+class NotJudgedCount:
+    """How many calls were not judged for one reason."""
+
+    reason: str
+    """The reason, one of `REASONS`."""
+    code: str | None
+    """For unreadable calls, the code that says why they couldn't be read; None for any other reason, and for an unreadable call that gave none."""
+    count: int
+    failure: bool
+    """Whether the reason is one of `ERRORS`."""
 
 
 CallMark = Literal["terminate", "errors", "reject"]
@@ -46,7 +97,8 @@ def call_mark(
     """
     if outcome == "terminate":
         return "terminate"
-    if outcome is None and reason in ERRORS:
+    # a reason that is none of the server's own words is `other`, a failure
+    if outcome is None and (reason in ERRORS or reason not in REASONS):
         return "errors"
     if outcome == "reject" or rejected:
         return "reject"
@@ -120,7 +172,7 @@ class CallCounts:
 
     For each call the sentinel judged, it also counts how long the judging took in one of `TIME_BINS` bins of time, so that a window's percentiles can be read from its spans' bins added up.
 
-    Its memory is fixed when it is made: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now, and one of `RING_LENGTH * TIME_BINS` 4-byte unsigned integers for the bins. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise: a bin of one span would need over four billion calls in 15 seconds to overflow.
+    Its memory is bounded: five arrays of `RING_LENGTH` 8-byte integers, one of which says which span a slot holds now, and one of `RING_LENGTH * TIME_BINS` 4-byte unsigned integers for the bins. A span older than the longest window is overwritten by a new one, so nothing grows with the traffic. A reason a call wasn't judged for gets an array of `RING_LENGTH` integers of its own the first time it is counted, for at most `MAX_REASONS` reasons. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, and can't raise: a bin of one span would need over four billion calls in 15 seconds to overflow.
 
     Spans are placed on the clock of the wall, as the chart labels them, but measured on a monotonic clock from the moment the recorder was made, so that a change to the wall clock while the server runs neither moves nor mixes them. A clock that goes back counts what ends meanwhile in the latest span.
     """
@@ -156,6 +208,9 @@ class CallCounts:
         self._reject = array("q", [0]) * RING_LENGTH
         self._errors = array("q", [0]) * RING_LENGTH
         self._judging = array("I", [0]) * (RING_LENGTH * TIME_BINS)
+        # how many calls were not judged in each span, for each reason one
+        # has been: an array of its own, made as the first such call ends
+        self._reasons: dict[tuple[str, str | None], array[int]] = {}
 
     @property
     def since(self) -> float:
@@ -174,6 +229,7 @@ class CallCounts:
                 self._reject,
                 self._errors,
                 self._judging,
+                *self._reasons.values(),
             )
         )
 
@@ -184,6 +240,7 @@ class CallCounts:
         judging_time: float | None = None,
         *,
         rejected: bool = False,
+        unread: Unread | None = None,
     ) -> None:
         """Count a call that ended now.
 
@@ -194,6 +251,7 @@ class CallCounts:
             reason: Why a call that wasn't decided was not judged.
             rejected: Whether the sentinel decided `reject` of any step of the call, as of one tool call of a reply whose others went on.
             judging_time: How long the sentinel spent judging the call, in seconds, for a call it judged; None for one whose judging time isn't counted.
+            unread: For a call not judged because it couldn't be read, why, of which only the code is counted.
         """
         span = self._now()
         slot = span % RING_LENGTH
@@ -205,7 +263,11 @@ class CallCounts:
             self._reject[slot] = 0
             self._errors[slot] = 0
             self._judging[slot * TIME_BINS : (slot + 1) * TIME_BINS] = _NO_TIMES
+            for counts in self._reasons.values():
+                counts[slot] = 0
         self._calls[slot] += 1
+        if outcome is None:
+            self._not_judged(slot, reason, unread)
         mark = call_mark(outcome, reason, rejected)
         if mark == "terminate":
             self._terminate[slot] += 1
@@ -216,11 +278,18 @@ class CallCounts:
         if judging_time is not None:
             self._judging[slot * TIME_BINS + time_bin(judging_time)] += 1
 
+    def read(self, window: Window) -> tuple[list[Bucket], list[NotJudgedCount]]:
+        """The window's buckets and its calls not judged by reason, both as of one reading of the clock, so that the two always describe the same calls."""
+        now = self._now()
+        return self._window(window, now), self._not_judged_in(window, now)
+
     def window(self, window: Window) -> list[Bucket]:
         """The window's buckets, oldest first and with none missing: the last is the one now falls in, so far. A bucket before counting began holds zeros."""
+        return self._window(window, self._now())
+
+    def _window(self, window: Window, now: int) -> list[Bucket]:
         count, span = WINDOWS[window]
         per = span // BASE_SECONDS
-        now = self._now()
         last = now // per
         buckets: list[Bucket] = []
         for coarse in range(last - count + 1, last + 1):
@@ -248,6 +317,44 @@ class CallCounts:
                 )
             )
         return buckets
+
+    def _not_judged(self, slot: int, reason: str | None, unread: Unread | None) -> None:
+        # only ever the server's own words: one of its reasons, and for an
+        # unreadable call one of its codes
+        known = reason if reason in REASONS else "other"
+        code = (
+            unread.code
+            if known == "unreadable"
+            and unread is not None
+            and unread.code in UNREADABLE_CODES
+            else None
+        )
+        counts = self._reasons.get((known, code))
+        if counts is None:
+            if len(self._reasons) >= MAX_REASONS:
+                return
+            counts = self._reasons[(known, code)] = array("I", [0]) * RING_LENGTH
+        counts[slot] += 1
+
+    def not_judged(self, window: Window) -> list[NotJudgedCount]:
+        """How many calls were not judged in the window for each reason one was, the failures first and then the most first. An unreadable call is counted by its code."""
+        return self._not_judged_in(window, self._now())
+
+    def _not_judged_in(self, window: Window, now: int) -> list[NotJudgedCount]:
+        count, span = WINDOWS[window]
+        per = span // BASE_SECONDS
+        first = (now // per - count + 1) * per
+        found: list[NotJudgedCount] = []
+        for (reason, code), counts in self._reasons.items():
+            total = 0
+            for index in range(first, now + 1):
+                slot = index % RING_LENGTH
+                if self._spans[slot] == index:
+                    total += counts[slot]
+            if total:
+                found.append(NotJudgedCount(reason, code, total, reason in ERRORS))
+        found.sort(key=lambda c: (not c.failure, -c.count, c.reason, c.code or ""))
+        return found
 
     def _index(self, reading: float) -> int:
         # the span the wall clock was in at this reading of the monotonic one

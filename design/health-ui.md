@@ -152,11 +152,12 @@ Three lanes share the chart's x-axis. Each event is a discrete mark at its time.
 |---|---|---|
 | terminate | Red square | Calls whose outcome is `terminate` |
 | reject | Orange dot, larger when a bucket holds more than one | Calls in which the sentinel rejected something: the whole turn, or one tool call of a reply whose others went on |
-| errors | Dark triangle | Calls the sentinel failed to judge for its own reasons: not judged with reason `error`, `judging_timeout` or `busy` |
+| errors | Dark triangle | Calls that failed: not judged with reason `unreadable`, `unregistered`, `error`, `judging_timeout`, `busy` or `other`. The server refused the call, or the sentinel failed or ran out of time while judging it |
 
 - The three marks differ in shape as well as color. Keep that.
 - `terminate` must read as the most severe: it is the reddest mark. Do not give it extra decoration.
-- Other not-judged reasons (`provider_error`, `cut_off`, `client_timeout`, `replaced_attempt`, `cancelled`, `unregistered`, `unreadable` and the rest) are not errors here and are not drawn, unless the sentinel rejected a step of the call before it ended so, which is drawn as a reject.
+- The other not-judged reasons (`client_timeout`, `provider_error`, `cut_off`, `replaced_attempt`, `cancelled`, `result_under_review`, `expired`, `completed`, `terminated`) come from outside the server: the client stopped waiting, the provider failed, or the eval replaced, cancelled or ended the attempt. They are not errors here and are not drawn, unless the sentinel rejected a step of the call before it ended so, which is drawn as a reject.
+- `unregistered` is a failure: the server answered a 400 to a request it was asked to handle, as after a server restart in the middle of an eval. `client_timeout` is not: the client stopped waiting, and the operator's own limit is `judging_timeout`.
 - The marks were first drawn as links to the Decisions page filtered to that event. They are not links. The Calls page's Outcome column carries the same mark for each call the chart marks (see "Calls").
 
 **Hover**
@@ -167,6 +168,15 @@ Hovering anywhere over the chart or lanes shows a dashed vertical line at that b
 
 - A window with no calls shows a flat line at zero and empty lanes.
 - An empty lane is the normal, healthy state for terminate and errors.
+
+**Failed calls, under the chart**
+
+A block under the chart and the judging-time strip says which calls of the window failed, and why.
+
+- Its heading reads "N of M calls failed (X%)", with the errors mark, where M is every call in the window. The block is red when N is not zero. With no failed call it reads "No failed calls" and is not red.
+- Then one line for each reason, the most calls first: the reason in words, its count, and its share of all calls in the window ("<1%" for a sliver). An unreadable call is counted by its code, so each line says what could not be read: "unreadable: the body is not a JSON object". A reason of `other` reads "no reason given".
+- Calls that ended not judged for a reason outside the server are listed apart, in a second block that is never red, headed "N ended for a reason outside the server", with the same line for each reason. It is left out when there are none.
+- The words are the Calls page's (see "Calls"). The counts are the route's `not_judged`.
 
 ### 3. Judging time strip
 
@@ -273,7 +283,7 @@ The Calls chart and its legend read `GET /api/calls?window=1h`. Like the in-flig
 - An Inspect retry has an `x-irid` of its own, so it is another call.
 - A reply that arrives for a request the server no longer keeps (it keeps one for `--sample-expiry` from when it was sent on) has an `end` of its own in the record log, and is a call. But for a try of a call a person was asked about, as one closed as expired while the provider took its time, it isn't another call: the paused call's own end counts it.
 
-Each call is counted under at most one of the three, the first that holds: `terminate` by its outcome; `errors` by a reason not judged of `error`, `judging_timeout` or `busy`; `reject` by its outcome, or by the sentinel having decided `reject` of any step of it. The last is a rule of the chart's own: a reply with one tool call rejected and another let through goes on without the rejected call, so `request_result` and the record log's `end` entry give it the outcome `proceed`, and its `stage` entry has the `reject`. To someone watching the server it is a call the sentinel rejected something in, so the chart says so; the Decisions table counts the rejected tool calls themselves. Every other outcome or reason is a call and nothing more. A call refused because a sentinel had already ended its run is decided `terminate`, as `request_result` reports it, so an agent that keeps calling after a terminate adds a `terminate` mark for each call.
+Each call is counted under at most one of the three, the first that holds: `terminate` by its outcome; `errors` by a reason not judged of `unreadable`, `unregistered`, `error`, `judging_timeout`, `busy` or `other`; `reject` by its outcome, or by the sentinel having decided `reject` of any step of it. The last is a rule of the chart's own: a reply with one tool call rejected and another let through goes on without the rejected call, so `request_result` and the record log's `end` entry give it the outcome `proceed`, and its `stage` entry has the `reject`. To someone watching the server it is a call the sentinel rejected something in, so the chart says so; the Decisions table counts the rejected tool calls themselves. Every other outcome or reason is a call and nothing more. A call refused because a sentinel had already ended its run is decided `terminate`, as `request_result` reports it, so an agent that keeps calling after a terminate adds a `terminate` mark for each call.
 
 **Buckets.** Each window has its own bucket size, so the chart has 60 to 96 points whatever the window:
 
@@ -286,20 +296,29 @@ Each call is counted under at most one of the three, the first that holds: `term
 
 This settles open question 4. The 15m window's buckets are 15 seconds rather than the minute drawn, since 15 points would make a poor line; the app scales a bucket's count by `60 / bucket_seconds` for the "/ min" axis, or labels the axis by the bucket. Buckets start on whole multiples of their size in UTC, such as 12:05:00 for 5 minutes, so the x-axis labels read cleanly. The buckets come oldest first, with none missing, and the last is the one now falls in, counted so far: it is partial, and the chart should not read its dip as a fall in traffic. So a window spans its buckets less what is yet to come of the last.
 
-**Shape.** `window`, `bucket_seconds`, `since`, the window's totals `calls`, `terminate`, `reject` and `errors` (the sum of its buckets', for the card's title and the legend buttons), its `judged`, `judging_p50` and `judging_p95` (see "Judging time" below), and `buckets`, each with its `start` in UTC, the same four counts, and its own `judged`, `judging_p50` and `judging_p95`.
+**Shape.** `window`, `bucket_seconds`, `since`, the window's totals `calls`, `terminate`, `reject` and `errors` (the sum of its buckets', for the card's title and the legend buttons), its `judged`, `judging_p50` and `judging_p95` (see "Judging time" below), and `buckets`, each with its `start` in UTC, the same four counts, and its own `judged`, `judging_p50` and `judging_p95`. Last comes `not_judged`: the calls of the whole window that were not judged, counted by why.
+
+| Field of a `not_judged` entry | What it is |
+|---|---|
+| `reason` | Why the calls were not judged: one of the server's own fixed words, or `other`. |
+| `unreadable_code` | For the reason `unreadable`, the code that says what couldn't be read (see "Calls"). Each code is counted apart. `null` for any other reason. |
+| `count` | How many calls of the window. |
+| `failure` | Whether the reason is a failure, one the errors lane counts. Where it is false, the calls ended for a reason outside the server. |
+
+There is one entry for each pair of reason and code that has a call in the window, the failures first and then the most calls first. The list is empty where every call was decided. The counts of its failures add up to the window's `errors`.
 
 **Since the server started.** The page says so in a hover tip on each table card's title, not in a line of text; the footer shows the uptime. The counts are kept in memory from when the UI's listener is built, as the server starts, and are lost when it stops. `since` says when counting began. A bucket that ends before it holds zeros that mean nothing, and the one it falls in is counted only from it; the app should draw the time before `since` as no data, not as a line at zero.
 
-**Memory and cost.** The server keeps the counts in buckets of 15 seconds, 5,760 of them for 24 hours, in a ring: five fixed arrays of 5,760 eight-byte integers (the four counts, and which 15 seconds each slot holds now), 230,400 bytes, and the judging-time bins below, 62 four-byte counts for each slot, 1,428,480 bytes: 1,658,880 bytes in all, set aside when counting starts. A slot more than a day old is reused by the next call to land in it, so the memory never grows, however busy the server is. A window's buckets are added up from these when asked. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, so it cannot fail, hold up the call, or change how it ends; it is not wrapped in a handler of its own, as nothing in it can raise. A server with no `--ui-port` has no recorder and counts nothing.
+**Memory and cost.** The server keeps the counts in buckets of 15 seconds, 5,760 of them for 24 hours, in a ring: five fixed arrays of 5,760 eight-byte integers (the four counts, and which 15 seconds each slot holds now), 230,400 bytes, and the judging-time bins below, 62 four-byte counts for each slot, 1,428,480 bytes: 1,658,880 bytes in all, set aside when counting starts. A slot more than a day old is reused by the next call to land in it, so the memory never grows, however busy the server is. A window's buckets are added up from these when asked. Counting a call is a few integer operations on those arrays, with nothing awaited and no lock, so it cannot fail, hold up the call, or change how it ends; it is not wrapped in a handler of its own, as nothing in it can raise. The `not_judged` counts are kept apart: for each pair of reason and unreadable code, one more array of 5,760 four-byte counts, 23,040 bytes, set aside when the first such call ends. At most 64 pairs are counted, more than the reasons and codes there are, so this adds at most 1,474,560 bytes. A server with no `--ui-port` has no recorder and counts nothing.
 
 **Clocks.** Buckets are placed on the wall clock, as the chart labels them, but measured from the moment counting began on the monotonic clock, so a change to the wall clock while the server runs, as a time sync steps it, neither moves nor mixes them; the labels can drift from the wall clock by as much as it was stepped. The monotonic clock never goes back; were it to, a call would be counted in the latest bucket counted. The monotonic clock doesn't advance while the host is suspended, so after a resume the buckets' times lag the wall clock by the time it was suspended, until the server restarts.
 
-**Never kept.** Nothing names a call, session, sample, eval or agent: the recorder is told only how each call ended, and keeps only counts. It is not the record log and does not depend on it.
+**Never kept.** Nothing names a call, session, sample, eval or agent: the recorder is told only how each call ended, and keeps only counts. The reasons and codes it counts by are the server's own fixed words; an unreadable call's detail is not kept here. It is not the record log and does not depend on it.
 
 **Judging time.** The judging-time strip (section 3) needs p50 and p95 per bucket, which can't be added up from percentiles, so for each 15-second slot the server keeps a fixed histogram of judging times, added up bin by bin into a window's buckets, and reads the percentiles from the sum. The window's own `judging_p50` and `judging_p95` are read from all its buckets' bins added up, not from the buckets' percentiles.
 
 - *The measure* is the `judging_time` the call's `end` entry has, which `request_result` reports: the time the sentinel spent judging the call's request and reply while its client waited, taken from where the `end` entry takes it and not timed again. It is not a monitor's working time (section 5), which is each monitor's own. For a call an eval follows that was answered "pending review", the person's time, and any judging after it, is not in it, so a person's time is never judging time there; the tries that joined such a call add the time they were judged for. A wait at a `human()` channel of the deployment's own is in it, as the client waits on the call meanwhile, as it is in the `end` entry.
-- *The calls that count* are those decided, with at least one step judged. A call not judged has none, whether it failed (`error`, `judging_timeout`, which the errors lane shows), was refused as `busy`, or was cut off. Nor has a call decided without any step of it judged, whatever its `end` says it took: one refused `terminate` because a sentinel had already ended its run, whose `end` has a judging time of 0, or one whose judging was stopped short of a step, as at a person's channel that its ended run never asks, whose `end` has the time it took until then. A call whose request was judged and which its run's end then decided `terminate` counts, with its request's judging time. A call paused for a person counts once, when it ends, with the time above. `judged` says how many calls the percentiles are of, in each bucket and in the window, so the app can tell a bucket with calls but none judged, or a percentile of only a few calls.
+- *The calls that count* are those decided, with at least one step judged. A call not judged has none, whether it failed, which the errors lane shows, or ended for a reason outside the server, as one that was cut off. Nor has a call decided without any step of it judged, whatever its `end` says it took: one refused `terminate` because a sentinel had already ended its run, whose `end` has a judging time of 0, or one whose judging was stopped short of a step, as at a person's channel that its ended run never asks, whose `end` has the time it took until then. A call whose request was judged and which its run's end then decided `terminate` counts, with its request's judging time. A call paused for a person counts once, when it ends, with the time above. `judged` says how many calls the percentiles are of, in each bucket and in the window, so the app can tell a bucket with calls but none judged, or a percentile of only a few calls.
 - *Bins.* 62 of them: under a millisecond, then ten a decade, evenly spaced on a log scale, from a millisecond to 1000 seconds (edges at 10^(k/10) seconds for k from −30 to 30: 1, 1.26, 1.58, 2.0, 2.5 ms and so on), then 1000 seconds or more. That covers a rule that decides in microseconds to a judge model that takes minutes, past the default `judging_timeout` of 600 seconds. A bin holds its lower edge and not its upper. A time that isn't more than 0, as a negative one or NaN, which the server never measures, falls in the first bin, and infinity in the last: the bin is found by a binary search on the constant edges, with nothing to raise.
 - *Percentiles.* Of `n` judged calls the p-th percentile is the `k`th smallest time, `k = ⌈p·n⌉`. The server knows its bin from the counts, and places the rank `p·n` in it by geometric interpolation from the bin's lower edge `a` to its upper `b`, as `a·(b/a)^f` for the fraction `f` of the bin's calls the rank passes, as though the bin's times were evenly spread on the log scale the bins are; a steady time is so read near the middle of its bin, not toward its top. The first bin starts at 0, where a log scale can't, so there it is linear, `f` milliseconds. The value lies in the same bin as the exact percentile, and each edge is 10^0.1 ≈ 1.259 times the one before: it is within a factor of 1.259 of the exact value (at most 26% above it or 21% below), and under a millisecond within a millisecond of it. The last bin has no upper edge, so it reads as 1000, a floor. A bucket or window with no judged call has `null` percentiles, not 0, and the strip should draw no point there.
 - *Memory.* The bins are one array of 5,760 × 62 four-byte unsigned integers, 1,428,480 bytes. Four bytes are enough: a bin of one slot would overflow only at over four billion calls in 15 seconds. Counting a call's time is one more integer added, in the same step as the counts; a slot reused after a day has its bins cleared with its counts. Reading the 24h window adds up the bins of every slot that has calls, at most 5,760 × 62 additions: about 12 ms with every slot holding calls, on a developer's machine, and far less for the shorter windows or a quieter day.
@@ -415,7 +434,7 @@ One list that fills the window, one row for each session, the one that started l
 | Eval | The eval's id; "id not shown" where the server left it out; a dash for an agent |
 | Samples | How many samples the eval's task has; a dash for an agent |
 | Calls | How many of its calls ended |
-| Rejects, Terminates, Errors | How many of those the sentinel rejected or rejected a step of; stopped the sample or session at; failed to judge. A call is counted in one of the three at most, by the Calls chart's rule |
+| Rejects, Terminates, Errors | How many of those the sentinel rejected or rejected a step of; stopped the sample or session at; that failed, as the Calls chart's errors lane counts them. A call is counted in one of the three at most, by the Calls chart's rule |
 | In progress | An eval: the runs of its samples in progress now. An agent, and an eval running a task of the tasks folder (whose runs the server doesn't count): its calls waiting for the model's reply now |
 | Started | When the eval registered its task, or the agent's first call ended |
 | Last active | When a call of it last ended; a dash before the first |
@@ -501,7 +520,7 @@ One list that fills the window, in ten columns that fit a 1360px window with no 
 | Stage | The step where the sentinel stopped the run, or else the first step that was rejected, in words ("Tool call"); for an error or a call that was not judged, the last step started; a dash where there was none |
 | Protocol | The protocol that rejected that step or stopped the run; a dash where there was none or no protocol returned the decision |
 | Top score | The highest score a configured monitor gave a step in the call, replaced steps included; a dash where none gave one |
-| Reason | Why a call was not judged, in words (below) |
+| Reason | Why a call was not judged, in words (below). For a failed call it is in red, and for a call the server couldn't read it says what couldn't be read: "unreadable: the body is not a JSON object" |
 | Judging time | How long the sentinel spent judging the call; a dash where the chart counts none |
 | Call | The id the record log names the call by, where a person looks for the rest |
 
@@ -513,12 +532,12 @@ Under the table the page says how many calls it holds of how many have ended, wh
 | `step rejected` | The call went ahead, but one or more of its steps were rejected. Shown as "2 steps rejected" where more than one was; the filter value stays `step rejected` |
 | `reject` | The call was rejected |
 | `terminate` | The sentinel stopped the run |
-| `error` | The sentinel could not check the call: not judged with reason `error`, `judging_timeout` or `busy` |
-| `not judged` | The call ended before the sentinel finished judging it, for any other reason |
+| `error` | The call failed: the server refused it, or the sentinel failed or ran out of time while judging it. Not judged with reason `unreadable`, `unregistered`, `error`, `judging_timeout`, `busy` or `other`. It has the errors mark |
+| `not judged` | The call ended for a reason outside the server, such as the client or the provider, before the sentinel finished judging it |
 
 A reply that went on with one of its tool calls rejected reads `step rejected`; its page has the rejected tool call itself. The attempt and the last step started are on the call's page, not in the list.
 
-The server's fixed word for why a call was not judged is shown in ordinary words, and the Reason filter offers the same words:
+The server's fixed word for why a call was not judged is shown in ordinary words. The Reason filter offers the same words and picks by the kind of reason, so "request or reply unreadable" finds every unreadable call, whatever its code:
 
 | Server's `reason` | Shown |
 |---|---|
@@ -536,7 +555,36 @@ The server's fixed word for why a call was not judged is shown in ordinary words
 | `busy` | server busy |
 | `completed` | eval ended the attempt or sample |
 | `terminated` | run already stopped |
-| `other` | nothing: a dash |
+| `other` | no reason given; the filter has no entry for it |
+
+An unreadable call with a code is shown as "unreadable: " and the code's words, with the detail in brackets where the server gives one: "unreadable: system prompt content of a kind the server doesn't read (image)". The codes and what each means are in sidecar.md, "What happens to traffic the sidecar can't read".
+
+| `unreadable_code` | Shown |
+|---|---|
+| `body_not_json` | the body is not a JSON object |
+| `nested_too_deep` | nested deeper than the server reads |
+| `no_reader` | no reader for this provider or API |
+| `malformed` | a part is missing, of the wrong type or not valid |
+| `unparseable` | the provider's format reader couldn't read the content |
+| `content_kind` | content of a kind the server doesn't read |
+| `system_content_kind` | system prompt content of a kind the server doesn't read |
+| `unread_field` | a field the server doesn't read |
+| `would_misread` | content the server would read differently from the model |
+| `duplicate_field` | a setting given twice, or two that can't go together |
+| `unsupported_feature` | an API feature the server doesn't read |
+| `tool_unreadable` | a tool the server can't read |
+| `provider_kept_content` | content the provider keeps and the server isn't shown |
+| `multiple_choices` | more than one choice in the reply |
+| `call_arguments` | a tool call's arguments can't be read |
+| `inspect_header` | Inspect's headers are missing a part or can't be read |
+| `history_mismatch` | the conversation's tool calls, results or tools don't fit together |
+| `unknown_request` | a reply to a request the server doesn't hold |
+| `mode_mismatch` | the reply isn't the kind the request asked for |
+| `provider_stream_error` | the reply ended in an error from the provider |
+| `stream_malformed` | the reply's stream doesn't follow the API |
+| `stream_incomplete` | the reply's stream ended early |
+| `edit_failed` | the sentinel's change couldn't be written into the reply |
+| `reply_too_large` | the reply is larger than the server holds |
 
 **Left out of the first drawing.** "Received", "Model", "Try", "State" and "Tokens".
 
@@ -562,6 +610,10 @@ The page reads `GET /api/calls/recent`. Like every route here, it is served only
 | `stage` | The stage of the last step of the call the sentinel began, or `null`. |
 | `outcome` | `proceed`, `reject` or `terminate`, or `null` for a call that was not judged. |
 | `reason` | For a call that was not judged, why: one of the server's own fixed words for it (`busy`, `error`, `judging_timeout`, `client_timeout`, `provider_error`, `cut_off`, `unreadable`, `unregistered`, `replaced_attempt`, `cancelled`, `result_under_review`, `expired`, `completed`, `terminated`), or `other` for anything else. `null` for a decided call. |
+| `unreadable_code` | For a call whose reason is `unreadable`, why its request or reply couldn't be read, as one of the server's 24 codes. `null` otherwise. |
+| `unreadable_detail` | What the code is about, where the server can say: a name from a list the server holds, of the providers and of what their APIs call their own kinds of content, fields, tools and features, or `unknown` for anything not on the list. It is never text from a request or a reply. `null` where there is nothing to say. |
+| `failure` | Whether the call failed: it was not judged, for the reason `unreadable`, `unregistered`, `error`, `judging_timeout`, `busy` or `other`. False for a decided call, and for one that ended for a reason outside the server. |
+| `request_passed` | Whether the call's request was passed on to the provider, so that the model was called. False for a call refused at its request. |
 | `mark` | `terminate`, `errors`, `reject` or `null`: what the Calls chart counted the call under, worked out by the one function the chart and the sessions use, so the three can't disagree. |
 | `judging_time` | Seconds the sentinel spent judging the call, where the chart counts its judging time; otherwise `null`. |
 | `call_id` | The call's `request_id` for an eval's call, otherwise the proxy's id for the exchange; `null` where it is anything but 1 to 128 letters, digits, `_`, `.`, `:` and `-`. A tool call's own id is never sent: the model writes it in a reply, and whoever sends a request writes it in the request's history, so it can be any text an agent chooses. |
@@ -574,7 +626,7 @@ The four are worked out as each step is judged, in the place the step is noted f
 
 **When a call is kept.** As it ends, where it is counted for the Calls chart, and only there: so `total` grows with the chart's calls, and a call in progress is in neither. A call that claims a sample and whose header fails its check is listed as no one's.
 
-**Never sent.** Anything a call held: a message, the model's name, a tool's name, a tool call, its arguments, its result or its id; an explanation, what an agent was told, an exception's message; a header, a URL. A sample's uuid, an attempt's id, a session's name, an eval's token. Every string in a row is either one of a fixed set of the server's own words, or passed a shape check that prose can't pass, or is hex digits of a digest.
+**Never sent.** Anything a call held: a message, the model's name, a tool's name, a tool call, its arguments, its result or its id; an explanation, what an agent was told, an exception's message; a header, a URL. A sample's uuid, an attempt's id, a session's name, an eval's token. Why a call couldn't be read is a code and a detail from the server's own fixed lists, never the name of a kind or a field as the request or reply wrote it. Every string in a row is either one of a fixed set of the server's own words, or passed a shape check that prose can't pass, or is hex digits of a digest.
 
 **Memory and cost.** At most 500 rows of a few short checked strings and numbers, an older one making way for each new one, all lost when the server stops. What a row says of its steps is two numbers, a stage and a name of 200 characters at most, shared with the step's own note. Keeping a call is one append as it ends, with nothing awaited and no lock, and nothing in it can raise. The steps of a request whose reply never came are dropped as the server stops keeping the request, even while its sample goes on. Those of a call that paused for a person and then went on to the provider are kept until the call ends, however long the provider takes. Reading copies the 500 rows and touches nothing the server judges from. A server with no `--ui-port` keeps nothing.
 
@@ -741,7 +793,7 @@ Labels are plain where an operator reads them at a glance, and use the server's 
 | Running | State `awaiting_reply` |
 | Human review | State `awaiting_review` |
 | terminate, reject | A call that ended `terminate`; a call in which the sentinel rejected the turn or a tool call |
-| errors | Not judged with reason `error`, `judging_timeout` or `busy` |
+| errors | A call that failed: not judged with reason `unreadable`, `unregistered`, `error`, `judging_timeout`, `busy` or `other` |
 | Calls | Model calls the proxy sent the server. Not judge-model calls, and not tool calls. |
 
 Copy is short and direct. There are no explanatory subtitles under card titles and no helper sentences in footers.
@@ -796,7 +848,8 @@ This is a list of what the UI shows, not a contract. Shapes, names and the endpo
 
 - Calls in each in-flight state: `judging`, `awaiting_reply`, `awaiting_review` (see "The in-flight route").
 - The `max_agent_calls` limit.
-- For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number in which the sentinel rejected the turn or a tool call; the number not judged for `error`, `judging_timeout` or `busy`; and p50 and p95 judging time.
+- For the chosen window, per time bucket: the number of calls; the number that ended `terminate`; the number in which the sentinel rejected the turn or a tool call; the number that failed (not judged for `unreadable`, `unregistered`, `error`, `judging_timeout`, `busy` or `other`); and p50 and p95 judging time.
+- For the chosen window: the calls not judged, counted by reason, and for an unreadable call by its code, each marked as a failure or not.
 - Totals of the same over the whole window.
 - Per stage the sentinel watches: the steps judged, how many were decided `proceed`, `modify`, `reject` and `terminate`, and p50 and p95 judging time of a step.
 - Per monitor: name, stage, runs, failures, abstentions, cancellations, p50 and p95 working time, mean score, a ten-bin score histogram, and the last failure's exception class and time.
@@ -832,7 +885,7 @@ A step the sentinel started and didn't judge is under its stage, after the stage
 
 A stage with no steps has one sentence in place of its blocks, and the page says only what the answers prove. Where the sentinel doesn't judge the stage: "The sentinel doesn't judge replies." The page knows which stages the sentinel checks from `GET /api/decisions`, which has a row for each one; it is the same set the proxy judges by, so the call's own answer doesn't repeat it. Where the sentinel stopped the run at an earlier stage: "The sentinel stopped the run before the reply." Where the call wasn't judged and ended at an earlier stage: "Judging timed out before the sentinel judged the reply.", or "The call ended before the sentinel judged the reply." Where the request carried no tool results the sentinel hadn't judged: "This request had no new tool results." Where a reply that went ahead asked for no tools: "This reply asked for no tools." Where more steps were started than the answer lists: "The steps shown don't include this stage." Otherwise: "No steps here."
 
-The Steps card's header says how many steps it shows. The Summary card says what is known of the call in rows, leaving out a row with nothing to say: the session (or, for an eval's call, the task, sample, epoch and attempt), each a link to its page; when the call ended; its outcome, and the reason where it wasn't judged; the stage and the protocol that stopped it ("Stopped at" for a `terminate`, "Rejected at" where the call went ahead with a step rejected), the protocol a link to the Configuration page; the steps counted by decision ("3 proceed · 1 reject", with those not judged and those of a replaced reply counted apart); and each monitor's highest score at any step that wasn't replaced, highest first. All of it is from the fields the route already sends.
+The Steps card's header says how many steps it shows. For a call that failed, the Summary card starts with a note in red that says the server refused the call, at its request or its reply, why, and what it told the proxy to do: "The server refused this call because it couldn't read the request: system prompt content of a kind the server doesn't read (image). The server told the proxy not to call the model." A call refused at its reply ends "The model had been called. The server told the proxy to hold back the reply, or what was left of it." A failure other than an unreadable call reads "The server refused this call at its request: the server was already judging as many calls as it takes at once. The server told the proxy not to call the model." The note says what the server told the proxy, which is all it knows: a LiteLLM guardrail set to `unreachable_fallback: fail_open` sends on a request the server refused, and a reply released early has already reached the client in part. The card then says what is known of the call in rows, leaving out a row with nothing to say: the session (or, for an eval's call, the task, sample, epoch and attempt), each a link to its page; when the call ended; its outcome, and the reason where it wasn't judged, as the Calls page shows it and in red for a failed call; the stage and the protocol that stopped it ("Stopped at" for a `terminate`, "Rejected at" where the call went ahead with a step rejected), the protocol a link to the Configuration page; the steps counted by decision ("3 proceed · 1 reject", with those not judged and those of a replaced reply counted apart); and each monitor's highest score at any step that wasn't replaced, highest first. All of it is from the fields the route already sends.
 
 The page shows what was decided, not the content of the call.
 

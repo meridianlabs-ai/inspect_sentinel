@@ -24,6 +24,7 @@ from .._reply_stream import (
     ReplyStream,
 )
 from .._tls import ServerTls
+from .._unreadable import Unread, known
 from .._wire import GEMINI_FORMATS, Format
 from ._metadata import (
     EXCHANGE_METADATA,
@@ -540,13 +541,17 @@ class _Exchange:
             # Envoy's route asks the provider for an uncompressed reply, so a
             # compressed one is a provider that didn't listen. The handler is
             # taken to have the reply's end once it has taken the call.
-            told = self._handler.reply_not_judged(self._id, "unreadable")
+            told = self._handler.reply_not_judged(
+                self._id,
+                "unreadable",
+                Unread("unsupported_feature", known("content-encoding")),
+            )
             self._replied = True
             await told
             return [
                 self._refuse(
                     502,
-                    f"The provider's reply came in content encoding {encoding!r}, which isn't judged.",
+                    "The provider's reply came in a content encoding that isn't judged (unsupported_feature: content-encoding).",
                 )
             ]
         if not headers.end_of_stream:

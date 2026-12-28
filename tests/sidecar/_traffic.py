@@ -555,6 +555,6 @@ class FailsAt(Handler):
         self._called("reply_stream")
         return super().reply_stream(start, **limits)
 
-    def reply_not_judged(self, id: str, reason: Any) -> Any:
+    def reply_not_judged(self, id: str, reason: Any, unread: Any = None) -> Any:
         self._called("reply_not_judged")
-        return super().reply_not_judged(id, reason)
+        return super().reply_not_judged(id, reason, unread)

@@ -1062,9 +1062,10 @@ async def test_a_call_dropped_unanswered_counts_once_when_its_answer_comes(
 
     await _dropped_then_answered(run, _LATE[late], from_eval)
 
-    # nothing while the provider takes its time, then the call
+    # nothing while the provider takes its time, then the call: a reply that
+    # arrives for a request no longer kept is refused, which is an error
     assert run.seen == [_totals_of()]
-    assert _totals(run.counts) == _totals_of(1)
+    assert _totals(run.counts) == _totals_of(1, errors=1 if late == "reply" else 0)
 
 
 def _simple(scenario: Scenario, from_eval: bool) -> Callable[[_Run], Awaitable[None]]:

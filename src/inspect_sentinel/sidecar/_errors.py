@@ -71,14 +71,23 @@ def refusal_for(ex: Exception, what: str, id: str, *, reply: bool) -> Refuse:
     if isinstance(ex, TooLargeError):
         return Refuse(502, str(ex))
     if isinstance(ex, UnreadableError):
-        # why is kept here, since it may quote the request or the reply
+        # The message is kept here, since it may quote the request or the
+        # reply. The code and the detail never do: the detail is one of the
+        # words `_unreadable.DETAILS` holds, or `unknown`.
         logger.warning("The %s %r was not judged: %s", what, id, ex)
-        return Refuse(
-            502 if reply else 400,
-            f"The {what} couldn't be read, so it was not judged.",
-        )
+        return Refuse(502 if reply else 400, unreadable_message(what, ex))
     logger.error("The %s %r was not judged.", what, id, exc_info=ex)
     return Refuse(500, f"The sentinel failed, so the {what} was not judged.")
+
+
+def unreadable_message(what: str, ex: UnreadableError) -> str:
+    """What a client is told of a request or reply that couldn't be read: that it couldn't, and why as a code and a detail that quote nothing of it.
+
+    Args:
+        what: `request` or `reply`.
+        ex: Why it couldn't be read.
+    """
+    return f"The {what} couldn't be read, so it was not judged ({ex.unread})."
 
 
 def bounded(status: int) -> int:

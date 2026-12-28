@@ -12,7 +12,7 @@ from starlette.routing import Route
 from ._handler import Handler
 from ._registration import FileTask, SampleFacts
 from ._state import KeptTask
-from ._ui_calls import WINDOWS, CallCounts, percentile
+from ._ui_calls import ERRORS, WINDOWS, CallCounts, percentile
 from ._ui_decisions import DecisionCounts
 from ._ui_details import without_credentials
 from ._ui_ended import EndedCall as KeptCall
@@ -43,6 +43,8 @@ from ._ui_models import (
     MonitorInfo,
     MonitorScoreInfo,
     MonitorsResponse,
+    NotJudgedCount,
+    NotJudgedReason,
     SampleResponse,
     SeenSample,
     SessionInfo,
@@ -58,6 +60,7 @@ from ._ui_models import (
     TaskSampleResponse,
     TasksResponse,
     TaskToolInfo,
+    UnreadableCode,
     Window,
 )
 from ._ui_monitors import MonitorCounts
@@ -126,7 +129,7 @@ def read_in_flight(handler: Handler) -> InFlightResponse:
 
 def read_calls(counts: CallCounts, window: Window) -> CallsResponse:
     _, span = WINDOWS[window]
-    counted = counts.window(window)
+    counted, not_judged = counts.read(window)
     buckets = [
         CallsBucket(
             start=datetime.fromtimestamp(bucket.start, timezone.utc),
@@ -155,7 +158,31 @@ def read_calls(counts: CallCounts, window: Window) -> CallsResponse:
         judging_p50=percentile(judging, 0.5),
         judging_p95=percentile(judging, 0.95),
         buckets=buckets,
+        not_judged=[
+            NotJudgedCount(
+                reason=_reason(found.reason),
+                unreadable_code=_code(found.code),
+                count=found.count,
+                failure=found.failure,
+            )
+            for found in not_judged
+        ],
     )
+
+
+def _reason(reason: str) -> NotJudgedReason:
+    # only ever one of the server's own words for it
+    for known in get_args(NotJudgedReason):
+        if reason == known:
+            return known
+    return "other"
+
+
+def _code(code: str | None) -> UnreadableCode | None:
+    for known in get_args(UnreadableCode):
+        if code == known:
+            return known
+    return None
 
 
 def read_decisions(counts: DecisionCounts) -> DecisionsResponse:
@@ -329,6 +356,10 @@ def _ended(call: KeptCall) -> EndedCall:
         stage=call.stage,
         outcome=call.outcome,
         reason=call.reason,
+        unreadable_code=call.unread.code if call.unread is not None else None,
+        unreadable_detail=call.unread.detail if call.unread is not None else None,
+        failure=call.reason in ERRORS,
+        request_passed=call.request_passed,
         mark=call.mark,
         judging_time=call.judging_time,
         call_id=call.call_id,

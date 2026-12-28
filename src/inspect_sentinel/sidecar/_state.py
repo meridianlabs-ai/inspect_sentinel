@@ -25,6 +25,7 @@ from ._load import Budget, CallKey
 from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
+from ._unreadable import Unread
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
 
 if TYPE_CHECKING:
@@ -108,6 +109,9 @@ class Standing:
 
     unjudged: str | None = None
     """Why a step the attempt began, or the stage it had reached, wasn't judged: the reason the attempt was not judged for, or failed with its provider for, or `completed` where the eval ended its sample, or `terminated` where a sentinel's `terminate` or three rejected turns in a row had ended its sample or session. Only the stages that weren't judged take it: an attempt whose own `terminate` ended its sample holds `terminated` even where it judged every stage it reached."""
+
+    unread: Unread | None = None
+    """Where `unjudged` is `unreadable`, why the request or the reply couldn't be read: a code and a detail that hold nothing either said."""
 
     request_passed: bool = False
     """Whether the attempt's request was passed on to the provider, so that what it reaches next is its reply."""

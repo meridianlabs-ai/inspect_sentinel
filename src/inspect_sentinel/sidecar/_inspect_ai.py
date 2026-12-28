@@ -33,6 +33,7 @@ from inspect_ai.tool import (
 )
 from pydantic import JsonValue
 
+from ._unreadable import known
 from ._wire import UnreadableError
 
 # A request offers the model every tool it declares. The agent bridge withholds
@@ -381,7 +382,7 @@ def google_offered(
 
     declared: object = _either(request, "tools", "tools")
     if declared is not None and not isinstance(declared, list):
-        raise UnreadableError("The request's tools are not a list.")
+        raise UnreadableError("The request's tools are not a list.", code="malformed")
     # Each tool read on its own, so that a function is told from a tool
     # Gemini runs itself whatever their names: the bridge names Google
     # Search `web_search`, which a function may be called too.
@@ -425,7 +426,9 @@ def google_offered(
             # `responseFormat.text.schema`, which the bridge doesn't read. The
             # rest of a response format says how the output is delivered.
             raise UnreadableError(
-                "The request gives a schema in `responseFormat`, which can't be read."
+                "The request gives a schema in `responseFormat`, which can't be read.",
+                code="unsupported_feature",
+                detail=known("responseFormat"),
             )
         schemas = {
             name: given[name]
@@ -442,7 +445,9 @@ def google_offered(
         # set, `responseSchema` must be left out. So nothing says which of
         # them a request that sets both is answered by.
         raise UnreadableError(
-            "The request gives both `responseSchema` and `responseJsonSchema`, of which Gemini takes one."
+            "The request gives both `responseSchema` and `responseJsonSchema`, of which Gemini takes one.",
+            code="duplicate_field",
+            detail=known("responseSchema"),
         )
     config = generate_config_from_google(settings)
     for name, schema in schemas.items():
@@ -539,7 +544,11 @@ _RESPONSE_SCHEMAS = {"responseSchema": True, "responseJsonSchema": False}
 def _either(request: dict[str, Any], camel: str, snake: str) -> Any:
     # Gemini's JSON takes a field by either name, as inspect_ai's bridge reads it
     if camel != snake and request.get(camel) is not None and snake in request:
-        raise UnreadableError(f"The request gives both `{camel}` and `{snake}`.")
+        raise UnreadableError(
+            f"The request gives both `{camel}` and `{snake}`.",
+            code="duplicate_field",
+            detail=known(camel),
+        )
     return request.get(camel, request.get(snake))
 
 
@@ -775,11 +784,15 @@ def _complete(api: str, declaration: object) -> object:
             # arguments in its reasoning anchor too, which an eval would hold
             # where a decision redacted the call
             raise UnreadableError(
-                "The request offers Gemini's computer use, which this sentinel server doesn't read."
+                "The request offers Gemini's computer use, which this sentinel server doesn't read.",
+                code="unsupported_feature",
+                detail=known("computerUse"),
             )
         if len(given) != 1 or not given <= _GOOGLE_TOOLS:
             raise UnreadableError(
-                f"The request offers a tool that can't be read: google {', '.join(sorted(given)) or 'with nothing declared'}."
+                f"The request offers a tool that can't be read: google {', '.join(sorted(given)) or 'with nothing declared'}.",
+                code="tool_unreadable",
+                detail=known(min(given, default=None)),
             )
         return found
     if api != "openai-responses" or not isinstance(declaration, dict):
@@ -799,7 +812,9 @@ def _complete(api: str, declaration: object) -> object:
         )
     ):
         raise UnreadableError(
-            f"The request offers a tool with content that would not be read: {api} {_kind(found)}."
+            f"The request offers a tool with content that would not be read: {api} {_kind(found)}.",
+            code="tool_unreadable",
+            detail=known(_kind(found)),
         )
     return found
 
@@ -826,11 +841,15 @@ def _readable(
             raise
         except Exception as ex:
             raise UnreadableError(
-                f"The request offers a tool that can't be read: {api} {_kind(declaration)}."
+                f"The request offers a tool that can't be read: {api} {_kind(declaration)}.",
+                code="tool_unreadable",
+                detail=known(_kind(declaration)),
             ) from ex
         if len(read_) < _declared(declaration):
             raise UnreadableError(
-                f"The request offers a tool that can't be read: {api} {_kind(declaration)}."
+                f"The request offers a tool that can't be read: {api} {_kind(declaration)}.",
+                code="tool_unreadable",
+                detail=known(_kind(declaration)),
             )
         tools.extend(read_)
     return tools

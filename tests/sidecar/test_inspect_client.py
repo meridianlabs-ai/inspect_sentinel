@@ -1985,7 +1985,9 @@ def rejects_tokyo_and_changes_lima() -> Protocol:
 async def _unwritable(*_: Any, **__: Any) -> Any:
     # as where the reply holds a call this sidecar can't change, or the
     # change would alter what the client was already sent
-    raise UnreadableError("The change can't be written into the reply.")
+    raise UnreadableError(
+        "The change can't be written into the reply.", code="edit_failed"
+    )
 
 
 _PARIS_TOKYO_LIMA = [

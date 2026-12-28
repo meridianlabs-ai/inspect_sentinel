@@ -192,6 +192,7 @@ from ._ui_decisions import DecisionCounts
 from ._ui_ended import EndedCalls
 from ._ui_monitors import CountingRecorder, MonitorCounts, Seen
 from ._ui_runs import SeenSamples
+from ._unreadable import Unread
 from ._wire import (
     GEMINI_FORMATS,
     Amendment,
@@ -321,6 +322,7 @@ _UNDER_REVIEW = Refuse(
 # unreadable request is: a proxy set to let through what can't be judged
 # passes on a request whose judging raised, and with no request held its
 # reply would go unjudged too.
+_STREAM_UNREAD = Unread("malformed")
 _STREAM_INVALID = Refuse(400, "The request's `stream` is neither true, false nor null.")
 
 _ANOTHER_EVALS = Refuse(
@@ -1095,6 +1097,7 @@ class Handler:
             signed = signed_sample(request.headers)
         except UnreadableError as ex:
             # refused rather than raised, but never judged, so not a terminate
+            tried.standing.unread = ex.unread
             self._close_unnamed(where, tried, unjudged="unreadable")
             return Refuse(400, str(ex))
         sample = signed.sample if signed is not None else None
@@ -1203,7 +1206,7 @@ class Handler:
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    self._close_unnamed(where, tried, unjudged=_not_judged(ex))
+                    self._close_unnamed(where, tried, unjudged=_noted(tried, ex))
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its request was judged (see below). It
@@ -1214,12 +1217,13 @@ class Handler:
                         ex,
                     )
                     return _stopped_answer(attempt)
-                attempt.not_judged(_not_judged(ex))
+                attempt.not_judged(_noted(attempt.tried, ex))
                 raise
             if attempt is None or signed is None:
                 ended = True
                 if answer is _STREAM_INVALID:
                     # never judged, so not a terminate
+                    tried.standing.unread = _STREAM_UNREAD
                     self._close_unnamed(where, tried, unjudged="unreadable")
                 elif isinstance(answer, Refuse):
                     # otherwise a request no eval names is refused only when
@@ -1272,6 +1276,7 @@ class Handler:
             elif answer is _UNDER_REVIEW:
                 attempt.not_judged("result_under_review")
             elif answer is _STREAM_INVALID:
+                attempt.tried.standing.unread = _STREAM_UNREAD
                 attempt.not_judged("unreadable")
             elif attempt.judged is not None and attempt.judged.replaced:
                 attempt.not_judged("replaced_attempt")
@@ -1380,7 +1385,7 @@ class Handler:
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    close(unjudged=_not_judged(ex))
+                    close(unjudged=_noted(tried, ex))
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its reply was judged (see below). It
@@ -1405,7 +1410,7 @@ class Handler:
                     self._operations_with_provider.pop(reply.id, None)
                     self._failed(operation, held, "cut_off", None)
                     raise
-                attempt.not_judged(_not_judged(ex))
+                attempt.not_judged(_noted(attempt.tried, ex))
                 raise
             if attempt is None or held is None:
                 ended = True
@@ -1498,7 +1503,9 @@ class Handler:
             keepalive=self._keepalive if keepalive else None,
         )
 
-    async def reply_not_judged(self, id: str, reason: NotJudged) -> None:
+    async def reply_not_judged(
+        self, id: str, reason: NotJudged, unread: Unread | None = None
+    ) -> None:
         """Let go of a request whose reply the proxy refused without handing it over, as one larger than it holds.
 
         The request is no longer kept, and an eval that names it is told its reply was not judged, for the reason given, rather than that it is still awaited.
@@ -1506,6 +1513,7 @@ class Handler:
         Args:
             id: The proxy's id for the request.
             reason: Why the reply was not judged.
+            unread: For a reply that couldn't be read, why.
         """
         arriving = self._errors_arriving.pop(id, None)
         if arriving is not None:
@@ -1526,6 +1534,10 @@ class Handler:
                 self._log_failed_try(attempt)
             return
         held = await self._released(id)
+        if held is not None and reason == "unreadable":
+            (
+                held.attempt.tried if held.attempt is not None else held.tried
+            ).standing.unread = unread
         if held is not None and held.attempt is None:
             self._close_unnamed(held.where, held.tried, unjudged=reason)
         if held is None or held.attempt is None or held.attempt.settled.is_set():
@@ -3103,7 +3115,8 @@ class Handler:
             run, conversation, edited, client, {back.id for back in put_back.values()}
         ):
             raise UnreadableError(
-                "The request holds a call this sentinel server changed or took out, after earlier entries of its conversation changed, so which call ran can't be told."
+                "The request holds a call this sentinel server changed or took out, after earlier entries of its conversation changed, so which call ran can't be told.",
+                code="history_mismatch",
             )
         amended = await amend_request(
             request.provider,
@@ -3246,7 +3259,8 @@ class Handler:
                 continue
             if found is None:
                 raise UnreadableError(
-                    f"The request holds a result for a call it doesn't hold: {entry.tool_call_id!r}."
+                    f"The request holds a result for a call it doesn't hold: {entry.tool_call_id!r}.",
+                    code="history_mismatch",
                 )
             assistant, call, words = found
             call = (ran or {}).get(call.id, call)
@@ -3350,7 +3364,8 @@ class Handler:
             return Pass()
         if held is None:
             raise UnreadableError(
-                f"The reply {reply.id!r} answers a request this sentinel server was never shown, or no longer keeps."
+                f"The reply {reply.id!r} answers a request this sentinel server was never shown, or no longer keeps.",
+                code="unknown_request",
             )
         # The client reads its reply in the mode its own request asked for,
         # whatever the content type says or a proxy sends the provider in the
@@ -3370,7 +3385,8 @@ class Handler:
             raise UnreadableError(
                 "The reply is a stream, which the request didn't ask for."
                 if not held.stream
-                else "The reply is not a stream, which the request asked for."
+                else "The reply is not a stream, which the request asked for.",
+                code="mode_mismatch",
             )
         reply, issued = self._issue_ids(reply, held, run, released)
         answer = await self._judge_turn(reply, held, run, released)
@@ -3395,7 +3411,8 @@ class Handler:
             # what has gone out can't be taken back; a call is never released
             # early, so it never has
             raise UnreadableError(
-                "The reply's calls were released before an id was issued for them."
+                "The reply's calls were released before an id was issued for them.",
+                code="edit_failed",
             )
         for id in issued:
             run.given_ids[id] = held.conversation
@@ -3590,7 +3607,8 @@ class Handler:
         if not body.startswith(released):
             # what has gone out can't be taken back
             raise UnreadableError(
-                "The reply as edited changes what the client was already sent."
+                "The reply as edited changes what the client was already sent.",
+                code="edit_failed",
             )
         calls = message.tool_calls or []
         conversation.edited.append(
@@ -4042,7 +4060,9 @@ class Handler:
 
         return ask
 
-    def _log_stage(self, where: Where, outcome: StageOutcome) -> None:
+    def _log_stage(
+        self, where: Where, outcome: StageOutcome, unread: Unread | None = None
+    ) -> None:
         # one stage's outcome for a call, in the record log; a step not judged
         # is written once, whatever reaches it again
         if self._entries is None:
@@ -4063,6 +4083,7 @@ class Handler:
                 outcome.reason,
                 outcome.action,
                 outcome.models,
+                unread if outcome.reason == "unreadable" else None,
             ),
         )
 
@@ -4070,7 +4091,7 @@ class Handler:
         # the steps a try didn't judge, as `request_result` has them
         for outcome in tried.steps(self._watched_stages):
             if not outcome.judged:
-                self._log_stage(where, outcome)
+                self._log_stage(where, outcome, tried.standing.unread)
 
     def _log_failed_try(self, attempt: Attempt) -> None:
         # A try of a call paused for a person whose exchange with the provider
@@ -4102,6 +4123,7 @@ class Handler:
                 unjudged if outcome is None else None,
                 _judged_for(outcome, tried, tried.judging_time),
                 rejected=_rejected_a_step(tried),
+                unread=tried.standing.unread,
             )
         if call and self._seen is not None:
             # no eval names it, whatever its header said: a sample is only
@@ -4124,6 +4146,7 @@ class Handler:
                 unjudged if outcome is None else None,
                 _judged_for(outcome, tried, tried.judging_time),
                 rejected=_rejected_a_step(tried),
+                unread=tried.standing.unread,
             )
         # what the health UI noted of its steps is kept with a call only
         tried.detail = None
@@ -4142,6 +4165,9 @@ class Handler:
                 "decided" if outcome is not None else "not_judged",
                 outcome,
                 unjudged if outcome is None else None,
+                unread=tried.standing.unread
+                if outcome is None and unjudged == "unreadable"
+                else None,
                 judging_time=tried.judging_time,
                 billed=tried.judging_usage,
                 reply_usage=reply.usage if reply is not None else None,
@@ -4171,6 +4197,7 @@ class Handler:
                 attempt.reason,
                 _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
                 rejected=_rejected_a_step(attempt.tried),
+                unread=attempt.tried.standing.unread,
             )
         where = attempt.where
         if self._seen is not None and where is not None:
@@ -4198,6 +4225,7 @@ class Handler:
                 attempt.reason,
                 _judged_for(attempt.outcome, attempt.tried, attempt.judging_time),
                 rejected=_rejected_a_step(attempt.tried),
+                unread=attempt.tried.standing.unread,
             )
         # what the health UI noted of its steps is kept with a call only
         attempt.tried.detail = None
@@ -4215,6 +4243,9 @@ class Handler:
                 attempt.state,
                 attempt.outcome,
                 attempt.reason,
+                unread=attempt.tried.standing.unread
+                if attempt.outcome is None and attempt.reason == "unreadable"
+                else None,
                 operation=attempt.paused,
                 judging_time=attempt.judging_time,
                 billed=attempt.judging_usage,
@@ -4609,6 +4640,13 @@ def _call_key(request: Request, signed: SignedSample | None) -> CallKey:
     return ("sent", digest.hexdigest())
 
 
+def _noted(tried: Tried, ex: Exception) -> NotJudged:
+    # why judging raised, with why it couldn't be read kept for the call's end
+    if isinstance(ex, UnreadableError):
+        tried.standing.unread = ex.unread
+    return _not_judged(ex)
+
+
 def _binding(request: Request, sample: InspectSample) -> str:
     # A digest of what identifies a request, used to tell a try of a model call from a
     # different request sent under the same `x-irid`. It covers everything the proxy
@@ -4894,7 +4932,8 @@ def _calls(messages: Sequence[ChatMessage]) -> set[str]:
             for call in message.tool_calls or []:
                 if call.id in calls:
                     raise UnreadableError(
-                        f"The request holds two tool calls with the id {call.id!r}."
+                        f"The request holds two tool calls with the id {call.id!r}.",
+                        code="history_mismatch",
                     )
                 calls.add(call.id)
     return calls
