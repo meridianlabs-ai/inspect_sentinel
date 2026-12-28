@@ -30,7 +30,7 @@ from .._times import FunctionTimes
 from ._host import Abstained, ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import fetches_json, judging_usage, report_json
 from ._review import Review
-from ._unreadable import Unread
+from ._unreadable import UNREADABLE_CODES, Unread, known
 
 if TYPE_CHECKING:
     from ._state import SampleNumbers
@@ -656,9 +656,14 @@ def unread_fields(unread: Unread | None) -> dict[str, str]:
     """
     if unread is None:
         return {}
-    fields = {"unreadable_code": str(unread.code)}
+    # checked again here, so that no caller can write its own words
+    fields = {
+        "unreadable_code": unread.code
+        if unread.code in UNREADABLE_CODES
+        else "malformed"
+    }
     if unread.detail is not None:
-        fields["unreadable_detail"] = str(unread.detail)
+        fields["unreadable_detail"] = known(unread.detail)
     return fields
 
 

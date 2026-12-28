@@ -493,6 +493,27 @@ async def test_reply_refused_unread_tells_the_eval_it_wasnt_judged(
 
 
 @pytest.mark.anyio
+async def test_a_refused_reply_is_not_told_what_its_content_encoding_said() -> None:
+    said = "sk-ant-api03-a-credential-where-an-encoding-goes"
+    handler = await holding(Handler(weather_rule()))
+    answers = await _process(
+        [
+            _from_inspect(),
+            pb.ProcessingRequest(
+                request_body=pb.HttpBody(body=_BODY, end_of_stream=True)
+            ),
+            *_reply(message(weather("Paris")), **{"content-encoding": said}),
+        ],
+        handler,
+    )
+
+    refused = answers[-1].immediate_response
+    assert refused.status.code == 502
+    assert b"unsupported_feature: content-encoding" in refused.body
+    assert said.encode() not in refused.SerializeToString()
+
+
+@pytest.mark.anyio
 async def test_refusal_outside_the_error_statuses_is_sent_as_a_500() -> None:
     answers = await _process(
         [*_REQUEST, *_reply(message(weather("Paris")))],

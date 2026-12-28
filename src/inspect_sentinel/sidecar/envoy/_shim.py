@@ -551,7 +551,7 @@ class _Exchange:
             return [
                 self._refuse(
                     502,
-                    f"The provider's reply came in content encoding {encoding!r}, which isn't judged.",
+                    "The provider's reply came in a content encoding that isn't judged (unsupported_feature: content-encoding).",
                 )
             ]
         if not headers.end_of_stream:

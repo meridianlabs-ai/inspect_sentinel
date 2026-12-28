@@ -278,11 +278,18 @@ class CallCounts:
         if judging_time is not None:
             self._judging[slot * TIME_BINS + time_bin(judging_time)] += 1
 
+    def read(self, window: Window) -> tuple[list[Bucket], list[NotJudgedCount]]:
+        """The window's buckets and its calls not judged by reason, both as of one reading of the clock, so that the two always describe the same calls."""
+        now = self._now()
+        return self._window(window, now), self._not_judged_in(window, now)
+
     def window(self, window: Window) -> list[Bucket]:
         """The window's buckets, oldest first and with none missing: the last is the one now falls in, so far. A bucket before counting began holds zeros."""
+        return self._window(window, self._now())
+
+    def _window(self, window: Window, now: int) -> list[Bucket]:
         count, span = WINDOWS[window]
         per = span // BASE_SECONDS
-        now = self._now()
         last = now // per
         buckets: list[Bucket] = []
         for coarse in range(last - count + 1, last + 1):
@@ -331,9 +338,11 @@ class CallCounts:
 
     def not_judged(self, window: Window) -> list[NotJudgedCount]:
         """How many calls were not judged in the window for each reason one was, the failures first and then the most first. An unreadable call is counted by its code."""
+        return self._not_judged_in(window, self._now())
+
+    def _not_judged_in(self, window: Window, now: int) -> list[NotJudgedCount]:
         count, span = WINDOWS[window]
         per = span // BASE_SECONDS
-        now = self._now()
         first = (now // per - count + 1) * per
         found: list[NotJudgedCount] = []
         for (reason, code), counts in self._reasons.items():

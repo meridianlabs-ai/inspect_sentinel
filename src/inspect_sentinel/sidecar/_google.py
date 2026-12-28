@@ -223,7 +223,7 @@ async def _output(response: Any) -> ModelOutput:
             if call.id in written:
                 raise UnreadableError(
                     f"The body holds two function calls with the id {call.id!r}.",
-                    code="history_mismatch",
+                    code="malformed",
                 )
             written[call.id] = copy.deepcopy(call.args)
     output = await model_output_from_google(response)
@@ -915,10 +915,16 @@ def _system(request: dict[str, Any]) -> str | None:
         )
     texts: list[str] = []
     for part in _parts(cast(object, system)):
-        if set(part) != {"text"} or not isinstance(part["text"], str):
+        if set(part) != {"text"}:
             raise UnreadableError(
                 "The request's system instruction holds a part other than text, which can't be read.",
                 code="system_content_kind",
+                detail=known(next((kind for kind in part if kind != "text"), None)),
+            )
+        if not isinstance(part["text"], str):
+            raise UnreadableError(
+                "The request's system instruction holds text that isn't a string.",
+                code="malformed",
             )
         texts.append(part["text"])
     return "\n".join(texts) or None

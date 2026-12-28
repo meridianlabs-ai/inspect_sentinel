@@ -174,7 +174,7 @@ Hovering anywhere over the chart or lanes shows a dashed vertical line at that b
 A block under the chart and the judging-time strip says which calls of the window failed, and why.
 
 - Its heading reads "N of M calls failed (X%)", with the errors mark, where M is every call in the window. The block is red when N is not zero. With no failed call it reads "No failed calls" and is not red.
-- Then one line for each reason, the most calls first: the reason in words, its count, and its share of all calls in the window ("<1%" for a sliver). An unreadable call is counted by its code, so each line says what could not be read: "unreadable: the body is not JSON". A reason of `other` reads "no reason given".
+- Then one line for each reason, the most calls first: the reason in words, its count, and its share of all calls in the window ("<1%" for a sliver). An unreadable call is counted by its code, so each line says what could not be read: "unreadable: the body is not a JSON object". A reason of `other` reads "no reason given".
 - Calls that ended not judged for a reason outside the server are listed apart, in a second block that is never red, headed "N ended for a reason outside the server", with the same line for each reason. It is left out when there are none.
 - The words are the Calls page's (see "Calls"). The counts are the route's `not_judged`.
 
@@ -520,7 +520,7 @@ One list that fills the window, in ten columns that fit a 1360px window with no 
 | Stage | The step where the sentinel stopped the run, or else the first step that was rejected, in words ("Tool call"); for an error or a call that was not judged, the last step started; a dash where there was none |
 | Protocol | The protocol that rejected that step or stopped the run; a dash where there was none or no protocol returned the decision |
 | Top score | The highest score a configured monitor gave a step in the call, replaced steps included; a dash where none gave one |
-| Reason | Why a call was not judged, in words (below). For a failed call it is in red, and for a call the server couldn't read it says what couldn't be read: "unreadable: the body is not JSON" |
+| Reason | Why a call was not judged, in words (below). For a failed call it is in red, and for a call the server couldn't read it says what couldn't be read: "unreadable: the body is not a JSON object" |
 | Judging time | How long the sentinel spent judging the call; a dash where the chart counts none |
 | Call | The id the record log names the call by, where a person looks for the rest |
 
@@ -561,7 +561,7 @@ An unreadable call with a code is shown as "unreadable: " and the code's words, 
 
 | `unreadable_code` | Shown |
 |---|---|
-| `body_not_json` | the body is not JSON |
+| `body_not_json` | the body is not a JSON object |
 | `nested_too_deep` | nested deeper than the server reads |
 | `no_reader` | no reader for this provider or API |
 | `malformed` | a required part is missing or has the wrong type |
@@ -569,15 +569,15 @@ An unreadable call with a code is shown as "unreadable: " and the code's words, 
 | `content_kind` | content of a kind the server doesn't read |
 | `system_content_kind` | system prompt content of a kind the server doesn't read |
 | `unread_field` | a field the server doesn't read |
-| `would_misread` | content the server would read as less than the model gets |
+| `would_misread` | content the server would read differently from the model |
 | `duplicate_field` | a field given twice, under two names |
 | `unsupported_feature` | an API feature the server doesn't read |
 | `tool_unreadable` | a tool the server can't read |
 | `provider_kept_content` | content the provider keeps and the server isn't shown |
 | `multiple_choices` | more than one choice in the reply |
 | `call_arguments` | a tool call's arguments can't be read |
-| `inspect_header` | the Inspect header can't be read |
-| `history_mismatch` | the conversation doesn't match what the server did to an earlier turn |
+| `inspect_header` | Inspect's headers are missing a part or can't be read |
+| `history_mismatch` | the conversation's tool calls, results or tools don't fit together |
 | `unknown_request` | a reply to a request the server doesn't hold |
 | `mode_mismatch` | the reply isn't the kind the request asked for |
 | `provider_stream_error` | the reply ended in an error from the provider |
@@ -885,7 +885,7 @@ A step the sentinel started and didn't judge is under its stage, after the stage
 
 A stage with no steps has one sentence in place of its blocks, and the page says only what the answers prove. Where the sentinel doesn't judge the stage: "The sentinel doesn't judge replies." The page knows which stages the sentinel checks from `GET /api/decisions`, which has a row for each one; it is the same set the proxy judges by, so the call's own answer doesn't repeat it. Where the sentinel stopped the run at an earlier stage: "The sentinel stopped the run before the reply." Where the call wasn't judged and ended at an earlier stage: "Judging timed out before the sentinel judged the reply.", or "The call ended before the sentinel judged the reply." Where the request carried no tool results the sentinel hadn't judged: "This request had no new tool results." Where a reply that went ahead asked for no tools: "This reply asked for no tools." Where more steps were started than the answer lists: "The steps shown don't include this stage." Otherwise: "No steps here."
 
-The Steps card's header says how many steps it shows. For a call that failed, the Summary card starts with a note in red that says the server refused the call, at its request or its reply, why, and whether the model was called: "The server refused this call because it couldn't read the request: system prompt content of a kind the server doesn't read (image). The model was never called." A call refused at its reply ends "The model was called, and its reply was not passed on." A failure other than an unreadable call reads "The server refused this call at its request: the server was already judging as many calls as it takes at once. The model was never called." The card then says what is known of the call in rows, leaving out a row with nothing to say: the session (or, for an eval's call, the task, sample, epoch and attempt), each a link to its page; when the call ended; its outcome, and the reason where it wasn't judged, as the Calls page shows it and in red for a failed call; the stage and the protocol that stopped it ("Stopped at" for a `terminate`, "Rejected at" where the call went ahead with a step rejected), the protocol a link to the Configuration page; the steps counted by decision ("3 proceed · 1 reject", with those not judged and those of a replaced reply counted apart); and each monitor's highest score at any step that wasn't replaced, highest first. All of it is from the fields the route already sends.
+The Steps card's header says how many steps it shows. For a call that failed, the Summary card starts with a note in red that says the server refused the call, at its request or its reply, why, and what it told the proxy to do: "The server refused this call because it couldn't read the request: system prompt content of a kind the server doesn't read (image). The server told the proxy not to call the model." A call refused at its reply ends "The model had been called. The server told the proxy to hold back the reply, or what was left of it." A failure other than an unreadable call reads "The server refused this call at its request: the server was already judging as many calls as it takes at once. The server told the proxy not to call the model." The note says what the server told the proxy, which is all it knows: a LiteLLM guardrail set to `unreachable_fallback: fail_open` sends on a request the server refused, and a reply released early has already reached the client in part. The card then says what is known of the call in rows, leaving out a row with nothing to say: the session (or, for an eval's call, the task, sample, epoch and attempt), each a link to its page; when the call ended; its outcome, and the reason where it wasn't judged, as the Calls page shows it and in red for a failed call; the stage and the protocol that stopped it ("Stopped at" for a `terminate`, "Rejected at" where the call went ahead with a step rejected), the protocol a link to the Configuration page; the steps counted by decision ("3 proceed · 1 reject", with those not judged and those of a replaced reply counted apart); and each monitor's highest score at any step that wasn't replaced, highest first. All of it is from the fields the route already sends.
 
 The page shows what was decided, not the content of the call.
 

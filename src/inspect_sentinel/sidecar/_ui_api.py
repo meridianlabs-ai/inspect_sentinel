@@ -129,7 +129,7 @@ def read_in_flight(handler: Handler) -> InFlightResponse:
 
 def read_calls(counts: CallCounts, window: Window) -> CallsResponse:
     _, span = WINDOWS[window]
-    counted = counts.window(window)
+    counted, not_judged = counts.read(window)
     buckets = [
         CallsBucket(
             start=datetime.fromtimestamp(bucket.start, timezone.utc),
@@ -165,7 +165,7 @@ def read_calls(counts: CallCounts, window: Window) -> CallsResponse:
                 count=found.count,
                 failure=found.failure,
             )
-            for found in counts.not_judged(window)
+            for found in not_judged
         ],
     )
 

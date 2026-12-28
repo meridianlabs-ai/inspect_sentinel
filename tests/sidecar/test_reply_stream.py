@@ -451,6 +451,7 @@ async def test_a_provider_error_aborted_before_its_end_is_reported_as_cut_off() 
     (shown,) = handler.replies
     assert shown.body_follows
     assert handler.not_judged == ["cut_off"]
+    assert handler.unread == [None]
     assert handler.error_bodies == []
 
 

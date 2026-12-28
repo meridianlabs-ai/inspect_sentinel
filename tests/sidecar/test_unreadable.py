@@ -20,7 +20,14 @@ from inspect_sentinel.sidecar._unreadable import (
     known,
 )
 from inspect_sentinel.sidecar._wire import read_reply, read_request
-from tests.sidecar._traffic import holding, request, weather_rule
+from tests.sidecar._traffic import (
+    asks_judge,
+    holding,
+    message,
+    reply,
+    request,
+    weather_rule,
+)
 
 SECRET = "sk-ant-api03-Zm9vYmFyLXNlY3JldC1rZXktdGhhdC1tdXN0LW5vdC1sZWFr"
 """A credential, as a request might hold one where the name of a kind goes."""
@@ -233,6 +240,19 @@ def _secret_as(place: str) -> Request:
         body["messages"] = [{"role": "user", "content": [{"type": SECRET}]}]
     elif place == "tool change kind":
         body["system"] = [{"type": "tool_addition", "tool": {"type": SECRET}}]
+    elif place == "assistant block kind":
+        body["messages"] += [
+            {"role": "assistant", "content": [{"type": SECRET, "text": SECRET}]},
+            {"role": "user", "content": "Go on."},
+        ]
+    elif place == "system message tool kind":
+        body["messages"].insert(
+            0,
+            {
+                "role": "system",
+                "content": [{"type": "tool_addition", "tool": {"type": SECRET}}],
+            },
+        )
     elif place == "tool kind":
         body["tools"] = [{"type": SECRET, "name": SECRET}]
     elif place == "provider":
@@ -249,6 +269,8 @@ def _secret_as(place: str) -> Request:
         "system block kind",
         "content block kind",
         "tool change kind",
+        "assistant block kind",
+        "system message tool kind",
         "tool kind",
         "provider",
         "body",
@@ -258,7 +280,7 @@ async def test_nothing_a_request_said_reaches_the_client_the_record_log_or_the_u
     place: str,
 ) -> None:
     lines = _Lines()
-    handler = await holding(Handler(weather_rule(), record_log=lines))
+    handler = await holding(Handler(asks_judge(), record_log=lines))
     counts, ended = CallCounts(), EndedCalls()
     handler.count_calls(counts)
     handler.keep_ended(ended)
@@ -269,13 +291,16 @@ async def test_nothing_a_request_said_reaches_the_client_the_record_log_or_the_u
 
     assert handler.flush_record_log(5)
     entries = [json.loads(line) for line in lines.lines]
+    # the sentinel watches the request, so the handler writes a stage entry too
+    stage = next(entry for entry in entries if entry["type"] == "stage")
     end = next(entry for entry in entries if entry["type"] == "end")
     listed = read_ended(ended)
     chart = read_calls(counts, "15m")
     # it says why, in each place
     code = raised.value.code
     assert f"({code}" in told.message
-    assert (end["reason"], end["unreadable_code"]) == ("unreadable", code)
+    for entry in (stage, end):
+        assert (entry["reason"], entry["unreadable_code"]) == ("unreadable", code)
     assert [(c.reason, c.unreadable_code, c.failure) for c in listed.calls] == [
         ("unreadable", code, True)
     ]
@@ -291,6 +316,74 @@ async def test_nothing_a_request_said_reaches_the_client_the_record_log_or_the_u
     ):
         assert SECRET not in written
         assert SECRET[:12] not in written
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "replied",
+    [
+        message({"type": SECRET, "text": SECRET}),
+        f'{{"content": "{SECRET}"'.encode(),
+    ],
+    ids=["block kind", "not JSON"],
+)
+async def test_nothing_a_reply_said_reaches_the_client_the_record_log_or_the_ui(
+    replied: bytes,
+) -> None:
+    lines = _Lines()
+    handler = await holding(Handler(weather_rule(), record_log=lines))
+    counts, ended = CallCounts(), EndedCalls()
+    handler.count_calls(counts)
+    handler.keep_ended(ended)
+    await handler.request(request())
+
+    with pytest.raises(UnreadableError) as raised:
+        await handler.reply(reply(replied))
+    told = refusal_for(raised.value, "reply", "x", reply=True)
+
+    assert handler.flush_record_log(5)
+    entries = [json.loads(line) for line in lines.lines]
+    end = next(entry for entry in entries if entry["type"] == "end")
+    code = raised.value.code
+    assert f"({code}" in told.message
+    assert (end["reason"], end["unreadable_code"]) == ("unreadable", code)
+    (call,) = read_ended(ended).calls
+    assert (call.unreadable_code, call.failure, call.request_passed) == (
+        code,
+        True,
+        True,
+    )
+    chart = read_calls(counts, "15m")
+    for written in (
+        told.message,
+        "\n".join(lines.lines),
+        read_ended(ended).model_dump_json(),
+        chart.model_dump_json(),
+    ):
+        assert SECRET not in written
+        assert SECRET[:12] not in written
+
+
+def test_the_record_log_writes_no_detail_or_code_but_the_servers_own() -> None:
+    forged: Any = Unread(SECRET, SECRET)  # type: ignore[arg-type]
+
+    fields = stage_fields("model_output", "x", False, "unreadable", None, (), forged)
+
+    assert (fields["unreadable_code"], fields["unreadable_detail"]) == (
+        "malformed",
+        "unknown",
+    )
+
+
+def test_the_chart_and_its_failures_are_read_at_one_moment() -> None:
+    # a clock that crosses out of the window between two readings of it
+    readings = iter([0.0, 0.0, 899.9, 900.1, 900.1])
+    counts = CallCounts(clock=lambda: next(readings), wall=lambda: 0.0)
+    counts.ended(None, "busy", None)
+
+    chart = read_calls(counts, "15m")
+
+    assert chart.errors == sum(n.count for n in chart.not_judged if n.failure)
 
 
 @pytest.mark.anyio
