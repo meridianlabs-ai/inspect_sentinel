@@ -801,14 +801,15 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
     if not isinstance(entries, list):
         raise UnreadableError("The request has no input.", code="malformed")
     _check_parts(cast("list[object]", entries))
+    entries = [_typed(entry) for entry in cast("list[object]", entries)]
     texts = [
         text
-        for entry in cast("list[object]", entries)
+        for entry in entries
         if isinstance(entry, dict)
         and cast("dict[str, Any]", entry).get("role") == "assistant"
         for text in _assistant_texts(cast("dict[str, Any]", entry))
     ]
-    for entry in cast("list[object]", entries):
+    for entry in entries:
         if (
             isinstance(entry, dict)
             and cast("dict[str, Any]", entry).get("type") == "function_call"
@@ -860,6 +861,39 @@ def _check_parts(entries: list[object]) -> None:
                     code="would_misread",
                     detail=known(kind),
                 )
+
+
+# the kinds of part an assistant's message may hold: as the model wrote it, and
+# as a client gives any message
+_WRITTEN = frozenset({"output_text", "refusal"})
+_GIVEN = frozenset({"input_text", "input_image", "input_file"})
+
+
+def _typed(entry: object) -> object:
+    # The API lets a message leave out its type. inspect_ai's Responses reader
+    # reads an assistant's message without one for its input parts alone, and
+    # one with a type that holds a written part for its written parts alone. It
+    # leaves out any other part without an error. So a message of written parts
+    # is given its type, and one with a part that would be left out is
+    # unreadable.
+    if not isinstance(entry, dict):
+        return entry
+    item = cast("dict[str, Any]", entry)
+    parts: object = item.get("content")
+    if item.get("role") != "assistant" or not isinstance(parts, list):
+        return item
+    kinds = {
+        str(cast("dict[str, Any]", part).get("type") if isinstance(part, dict) else "")
+        for part in cast("list[object]", parts)
+    }
+    if kinds and kinds <= _WRITTEN:
+        return {"type": "message"} | item
+    if not kinds <= _GIVEN:
+        raise UnreadableError(
+            "The request holds an assistant's message with parts that would not all be read.",
+            code="would_misread",
+        )
+    return item
 
 
 def _whole(part: dict[str, Any]) -> bool:
