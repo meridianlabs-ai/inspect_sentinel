@@ -319,7 +319,7 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
         and job["permissions"].get("id-token") == "write"
         and "uses" not in job
     ]
-    assert publishers, "no job holds id-token: write"
+    assert [where for where, _ in publishers] == ["release.yaml:publish"]
     for where, job in publishers:
         uses = [step.get("uses", "") for step in job["steps"]]
         assert len(uses) == len(PUBLISH_STEPS), where

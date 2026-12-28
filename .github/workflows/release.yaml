@@ -83,7 +83,7 @@ jobs:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           title: ":rocket: inspect-sentinel ${{ needs.release-please.outputs.tag_name }} released"
           release-url: ${{ needs.release-please.outputs.html_url }}
-          release-body: ${{ needs.release-please.outputs.body }}
+          release-body: ${{ needs.release-please.outputs.body || 'See the full release for details.' }}
 
   # Deploy the docs site for this release once the package is on PyPI. The
   # run's ref is main, so the shared workflow renders the tag passed here.
