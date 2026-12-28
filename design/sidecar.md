@@ -255,13 +255,13 @@ A request or reply the sidecar can't read is **unreadable**. It is treated like 
 | `body_not_json` | The body is not JSON, or not a JSON object. |  |
 | `nested_too_deep` | The body, an event of a stream or a tool call's arguments is nested deeper than the sidecar reads. |  |
 | `no_reader` | The sidecar has no reader for the provider or the API. | The provider, or the kind of reply |
-| `malformed` | A part the API requires is missing or is not of the type the API gives it, as a request with no list of messages. |  |
+| `malformed` | A part the API requires is missing, is not of the type the API gives it, or is not valid, as a request with no list of messages. |  |
 | `unparseable` | The reader of the provider's format couldn't read the content. |  |
 | `content_kind` | A message holds content of a kind the sidecar doesn't read. | The kind |
 | `system_content_kind` | The system prompt holds content of a kind the sidecar doesn't read. | The kind |
 | `unread_field` | Content holds a field the sidecar doesn't read. | The field |
 | `would_misread` | The content would be read as less than, or other than, what the model is sent. | The kind of content, where one is named |
-| `duplicate_field` | A field is given twice, under two names. | The field |
+| `duplicate_field` | A setting is given twice, under two names, or beside another it can't go with. | The field |
 | `unsupported_feature` | The request uses a feature of the API the sidecar doesn't read, as a legacy field. | The feature |
 | `tool_unreadable` | The request offers a tool the sidecar can't read. | The kind of tool |
 | `provider_kept_content` | The request names content the provider keeps, which the sidecar is not shown. |  |

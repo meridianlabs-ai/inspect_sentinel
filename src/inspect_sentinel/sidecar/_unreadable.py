@@ -183,7 +183,6 @@ _OPENAI = (
     "apply_patch",
     # features
     "functions",
-    "function_call_field",
     "audio",
     "background",
 )
@@ -302,7 +301,8 @@ class UnreadableError(Exception):
             detail: What the code is about, from `known`, where there is something safe to say.
         """
         super().__init__(message)
-        self.code: UnreadableCode = code
+        # checked again here, so that no caller's own words reach a client
+        self.code: UnreadableCode = code if code in UNREADABLE_CODES else "malformed"
         # checked again here, whatever a caller passed in place of a `Detail`
         self.detail: Detail | None = None if detail is None else known(detail)
 

@@ -696,7 +696,9 @@ async def read_chat_request(request: dict[str, Any]) -> list[ChatMessage]:
         raise UnreadableError(
             "The request offers tools in the legacy `functions` field, which can't be read.",
             code="unsupported_feature",
-            detail=known("functions"),
+            detail=known(
+                "functions" if request.get("functions") is not None else "function_call"
+            ),
         )
     texts: list[object] = []
     for entry in cast("list[object]", messages):
@@ -717,7 +719,7 @@ async def read_chat_request(request: dict[str, Any]) -> list[ChatMessage]:
                 raise UnreadableError(
                     "The request holds a call in the legacy `function_call` field, or its result, which can't be read.",
                     code="unsupported_feature",
-                    detail=known("function_call_field"),
+                    detail=known("function_call"),
                 )
             # inspect_ai's reader drops the model's earlier audio, which the
             # model is sent by its id; a user's input_audio is read
@@ -1251,7 +1253,7 @@ def _check_choices(entries: list[dict[str, Any]], part: str) -> None:
                 raise UnreadableError(
                     "The reply holds a call in the legacy `function_call` field, which can't be read.",
                     code="unsupported_feature",
-                    detail=known("function_call_field"),
+                    detail=known("function_call"),
                 )
 
 

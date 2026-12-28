@@ -470,3 +470,15 @@ def test_calls_not_judged_are_counted_by_reason_with_the_failures_first() -> Non
     ]
     assert (found.calls, found.errors) == (9, 5)
     assert SECRET not in found.model_dump_json()
+
+
+def test_an_error_made_with_words_of_its_own_tells_a_client_none_of_them() -> None:
+    forged: Any = SECRET
+    error = UnreadableError("wrapped", code=forged, detail=forged)
+
+    told = refusal_for(error, "request", "x", reply=False).message
+
+    assert (
+        told
+        == "The request couldn't be read, so it was not judged (malformed: unknown)."
+    )
