@@ -24,6 +24,7 @@ from inspect_ai.model import (
 from ._exchange import is_event_stream
 from ._inspect_ai import is_assistant_item
 from ._json import read_json
+from ._unreadable import known
 from ._wire import (
     Edits,
     Spliced,
@@ -48,7 +49,8 @@ async def read_reply(
     if is_event_stream(content_type):
         if compaction:
             raise UnreadableError(
-                "The compaction's reply is a stream, which it never is."
+                "The compaction's reply is a stream, which it never is.",
+                code="mode_mismatch",
             )
         events = sdk_events(body, "openai")
         if chat is None:
@@ -60,7 +62,8 @@ async def read_reply(
         reply = _chat_stream(events) if chat else _responses_stream(events)
         if getattr(reply, "object", None) == "response.compaction":
             raise UnreadableError(
-                "The reply is a compaction, which the request didn't ask for."
+                "The reply is a compaction, which the request didn't ask for.",
+                code="mode_mismatch",
             )
     else:
         parsed = json_object(body, "reply")
@@ -73,7 +76,8 @@ async def read_reply(
             raise UnreadableError(
                 "The reply is a compaction, which the request didn't ask for."
                 if compacted
-                else "The compaction's reply is not a compaction."
+                else "The compaction's reply is not a compaction.",
+                code="mode_mismatch",
             )
         if compaction:
             return _compaction(parsed)
@@ -81,7 +85,9 @@ async def read_reply(
             kind = parsed.get("object")
             if kind not in ("chat.completion", "response"):
                 raise UnreadableError(
-                    f"There is no reader for an OpenAI {kind!r} reply."
+                    f"There is no reader for an OpenAI {kind!r} reply.",
+                    code="no_reader",
+                    detail=known(kind),
                 )
             chat = kind == "chat.completion"
         if chat:
@@ -92,7 +98,9 @@ async def read_reply(
             said = getattr(choice, "message", None)
             if getattr(said, "content", None) and getattr(said, "refusal", None):
                 raise UnreadableError(
-                    "The reply holds text and a refusal both, of which only the refusal would be read."
+                    "The reply holds text and a refusal both, of which only the refusal would be read.",
+                    code="would_misread",
+                    detail=known("refusal"),
                 )
             calls = getattr(said, "tool_calls", None)
             _check_calls(calls)
@@ -112,10 +120,13 @@ async def read_reply(
         )
     except Exception as ex:
         # the converters raise errors of many kinds on content they can't read
-        raise UnreadableError("The reply holds content that can't be read.") from ex
+        raise UnreadableError(
+            "The reply holds content that can't be read.", code="unparseable"
+        ) from ex
     if len(output.choices) > 1:
         raise UnreadableError(
-            "The reply holds more than one choice, and only the first would be judged."
+            "The reply holds more than one choice, and only the first would be judged.",
+            code="multiple_choices",
         )
     return output
 
@@ -135,11 +146,15 @@ def _compaction(reply: dict[str, Any]) -> ModelOutput:
             continue
         if kind != "compaction":
             raise UnreadableError(
-                f"The compaction's reply holds an item of a kind that can't be read: {kind!r}."
+                f"The compaction's reply holds an item of a kind that can't be read: {kind!r}.",
+                code="content_kind",
+                detail=known(kind),
             )
         compactions.append(_compaction_data(entry))
     if not compactions:
-        raise UnreadableError("The compaction's reply holds no compaction.")
+        raise UnreadableError(
+            "The compaction's reply holds no compaction.", code="malformed"
+        )
     return ModelOutput(
         model=str(reply.get("model") or ""),
         choices=[
@@ -162,7 +177,7 @@ def _compaction_usage(usage: object) -> ModelUsage | None:
     if usage is None:
         return None
     if not isinstance(usage, dict) or not _counts(cast("dict[str, Any]", usage)):
-        raise UnreadableError("The compaction's usage can't be read.")
+        raise UnreadableError("The compaction's usage can't be read.", code="malformed")
     try:
         return model_usage_from_response_usage(
             cast(
@@ -174,7 +189,9 @@ def _compaction_usage(usage: object) -> ModelUsage | None:
         )
     except Exception as ex:
         # a count that isn't a number fails in many ways
-        raise UnreadableError("The compaction's usage can't be read.") from ex
+        raise UnreadableError(
+            "The compaction's usage can't be read.", code="unparseable"
+        ) from ex
 
 
 def _counts(usage: dict[str, Any]) -> bool:
@@ -199,7 +216,9 @@ def _compaction_data(item: dict[str, Any]) -> ContentData:
     try:
         return compaction_from_item(cast(Any, item))
     except ValueError as ex:
-        raise UnreadableError("The compaction can't be read.") from ex
+        raise UnreadableError(
+            "The compaction can't be read.", code="unparseable"
+        ) from ex
 
 
 def edit_reply(
@@ -260,7 +279,8 @@ def _edit_chat_calls(
             function, dict
         ):
             raise UnreadableError(
-                f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
+                f"The call {id!r} is not a function call, whose arguments this sentinel server can change.",
+                code="edit_failed",
             )
         arguments = json.dumps(edits.modified[id].arguments)
         kept.append(
@@ -292,19 +312,23 @@ def _edit_chunks(events: list[StreamEvent], edits: Edits) -> bytes:
         for call in _fragments(event):
             index = call.get("index")
             if not isinstance(index, int):
-                raise UnreadableError("A call in the reply stream has no index.")
+                raise UnreadableError(
+                    "A call in the reply stream has no index.", code="stream_malformed"
+                )
             if index not in ids:
                 id = call.get("id")
                 if not isinstance(id, str):
                     raise UnreadableError(
-                        "A call in the reply stream starts without an id."
+                        "A call in the reply stream starts without an id.",
+                        code="stream_malformed",
                     )
                 ids[index] = id
     removed = {index for index, id in ids.items() if id in edits.removed}
     for index, id in ids.items():
         if id in edits.modified and _fragments_kind(events, index) != "function":
             raise UnreadableError(
-                f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
+                f"The call {id!r} is not a function call, whose arguments this sentinel server can change.",
+                code="edit_failed",
             )
     check_found(ids.values(), edits)
     started: set[int] = set()
@@ -410,7 +434,8 @@ def _edit_output(output: list[object], edits: Edits, found: list[str]) -> list[o
             entry = cast("dict[str, Any]", item)
             if entry.get("type") != "function_call":
                 raise UnreadableError(
-                    f"The call {id!r} is not a function call, whose arguments this sentinel server can change."
+                    f"The call {id!r} is not a function call, whose arguments this sentinel server can change.",
+                    code="edit_failed",
                 )
             found.append(id)
             item = {**entry, "arguments": json.dumps(edits.modified[id].arguments)}
@@ -445,7 +470,8 @@ def _edit_responses_stream(
             continue
         if items.setdefault(index, id) != id:
             raise UnreadableError(
-                f"The reply stream names two calls at output index {index}."
+                f"The reply stream names two calls at output index {index}.",
+                code="stream_malformed",
             )
     removed = {index for index, id in items.items() if id in edits.removed}
     modified = {index: id for index, id in items.items() if id in edits.modified}
@@ -498,7 +524,8 @@ def _edit_responses_stream(
                 item = cast("dict[str, Any]", item) if isinstance(item, dict) else {}
                 if item.get("type") != "function_call":
                     raise UnreadableError(
-                        f"The call {modified[index]!r} is not a function call, whose arguments this sentinel server can change."
+                        f"The call {modified[index]!r} is not a function call, whose arguments this sentinel server can change.",
+                        code="edit_failed",
                     )
                 added = kind == "response.output_item.added" and index in deltas
                 data["item"] = {**item, "arguments": "" if added else arguments}
@@ -520,7 +547,8 @@ def _check_indexes(events: list[StreamEvent]) -> None:
             type(index) is not int or index < 0
         ):
             raise UnreadableError(
-                "The reply stream has an event for an item without its place in the output."
+                "The reply stream has an event for an item without its place in the output.",
+                code="stream_malformed",
             )
 
 
@@ -546,7 +574,9 @@ def _check_responses_stream(events: list[StreamEvent]) -> None:
                     )
                 )
     except Exception as ex:
-        raise UnreadableError("The edited reply stream doesn't hold together.") from ex
+        raise UnreadableError(
+            "The edited reply stream doesn't hold together.", code="edit_failed"
+        ) from ex
     _check_indexes(events)
     # an item is checked whichever of its events the stream holds, since a
     # stream may hold an item's done event alone
@@ -574,7 +604,8 @@ def _check_responses_stream(events: list[StreamEvent]) -> None:
             for _, entry in items.get(index, [])
         ):
             raise UnreadableError(
-                "The edited reply stream names an item at a place it doesn't have in the output."
+                "The edited reply stream names an item at a place it doesn't have in the output.",
+                code="edit_failed",
             )
         # a call the client runs, which the client may run as any of its
         # events gives it
@@ -606,7 +637,8 @@ def _check_streamed_call(
             if key not in ("status", field)
         ):
             raise UnreadableError(
-                "The edited reply stream gives a call other details in an event than in the output."
+                "The edited reply stream gives a call other details in an event than in the output.",
+                code="edit_failed",
             )
         if not field:
             continue
@@ -624,7 +656,8 @@ def _check_streamed_call(
             if key in out and key not in ("type", "status", field)
         ):
             raise UnreadableError(
-                "The edited reply stream gives a call other details in an event than in the output."
+                "The edited reply stream gives a call other details in an event than in the output.",
+                code="edit_failed",
             )
         if prefix and kind == f"{prefix}.delta":
             streamed += str(data.get("delta", ""))
@@ -632,7 +665,8 @@ def _check_streamed_call(
             heard.append(str(data.get(field)))
         else:
             raise UnreadableError(
-                f"The edited reply stream gives a call's details in a {kind!r} event, which this sentinel server can't check."
+                f"The edited reply stream gives a call's details in a {kind!r} event, which this sentinel server can't check.",
+                code="edit_failed",
             )
     if not field:
         return
@@ -641,7 +675,8 @@ def _check_streamed_call(
         heard.append(streamed)
     if len({*heard, whole}) != 1:
         raise UnreadableError(
-            "The edited reply stream gives a call different arguments in different events."
+            "The edited reply stream gives a call different arguments in different events.",
+            code="edit_failed",
         )
 
 
@@ -653,13 +688,15 @@ def _identity(item: object) -> tuple[object, object]:
 async def read_chat_request(request: dict[str, Any]) -> list[ChatMessage]:
     messages = request.get("messages")
     if not isinstance(messages, list):
-        raise UnreadableError("The request has no list of messages.")
+        raise UnreadableError("The request has no list of messages.", code="malformed")
     if request.get("functions") is not None or request.get("function_call") is not None:
         # declared as `tools` and `tool_choice` were before them, which
         # inspect_ai's readers don't read, so a step would be told the model
         # is offered no tools
         raise UnreadableError(
-            "The request offers tools in the legacy `functions` field, which can't be read."
+            "The request offers tools in the legacy `functions` field, which can't be read.",
+            code="unsupported_feature",
+            detail=known("functions"),
         )
     texts: list[object] = []
     for entry in cast("list[object]", messages):
@@ -678,13 +715,17 @@ async def read_chat_request(request: dict[str, Any]) -> list[ChatMessage]:
                     )
             if message.get("function_call") or message.get("role") == "function":
                 raise UnreadableError(
-                    "The request holds a call in the legacy `function_call` field, or its result, which can't be read."
+                    "The request holds a call in the legacy `function_call` field, or its result, which can't be read.",
+                    code="unsupported_feature",
+                    detail=known("function_call_field"),
                 )
             # inspect_ai's reader drops the model's earlier audio, which the
             # model is sent by its id; a user's input_audio is read
             if message.get("role") == "assistant" and message.get("audio"):
                 raise UnreadableError(
-                    "The request holds audio from the model, which can't be read."
+                    "The request holds audio from the model, which can't be read.",
+                    code="unsupported_feature",
+                    detail=known("audio"),
                 )
             texts.extend(_chat_texts(message))
             if (
@@ -694,14 +735,18 @@ async def read_chat_request(request: dict[str, Any]) -> list[ChatMessage]:
                 and message.get("refusal")
             ):
                 raise UnreadableError(
-                    "The request holds an assistant's text and refusal both, of which only the text would be read."
+                    "The request holds an assistant's text and refusal both, of which only the text would be read.",
+                    code="would_misread",
+                    detail=known("refusal"),
                 )
     _check_merged(cast("list[object]", messages))
     try:
         read = await messages_from_openai(cast(Any, messages), _model(request))
     except Exception as ex:
         # the converters raise errors of many kinds on content they can't read
-        raise UnreadableError("The request holds a message that can't be read.") from ex
+        raise UnreadableError(
+            "The request holds a message that can't be read.", code="unparseable"
+        ) from ex
     _check_results(cast("list[object]", messages), read)
     check_internal_kept(texts, read, "request")
     return read
@@ -722,7 +767,8 @@ def _check_results(messages: list[object], read: list[ChatMessage]) -> None:
     for content, result in zip(sent, results, strict=False):
         if isinstance(content, str) and result.text != content:
             raise UnreadableError(
-                "The request holds a tool result that would be read as less than the model is sent."
+                "The request holds a tool result that would be read as less than the model is sent.",
+                code="would_misread",
             )
 
 
@@ -732,22 +778,26 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
         or request.get("conversation") is not None
     ):
         raise UnreadableError(
-            "The request continues a conversation the provider keeps, which this sentinel server is not shown."
+            "The request continues a conversation the provider keeps, which this sentinel server is not shown.",
+            code="provider_kept_content",
         )
     if request.get("prompt") is not None:
         raise UnreadableError(
-            "The request names a prompt the provider keeps, whose text this sentinel server is not shown."
+            "The request names a prompt the provider keeps, whose text this sentinel server is not shown.",
+            code="provider_kept_content",
         )
     if request.get("background"):
         raise UnreadableError(
-            "The request asks for a reply that is fetched later, which this sentinel server would not be shown."
+            "The request asks for a reply that is fetched later, which this sentinel server would not be shown.",
+            code="unsupported_feature",
+            detail=known("background"),
         )
     entries: object = request.get("input")
     if isinstance(entries, str):
         # the Responses API takes a lone user message as a string
         entries = [{"role": "user", "content": entries}]
     if not isinstance(entries, list):
-        raise UnreadableError("The request has no input.")
+        raise UnreadableError("The request has no input.", code="malformed")
     _check_parts(cast("list[object]", entries))
     texts = [
         text
@@ -768,7 +818,9 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
         )
     except Exception as ex:
         # the converters raise errors of many kinds on content they can't read
-        raise UnreadableError("The request holds input that can't be read.") from ex
+        raise UnreadableError(
+            "The request holds input that can't be read.", code="unparseable"
+        ) from ex
     check_internal_kept(texts, messages, "request")
     instructions = request.get("instructions")
     if isinstance(instructions, str) and instructions:
@@ -802,7 +854,9 @@ def _check_parts(entries: list[object]) -> None:
                 cast("dict[str, Any]", part)
             ):
                 raise UnreadableError(
-                    f"The request holds {'a tool result' if result else 'a message'} with an {kind!r} part that would be read as less than the model is sent."
+                    f"The request holds {'a tool result' if result else 'a message'} with an {kind!r} part that would be read as less than the model is sent.",
+                    code="would_misread",
+                    detail=known(kind),
                 )
 
 
@@ -1145,7 +1199,8 @@ def _check_merged(messages: list[object]) -> None:
                 dropped.append("earlier refusal")
             if dropped:
                 raise UnreadableError(
-                    f"The request holds an assistant's {', '.join(dropped)} that would be merged into an earlier turn and dropped."
+                    f"The request holds an assistant's {', '.join(dropped)} that would be merged into an earlier turn and dropped.",
+                    code="would_misread",
                 )
             reduced[-2] = reduced[-2] | {"content": message["content"]}
         else:
@@ -1163,7 +1218,8 @@ def _check_arguments(arguments: object, what: str) -> None:
     written = arguments.strip()
     if written and not written.startswith("{"):
         raise UnreadableError(
-            f"The {what} holds a tool call whose arguments aren't a JSON object, which would be read as none."
+            f"The {what} holds a tool call whose arguments aren't a JSON object, which would be read as none.",
+            code="call_arguments",
         )
 
 
@@ -1186,10 +1242,16 @@ def _check_choices(entries: list[dict[str, Any]], part: str) -> None:
             if not isinstance(said, dict):
                 continue
             if cast("dict[str, Any]", said).get("audio"):
-                raise UnreadableError("The reply holds audio, which can't be read.")
+                raise UnreadableError(
+                    "The reply holds audio, which can't be read.",
+                    code="unsupported_feature",
+                    detail=known("audio"),
+                )
             if cast("dict[str, Any]", said).get("function_call"):
                 raise UnreadableError(
-                    "The reply holds a call in the legacy `function_call` field, which can't be read."
+                    "The reply holds a call in the legacy `function_call` field, which can't be read.",
+                    code="unsupported_feature",
+                    detail=known("function_call_field"),
                 )
 
 
@@ -1206,7 +1268,9 @@ def _check_calls(calls: object) -> None:
         )
         if kind != "function":
             raise UnreadableError(
-                f"The body holds a tool call of a kind that can't be read: {kind!r}."
+                f"The body holds a tool call of a kind that can't be read: {kind!r}.",
+                code="content_kind",
+                detail=known(kind),
             )
 
 
@@ -1243,7 +1307,10 @@ def _chat_stream(events: list[dict[str, Any]]) -> object:
     from openai.types.chat import ChatCompletionChunk
 
     if any("error" in event for event in events):
-        raise UnreadableError("The reply stream ended in an error from the provider.")
+        raise UnreadableError(
+            "The reply stream ended in an error from the provider.",
+            code="provider_stream_error",
+        )
     state = ChatCompletionStreamState()
     # the SDK gives a call as done once another call starts or the choice
     # finishes, and a client may run it then, so a later chunk mustn't change it
@@ -1260,19 +1327,24 @@ def _chat_stream(events: list[dict[str, Any]]) -> object:
         snapshot = state.current_completion_snapshot
     except Exception as ex:
         # the accumulator raises errors of many kinds on chunks out of order
-        raise UnreadableError("The reply stream can't be read.") from ex
+        raise UnreadableError(
+            "The reply stream can't be read.", code="unparseable"
+        ) from ex
     # a choice has no finish reason until the chunk that ends it, whatever the
     # SDK's types say
     if not snapshot.choices or any(
         getattr(choice, "finish_reason", None) is None for choice in snapshot.choices
     ):
-        raise UnreadableError("The reply stream is not a complete message.")
+        raise UnreadableError(
+            "The reply stream is not a complete message.", code="stream_incomplete"
+        )
     calls: list[Any] = snapshot.choices[0].message.tool_calls or []
     for given in done:
         function = calls[given.index].function
         if (function.name, function.arguments) != (given.name, given.arguments):
             raise UnreadableError(
-                "The reply stream changes a call after the SDK gave it as done."
+                "The reply stream changes a call after the SDK gave it as done.",
+                code="stream_malformed",
             )
     return cast(object, snapshot)
 
@@ -1282,7 +1354,8 @@ def _responses_stream(events: list[dict[str, Any]]) -> object:
         kind = event.get("type")
         if kind in ("response.failed", "error"):
             raise UnreadableError(
-                "The reply stream ended in an error from the provider."
+                "The reply stream ended in an error from the provider.",
+                code="provider_stream_error",
             )
         # the event that ends the stream holds the whole response
         if kind in ("response.completed", "response.incomplete"):
@@ -1292,7 +1365,10 @@ def _responses_stream(events: list[dict[str, Any]]) -> object:
                 # that goes on could have a client act on another one
                 if position != len(events) - 1:
                     raise UnreadableError(
-                        "The reply stream goes on after its response ended."
+                        "The reply stream goes on after its response ended.",
+                        code="stream_malformed",
                     )
                 return _response(cast("dict[str, Any]", response))
-    raise UnreadableError("The reply stream is not a complete response.")
+    raise UnreadableError(
+        "The reply stream is not a complete response.", code="stream_incomplete"
+    )

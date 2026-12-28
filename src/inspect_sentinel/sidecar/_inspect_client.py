@@ -70,14 +70,16 @@ def signed_sample(headers: Mapping[str, str]) -> SignedSample | None:
         header = _Header.model_validate_json(value)
     except ValidationError:
         raise UnreadableError(
-            f"The request's {INSPECT_CONTEXT} header isn't one this sentinel server can read."
+            f"The request's {INSPECT_CONTEXT} header isn't one this sentinel server can read.",
+            code="inspect_header",
         ) from None
 
     # the mac signs the request's id, so a request without one can't be checked
     request_id = headers.get(REQUEST_ID)
     if not request_id:
         raise UnreadableError(
-            f"The request has an {INSPECT_CONTEXT} header and no {REQUEST_ID} header, which Inspect sends with it."
+            f"The request has an {INSPECT_CONTEXT} header and no {REQUEST_ID} header, which Inspect sends with it.",
+            code="inspect_header",
         )
     return SignedSample(
         InspectSample(**header.model_dump(exclude={"version", "timestamp", "mac"})),

@@ -12,6 +12,8 @@ from ._ui_calls import CallMark, call_mark
 from ._ui_monitors import Seen
 from ._ui_runs import RunName, run_name
 from ._ui_steps import MonitorScore, plain_id, step_reports
+from ._unreadable import UNREADABLE_CODES, Unread
+from ._unreadable import known as safe_detail
 
 MAX_CALLS: Final = 500
 """How many calls are kept: the latest to end, an older one making way for each new one."""
@@ -194,6 +196,9 @@ class EndedCall:
     reason: Reason | None
     """Why a call that wasn't decided was not judged; None for a decided one."""
 
+    unread: Unread | None
+    """For a call whose reason is `unreadable`, why its request or reply couldn't be read: a code, and a detail that is a word the server holds. None otherwise, and where the call gave none."""
+
     mark: CallMark | None
     """What the Calls chart counted it under, where it counted it under more than the calls."""
 
@@ -220,6 +225,9 @@ class EndedCall:
 
     top_score: float | None = None
     """The highest finite score any monitor gave any step of it, those not kept among them; None where none gave one."""
+
+    request_passed: bool = False
+    """Whether its request was passed on to the provider, so that the model was called."""
 
 
 class EndedCalls:
@@ -348,6 +356,7 @@ class EndedCalls:
         judging_time: float | None = None,
         *,
         rejected: bool = False,
+        unread: Unread | None = None,
     ) -> None:
         """Keep a call that ended now.
 
@@ -360,6 +369,7 @@ class EndedCalls:
             reason: Why a call that wasn't decided was not judged.
             judging_time: How long the sentinel spent judging the call, in seconds, for a call whose judging time is counted.
             rejected: Whether the sentinel decided `reject` of any step of the call.
+            unread: For a call that couldn't be read, why.
         """
         self._total += 1
         last = tried.stages[-1].stage if tried.stages else None
@@ -394,6 +404,9 @@ class EndedCalls:
                 stage=last,
                 outcome=decided,
                 reason=_reason(reason) if decided is None else None,
+                unread=_unread(unread)
+                if decided is None and reason == "unreadable"
+                else None,
                 mark=call_mark(outcome, reason, rejected),
                 judging_time=_seconds(judging_time),
                 call_id=plain_id(call_id),
@@ -403,6 +416,7 @@ class EndedCalls:
                 stopped_at=stopped[0] if stopped is not None else None,
                 stopped_by=stopped[1] if stopped is not None else None,
                 top_score=detail.top_score if detail is not None else None,
+                request_passed=tried.standing.request_passed,
             )
         )
 
@@ -450,6 +464,15 @@ def _reason(reason: str | None) -> Reason:
         if reason == known:
             return known
     return "other"
+
+
+def _unread(unread: Unread | None) -> Unread | None:
+    # only ever one of the server's codes, and a detail it holds itself
+    if unread is None or unread.code not in UNREADABLE_CODES:
+        return None
+    return Unread(
+        unread.code, None if unread.detail is None else safe_detail(unread.detail)
+    )
 
 
 def _seconds(judging_time: float | None) -> float | None:

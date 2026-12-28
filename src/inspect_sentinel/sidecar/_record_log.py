@@ -30,6 +30,7 @@ from .._times import FunctionTimes
 from ._host import Abstained, ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import fetches_json, judging_usage, report_json
 from ._review import Review
+from ._unreadable import Unread
 
 if TYPE_CHECKING:
     from ._state import SampleNumbers
@@ -647,6 +648,20 @@ def record_fields(record: Record, step_id: str) -> dict[str, Any]:
     return fields
 
 
+def unread_fields(unread: Unread | None) -> dict[str, str]:
+    """Why a request or a reply couldn't be read, as an entry's fields: `unreadable_code`, one of the codes, and `unreadable_detail` where there is one, a word the server holds. Neither is ever text from a request or a reply.
+
+    Args:
+        unread: Why, or None for no fields.
+    """
+    if unread is None:
+        return {}
+    fields = {"unreadable_code": str(unread.code)}
+    if unread.detail is not None:
+        fields["unreadable_detail"] = str(unread.detail)
+    return fields
+
+
 def stage_fields(
     stage: Stage,
     step_id: str,
@@ -654,6 +669,7 @@ def stage_fields(
     reason: str | None,
     action: str | None,
     models: Sequence[ModelUsed] = (),
+    unread: Unread | None = None,
 ) -> dict[str, Any]:
     """What became of one stage of a call, as `request_result`'s `stages` say it, with the action its decision took where it was judged, and the models it called.
 
@@ -664,10 +680,12 @@ def stage_fields(
         reason: Why it wasn't, where it wasn't.
         action: The action of the step's decision, where a protocol decided.
         models: The models the step's monitors and protocols called, in the order first called, judged or not, written as `request_result` writes a judged step's. Left out where none was called.
+        unread: For a step not judged because its request or reply couldn't be read, why, written as `unreadable_code` and, where there is one, `unreadable_detail`.
     """
     fields: dict[str, Any] = {"stage": stage, "step_id": step_id, "judged": judged}
     if reason is not None:
         fields["reason"] = reason
+    fields.update(unread_fields(unread))
     if action is not None:
         fields["action"] = action
     if models:
@@ -713,6 +731,7 @@ def end_fields(
     outcome: str | None = None,
     reason: str | None = None,
     *,
+    unread: Unread | None = None,
     operation: bool = False,
     judging_time: float | None = None,
     billed: Mapping[ModelUsed, ModelUsage] | None = None,
@@ -725,6 +744,7 @@ def end_fields(
         state: `decided`, `not_judged`, or `discarded` for a try that `request_result` doesn't report, as one that reattached to a call paused for a person.
         outcome: What a decided call came to.
         reason: Why a call wasn't judged.
+        unread: For a call not judged because its request or reply couldn't be read, why, written as `unreadable_code` and, where there is one, `unreadable_detail`.
         operation: Whether the try is the one a call paused for a person is, which `request_result` reports whatever tries came after it.
         judging_time: How long the sentinel took to judge the call, in seconds, as `request_result` gives it. For a discarded try, as `billed` is.
         billed: What the provider billed for each model the sentinel called while it judged the call, written as `request_result`'s `judging_usage`. For a discarded try, what no other try's end holds, as where the call it joined had already ended, written without `reply_usage`; None where another's does.
@@ -736,6 +756,7 @@ def end_fields(
         fields["outcome"] = outcome
     if reason is not None:
         fields["reason"] = reason
+    fields.update(unread_fields(unread))
     if operation:
         fields["operation"] = True
     if state != "discarded" or judging_time is not None:

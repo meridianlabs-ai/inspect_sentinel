@@ -615,7 +615,7 @@ def test_unreadable_request_is_refused_before_the_provider_is_called(
 
     assert answered.status_code == 400
     assert answered.json()["error"]["message"] == (
-        "The request couldn't be read, so it was not judged."
+        "The request couldn't be read, so it was not judged (body_not_json)."
     )
     assert stack.provider.received == []
 

@@ -26,6 +26,7 @@ from inspect_sentinel.sidecar import (
 from inspect_sentinel.sidecar._handler import RequestResult
 from inspect_sentinel.sidecar._reply_stream import ERROR_BODY_BYTES
 from inspect_sentinel.sidecar._state import NotJudged
+from inspect_sentinel.sidecar._unreadable import Unread
 from inspect_sentinel.sidecar._wire import UnreadableError
 from tests.sidecar._traffic import (
     STREAM,
@@ -416,10 +417,14 @@ class _RecordsNotJudged(RecordingHandler):
     def __init__(self, *args: Any, **options: Any) -> None:
         super().__init__(*args, **options)
         self.not_judged: list[str] = []
+        self.unread: list[Unread | None] = []
 
-    async def reply_not_judged(self, id: str, reason: NotJudged) -> None:
+    async def reply_not_judged(
+        self, id: str, reason: NotJudged, unread: Unread | None = None
+    ) -> None:
         self.not_judged.append(reason)
-        await super().reply_not_judged(id, reason)
+        self.unread.append(unread)
+        await super().reply_not_judged(id, reason, unread)
 
 
 @pytest.mark.anyio

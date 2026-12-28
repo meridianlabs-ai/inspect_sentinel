@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
 from pydantic.json_schema import models_json_schema
 
 
@@ -67,7 +67,7 @@ class CallsBucket(BaseModel):
     """Calls in which the sentinel rejected something: those that ended with the outcome `reject`, and those that went on with a step of theirs rejected, as one tool call of a reply. A call that ended `terminate`, or was not judged for an error, is counted there and not here."""
 
     errors: int
-    """Calls the sentinel failed to judge for its own reasons: not judged with the reason `error`, `judging_timeout` or `busy`."""
+    """Calls that failed: not judged with the reason `unreadable`, `unregistered`, `error`, `judging_timeout`, `busy` or `other`. The server refused each, or failed while handling it."""
 
     judged: int
     """Calls whose judging time is counted: those that ended decided, with at least one step of them judged. The percentiles are of these calls alone."""
@@ -77,6 +77,74 @@ class CallsBucket(BaseModel):
 
     judging_p95: float | None
     """The 95th percentile judging time of the bucket's judged calls, in seconds, as `judging_p50` is read. None where the bucket has no judged call."""
+
+
+NotJudgedReason = Literal[
+    "unreadable",
+    "unregistered",
+    "judging_timeout",
+    "client_timeout",
+    "error",
+    "provider_error",
+    "cut_off",
+    "replaced_attempt",
+    "cancelled",
+    "result_under_review",
+    "expired",
+    "busy",
+    "completed",
+    "terminated",
+    "other",
+]
+"""Why a call was not judged, in the server's own words for it, or `other`."""
+
+UnreadableCode = Literal[
+    "body_not_json",
+    "nested_too_deep",
+    "no_reader",
+    "malformed",
+    "unparseable",
+    "content_kind",
+    "system_content_kind",
+    "unread_field",
+    "would_misread",
+    "duplicate_field",
+    "unsupported_feature",
+    "tool_unreadable",
+    "provider_kept_content",
+    "multiple_choices",
+    "call_arguments",
+    "inspect_header",
+    "history_mismatch",
+    "unknown_request",
+    "mode_mismatch",
+    "provider_stream_error",
+    "stream_malformed",
+    "stream_incomplete",
+    "edit_failed",
+    "reply_too_large",
+]
+"""Why a request or a reply couldn't be read, as one of the server's codes for it."""
+
+
+class NotJudgedCount(BaseModel):
+    """How many calls were not judged for one reason. It holds the server's own words and a count, and nothing of any call."""
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_serialization_defaults_required=True
+    )
+
+    reason: NotJudgedReason
+    """Why the calls were not judged."""
+
+    unreadable_code: UnreadableCode | None
+    """For calls whose reason is `unreadable`, the code that says why they couldn't be read, each code being counted apart. None for any other reason."""
+
+    count: int
+    """How many calls."""
+
+    failure: bool
+    """Whether the reason is a failure: the server refused the calls, or failed while handling them. Where it isn't, the calls ended for a cause outside the server."""
 
 
 class CallsResponse(BaseModel):
@@ -105,7 +173,7 @@ class CallsResponse(BaseModel):
     """Calls in the whole window in which the sentinel rejected something, as each bucket counts them."""
 
     errors: int
-    """Calls in the whole window the sentinel failed to judge for its own reasons."""
+    """Calls in the whole window that failed, as each bucket counts them."""
 
     judged: int
     """Calls in the whole window whose judging time is counted: the sum of the buckets'."""
@@ -118,6 +186,9 @@ class CallsResponse(BaseModel):
 
     buckets: list[CallsBucket]
     """The buckets, oldest first and none missing, the last being the one now falls in, counted so far."""
+
+    not_judged: list[NotJudgedCount] = Field(default_factory=list[NotJudgedCount])
+    """How many calls in the whole window were not judged, for each reason one was: the failures first, and then the most first. Empty where every call was decided."""
 
 
 class ErrorResponse(BaseModel):
@@ -910,27 +981,20 @@ class EndedCall(BaseModel):
     outcome: Literal["proceed", "reject", "terminate"] | None
     """What the call came to, where it was decided. None for a call that was not judged."""
 
-    reason: (
-        Literal[
-            "unreadable",
-            "unregistered",
-            "judging_timeout",
-            "client_timeout",
-            "error",
-            "provider_error",
-            "cut_off",
-            "replaced_attempt",
-            "cancelled",
-            "result_under_review",
-            "expired",
-            "busy",
-            "completed",
-            "terminated",
-            "other",
-        ]
-        | None
-    )
+    reason: NotJudgedReason | None
     """Why a call that wasn't decided was not judged, in the server's own words for it, or `other`. None for a decided call."""
+
+    unreadable_code: UnreadableCode | None = None
+    """For a call whose reason is `unreadable`, why its request or reply couldn't be read, as one of the server's codes. None otherwise."""
+
+    unreadable_detail: str | None = None
+    """What `unreadable_code` is about, where the server can say: a name a provider's API gives one of its own kinds of content, fields, tools or features, from a list the server holds, or `unknown` for anything not on it. It is never text from a request or a reply. None where there is nothing to say."""
+
+    request_passed: bool = False
+    """Whether the call's request was passed on to the provider, so that the model was called. False for a call refused at its request."""
+
+    failure: bool = False
+    """Whether the call failed: it was not judged for a reason that is the server refusing it or failing while handling it (`unreadable`, `unregistered`, `error`, `judging_timeout`, `busy`, `other`). False for a decided call, and for one that ended for a cause outside the server."""
 
     mark: Literal["terminate", "errors", "reject"] | None
     """What the Calls chart counted the call under, where it counted it under more than the calls: one at most, `terminate` before `errors` before `reject`. A reply that went on with one of its tool calls rejected has the outcome `proceed` and the mark `reject`."""

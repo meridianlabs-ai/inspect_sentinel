@@ -29,6 +29,7 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCallError, ToolChoice, ToolInfo
 
 from ._exchange import is_event_stream
+from ._unreadable import known
 from ._wire import (
     Edits,
     Spliced,
@@ -66,7 +67,9 @@ def json_names(message: dict[str, Any], what: str = "request") -> dict[str, Any]
             name = first + "".join(word.capitalize() for word in rest)
         if name in named:
             raise UnreadableError(
-                f"The {what} gives the field `{name}` under both of its names."
+                f"The {what} gives the field `{name}` under both of its names.",
+                code="duplicate_field",
+                detail=known(name),
             )
         named[name] = value
     return named
@@ -177,7 +180,8 @@ async def read_reply(content_type: str, body: bytes) -> ModelOutput:
         response = _response(reply)
     if len(response.candidates or []) > 1:
         raise UnreadableError(
-            "The reply holds more than one candidate, and only the first would be judged."
+            "The reply holds more than one candidate, and only the first would be judged.",
+            code="multiple_choices",
         )
     try:
         return await _output(response)
@@ -185,7 +189,9 @@ async def read_reply(content_type: str, body: bytes) -> ModelOutput:
         raise
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
-        raise UnreadableError("The reply holds content that can't be read.") from ex
+        raise UnreadableError(
+            "The reply holds content that can't be read.", code="unparseable"
+        ) from ex
 
 
 async def _output(response: Any) -> ModelOutput:
@@ -207,7 +213,8 @@ async def _output(response: Any) -> ModelOutput:
             # turn the sidecar writes back, with a call taken out or changed,
             # can't do. No Gemini model that writes audio calls functions.
             raise UnreadableError(
-                "The body holds a model's turn with a function call and media other than an image, which can't be written back."
+                "The body holds a model's turn with a function call and media other than an image, which can't be written back.",
+                code="content_kind",
             )
         for part in parts:
             call = part.function_call
@@ -215,7 +222,8 @@ async def _output(response: Any) -> ModelOutput:
                 continue
             if call.id in written:
                 raise UnreadableError(
-                    f"The body holds two function calls with the id {call.id!r}."
+                    f"The body holds two function calls with the id {call.id!r}.",
+                    code="history_mismatch",
                 )
             written[call.id] = copy.deepcopy(call.args)
     output = await model_output_from_google(response)
@@ -249,20 +257,24 @@ def _check_server_tools(parts: list[Any]) -> None:
             index == 0 or parts[index - 1].executable_code is None
         ):
             raise UnreadableError(
-                "The body holds the result of code Gemini ran that doesn't follow the code, which can't be read."
+                "The body holds the result of code Gemini ran that doesn't follow the code, which can't be read.",
+                code="malformed",
             )
         call, response = part.tool_call, part.tool_response
         if call is not None:
             if call.tool_type not in read:
                 raise UnreadableError(
-                    "The body holds a call to a tool Gemini runs itself other than a web or image search, which can't be read."
+                    "The body holds a call to a tool Gemini runs itself other than a web or image search, which can't be read.",
+                    code="content_kind",
+                    detail=known("toolCall"),
                 )
             awaited.add(call.id)
         if response is not None:
             # it may say its tool again, which nothing reads
             if response.tool_type not in (None, *read) or response.id not in awaited:
                 raise UnreadableError(
-                    "The body holds a response of a tool Gemini runs itself that answers no search before it, which can't be read."
+                    "The body holds a response of a tool Gemini runs itself that answers no search before it, which can't be read.",
+                    code="malformed",
                 )
             awaited.discard(response.id)
 
@@ -271,20 +283,29 @@ def _check_response(reply: dict[str, Any]) -> None:
     # a reply, or one chunk of a stream
     if "error" in reply:
         # google-genai raises on it
-        raise UnreadableError("The reply ended in an error from the provider.")
+        raise UnreadableError(
+            "The reply ended in an error from the provider.",
+            code="provider_stream_error",
+        )
     candidates: object = reply.get("candidates")
     if candidates is None:
         return
     if not isinstance(candidates, list):
-        raise UnreadableError("The reply's candidates are not a list.")
+        raise UnreadableError(
+            "The reply's candidates are not a list.", code="malformed"
+        )
     for candidate in cast("list[object]", candidates):
         if not isinstance(candidate, dict):
-            raise UnreadableError("The reply holds a candidate that is not an object.")
+            raise UnreadableError(
+                "The reply holds a candidate that is not an object.", code="malformed"
+            )
         content: object = cast("dict[str, Any]", candidate).get("content")
         if content is None:
             continue
         if not isinstance(content, dict):
-            raise UnreadableError("The reply holds content that is not an object.")
+            raise UnreadableError(
+                "The reply holds content that is not an object.", code="malformed"
+            )
         _check_content(cast("dict[str, Any]", content), "reply", reply=True)
 
 
@@ -293,20 +314,26 @@ def _check_content(content: dict[str, Any], what: str, *, reply: bool = False) -
     # the role's; a content with no role is the user's
     if set(content) - _CONTENT_FIELDS:
         raise UnreadableError(
-            f"The {what} holds content with a field that can't be read: {sorted(set(content) - _CONTENT_FIELDS)[0]!r}."
+            f"The {what} holds content with a field that can't be read: {sorted(set(content) - _CONTENT_FIELDS)[0]!r}.",
+            code="unread_field",
+            detail=known(min(set(content) - _CONTENT_FIELDS, default=None)),
         )
     role: object = content.get("role")
     if role is None:
         role = "model" if reply else "user"
     if role not in ("user", "model", "tool") or (reply and role != "model"):
         raise UnreadableError(
-            f"The {what} holds content in a role that can't be read: {role!r}."
+            f"The {what} holds content in a role that can't be read: {role!r}.",
+            code="unread_field",
+            detail=known("role"),
         )
     parts: object = content.get("parts")
     if parts is None:
         return cast(str, role)
     if not isinstance(parts, list):
-        raise UnreadableError(f"The {what} holds content whose parts are not a list.")
+        raise UnreadableError(
+            f"The {what} holds content whose parts are not a list.", code="malformed"
+        )
     allowed = (
         _MODEL_PARTS
         if role == "model"
@@ -323,23 +350,30 @@ def _check_part(
     part: object, allowed: frozenset[str], what: str, *, reply: bool = False
 ) -> None:
     if not isinstance(part, dict):
-        raise UnreadableError(f"The {what} holds a part that is not an object.")
+        raise UnreadableError(
+            f"The {what} holds a part that is not an object.", code="malformed"
+        )
     found = cast("dict[str, Any]", part)
     unknown = set(found) - allowed
     if unknown:
         raise UnreadableError(
-            f"The {what} holds a part with a field that can't be read: {sorted(unknown)[0]!r}."
+            f"The {what} holds a part with a field that can't be read: {sorted(unknown)[0]!r}.",
+            code="unread_field",
+            detail=known(min(unknown, default=None)),
         )
     if len(set(found) & _KINDS) > 1:
         raise UnreadableError(
-            f"The {what} holds a part of more than one kind, of which only one would be read."
+            f"The {what} holds a part of more than one kind, of which only one would be read.",
+            code="would_misread",
         )
     call = found.get("functionCall")
     if call is not None and (
         not isinstance(call, dict) or set(cast("dict[str, Any]", call)) - _CALL_FIELDS
     ):
         raise UnreadableError(
-            f"The {what} holds a function call with a field that can't be read, such as streamed arguments."
+            f"The {what} holds a function call with a field that can't be read, such as streamed arguments.",
+            code="unread_field",
+            detail=known("functionCall"),
         )
     for kind, fields in _SERVER_TOOL_FIELDS.items():
         held = found.get(kind)
@@ -347,14 +381,17 @@ def _check_part(
             not isinstance(held, dict) or set(cast("dict[str, Any]", held)) - fields
         ):
             raise UnreadableError(
-                f"The {what} holds a `{kind}` with a field that can't be read."
+                f"The {what} holds a `{kind}` with a field that can't be read.",
+                code="unread_field",
+                detail=known(kind),
             )
     if reply and call is not None and _id(cast("dict[str, Any]", call)) is None:
         # The sidecar issues an id for each call of a reply without one before
         # it reads the reply, so every call it reads there has one.
         # inspect_ai's reader would make one up.
         raise UnreadableError(
-            f"The {what} holds a function call without an id, which can't be told from another call."
+            f"The {what} holds a function call without an id, which can't be told from another call.",
+            code="malformed",
         )
     response = found.get("functionResponse")
     if response is not None and (
@@ -362,7 +399,9 @@ def _check_part(
         or set(cast("dict[str, Any]", response)) - _RESULT_FIELDS
     ):
         raise UnreadableError(
-            f"The {what} holds a function response with a field that can't be read."
+            f"The {what} holds a function response with a field that can't be read.",
+            code="unread_field",
+            detail=known("functionResponse"),
         )
     nested: object = (
         cast("dict[str, Any]", response).get("parts")
@@ -372,14 +411,17 @@ def _check_part(
     if nested is not None:
         if not isinstance(nested, list):
             raise UnreadableError(
-                f"The {what} holds a function response whose parts are not a list."
+                f"The {what} holds a function response whose parts are not a list.",
+                code="malformed",
             )
         for item in cast("list[object]", nested):
             _media(item, what)
     if "functionResponse" in allowed:
         # a user's part: text, a response, or media `_media` reads
         if "text" in found and not isinstance(found["text"], str):
-            raise UnreadableError(f"The {what} holds text that is not a string.")
+            raise UnreadableError(
+                f"The {what} holds text that is not a string.", code="malformed"
+            )
         if "inlineData" in found or "fileData" in found:
             _media(found, what)
         return
@@ -389,13 +431,17 @@ def _check_part(
         mime = str(given.get("mimeType") or "")
         if not given.get("data") or not mime.startswith(_INLINE):
             raise UnreadableError(
-                f"The {what} holds inline data that would be read as less than it is: {mime!r}."
+                f"The {what} holds inline data that would be read as less than it is: {mime!r}.",
+                code="would_misread",
+                detail=known("inlineData"),
             )
     data = found.get("fileData")
     if data is not None and not (
         isinstance(data, dict) and cast("dict[str, Any]", data).get("fileUri")
     ):
-        raise UnreadableError(f"The {what} holds file data without its URI.")
+        raise UnreadableError(
+            f"The {what} holds file data without its URI.", code="malformed"
+        )
 
 
 def _response(reply: dict[str, Any]) -> Any:
@@ -424,7 +470,9 @@ def _response(reply: dict[str, Any]) -> Any:
         )
     except Exception as ex:
         # pydantic raises on a field of the wrong type
-        raise UnreadableError("The reply holds content that can't be read.") from ex
+        raise UnreadableError(
+            "The reply holds content that can't be read.", code="unparseable"
+        ) from ex
 
 
 def _events(body: bytes) -> list[dict[str, Any]]:
@@ -436,14 +484,19 @@ def _events(body: bytes) -> list[dict[str, Any]]:
     for event in written_events(body):
         if any(line and not line.startswith("data: ") for line, _ in event.lines):
             raise UnreadableError(
-                "The reply stream holds a line google-genai doesn't read as an event's data."
+                "The reply stream holds a line google-genai doesn't read as an event's data.",
+                code="stream_malformed",
             )
         if event.too_deep:
-            raise UnreadableError("The reply stream holds an event nested too deeply.")
+            raise UnreadableError(
+                "The reply stream holds an event nested too deeply.",
+                code="nested_too_deep",
+            )
         if any(line for line, _ in event.lines):
             if event.data is None:
                 raise UnreadableError(
-                    "The reply stream holds an event that is not a JSON object."
+                    "The reply stream holds an event that is not a JSON object.",
+                    code="stream_malformed",
                 )
             events.append(event.data)
     return events
@@ -457,12 +510,16 @@ async def _stream(body: bytes) -> Any:
     for event in _events(body):
         _check_response(event)
         if finished and _parts_in(event):
-            raise UnreadableError("The reply stream goes on after its turn finished.")
+            raise UnreadableError(
+                "The reply stream goes on after its turn finished.",
+                code="stream_malformed",
+            )
         chunk = _response(event)
         candidates = cast("list[Any]", chunk.candidates or [])
         if any((candidate.index or 0) != 0 for candidate in candidates):
             raise UnreadableError(
-                "The reply holds more than one candidate, and only the first would be judged."
+                "The reply holds more than one candidate, and only the first would be judged.",
+                code="multiple_choices",
             )
         chunks.append(chunk)
         finished = finished or any(
@@ -471,9 +528,13 @@ async def _stream(body: bytes) -> Any:
     try:
         response, ended = await gemini_stream(chunks)
     except Exception as ex:
-        raise UnreadableError("The reply stream can't be read.") from ex
+        raise UnreadableError(
+            "The reply stream can't be read.", code="unparseable"
+        ) from ex
     if response is None or not ended:
-        raise UnreadableError("The reply stream is not a complete reply.")
+        raise UnreadableError(
+            "The reply stream is not a complete reply.", code="stream_incomplete"
+        )
     return response
 
 
@@ -582,7 +643,8 @@ def edit_reply(content_type: str, body: bytes, edits: Edits) -> bytes:
     """
     if edits.removed:
         raise UnreadableError(
-            "A call can't be taken out of a Gemini turn, which is refused whole instead."
+            "A call can't be taken out of a Gemini turn, which is refused whole instead.",
+            code="edit_failed",
         )
     found: list[str] = []
 
@@ -644,18 +706,21 @@ def role_of(entry: object) -> object:
 async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     if request.get("cachedContent") is not None or request.get("cached_content"):
         raise UnreadableError(
-            "The request names content the provider keeps, which this sentinel server is not shown."
+            "The request names content the provider keeps, which this sentinel server is not shown.",
+            code="provider_kept_content",
         )
     contents: object = request.get("contents")
     if not isinstance(contents, list):
-        raise UnreadableError("The request has no list of contents.")
+        raise UnreadableError("The request has no list of contents.", code="malformed")
     messages: list[ChatMessage] = []
     system = _system(request)
     if system:
         messages.append(ChatMessageSystem(content=system))
     for entry in cast("list[object]", contents):
         if not isinstance(entry, dict):
-            raise UnreadableError("The request holds content that is not an object.")
+            raise UnreadableError(
+                "The request holds content that is not an object.", code="malformed"
+            )
         content = _content_view(cast("dict[str, Any]", entry))
         role = _check_content(content, "request")
         parts = _parts(content)
@@ -832,7 +897,9 @@ def _system(request: dict[str, Any]) -> str | None:
     camel, snake = request.get("systemInstruction"), request.get("system_instruction")
     if camel is not None and snake is not None:
         raise UnreadableError(
-            "The request gives both `systemInstruction` and `system_instruction`."
+            "The request gives both `systemInstruction` and `system_instruction`.",
+            code="duplicate_field",
+            detail=known("systemInstruction"),
         )
     system = camel if camel is not None else snake
     if system is None:
@@ -843,12 +910,15 @@ def _system(request: dict[str, Any]) -> str | None:
         not isinstance(system, dict)
         or set(cast("dict[str, Any]", system)) - _CONTENT_FIELDS
     ):
-        raise UnreadableError("The request's system instruction can't be read.")
+        raise UnreadableError(
+            "The request's system instruction can't be read.", code="malformed"
+        )
     texts: list[str] = []
     for part in _parts(cast(object, system)):
         if set(part) != {"text"} or not isinstance(part["text"], str):
             raise UnreadableError(
-                "The request's system instruction holds a part other than text, which can't be read."
+                "The request's system instruction holds a part other than text, which can't be read.",
+                code="system_content_kind",
             )
         texts.append(part["text"])
     return "\n".join(texts) or None
@@ -876,7 +946,9 @@ async def _assistant(parts: list[dict[str, Any]]) -> ChatMessageAssistant:
     except UnreadableError:
         raise
     except Exception as ex:
-        raise UnreadableError("The request holds a turn that can't be read.") from ex
+        raise UnreadableError(
+            "The request holds a turn that can't be read.", code="unparseable"
+        ) from ex
     return output.message
 
 
@@ -918,7 +990,8 @@ async def _user(parts: list[dict[str, Any]]) -> list[ChatMessage]:
             raise
         except Exception as ex:
             raise UnreadableError(
-                "The request holds a function response that can't be read."
+                "The request holds a function response that can't be read.",
+                code="unparseable",
             ) from ex
     flush()
     return messages or [ChatMessageUser(content="")]
@@ -966,7 +1039,9 @@ def _media(part: object, what: str) -> Content:
         fields, data = {"fileUri", "mimeType", "displayName"}, "fileUri"
     else:
         raise UnreadableError(
-            f"The {what} holds a part that can't be read: {sorted(kinds)!r}."
+            f"The {what} holds a part that can't be read: {sorted(kinds)!r}.",
+            code="content_kind",
+            detail=known(min(kinds, default=None)),
         )
     given: object = found[next(iter(kinds))]
     held = cast("dict[str, Any]", given) if isinstance(given, dict) else {}
@@ -978,7 +1053,9 @@ def _media(part: object, what: str) -> Content:
         or not isinstance(mime, str | None)
         or not isinstance(name, str | None)
     ):
-        raise UnreadableError(f"The {what} holds media that can't be read.")
+        raise UnreadableError(
+            f"The {what} holds media that can't be read.", code="malformed"
+        )
     kind = (mime or "").partition(";")[0].strip().lower()
     if data == "data":
         source = f"data:{kind};base64,{_standard_base64(source, what)}"
@@ -1003,7 +1080,7 @@ def _standard_base64(data: str, what: str) -> str:
         )
     except (binascii.Error, ValueError) as ex:
         raise UnreadableError(
-            f"The {what} holds inline data that is not base64."
+            f"The {what} holds inline data that is not base64.", code="malformed"
         ) from ex
     return base64.b64encode(decoded).decode()
 

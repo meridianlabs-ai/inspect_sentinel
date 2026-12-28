@@ -1024,6 +1024,7 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
         "judging_p50",
         "judging_p95",
         "buckets",
+        "not_judged",
     }
     assert (answered["window"], answered["bucket_seconds"]) == ("15m", 15)
     assert answered["since"] == "2026-01-02T03:04:05Z"

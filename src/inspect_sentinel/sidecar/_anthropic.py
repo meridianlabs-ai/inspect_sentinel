@@ -19,6 +19,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 from ._exchange import is_event_stream
 from ._inspect_ai import anthropic_message, anthropic_offered
 from ._json import ARGUMENTS_DEPTH, deeper_than
+from ._unreadable import known
 from ._wire import (
     Edits,
     Spliced,
@@ -100,7 +101,9 @@ async def read_reply(content_type: str, body: bytes) -> ModelOutput:
         output = await model_output_from_anthropic(cast(Any, message))
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
-        raise UnreadableError("The reply holds content that can't be read.") from ex
+        raise UnreadableError(
+            "The reply holds content that can't be read.", code="unparseable"
+        ) from ex
     check_internal_kept(texts, [output.message] if output.choices else [], "reply")
     return output
 
@@ -108,7 +111,7 @@ async def read_reply(content_type: str, body: bytes) -> ModelOutput:
 async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     messages = request.get("messages")
     if not isinstance(messages, list):
-        raise UnreadableError("The request has no list of messages.")
+        raise UnreadableError("The request has no list of messages.", code="malformed")
     _check_system(request.get("system"))
     # the system prompt is read as one message, of all its blocks' text
     _check_not_a_change(_system(request.get("system")) or "")
@@ -133,7 +136,9 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
         )
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
-        raise UnreadableError("The request holds a message that can't be read.") from ex
+        raise UnreadableError(
+            "The request holds a message that can't be read.", code="unparseable"
+        ) from ex
     check_internal_kept(texts, read, "request")
     return read
 
@@ -170,7 +175,7 @@ def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
         return {}
     declared: object = request.get("tools")
     if declared is not None and not isinstance(declared, list):
-        raise UnreadableError("The request's tools are not a list.")
+        raise UnreadableError("The request's tools are not a list.", code="malformed")
     tools = list(cast("list[object]", declared or []))
     names = {_name(tool) for tool in tools}
     for block in changes:
@@ -182,7 +187,8 @@ def _tools_held(request: dict[str, Any]) -> dict[str, Any]:
             # the API refuses it, and a provider that didn't would offer the
             # model a tool this request doesn't show
             raise UnreadableError(
-                f"The request adds a tool it doesn't declare: {name!r}."
+                f"The request adds a tool it doesn't declare: {name!r}.",
+                code="history_mismatch",
             )
     return {"tools": tools}
 
@@ -217,19 +223,24 @@ def _changed(block: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
         or of not in _CHANGES[kind]
     ):
         raise UnreadableError(
-            f"The request holds a {kind} of a kind that would not be read: {of!r}."
+            f"The request holds a {kind} of a kind that would not be read: {of!r}.",
+            code="content_kind",
+            detail=known(of),
         )
     tool = cast("dict[str, Any]", tool)
     if of == "tool_definition":
         definition: object = tool.get("definition")
         if not isinstance(definition, dict):
             raise UnreadableError(
-                f"The request holds a {kind} whose definition is not an object."
+                f"The request holds a {kind} whose definition is not an object.",
+                code="malformed",
             )
         return None, cast("dict[str, Any]", definition)
     name: object = tool.get("name")
     if not isinstance(name, str):
-        raise UnreadableError(f"The request holds a {kind} that names no tool.")
+        raise UnreadableError(
+            f"The request holds a {kind} that names no tool.", code="malformed"
+        )
     return name, None
 
 
@@ -290,7 +301,7 @@ def edit_reply(content_type: str, body: bytes, edits: Edits) -> bytes:
     reply = json_object(body, "reply")
     content: object = reply.get("content")
     if not isinstance(content, list):
-        raise UnreadableError("The reply has no list of content.")
+        raise UnreadableError("The reply has no list of content.", code="malformed")
     found: list[str] = []
     blocks: list[object] = []
     for block in cast("list[object]", content):
@@ -334,7 +345,8 @@ def _edit_stream(events: list[StreamEvent], edits: Edits) -> bytes:
             cast("dict[str, Any]", data.get("message") or {}).get("content")
         ):
             raise UnreadableError(
-                "The reply stream holds content in its message_start, which this sentinel server can't change."
+                "The reply stream holds content in its message_start, which this sentinel server can't change.",
+                code="edit_failed",
             )
         if data.get("type") != "content_block_start":
             continue
@@ -547,7 +559,9 @@ def _check_blocks(content: object, what: str) -> None:
         kind = _kind(block)
         if kind not in _BLOCKS:
             raise UnreadableError(
-                f"The {what} holds content of a kind that can't be read: {kind!r}."
+                f"The {what} holds content of a kind that can't be read: {kind!r}.",
+                code="content_kind",
+                detail=known(kind),
             )
         # A call's input, a server tool's too, which the model writes and a
         # stream sends in fragments that no event's depth shows. inspect_ai
@@ -560,7 +574,8 @@ def _check_blocks(content: object, what: str) -> None:
         )
         if deeper_than(given, ARGUMENTS_DEPTH):
             raise UnreadableError(
-                f"The {what} holds a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep."
+                f"The {what} holds a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep.",
+                code="nested_too_deep",
             )
         # A compaction block's tool changes stand in for the system messages
         # that added or removed tools in the turns it summarizes. inspect_ai's
@@ -573,7 +588,9 @@ def _check_blocks(content: object, what: str) -> None:
         )
         if kind == "compaction" and changes:
             raise UnreadableError(
-                f"The {what} holds a compaction with tool changes, which would not be read."
+                f"The {what} holds a compaction with tool changes, which would not be read.",
+                code="would_misread",
+                detail=known("compaction"),
             )
 
 
@@ -625,7 +642,8 @@ def _check_system(system: object, *, changes: bool = False) -> None:
         return
     if not isinstance(system, list):
         raise UnreadableError(
-            "The request holds system content that is neither a string nor a list of blocks, which would not be read."
+            "The request holds system content that is neither a string nor a list of blocks, which would not be read.",
+            code="malformed",
         )
     for block in cast("list[object]", system):
         kind = _kind(block)
@@ -634,7 +652,9 @@ def _check_system(system: object, *, changes: bool = False) -> None:
             continue
         if kind != "text":
             raise UnreadableError(
-                f"The request holds system content of a kind that would not be read: {kind!r}."
+                f"The request holds system content of a kind that would not be read: {kind!r}.",
+                code="system_content_kind",
+                detail=known(kind),
             )
         text: object = (
             cast("dict[str, object]", block).get("text")
@@ -643,7 +663,8 @@ def _check_system(system: object, *, changes: bool = False) -> None:
         )
         if not isinstance(text, str):
             raise UnreadableError(
-                "The request holds a system text block whose text is not a string."
+                "The request holds a system text block whose text is not a string.",
+                code="malformed",
             )
         if changes:
             _check_not_a_change(text)
@@ -670,7 +691,8 @@ def _check_not_a_change(text: str) -> None:
         # not a change this server reads, so no change is read as this text
         return
     raise UnreadableError(
-        "The request holds system text that would be read as a tool change."
+        "The request holds system text that would be read as a tool change.",
+        code="would_misread",
     )
 
 
@@ -692,7 +714,9 @@ def _check_documents(content: object) -> None:
             continue
         if block.get("title") or block.get("context"):
             raise UnreadableError(
-                "The request holds a document with a title or context, which would not be read."
+                "The request holds a document with a title or context, which would not be read.",
+                code="would_misread",
+                detail=known("document"),
             )
         source = block.get("source")
         if not isinstance(source, dict):
@@ -700,7 +724,9 @@ def _check_documents(content: object) -> None:
         parts = cast("dict[str, Any]", source).get("content")
         if isinstance(parts, list) and len(cast("list[object]", parts)) > 1:
             raise UnreadableError(
-                "The request holds a document of more than one block, of which only the first would be read."
+                "The request holds a document of more than one block, of which only the first would be read.",
+                code="would_misread",
+                detail=known("document"),
             )
 
 
@@ -758,15 +784,20 @@ def _stream(body: bytes) -> object:
             continue
         if kind == "error":
             raise UnreadableError(
-                "The reply stream ended in an error from the provider."
+                "The reply stream ended in an error from the provider.",
+                code="provider_stream_error",
             )
         if stopped:
-            raise UnreadableError("The reply stream goes on after its message stopped.")
+            raise UnreadableError(
+                "The reply stream goes on after its message stopped.",
+                code="stream_malformed",
+            )
         if str(kind).startswith("content_block_"):
             index = event.get("index")
             if index in done:
                 raise UnreadableError(
-                    "The reply stream changes a block after it stopped."
+                    "The reply stream changes a block after it stopped.",
+                    code="stream_malformed",
                 )
             # blocks are numbered in order from 0, and the SDK finds a block by
             # its place in a list, which a negative number counts from the end of
@@ -776,7 +807,8 @@ def _stream(body: bytes) -> object:
                 else 0 <= index < started
             ):
                 raise UnreadableError(
-                    "The reply stream names a block by an index it doesn't have."
+                    "The reply stream names a block by an index it doesn't have.",
+                    code="stream_malformed",
                 )
             if kind == "content_block_start":
                 started += 1
@@ -790,18 +822,23 @@ def _stream(body: bytes) -> object:
             if delta_kind == "compaction_delta":
                 if _kind(snapshot.content[event["index"]]) != "compaction":
                     raise UnreadableError(
-                        "The reply stream gives a compaction's summary to a block of another kind."
+                        "The reply stream gives a compaction's summary to a block of another kind.",
+                        code="stream_malformed",
                     )
                 summary = cast("dict[str, Any]", delta)
                 # only the summary's two fields are applied below, so tool
                 # changes given here would reach the client unread
                 if summary.get("tool_changes"):
                     raise UnreadableError(
-                        "The reply stream holds a compaction with tool changes, which would not be read."
+                        "The reply stream holds a compaction with tool changes, which would not be read.",
+                        code="would_misread",
+                        detail=known("compaction"),
                     )
             elif delta_kind not in _DELTAS:
                 raise UnreadableError(
-                    f"The reply stream holds content of a kind that can't be read: {delta_kind!r}."
+                    f"The reply stream holds content of a kind that can't be read: {delta_kind!r}.",
+                    code="content_kind",
+                    detail=known(delta_kind),
                 )
         try:
             snapshot = accumulate(
@@ -811,7 +848,9 @@ def _stream(body: bytes) -> object:
             )
         except Exception as ex:
             # the accumulator raises errors of many kinds on events out of order
-            raise UnreadableError("The reply stream can't be read.") from ex
+            raise UnreadableError(
+                "The reply stream can't be read.", code="unparseable"
+            ) from ex
         if summary is not None:
             # The accumulator drops this delta, so the block would be judged
             # with no summary while the client receives all of it. The delta
@@ -838,5 +877,7 @@ def _stream(body: bytes) -> object:
                 if event.get(field) is not None:
                     setattr(snapshot, field, event[field])
     if snapshot is None or not stopped:
-        raise UnreadableError("The reply stream is not a complete message.")
+        raise UnreadableError(
+            "The reply stream is not a complete message.", code="stream_incomplete"
+        )
     return cast(object, snapshot)

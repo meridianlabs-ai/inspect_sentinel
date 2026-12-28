@@ -20,6 +20,7 @@ from ._release import (
     Turn,
 )
 from ._state import NotJudged
+from ._unreadable import Unread, UnreadableError
 from ._wire import GEMINI_FORMATS, Format, StreamEvent, TooLargeError, write_events
 
 if TYPE_CHECKING:
@@ -309,7 +310,9 @@ class ReplyStream:
         if self._over:
             # the reply isn't read, as the endpoint for proxies doesn't read a
             # call larger than it takes, and isn't judged rather than refused
-            await self._handler.reply_not_judged(start.id, "unreadable")
+            await self._handler.reply_not_judged(
+                start.id, "unreadable", Unread("reply_too_large")
+            )
             raise self._too_large()
         if not self._ended:
             await self._handler.reply_not_judged(start.id, "cut_off")
@@ -372,7 +375,13 @@ class ReplyStream:
             ended = await self._release_early()
         except Exception as ex:
             # the reply couldn't be read as it arrived, so it isn't judged
-            await self._handler.reply_not_judged(start.id, "unreadable")
+            await self._handler.reply_not_judged(
+                start.id,
+                "unreadable",
+                ex.unread
+                if isinstance(ex, UnreadableError)
+                else Unread("stream_malformed"),
+            )
             if not self._sent or self._aborted:
                 raise
             await self._fail(

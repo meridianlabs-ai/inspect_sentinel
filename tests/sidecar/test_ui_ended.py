@@ -173,8 +173,8 @@ def test_an_evals_call_is_listed_by_its_sample_and_never_its_uuid() -> None:
         (None, "provider_error", False, (None, "provider_error", None)),
         (None, "completed", False, (None, "completed", None)),
         # only ever the server's own words for it
-        (None, NAME, False, (None, "other", None)),
-        (None, None, False, (None, "other", None)),
+        (None, NAME, False, (None, "other", "errors")),
+        (None, None, False, (None, "other", "errors")),
         (NAME, None, False, (None, "other", None)),
     ],
 )

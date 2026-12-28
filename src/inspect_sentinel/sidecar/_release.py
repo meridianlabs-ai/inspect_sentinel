@@ -64,7 +64,9 @@ class EventReader:
         try:
             return self._decoder.decode(data, final=final)
         except UnicodeDecodeError as ex:
-            raise UnreadableError("The reply stream is not UTF-8.") from ex
+            raise UnreadableError(
+                "The reply stream is not UTF-8.", code="stream_malformed"
+            ) from ex
 
     def _fold(self, lines: list[tuple[str, str]]) -> list[StreamEvent]:
         # as `written_events` does
@@ -321,7 +323,9 @@ class ClientCheck:
                     self._take(copy.deepcopy(event.data))
         except Exception as ex:
             # the accumulators raise errors of many kinds on events out of order
-            raise UnreadableError("The reply stream doesn't hold together.") from ex
+            raise UnreadableError(
+                "The reply stream doesn't hold together.", code="stream_malformed"
+            ) from ex
 
     def _take(self, data: dict[str, Any]) -> None:
         if self._format == "openai-chat":

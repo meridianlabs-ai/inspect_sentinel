@@ -754,9 +754,9 @@ class _SlowOnAnError(RecordingHandler):
         self.told.append("shown the error")
         return answer
 
-    async def reply_not_judged(self, id: str, reason: Any) -> None:
+    async def reply_not_judged(self, id: str, reason: Any, unread: Any = None) -> None:
         self.told.append(f"not judged: {reason}")
-        await super().reply_not_judged(id, reason)
+        await super().reply_not_judged(id, reason, unread)
 
     async def error_body(self, id: str, body: bytes) -> None:
         self.told.append("the error's body")
