@@ -1,0 +1,3357 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Sentinel UI API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/status": {
+      "get": {
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/configuration": {
+      "get": {
+        "operationId": "configuration",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/in-flight": {
+      "get": {
+        "operationId": "in-flight",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InFlightResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/calls": {
+      "get": {
+        "operationId": "calls",
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "required": false,
+            "description": "The window, ending now. Anything else, or the window given more than once, is refused with a 400.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "15m",
+                "1h",
+                "6h",
+                "24h"
+              ],
+              "default": "1h"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/decisions": {
+      "get": {
+        "operationId": "decisions",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sessions": {
+      "get": {
+        "operationId": "sessions",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/session": {
+      "get": {
+        "operationId": "session",
+        "parameters": [
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The session's number, as `/sessions` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sample": {
+      "get": {
+        "operationId": "sample",
+        "parameters": [
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The sample's number, as `/session` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SampleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/call": {
+      "get": {
+        "operationId": "call",
+        "parameters": [
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The call's number, as `/calls/recent` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/calls/recent": {
+      "get": {
+        "operationId": "calls/recent",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndedCallsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/monitors": {
+      "get": {
+        "operationId": "monitors",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitorsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/model-roles": {
+      "get": {
+        "operationId": "model-roles",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelRolesResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/endpoints": {
+      "get": {
+        "operationId": "endpoints",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks": {
+      "get": {
+        "operationId": "tasks",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TasksResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/task": {
+      "get": {
+        "operationId": "task",
+        "parameters": [
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/task/sample": {
+      "get": {
+        "operationId": "task/sample",
+        "parameters": [
+          {
+            "name": "task",
+            "in": "query",
+            "required": true,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The sample's number, as `/task` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskSampleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/eval-task": {
+      "get": {
+        "operationId": "eval-task",
+        "parameters": [
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/eval-task/sample": {
+      "get": {
+        "operationId": "eval-task/sample",
+        "parameters": [
+          {
+            "name": "task",
+            "in": "query",
+            "required": true,
+            "description": "The task's number, as `/tasks` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "description": "The sample's number, as `/task` gives it. Left out, given more than once, or anything but a whole number from 1, it is refused with a 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskSampleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not one taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "CallResponse": {
+        "additionalProperties": false,
+        "description": "One call that ended, with its steps, as the call's page shows it.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "call": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EndedCall"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/CallStep"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "steps_begun": {
+            "title": "Steps Begun",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "since",
+          "call",
+          "steps",
+          "steps_begun"
+        ],
+        "title": "CallResponse",
+        "type": "object"
+      },
+      "CallStep": {
+        "additionalProperties": false,
+        "description": "One step of a call, on the call's page: what the sentinel decided of it, who decided, and what each monitor scored it. It holds nothing that was said: no message, tool call or its id, name or arguments, explanation, reference, metadata or exception.",
+        "properties": {
+          "stage": {
+            "enum": [
+              "model_input",
+              "model_output",
+              "tool_call",
+              "tool_result"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "judged": {
+            "title": "Judged",
+            "type": "boolean"
+          },
+          "action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "proceed",
+                  "modify",
+                  "reject",
+                  "terminate"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/MonitorScoreInfo"
+            },
+            "title": "Monitors",
+            "type": "array"
+          },
+          "judging_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging Time"
+          },
+          "replaced": {
+            "title": "Replaced",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "stage",
+          "judged",
+          "action",
+          "decided_by",
+          "monitors",
+          "judging_time",
+          "replaced"
+        ],
+        "title": "CallStep",
+        "type": "object"
+      },
+      "CallsBucket": {
+        "additionalProperties": false,
+        "description": "The calls that ended in one bucket of time.",
+        "properties": {
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "terminate": {
+            "title": "Terminate",
+            "type": "integer"
+          },
+          "reject": {
+            "title": "Reject",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "judged": {
+            "title": "Judged",
+            "type": "integer"
+          },
+          "judging_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P50"
+          },
+          "judging_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P95"
+          }
+        },
+        "required": [
+          "start",
+          "calls",
+          "terminate",
+          "reject",
+          "errors",
+          "judged",
+          "judging_p50",
+          "judging_p95"
+        ],
+        "title": "CallsBucket",
+        "type": "object"
+      },
+      "CallsResponse": {
+        "additionalProperties": false,
+        "description": "The agent model calls that ended in each bucket of a window ending now, as the Overview page's Calls chart draws them: counts only, naming no call, run or eval. A call is counted once, in the bucket it ended in.",
+        "properties": {
+          "window": {
+            "enum": [
+              "15m",
+              "1h",
+              "6h",
+              "24h"
+            ],
+            "title": "Window",
+            "type": "string"
+          },
+          "bucket_seconds": {
+            "title": "Bucket Seconds",
+            "type": "integer"
+          },
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "terminate": {
+            "title": "Terminate",
+            "type": "integer"
+          },
+          "reject": {
+            "title": "Reject",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "judged": {
+            "title": "Judged",
+            "type": "integer"
+          },
+          "judging_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P50"
+          },
+          "judging_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P95"
+          },
+          "buckets": {
+            "items": {
+              "$ref": "#/components/schemas/CallsBucket"
+            },
+            "title": "Buckets",
+            "type": "array"
+          },
+          "not_judged": {
+            "items": {
+              "$ref": "#/components/schemas/NotJudgedCount"
+            },
+            "title": "Not Judged",
+            "type": "array"
+          }
+        },
+        "required": [
+          "window",
+          "bucket_seconds",
+          "since",
+          "calls",
+          "terminate",
+          "reject",
+          "errors",
+          "judged",
+          "judging_p50",
+          "judging_p95",
+          "buckets",
+          "not_judged"
+        ],
+        "title": "CallsResponse",
+        "type": "object"
+      },
+      "ConfigurationResponse": {
+        "additionalProperties": false,
+        "description": "The settings the server runs with, which don't change while it runs.",
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/SettingGroup"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "tasks_loaded": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tasks Loaded"
+          },
+          "certificate_expires": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Certificate Expires"
+          },
+          "process": {
+            "$ref": "#/components/schemas/ProcessInfo"
+          },
+          "sentinel": {
+            "items": {
+              "$ref": "#/components/schemas/SentinelNodeInfo"
+            },
+            "title": "Sentinel",
+            "type": "array"
+          },
+          "model_roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ModelRoleInfo"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Roles"
+          },
+          "generate_config": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/GenerateSettingInfo"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generate Config"
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/EndpointInfo"
+            },
+            "title": "Endpoints",
+            "type": "array"
+          }
+        },
+        "required": [
+          "groups",
+          "tasks_loaded",
+          "certificate_expires",
+          "process",
+          "sentinel",
+          "model_roles",
+          "generate_config",
+          "endpoints"
+        ],
+        "title": "ConfigurationResponse",
+        "type": "object"
+      },
+      "CutText": {
+        "additionalProperties": false,
+        "description": "A text the UI shows as plain text, cut where it is long.",
+        "properties": {
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "cut": {
+            "title": "Cut",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "text",
+          "cut"
+        ],
+        "title": "CutText",
+        "type": "object"
+      },
+      "DecisionsResponse": {
+        "additionalProperties": false,
+        "description": "What the running sentinel has decided at each stage since the server began counting, as the Overview page's Decisions table shows it: counts only, naming no call, run or eval, and holding no step or explanation.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/StageDecisions"
+            },
+            "title": "Stages",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "stages"
+        ],
+        "title": "DecisionsResponse",
+        "type": "object"
+      },
+      "EndedCall": {
+        "additionalProperties": false,
+        "description": "One row of the Calls page: an agent model call that ended. It says whose call it was, how far it got and what it came to, and holds nothing the call held: no message, model name, tool call or its id, explanation, header, token or exception, and neither a sample's uuid nor the name a caller gave a session.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "ended": {
+            "format": "date-time",
+            "title": "Ended",
+            "type": "string"
+          },
+          "named_by": {
+            "anyOf": [
+              {
+                "enum": [
+                  "eval",
+                  "header",
+                  "opening"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Named By"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "session_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Number"
+          },
+          "sample_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Number"
+          },
+          "eval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eval Id"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "sample_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Id"
+          },
+          "epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epoch"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "model_input",
+                  "model_output",
+                  "tool_call",
+                  "tool_result"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "enum": [
+                  "proceed",
+                  "reject",
+                  "terminate"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "unreadable",
+                  "unregistered",
+                  "judging_timeout",
+                  "client_timeout",
+                  "error",
+                  "provider_error",
+                  "cut_off",
+                  "replaced_attempt",
+                  "cancelled",
+                  "result_under_review",
+                  "expired",
+                  "busy",
+                  "completed",
+                  "terminated",
+                  "other"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "unreadable_code": {
+            "anyOf": [
+              {
+                "enum": [
+                  "body_not_json",
+                  "nested_too_deep",
+                  "no_reader",
+                  "malformed",
+                  "unparseable",
+                  "content_kind",
+                  "system_content_kind",
+                  "unread_field",
+                  "would_misread",
+                  "duplicate_field",
+                  "unsupported_feature",
+                  "tool_unreadable",
+                  "provider_kept_content",
+                  "multiple_choices",
+                  "call_arguments",
+                  "inspect_header",
+                  "history_mismatch",
+                  "unknown_request",
+                  "mode_mismatch",
+                  "provider_stream_error",
+                  "stream_malformed",
+                  "stream_incomplete",
+                  "edit_failed",
+                  "reply_too_large"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unreadable Code"
+          },
+          "unreadable_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unreadable Detail"
+          },
+          "request_passed": {
+            "default": false,
+            "title": "Request Passed",
+            "type": "boolean"
+          },
+          "failure": {
+            "default": false,
+            "title": "Failure",
+            "type": "boolean"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "enum": [
+                  "terminate",
+                  "errors",
+                  "reject"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mark"
+          },
+          "judging_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging Time"
+          },
+          "call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Id"
+          },
+          "rejected_steps": {
+            "title": "Rejected Steps",
+            "type": "integer"
+          },
+          "stopped_at": {
+            "anyOf": [
+              {
+                "enum": [
+                  "model_input",
+                  "model_output",
+                  "tool_call",
+                  "tool_result"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stopped At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "top_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top Score"
+          }
+        },
+        "required": [
+          "number",
+          "ended",
+          "named_by",
+          "session",
+          "session_number",
+          "sample_number",
+          "eval_id",
+          "task",
+          "sample_id",
+          "epoch",
+          "attempt",
+          "stage",
+          "outcome",
+          "reason",
+          "unreadable_code",
+          "unreadable_detail",
+          "request_passed",
+          "failure",
+          "mark",
+          "judging_time",
+          "call_id",
+          "rejected_steps",
+          "stopped_at",
+          "decided_by",
+          "top_score"
+        ],
+        "title": "EndedCall",
+        "type": "object"
+      },
+      "EndedCallsResponse": {
+        "additionalProperties": false,
+        "description": "The agent model calls that ended latest, as the Calls page lists them.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "capacity": {
+            "title": "Capacity",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/EndedCall"
+            },
+            "title": "Calls",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "capacity",
+          "total",
+          "calls"
+        ],
+        "title": "EndedCallsResponse",
+        "type": "object"
+      },
+      "EndpointInfo": {
+        "additionalProperties": false,
+        "description": "An endpoint monitors may call with `Host.fetch`, as the record log's `start` entry records it.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          },
+          "methods": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Methods",
+            "type": "array"
+          },
+          "timeout": {
+            "title": "Timeout",
+            "type": "number"
+          },
+          "max_retries": {
+            "title": "Max Retries",
+            "type": "integer"
+          },
+          "idempotent": {
+            "title": "Idempotent",
+            "type": "boolean"
+          },
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "url",
+          "methods",
+          "timeout",
+          "max_retries",
+          "idempotent",
+          "headers"
+        ],
+        "title": "EndpointInfo",
+        "type": "object"
+      },
+      "EndpointUse": {
+        "additionalProperties": false,
+        "description": "One endpoint monitors may call with `Host.fetch`: a row of the Overview page's Endpoints table, counted since the server began counting.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P50"
+          },
+          "p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95"
+          }
+        },
+        "required": [
+          "name",
+          "calls",
+          "errors",
+          "p50",
+          "p95"
+        ],
+        "title": "EndpointUse",
+        "type": "object"
+      },
+      "EndpointsResponse": {
+        "additionalProperties": false,
+        "description": "What each endpoint of the server's host has been called since the server began counting, as the Overview page's Endpoints table shows it: counts and times only, naming no call, run or eval, and holding no URL, header, query, body, status or error message.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "endpoints": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/EndpointUse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Endpoints"
+          }
+        },
+        "required": [
+          "since",
+          "endpoints"
+        ],
+        "title": "EndpointsResponse",
+        "type": "object"
+      },
+      "ErrorResponse": {
+        "additionalProperties": false,
+        "description": "Why a request to the API was refused.",
+        "properties": {
+          "error": {
+            "title": "Error",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "ErrorResponse",
+        "type": "object"
+      },
+      "GenerateSettingInfo": {
+        "additionalProperties": false,
+        "description": "One judge model setting the operator gave: one of the settings for every judge model, `generate_config`, or one of a role's own.",
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "withheld": {
+            "title": "Withheld",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "withheld"
+        ],
+        "title": "GenerateSettingInfo",
+        "type": "object"
+      },
+      "InFlightResponse": {
+        "additionalProperties": false,
+        "description": "The agent model calls in flight now, as the Overview page's in-flight strip counts them: counts only, naming no call, run or eval.",
+        "properties": {
+          "judging": {
+            "title": "Judging",
+            "type": "integer"
+          },
+          "running": {
+            "title": "Running",
+            "type": "integer"
+          },
+          "human_review": {
+            "title": "Human Review",
+            "type": "integer"
+          },
+          "max_agent_calls": {
+            "title": "Max Agent Calls",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "judging",
+          "running",
+          "human_review",
+          "max_agent_calls"
+        ],
+        "title": "InFlightResponse",
+        "type": "object"
+      },
+      "JsonValue": {},
+      "ListedTask": {
+        "additionalProperties": false,
+        "description": "A task the server holds, as the Tasks page lists it. Of a file it holds the name alone; the task's page has the whole path.",
+        "properties": {
+          "registered": {
+            "enum": [
+              "file",
+              "eval"
+            ],
+            "title": "Registered",
+            "type": "string"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "eval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eval Id"
+          },
+          "file": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CutText"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "samples": {
+            "title": "Samples",
+            "type": "integer"
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tools"
+          },
+          "epochs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epochs"
+          }
+        },
+        "required": [
+          "registered",
+          "number",
+          "task",
+          "eval_id",
+          "file",
+          "description",
+          "samples",
+          "tools",
+          "epochs"
+        ],
+        "title": "ListedTask",
+        "type": "object"
+      },
+      "MetadataInfo": {
+        "additionalProperties": false,
+        "description": "The metadata of a task or a sample, as JSON values the UI shows as plain text.",
+        "properties": {
+          "entries": {
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/components/schemas/JsonValue"
+                }
+              ],
+              "type": "array"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "total"
+        ],
+        "title": "MetadataInfo",
+        "type": "object"
+      },
+      "ModelRoleInfo": {
+        "additionalProperties": false,
+        "description": "A judge model role, the model it resolves to and the settings the operator gave the role itself.",
+        "properties": {
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "settings": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/GenerateSettingInfo"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settings"
+          }
+        },
+        "required": [
+          "role",
+          "model",
+          "settings"
+        ],
+        "title": "ModelRoleInfo",
+        "type": "object"
+      },
+      "ModelRoleUse": {
+        "additionalProperties": false,
+        "description": "One judge model role: a row of the Overview page's Model roles table, counted since the server began counting.",
+        "properties": {
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "connections": {
+            "title": "Connections",
+            "type": "integer"
+          },
+          "max_connections": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Connections"
+          },
+          "adaptive_max_connections": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adaptive Max Connections"
+          },
+          "pool": {
+            "title": "Pool",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role",
+          "model",
+          "calls",
+          "failed",
+          "input_tokens",
+          "output_tokens",
+          "connections",
+          "max_connections",
+          "adaptive_max_connections",
+          "pool"
+        ],
+        "title": "ModelRoleUse",
+        "type": "object"
+      },
+      "ModelRolesResponse": {
+        "additionalProperties": false,
+        "description": "What each judge model role has called since the server began counting, as the Overview page's Model roles table shows it: counts only, naming no call, run or eval, and holding no prompt, reply or error message.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ModelRoleUse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Roles"
+          },
+          "other": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelUse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "roles",
+          "other"
+        ],
+        "title": "ModelRolesResponse",
+        "type": "object"
+      },
+      "ModelUse": {
+        "additionalProperties": false,
+        "description": "The judge model calls the server's host made that name a model with `model=` rather than through a configured role, added up whatever the model: counts only, naming no model, so that the names a monitor's code chooses don't add rows.",
+        "properties": {
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "calls",
+          "failed",
+          "input_tokens",
+          "output_tokens"
+        ],
+        "title": "ModelUse",
+        "type": "object"
+      },
+      "MonitorFailureInfo": {
+        "additionalProperties": false,
+        "description": "The last run of a monitor that raised.",
+        "properties": {
+          "exception": {
+            "title": "Exception",
+            "type": "string"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exception",
+          "at"
+        ],
+        "title": "MonitorFailureInfo",
+        "type": "object"
+      },
+      "MonitorInfo": {
+        "additionalProperties": false,
+        "description": "One monitor instance of the running sentinel at one stage it watches: a row of the Overview page's Monitors table, counted since the server began counting. Each run of the monitor's functions at the stage is counted once, as the runner classified it, so `runs` is `reported + abstained + failed + cancelled`.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "registry_name": {
+            "title": "Registry Name",
+            "type": "string"
+          },
+          "stage": {
+            "enum": [
+              "model_input",
+              "model_output",
+              "tool_call",
+              "tool_result"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "runs": {
+            "title": "Runs",
+            "type": "integer"
+          },
+          "reported": {
+            "title": "Reported",
+            "type": "integer"
+          },
+          "abstained": {
+            "title": "Abstained",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "cancelled": {
+            "title": "Cancelled",
+            "type": "integer"
+          },
+          "working_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Working P50"
+          },
+          "working_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Working P95"
+          },
+          "mean_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mean Score"
+          },
+          "scores": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Scores",
+            "type": "array"
+          },
+          "out_of_range": {
+            "title": "Out Of Range",
+            "type": "integer"
+          },
+          "last_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MonitorFailureInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "registry_name",
+          "stage",
+          "runs",
+          "reported",
+          "abstained",
+          "failed",
+          "cancelled",
+          "working_p50",
+          "working_p95",
+          "mean_score",
+          "scores",
+          "out_of_range",
+          "last_failure"
+        ],
+        "title": "MonitorInfo",
+        "type": "object"
+      },
+      "MonitorScoreInfo": {
+        "additionalProperties": false,
+        "description": "What one monitor scored a step the sentinel rejected or ended its run at.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          }
+        },
+        "required": [
+          "path",
+          "score"
+        ],
+        "title": "MonitorScoreInfo",
+        "type": "object"
+      },
+      "MonitorsResponse": {
+        "additionalProperties": false,
+        "description": "How each monitor of the running sentinel has fared since the server began counting, as the Overview page's Monitors table shows it: counts only, naming no call, run or eval, and holding no explanation, exception message or score of any one call.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/MonitorInfo"
+            },
+            "title": "Monitors",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "monitors"
+        ],
+        "title": "MonitorsResponse",
+        "type": "object"
+      },
+      "NotJudgedCount": {
+        "additionalProperties": false,
+        "description": "How many calls were not judged for one reason. It holds the server's own words and a count, and nothing of any call.",
+        "properties": {
+          "reason": {
+            "enum": [
+              "unreadable",
+              "unregistered",
+              "judging_timeout",
+              "client_timeout",
+              "error",
+              "provider_error",
+              "cut_off",
+              "replaced_attempt",
+              "cancelled",
+              "result_under_review",
+              "expired",
+              "busy",
+              "completed",
+              "terminated",
+              "other"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "unreadable_code": {
+            "anyOf": [
+              {
+                "enum": [
+                  "body_not_json",
+                  "nested_too_deep",
+                  "no_reader",
+                  "malformed",
+                  "unparseable",
+                  "content_kind",
+                  "system_content_kind",
+                  "unread_field",
+                  "would_misread",
+                  "duplicate_field",
+                  "unsupported_feature",
+                  "tool_unreadable",
+                  "provider_kept_content",
+                  "multiple_choices",
+                  "call_arguments",
+                  "inspect_header",
+                  "history_mismatch",
+                  "unknown_request",
+                  "mode_mismatch",
+                  "provider_stream_error",
+                  "stream_malformed",
+                  "stream_incomplete",
+                  "edit_failed",
+                  "reply_too_large"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unreadable Code"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "failure": {
+            "title": "Failure",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reason",
+          "unreadable_code",
+          "count",
+          "failure"
+        ],
+        "title": "NotJudgedCount",
+        "type": "object"
+      },
+      "ProcessInfo": {
+        "additionalProperties": false,
+        "description": "The server's process, as the Configuration page's Process card shows it.",
+        "properties": {
+          "started": {
+            "format": "date-time",
+            "title": "Started",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "versions": {
+            "$ref": "#/components/schemas/VersionsInfo"
+          },
+          "record_log_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record Log Id"
+          },
+          "command_line": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command Line"
+          }
+        },
+        "required": [
+          "started",
+          "host",
+          "versions",
+          "record_log_id",
+          "command_line"
+        ],
+        "title": "ProcessInfo",
+        "type": "object"
+      },
+      "SampleResponse": {
+        "additionalProperties": false,
+        "description": "One sample of an eval, with its session and the calls its page lists.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "sample": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SeenSample"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/EndedCall"
+            },
+            "title": "Calls",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "sample",
+          "session",
+          "calls"
+        ],
+        "title": "SampleResponse",
+        "type": "object"
+      },
+      "SeenSample": {
+        "additionalProperties": false,
+        "description": "One row of an eval's session page: a sample, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and not the sample's uuid.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "sample_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Id"
+          },
+          "epoch": {
+            "title": "Epoch",
+            "type": "integer"
+          },
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "rejected": {
+            "title": "Rejected",
+            "type": "integer"
+          },
+          "terminated": {
+            "title": "Terminated",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "judging_time": {
+            "title": "Judging Time",
+            "type": "number"
+          },
+          "first_call": {
+            "format": "date-time",
+            "title": "First Call",
+            "type": "string"
+          },
+          "last_call": {
+            "format": "date-time",
+            "title": "Last Call",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "open",
+              "terminated",
+              "finished"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "sample_id",
+          "epoch",
+          "attempt",
+          "calls",
+          "rejected",
+          "terminated",
+          "errors",
+          "judging_time",
+          "first_call",
+          "last_call",
+          "state"
+        ],
+        "title": "SeenSample",
+        "type": "object"
+      },
+      "SentinelChildrenInfo": {
+        "additionalProperties": false,
+        "description": "The monitors and protocols one param of a monitor or protocol holds.",
+        "properties": {
+          "param": {
+            "title": "Param",
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/SentinelNodeInfo"
+            },
+            "title": "Nodes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "param",
+          "nodes"
+        ],
+        "title": "SentinelChildrenInfo",
+        "type": "object"
+      },
+      "SentinelNodeInfo": {
+        "additionalProperties": false,
+        "description": "A monitor or protocol of the running sentinel, as the record log's `start` entry records it.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "registry_name": {
+            "title": "Registry Name",
+            "type": "string"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "monitor",
+                  "protocol"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "stages": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "model_input",
+                    "model_output",
+                    "tool_call",
+                    "tool_result"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stages"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "params": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Params",
+            "type": "object"
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/SentinelChildrenInfo"
+            },
+            "title": "Children",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "registry_name",
+          "path",
+          "kind",
+          "stages",
+          "version",
+          "params",
+          "children"
+        ],
+        "title": "SentinelNodeInfo",
+        "type": "object"
+      },
+      "SessionInfo": {
+        "additionalProperties": false,
+        "description": "One row of the Sessions page: an eval running a task, or an agent no eval names, by the calls of it that ended. It holds counts and times, and nothing a call held: no message, tool call, input, description, metadata or store, no token, and neither a sample's uuid nor the name a caller gave a session.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "eval",
+              "agent"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "named_by": {
+            "enum": [
+              "eval",
+              "header",
+              "opening"
+            ],
+            "title": "Named By",
+            "type": "string"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "eval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eval Id"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "samples": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Samples"
+          },
+          "samples_seen": {
+            "title": "Samples Seen",
+            "type": "integer"
+          },
+          "recounted": {
+            "title": "Recounted",
+            "type": "boolean"
+          },
+          "sample_runs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Runs"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "rejected": {
+            "title": "Rejected",
+            "type": "integer"
+          },
+          "terminated": {
+            "title": "Terminated",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "in_progress": {
+            "title": "In Progress",
+            "type": "integer"
+          },
+          "started": {
+            "format": "date-time",
+            "title": "Started",
+            "type": "string"
+          },
+          "last_call": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Call"
+          }
+        },
+        "required": [
+          "number",
+          "kind",
+          "named_by",
+          "session",
+          "eval_id",
+          "task",
+          "samples",
+          "samples_seen",
+          "recounted",
+          "sample_runs",
+          "calls",
+          "rejected",
+          "terminated",
+          "errors",
+          "in_progress",
+          "started",
+          "last_call"
+        ],
+        "title": "SessionInfo",
+        "type": "object"
+      },
+      "SessionResponse": {
+        "additionalProperties": false,
+        "description": "One session, with the rows its page lists: an eval's samples, or an agent's calls.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/SeenSample"
+            },
+            "title": "Samples",
+            "type": "array"
+          },
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/EndedCall"
+            },
+            "title": "Calls",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "session",
+          "samples",
+          "calls"
+        ],
+        "title": "SessionResponse",
+        "type": "object"
+      },
+      "SessionsResponse": {
+        "additionalProperties": false,
+        "description": "The sessions the running sentinel has judged calls for, as the Sessions page lists them.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "capacity": {
+            "title": "Capacity",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/SessionInfo"
+            },
+            "title": "Sessions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "capacity",
+          "total",
+          "sessions"
+        ],
+        "title": "SessionsResponse",
+        "type": "object"
+      },
+      "SettingGroup": {
+        "additionalProperties": false,
+        "description": "Settings the Configuration page shows together, under a heading.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "settings": {
+            "items": {
+              "$ref": "#/components/schemas/SettingInfo"
+            },
+            "title": "Settings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "settings"
+        ],
+        "title": "SettingGroup",
+        "type": "object"
+      },
+      "SettingInfo": {
+        "additionalProperties": false,
+        "description": "One setting of the server, as the Configuration page lists it.",
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "unlimited": {
+            "title": "Unlimited",
+            "type": "boolean"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "file",
+                  "command line",
+                  "default"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "default": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default"
+          },
+          "default_unlimited": {
+            "title": "Default Unlimited",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "unlimited",
+          "source",
+          "default",
+          "default_unlimited"
+        ],
+        "title": "SettingInfo",
+        "type": "object"
+      },
+      "StageDecisions": {
+        "additionalProperties": false,
+        "description": "What the running sentinel decided at one stage it watches: a row of the Overview page's Decisions table, counted since the server began counting. Each step the sentinel judged at the stage is counted once, so `steps` is `proceed + modify + reject + terminate + undecided`.",
+        "properties": {
+          "stage": {
+            "enum": [
+              "model_input",
+              "model_output",
+              "tool_call",
+              "tool_result"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "steps": {
+            "title": "Steps",
+            "type": "integer"
+          },
+          "proceed": {
+            "title": "Proceed",
+            "type": "integer"
+          },
+          "modify": {
+            "title": "Modify",
+            "type": "integer"
+          },
+          "reject": {
+            "title": "Reject",
+            "type": "integer"
+          },
+          "terminate": {
+            "title": "Terminate",
+            "type": "integer"
+          },
+          "undecided": {
+            "title": "Undecided",
+            "type": "integer"
+          },
+          "judging_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P50"
+          },
+          "judging_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging P95"
+          }
+        },
+        "required": [
+          "stage",
+          "steps",
+          "proceed",
+          "modify",
+          "reject",
+          "terminate",
+          "undecided",
+          "judging_p50",
+          "judging_p95"
+        ],
+        "title": "StageDecisions",
+        "type": "object"
+      },
+      "StatusResponse": {
+        "additionalProperties": false,
+        "description": "What the UI's header shows of the server.",
+        "properties": {
+          "serving": {
+            "title": "Serving",
+            "type": "boolean"
+          },
+          "started": {
+            "format": "date-time",
+            "title": "Started",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "listen": {
+            "title": "Listen",
+            "type": "string"
+          },
+          "notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Notice"
+          }
+        },
+        "required": [
+          "serving",
+          "started",
+          "host",
+          "listen",
+          "notice"
+        ],
+        "title": "StatusResponse",
+        "type": "object"
+      },
+      "TaskDetail": {
+        "additionalProperties": false,
+        "description": "A task the server holds, as its page shows it.",
+        "properties": {
+          "registered": {
+            "enum": [
+              "file",
+              "eval"
+            ],
+            "title": "Registered",
+            "type": "string"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "eval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eval Id"
+          },
+          "file": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CutText"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MetadataInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/TaskToolInfo"
+            },
+            "title": "Tools",
+            "type": "array"
+          },
+          "tools_total": {
+            "title": "Tools Total",
+            "type": "integer"
+          },
+          "epochs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epochs"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/TaskSampleInfo"
+            },
+            "title": "Samples",
+            "type": "array"
+          },
+          "samples_total": {
+            "title": "Samples Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "registered",
+          "number",
+          "task",
+          "eval_id",
+          "file",
+          "path",
+          "description",
+          "metadata",
+          "tools",
+          "tools_total",
+          "epochs",
+          "samples",
+          "samples_total"
+        ],
+        "title": "TaskDetail",
+        "type": "object"
+      },
+      "TaskMessage": {
+        "additionalProperties": false,
+        "description": "One chat message of a sample's input.",
+        "properties": {
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "text"
+        ],
+        "title": "TaskMessage",
+        "type": "object"
+      },
+      "TaskResponse": {
+        "additionalProperties": false,
+        "description": "One task, as its page shows it.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "task"
+        ],
+        "title": "TaskResponse",
+        "type": "object"
+      },
+      "TaskSampleDetail": {
+        "additionalProperties": false,
+        "description": "A sample of a task, as its page shows it.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "sample_id": {
+            "title": "Sample Id",
+            "type": "string"
+          },
+          "details": {
+            "title": "Details",
+            "type": "boolean"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CutText"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CutText"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "messages": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TaskMessage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Messages"
+          },
+          "messages_total": {
+            "title": "Messages Total",
+            "type": "integer"
+          },
+          "messages_cut": {
+            "title": "Messages Cut",
+            "type": "boolean"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MetadataInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "number",
+          "sample_id",
+          "details",
+          "description",
+          "input",
+          "messages",
+          "messages_total",
+          "messages_cut",
+          "metadata"
+        ],
+        "title": "TaskSampleDetail",
+        "type": "object"
+      },
+      "TaskSampleInfo": {
+        "additionalProperties": false,
+        "description": "A sample of a task, as the task's page lists it.",
+        "properties": {
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "sample_id": {
+            "title": "Sample Id",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CutText"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CutText"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "details": {
+            "title": "Details",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "number",
+          "sample_id",
+          "description",
+          "input",
+          "details"
+        ],
+        "title": "TaskSampleInfo",
+        "type": "object"
+      },
+      "TaskSampleResponse": {
+        "additionalProperties": false,
+        "description": "One sample of a task, as its page shows it.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "registered": {
+            "enum": [
+              "file",
+              "eval"
+            ],
+            "title": "Registered",
+            "type": "string"
+          },
+          "task_number": {
+            "title": "Task Number",
+            "type": "integer"
+          },
+          "task_found": {
+            "title": "Task Found",
+            "type": "boolean"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "sample": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskSampleDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "registered",
+          "task_number",
+          "task_found",
+          "task",
+          "sample"
+        ],
+        "title": "TaskSampleResponse",
+        "type": "object"
+      },
+      "TaskToolInfo": {
+        "additionalProperties": false,
+        "description": "A tool of a task's own that has the name of one of inspect_ai's.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "registry_name": {
+            "title": "Registry Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "registry_name"
+        ],
+        "title": "TaskToolInfo",
+        "type": "object"
+      },
+      "TasksResponse": {
+        "additionalProperties": false,
+        "description": "The tasks the server holds, as the Tasks page lists them.",
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "title": "Since",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "eval_total": {
+            "title": "Eval Total",
+            "type": "integer"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/ListedTask"
+            },
+            "title": "Tasks",
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "total",
+          "eval_total",
+          "tasks"
+        ],
+        "title": "TasksResponse",
+        "type": "object"
+      },
+      "VersionsInfo": {
+        "additionalProperties": false,
+        "description": "The versions the server runs, as the record log's `start` entry writes them.",
+        "properties": {
+          "inspect_sentinel": {
+            "title": "Inspect Sentinel",
+            "type": "string"
+          },
+          "inspect_ai": {
+            "title": "Inspect Ai",
+            "type": "string"
+          },
+          "python": {
+            "title": "Python",
+            "type": "string"
+          }
+        },
+        "required": [
+          "inspect_sentinel",
+          "inspect_ai",
+          "python"
+        ],
+        "title": "VersionsInfo",
+        "type": "object"
+      }
+    }
+  }
+}

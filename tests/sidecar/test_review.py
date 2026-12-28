@@ -69,12 +69,15 @@ from inspect_sentinel.sidecar._json_rpc import (
     UNKNOWN_QUESTION,
     UNLOGGED,
 )
+from inspect_sentinel.sidecar._load import TRIES_SHARING_A_PLACE
 from inspect_sentinel.sidecar._proxy_endpoint import PATH as PROXY_PATH
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
 from inspect_sentinel.sidecar._record_log import RecordLogError, StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import ERROR_BODY_BYTES
 from inspect_sentinel.sidecar._review import UnknownQuestionError
 from inspect_sentinel.sidecar._state import ListRecorder, MemoryState
+from inspect_sentinel.sidecar._ui_ended import EndedCalls
+from inspect_sentinel.sidecar._ui_runs import SeenSamples
 from inspect_sentinel.sidecar._wire import Format, UnreadableError
 from tests.sidecar._traffic import (
     JSON,
@@ -1515,6 +1518,8 @@ def _cached(
     city: str = "Oslo",
     schema: str = "Where to look.",
     result: str = "Rain.",
+    defined: str = "Which day.",
+    named: str = "the caller's own",
 ) -> Request:
     # A request with Anthropic's `cache_control` at each place the Messages API
     # reads it, with the TTL given. The request's own data also has keys named
@@ -1570,6 +1575,40 @@ def _cached(
                     }
                 ],
             },
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "forecast",
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "cache_control": {
+                                            "type": "string",
+                                            "description": defined,
+                                        }
+                                    },
+                                },
+                                "cache_control": control,
+                            },
+                        },
+                    },
+                    # a reference has no definition, so one it is given is
+                    # no place the API reads a cache mark
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_reference",
+                            "name": "weather",
+                            "definition": {"cache_control": named},
+                        },
+                    },
+                ],
+            },
         ],
     }
     return replace(_from_eval(id, "irid-2"), body=json.dumps(body).encode())
@@ -1583,8 +1622,17 @@ def _cached(
         ({"city": "Bergen"}, False),
         ({"schema": "Where not to look."}, False),
         ({"result": "Snow."}, False),
+        ({"defined": "Which week."}, False),
+        ({"named": "another's"}, False),
     ],
-    ids=["cache ttl", "call input", "tool schema", "tool result"],
+    ids=[
+        "cache ttl",
+        "call input",
+        "tool schema",
+        "tool result",
+        "defined tool",
+        "named tool",
+    ],
 )
 async def test_a_later_try_may_change_its_cache_ttl_and_nothing_the_model_reads(
     later: dict[str, Any], same: bool
@@ -3352,6 +3400,128 @@ async def test_ending_the_sample_closes_its_calls_and_their_questions() -> None:
         assert (review["resolution"], review["cause"]) == ("cancelled", "completed")
 
 
+async def _sample_result(
+    client: httpx.AsyncClient, close_attempt: str | None = None
+) -> dict[str, Any]:
+    # `sample_result`, closing `close_attempt` as the eval does when it scores
+    # the attempt for the last time
+    eval = eval_call("sample_result")
+    closes = (
+        {}
+        if close_attempt is None
+        else {
+            "close_attempt": close_attempt,
+            "close_mac": signed(
+                TOKEN,
+                [
+                    "sample_result",
+                    eval["eval_id"],
+                    eval["timestamp"],
+                    "sample_123",
+                    close_attempt,
+                ],
+            ),
+        }
+    )
+    answered = await _call(
+        client, "sample_result", eval | {"sample_uuid": "sample_123"} | closes
+    )
+    result: dict[str, Any] = answered["result"]
+    return result
+
+
+@pytest.mark.anyio
+async def test_closing_the_attempt_closes_its_questions_and_refuses_a_later_try() -> (
+    None
+):
+    handler = _reviewed()
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+
+        closed = await _sample_result(client, "attempt_1")
+
+        assert await _list_pending(client) == []
+        late = await _answer(client, question["id"], "approve")
+        assert late["error"]["code"] == UNKNOWN_QUESTION
+        result = await _result(client)
+        # refused as a closed attempt's before it is taken as a try of the
+        # paused call
+        resent = await handler.request(_from_eval("x2"))
+        # final once the judging the close stopped has unwound
+        while not (totals := await _sample_result(client))["final"]:
+            await anyio.sleep(0.01)
+
+    # the stopped judging of the call's reply still ran as the attempt closed
+    assert closed["final"] is False
+    (review,) = result["reviews"]
+    assert (review["resolution"], review["cause"]) == ("cancelled", "completed")
+    assert isinstance(resent, Refuse) and "scored this attempt" in resent.message
+    assert totals["human_reviews"] == {
+        "total": 1,
+        "answered": 0,
+        "timed_out": 0,
+        "cancelled": {"completed": 1},
+    }
+    assert totals["final"] is True
+
+
+@pytest.mark.anyio
+async def test_a_closed_attempts_totals_outlast_its_paused_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A try refused as busy, while the call's other tries took its place, comes
+    # after the try that asked a person, but `request_result` reports the
+    # latter. The totals go on counting it once the sidecar forgets the call.
+    now = _clocks(monkeypatch)
+    handler = _at_requests(max_agent_calls=1, state=MemoryState(expiry=10))
+    entered, resume = 0, anyio.Event()
+    read_opening = _handler.read_opening
+
+    async def delayed_opening(
+        provider: str, body: bytes, format: Format | None = None
+    ) -> list[ChatMessage]:
+        nonlocal entered
+        entered += 1
+        await resume.wait()
+        return await read_opening(provider, body, format)
+
+    async with _serving(handler) as client:
+        # the sample's run is kept from here, so a busy try is counted in it
+        await _paused_question_at_request(handler, client, _from_eval("w", "irid-0"))
+        assert await _cancel(client, "irid-0")
+        monkeypatch.setattr(_handler, "read_opening", delayed_opening)
+        async with anyio.create_task_group() as group:
+            for number in range(TRIES_SHARING_A_PLACE):
+                group.start_soon(handler.request, _from_eval(f"x{number}", "irid-1"))
+            while entered < TRIES_SHARING_A_PLACE:
+                await anyio.sleep(0.01)
+            busy = await handler.request(_from_eval("busy", "irid-1"))
+            assert isinstance(busy, Refuse) and busy.status == 429
+            resume.set()
+        assert len(await _list_pending(client)) == 1
+        assert await _cancel(client, "irid-1")
+
+        # The calls ended at 0, and the sample's run was last read at 6, so a
+        # sweep at 10 forgets the calls and keeps the run.
+        now[0] += 6
+        closed = await _sample_result(client, "attempt_1")
+        # final once the judgings the cancels stopped have unwound
+        while not closed["final"]:
+            await anyio.sleep(0.01)
+            closed = await _sample_result(client)
+        now[0] += 4
+        assert handler.sweep() == (0, 2)
+        after = await _sample_result(client)
+
+    # irid-1 is counted by the try a person was asked about, not the busy one
+    assert closed["steps"]["model_input"] == {
+        "total": 2,
+        "judged": 0,
+        "unjudged": {"cancelled": 2},
+    }
+    assert after == closed
+
+
 @pytest.mark.anyio
 async def test_a_failed_call_closed_with_its_sample_reads_as_decided_with_no_reason() -> (
     None
@@ -3511,6 +3681,28 @@ async def test_a_run_a_sentinel_ends_closes_its_other_calls() -> None:
     assert (result["state"], result["outcome"]) == ("decided", "terminate")
     (review,) = result["reviews"]
     assert (review["resolution"], review["cause"]) == ("cancelled", "terminated")
+
+
+@pytest.mark.anyio
+async def test_closing_an_attempt_a_sentinel_ended_keeps_its_end() -> None:
+    # Inspect closes the attempt at its final scoring, whoever ended it
+    handler = Handler(sequential([ends_at_bergen(), human(stages=["tool_call"])]))
+    async with _serving(handler) as client:
+        await _paused_question(handler, client)
+        assert isinstance(await handler.request(_from_eval("z", "irid-9")), Pass)
+        await handler.reply(reply(message(weather("Bergen", "toolu_9")), id="z"))
+
+        closed = await _sample_result(client, "attempt_1")
+        # final once the judgings the sentinel's end stopped have unwound
+        while not closed["final"]:
+            await anyio.sleep(0.01)
+            closed = await _sample_result(client)
+        result = await _result(client)
+
+    assert closed["outcome"] == "terminate"
+    assert closed["human_reviews"]["cancelled"] == {"terminated": 1}
+    (review,) = result["reviews"]
+    assert review["cause"] == "terminated"
 
 
 @pytest.mark.anyio
@@ -4635,6 +4827,42 @@ async def test_a_sample_ended_while_a_request_is_prepared_asks_no_channel(
 
 
 @pytest.mark.anyio
+async def test_a_try_refused_because_its_attempt_closed_has_one_end_in_the_record_log() -> (
+    None
+):
+    # Two tries of one request arrive together. The second waits on the state
+    # while it is prepared; meanwhile the first asks a person through the
+    # eval, and the eval closes the attempt. The second is then refused as a
+    # closed attempt's, while the first's call is still kept.
+    out = io.StringIO()
+    state = _PausingState("x2", pause_at=1)
+    handler = _at_requests(state=state, record_log=StdoutRecordLog(out))
+    answers: list[Answer] = []
+
+    async def second() -> None:
+        answers.append(await handler.request(_from_eval("x2")))
+
+    async with _serving(handler):
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as group:
+                group.start_soon(second)
+                await state.paused.wait()
+                assert await handler.request(_from_eval("x")) is PENDING
+                await handler.sample_result("sample_123", "eval_789", "attempt_1")
+                state.resume.set()
+
+    [answer] = answers
+    assert isinstance(answer, Refuse)
+    ends = [
+        (e["state"], e.get("reason"))
+        for e in _logged(handler, out)
+        if e["type"] == "end" and e["exchange"] == "x2"
+    ]
+    # the one written as it was refused, as a request no eval names
+    assert ends == [("not_judged", "completed")]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("judging_timeout", "sdk_headers"),
     [(0.5, {}), (None, {"x-stainless-timeout": "0.5"})],
@@ -5465,3 +5693,64 @@ async def test_no_refusal_of_a_judged_reply_is_a_status_an_sdk_retries() -> None
         }
 
     assert statuses <= _NOT_RETRIED_BY_AN_SDK
+
+
+@protocol(portable=False)
+def meanwhile(happens: Any) -> Protocol:
+    """A protocol that runs before `human()`. It waits for `happens`, which is what goes on elsewhere while it judges, then escalates."""
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await happens()
+        return Decision.escalate("checked by a person, after a while")
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ui", [False, True], ids=["no ui", "ui"])
+@pytest.mark.parametrize("ends", ["a person ends it", "its eval ends it"])
+async def test_the_health_ui_changes_nothing_of_a_call_judged_past_its_runs_expiry(
+    monkeypatch: pytest.MonkeyPatch, ui: bool, ends: str
+) -> None:
+    now = _state_clock(monkeypatch)
+    other: dict[str, Any] = {"sample_uuid": "sample_other", "sample_id": "2"}
+    asking: list[httpx.AsyncClient] = []
+
+    async def another_samples_call_ends() -> None:
+        # while the sentinel judges the call, another sample's call comes and
+        # is cut off, after the first sample's run has gone unnamed for its
+        # expiry
+        now[0] = 5.0
+        assert isinstance(
+            await handler.request(_from_eval("other", "irid-other", **other)), Pass
+        )
+        # and the eval asks after the call, which keeps its records
+        await _result(asking[0])
+        now[0] = 11.0
+        await handler.reply_not_judged("other", "cut_off")
+
+    handler = Handler(
+        sequential([meanwhile(another_samples_call_ends), human(stages=["tool_call"])]),
+        state=MemoryState(expiry=10),
+    )
+    if ui:
+        handler.keep_runs(SeenSamples())
+        handler.keep_ended(EndedCalls())
+    async with _serving(handler) as client:
+        asking.append(client)
+        question = await _paused_question(handler, client)
+        if ends == "its eval ends it":
+            # the run is still the handler's, so its eval ends it, and the
+            # question with it
+            assert await handler.end_sample("sample_123", "eval_789") == "ended"
+            assert await _list_pending(client) == []
+        else:
+            await _answer(client, question["id"], "terminate", "Stop here.")
+            assert (await _result(client, until="decided"))["outcome"] == "terminate"
+            # the sample's next request is refused, as the person decided
+            later = await handler.request(_from_eval("y", "irid-2"))
+            # for its run having been ended (400), and not as busy (429)
+            assert isinstance(later, Refuse)
+            assert later.status == 400

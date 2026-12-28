@@ -14,6 +14,7 @@ from .._context import InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._times import Fetched
 from ._host import Abstained, ModelUsed, Record, Stage
+from ._inspect_ai import renamed_anchors
 from ._wire import UnreadableError
 
 INSPECT_CONTEXT = "x-inspect-context"
@@ -69,14 +70,16 @@ def signed_sample(headers: Mapping[str, str]) -> SignedSample | None:
         header = _Header.model_validate_json(value)
     except ValidationError:
         raise UnreadableError(
-            f"The request's {INSPECT_CONTEXT} header isn't one this sentinel server can read."
+            f"The request's {INSPECT_CONTEXT} header isn't one this sentinel server can read.",
+            code="inspect_header",
         ) from None
 
     # the mac signs the request's id, so a request without one can't be checked
     request_id = headers.get(REQUEST_ID)
     if not request_id:
         raise UnreadableError(
-            f"The request has an {INSPECT_CONTEXT} header and no {REQUEST_ID} header, which Inspect sends with it."
+            f"The request has an {INSPECT_CONTEXT} header and no {REQUEST_ID} header, which Inspect sends with it.",
+            code="inspect_header",
         )
     return SignedSample(
         InspectSample(**header.model_dump(exclude={"version", "timestamp", "mac"})),
@@ -345,6 +348,9 @@ def withheld_turn(
     message = withheld.message.model_copy(
         update={"tool_calls": calls} if withheld.message.tool_calls else {}
     )
+    # and a Gemini turn's second copy of each id, in the reasoning anchor
+    # that keeps the call's place and signature
+    message = renamed_anchors(message, issued)
     return WithheldTurn(
         message=message.model_dump(mode="json", exclude_none=True),
         results={issued.get(id, id): told for id, told in withheld.told.items()},

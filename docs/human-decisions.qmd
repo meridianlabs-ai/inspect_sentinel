@@ -267,7 +267,7 @@ sentinel:
 
 A [replay](replay.qmd#human-decisions-in-replay) never asks your tool. Instead, it uses the answer recorded when the eval ran, or the fixed answer or stand-in that you pass to `as_scanner()`, as it does for any `human()`. The module that defines the function must still be importable where you run the scan, because replay builds the sentinel from its configuration.
 
-When the sentinel runs in a sentinel server, the agent's model call stays open while your tool waits. The wait doesn't count toward the time the server allows the sentinel to check a call (`--judging-timeout`), so a person's review is never cut short, but the agent's own client may stop waiting first. For long waits, let the server ask through the eval instead. The wait is cancelled when the eval ends the sample, or when a sentinel ends the agent's [session](server.qmd#sessions). If your tool raises an error in the server, the call is not judged, and the proxy's own setting decides whether it goes ahead, as for any other error in the sentinel.
+When the sentinel runs in a sentinel server, the agent's model call stays open while your tool waits. The wait doesn't count toward the time the server allows the sentinel to check a call (`--judging-timeout`), so a person's review is never cut short, but the agent's own client may stop waiting first. For long waits, let the server ask through the eval instead. The wait is cancelled when the eval ends the sample or scores it for the last time, or when a sentinel ends the agent's [session](server.qmd#sessions). If your tool raises an error in the server, the call is not judged, and the proxy's own setting decides whether it goes ahead, as for any other error in the sentinel.
 
 ## A Person Beside Other Protocols
 

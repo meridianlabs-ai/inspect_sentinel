@@ -16,6 +16,7 @@ from ._final import Final, Origin
 from ._host import (
     AbstainedRecorder,
     HostContext,
+    NoReportRecorder,
     enter_layer,
     layer,
     running_step,
@@ -366,7 +367,7 @@ async def _run_child(
         )
     child_context = context if root else _child_context(context, child_name)
     # registered before the stage filter, so a path conflict fails at every stage
-    enter_layer(child_context.path, info.name)
+    enter_layer(child_context.path, info.name, child)
     grouped = isinstance(child, Group)
     running = [m for m in members(child) if isinstance(step, tuple(m.accepted))]
     if not running:
@@ -501,6 +502,16 @@ async def _run_member(
                 # another recorder records them nowhere: not with a later
                 # record of the instance either, such as a cancelled one
                 node.run.handed_over = True
+        if isinstance(recorder, NoReportRecorder) and recorder.takes_times:
+            # its calls were handed over above, so these times carry none
+            recorder.no_report(
+                child_context,
+                factory,
+                step,
+                child_name,
+                function.__name__,
+                times=_times_of([node]),
+            )
         _succeeded(node)
         return None
     if isinstance(report, Decision):

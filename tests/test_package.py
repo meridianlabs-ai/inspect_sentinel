@@ -5,6 +5,7 @@ from inspect_ai._sentinel._config import Sentinels as InspectAISentinels
 import inspect_sentinel
 import inspect_sentinel._integration
 import inspect_sentinel.config
+from inspect_sentinel.sidecar._ui import DIST, built_app
 
 
 def test_version_is_exposed() -> None:
@@ -171,3 +172,9 @@ def test_sentinels_fit_inspect_ai_sentinel_parameter() -> None:
     # its signatures type check without this package; pyright checks that every
     # `Sentinels` still fits that copy
     assert _fits_inspect_ai_sentinel_parameter
+
+
+def test_the_checkout_holds_a_built_ui() -> None:
+    # built_app() raises when index.html is missing. py-build's wheel check
+    # is what proves a release carries the build.
+    assert built_app() == DIST

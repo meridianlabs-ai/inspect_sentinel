@@ -15,6 +15,7 @@ from starlette.requests import Request as HttpRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ._errors import unreadable_message
 from ._exchange import MAX_BODY_BYTES, Answer, Pass, Refuse, Reply, Request
 from ._handler import Handler, JudgingTimeoutError
 from ._http import health_route, read_within
@@ -58,7 +59,7 @@ PATH = "/proxy/v1"
 """The one path the endpoint serves. The `v1` is the version of its methods."""
 
 _PROVIDER = "The provider whose format the body is in, such as `anthropic` or `openai`. Where `format` is given, the body is read by `format`, and this can be any name the proxy has for the provider."
-_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, or `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body."
+_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API or Vertex AI, which take the same body and answer it whole or as a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body; a Gemini request can't be, as only its URL says which of the two it is, so one without a format is not judged."
 
 
 class JudgeRequestParams(BaseModel):
@@ -349,11 +350,10 @@ def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
     if isinstance(ex, TooLargeError):
         return RpcError(UNREADABLE, str(ex))
     if isinstance(ex, UnreadableError):
-        # why is kept here, since it may quote the request or the reply
+        # the message is kept here, since it may quote the request or the
+        # reply, which the code and the detail never do
         logger.warning("The %s %r was not judged: %s", what, id, ex)
-        return RpcError(
-            UNREADABLE, f"The {what} couldn't be read, so it was not judged."
-        )
+        return RpcError(UNREADABLE, unreadable_message(what, ex))
     logger.error("The %s %r was not judged.", what, id, exc_info=ex)
     return RpcError(
         SENTINEL_FAILED, f"The sentinel failed, so the {what} was not judged."

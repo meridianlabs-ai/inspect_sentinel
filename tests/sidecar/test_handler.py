@@ -591,7 +591,7 @@ async def test_a_change_that_cant_be_made_is_not_judged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def unable(*args: object, **kwargs: object) -> bytes:
-        raise UnreadableError("can't")
+        raise UnreadableError("can't", code="edit_failed")
 
     monkeypatch.setattr("inspect_sentinel.sidecar._handler.edit_reply", unable)
     handler = Handler(weather_rule("modify", "Tokyo"))
@@ -764,7 +764,7 @@ async def test_a_rejection_that_cant_be_written_keeps_nothing(
     parallel = anthropic_recorded("parallel-tool-calls")
 
     async def unwritable(*_: Any) -> Any:
-        raise UnreadableError("The turn can't be written.")
+        raise UnreadableError("The turn can't be written.", code="edit_failed")
 
     with monkeypatch.context() as patched:
         patched.setattr(_handler, "amendments", unwritable)
@@ -1128,7 +1128,7 @@ async def test_a_turn_that_cant_be_edited_is_refused_whole(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def unable(*args: object, **kwargs: object) -> bytes:
-        raise UnreadableError("can't")
+        raise UnreadableError("can't", code="edit_failed")
 
     monkeypatch.setattr("inspect_sentinel.sidecar._handler.edit_reply", unable)
     handler = Handler(city_rule())

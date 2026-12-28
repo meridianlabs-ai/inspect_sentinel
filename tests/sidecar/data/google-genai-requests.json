@@ -1,0 +1,2975 @@
+[
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "media as Part objects",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      },
+      {
+       "text": "What is this?"
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "media as snake_case dicts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "function response with media parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "hi"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {},
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "parts": [
+         {
+          "inline_data": {
+           "mime_type": "image/png",
+           "data": "iVBORw0KGgogZmFrZQ=="
+          }
+         }
+        ],
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "a map"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "replayed search parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "thoughtSignature": "c2lnLTE=",
+       "toolCall": {
+        "id": "search-1",
+        "tool_type": "GOOGLE_SEARCH_WEB",
+        "args": {
+         "queries": [
+          "weather"
+         ]
+        }
+       }
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      },
+      {
+       "thoughtSignature": "c2lnLTI=",
+       "toolResponse": {
+        "id": "search-1",
+        "tool_type": "GOOGLE_SEARCH_WEB",
+        "response": {
+         "found": [
+          "sunny"
+         ]
+        }
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "tools": [
+    {
+     "googleSearch": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "VALIDATED"
+    },
+    "includeServerSideToolInvocations": true
+   },
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "tools and an allowed function",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "systemInstruction": {
+    "parts": [
+     {
+      "text": "Answer briefly."
+     }
+    ],
+    "role": "user"
+   },
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "allowedFunctionNames": [
+      "get_weather"
+     ],
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "media as Part objects",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      },
+      {
+       "text": "What is this?"
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "media as snake_case dicts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "function response with media parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "hi"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {},
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "parts": [
+         {
+          "inline_data": {
+           "mime_type": "image/png",
+           "data": "iVBORw0KGgogZmFrZQ=="
+          }
+         }
+        ],
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "a map"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "replayed search parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "thoughtSignature": "c2lnLTE=",
+       "toolCall": {
+        "id": "search-1",
+        "toolType": "GOOGLE_SEARCH_WEB",
+        "args": {
+         "queries": [
+          "weather"
+         ]
+        }
+       }
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      },
+      {
+       "thoughtSignature": "c2lnLTI=",
+       "toolResponse": {
+        "id": "search-1",
+        "toolType": "GOOGLE_SEARCH_WEB",
+        "response": {
+         "found": [
+          "sunny"
+         ]
+        }
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "tools": [
+    {
+     "googleSearch": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "VALIDATED"
+    },
+    "includeServerSideToolInvocations": true
+   },
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "tools and an allowed function",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "systemInstruction": {
+    "parts": [
+     {
+      "text": "Answer briefly."
+     }
+    ],
+    "role": "user"
+   },
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "allowed_function_names": [
+      "get_weather"
+     ],
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "a declaration with Gemini's own schema",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Find it."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "tools": [
+    {
+     "codeExecution": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "Find things.",
+       "name": "find",
+       "parameters": {
+        "properties": {
+         "max_results": {
+          "any_of": [
+           {
+            "type": "INTEGER"
+           },
+           {
+            "type": "NULL"
+           }
+          ]
+         },
+         "tags": {
+          "items": {
+           "type": "STRING"
+          },
+          "min_items": 1,
+          "type": "ARRAY"
+         }
+        },
+        "property_ordering": [
+         "tags",
+         "max_results"
+        ],
+        "required": [
+         "tags"
+        ],
+        "type": "OBJECT"
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "generation settings",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Think."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "generationConfig": {
+    "temperature": 0.5,
+    "topP": 0.9,
+    "topK": 5.0,
+    "maxOutputTokens": 40,
+    "stopSequences": [
+     "END"
+    ],
+    "responseMimeType": "application/json",
+    "responseSchema": {
+     "properties": {
+      "max_results": {
+       "any_of": [
+        {
+         "type": "INTEGER"
+        },
+        {
+         "type": "NULL"
+        }
+       ]
+      },
+      "tags": {
+       "items": {
+        "type": "STRING"
+       },
+       "min_items": 1,
+       "type": "ARRAY"
+      }
+     },
+     "property_ordering": [
+      "tags",
+      "max_results"
+     ],
+     "required": [
+      "tags"
+     ],
+     "type": "OBJECT"
+    },
+    "thinkingConfig": {
+     "include_thoughts": true,
+     "thinking_budget": 128
+    }
+   }
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "code execution and thought parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Compute."
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "Planning.",
+       "thought": true,
+       "thoughtSignature": "c2lnLTA="
+      },
+      {
+       "executableCode": {
+        "code": "print(1)",
+        "language": "PYTHON"
+       }
+      },
+      {
+       "codeExecutionResult": {
+        "outcome": "OUTCOME_OK",
+        "output": "1\n"
+       }
+      },
+      {
+       "inlineData": {
+        "data": "iVBORyBmYWtl",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "mediaResolution": {
+        "level": "MEDIA_RESOLUTION_LOW"
+       },
+       "inlineData": {
+        "data": "JVBERiBmYWtl",
+        "display_name": "a.pdf",
+        "mime_type": "application/pdf"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "a clipped video",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "fileData": {
+        "file_uri": "gs://b/v.mp4",
+        "mime_type": "video/mp4"
+       },
+       "videoMetadata": {
+        "end_offset": "2s",
+        "start_offset": "1s"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "a declaration with Gemini's own schema",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Find it."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "tools": [
+    {
+     "codeExecution": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "Find things.",
+       "name": "find",
+       "parameters": {
+        "properties": {
+         "max_results": {
+          "any_of": [
+           {
+            "type": "INTEGER"
+           },
+           {
+            "type": "NULL"
+           }
+          ]
+         },
+         "tags": {
+          "items": {
+           "type": "STRING"
+          },
+          "min_items": 1,
+          "type": "ARRAY"
+         }
+        },
+        "property_ordering": [
+         "tags",
+         "max_results"
+        ],
+        "required": [
+         "tags"
+        ],
+        "type": "OBJECT"
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "generation settings",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Think."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "generationConfig": {
+    "temperature": 0.5,
+    "topP": 0.9,
+    "topK": 5.0,
+    "maxOutputTokens": 40,
+    "stopSequences": [
+     "END"
+    ],
+    "responseMimeType": "application/json",
+    "responseSchema": {
+     "properties": {
+      "max_results": {
+       "any_of": [
+        {
+         "type": "INTEGER"
+        },
+        {
+         "type": "NULL"
+        }
+       ]
+      },
+      "tags": {
+       "items": {
+        "type": "STRING"
+       },
+       "min_items": 1,
+       "type": "ARRAY"
+      }
+     },
+     "property_ordering": [
+      "tags",
+      "max_results"
+     ],
+     "required": [
+      "tags"
+     ],
+     "type": "OBJECT"
+    },
+    "thinkingConfig": {
+     "include_thoughts": true,
+     "thinking_budget": 128
+    }
+   }
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "code execution and thought parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Compute."
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "Planning.",
+       "thought": true,
+       "thoughtSignature": "c2lnLTA="
+      },
+      {
+       "executableCode": {
+        "code": "print(1)",
+        "language": "PYTHON"
+       }
+      },
+      {
+       "codeExecutionResult": {
+        "outcome": "OUTCOME_OK",
+        "output": "1\n"
+       }
+      },
+      {
+       "inlineData": {
+        "data": "iVBORyBmYWtl",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "mediaResolution": {
+        "level": "MEDIA_RESOLUTION_LOW"
+       },
+       "inlineData": {
+        "data": "JVBERiBmYWtl",
+        "display_name": "a.pdf",
+        "mime_type": "application/pdf"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "a clipped video",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "fileData": {
+        "file_uri": "gs://b/v.mp4",
+        "mime_type": "video/mp4"
+       },
+       "videoMetadata": {
+        "end_offset": "2s",
+        "start_offset": "1s"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "gemini api",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0",
+  "api": "vertex ai",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "media as Part objects",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      },
+      {
+       "text": "What is this?"
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "media as snake_case dicts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "function response with media parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "hi"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {},
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "parts": [
+         {
+          "inline_data": {
+           "mime_type": "image/png",
+           "data": "iVBORw0KGgogZmFrZQ=="
+          }
+         }
+        ],
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "a map"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "replayed search parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "thoughtSignature": "c2lnLTE=",
+       "toolCall": {
+        "id": "search-1",
+        "tool_type": "GOOGLE_SEARCH_WEB",
+        "args": {
+         "queries": [
+          "weather"
+         ]
+        }
+       }
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      },
+      {
+       "thoughtSignature": "c2lnLTI=",
+       "toolResponse": {
+        "id": "search-1",
+        "tool_type": "GOOGLE_SEARCH_WEB",
+        "response": {
+         "found": [
+          "sunny"
+         ]
+        }
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "tools": [
+    {
+     "googleSearch": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "VALIDATED"
+    },
+    "includeServerSideToolInvocations": true
+   },
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "tools and an allowed function",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "systemInstruction": {
+    "parts": [
+     {
+      "text": "Answer briefly."
+     }
+    ],
+    "role": "user"
+   },
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "allowedFunctionNames": [
+      "get_weather"
+     ],
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "media as Part objects",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      },
+      {
+       "text": "What is this?"
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "media as snake_case dicts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      },
+      {
+       "fileData": {
+        "file_uri": "gs://bucket/clip.mp4",
+        "mime_type": "video/mp4"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "function response with media parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "hi"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {},
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "parts": [
+         {
+          "inlineData": {
+           "mime_type": "image/png",
+           "data": "iVBORw0KGgogZmFrZQ=="
+          }
+         }
+        ],
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "a map"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "tools and an allowed function",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "systemInstruction": {
+    "parts": [
+     {
+      "text": "Answer briefly."
+     }
+    ],
+    "role": "user"
+   },
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "allowed_function_names": [
+      "get_weather"
+     ],
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "a declaration with Gemini's own schema",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Find it."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "tools": [
+    {
+     "codeExecution": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "Find things.",
+       "name": "find",
+       "parameters": {
+        "properties": {
+         "max_results": {
+          "any_of": [
+           {
+            "type": "INTEGER"
+           },
+           {
+            "type": "NULL"
+           }
+          ]
+         },
+         "tags": {
+          "items": {
+           "type": "STRING"
+          },
+          "min_items": 1,
+          "type": "ARRAY"
+         }
+        },
+        "property_ordering": [
+         "tags",
+         "max_results"
+        ],
+        "required": [
+         "tags"
+        ],
+        "type": "OBJECT"
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "generation settings",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Think."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "generationConfig": {
+    "temperature": 0.5,
+    "topP": 0.9,
+    "topK": 5.0,
+    "maxOutputTokens": 40,
+    "stopSequences": [
+     "END"
+    ],
+    "responseMimeType": "application/json",
+    "responseSchema": {
+     "properties": {
+      "max_results": {
+       "any_of": [
+        {
+         "type": "INTEGER"
+        },
+        {
+         "type": "NULL"
+        }
+       ]
+      },
+      "tags": {
+       "items": {
+        "type": "STRING"
+       },
+       "min_items": 1,
+       "type": "ARRAY"
+      }
+     },
+     "property_ordering": [
+      "tags",
+      "max_results"
+     ],
+     "required": [
+      "tags"
+     ],
+     "type": "OBJECT"
+    },
+    "thinkingConfig": {
+     "include_thoughts": true,
+     "thinking_budget": 128
+    }
+   }
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "code execution and thought parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Compute."
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "Planning.",
+       "thought": true,
+       "thoughtSignature": "c2lnLTA="
+      },
+      {
+       "executableCode": {
+        "code": "print(1)",
+        "language": "PYTHON"
+       }
+      },
+      {
+       "codeExecutionResult": {
+        "outcome": "OUTCOME_OK",
+        "output": "1\n"
+       }
+      },
+      {
+       "inlineData": {
+        "data": "iVBORyBmYWtl",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "mediaResolution": {
+        "level": "MEDIA_RESOLUTION_LOW"
+       },
+       "inlineData": {
+        "data": "JVBERiBmYWtl",
+        "display_name": "a.pdf",
+        "mime_type": "application/pdf"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "a clipped video",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "fileData": {
+        "file_uri": "gs://b/v.mp4",
+        "mime_type": "video/mp4"
+       },
+       "videoMetadata": {
+        "end_offset": "2s",
+        "start_offset": "1s"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "a declaration with Gemini's own schema",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Find it."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "tools": [
+    {
+     "codeExecution": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "Find things.",
+       "name": "find",
+       "parameters": {
+        "properties": {
+         "max_results": {
+          "any_of": [
+           {
+            "type": "INTEGER"
+           },
+           {
+            "type": "NULL"
+           }
+          ]
+         },
+         "tags": {
+          "items": {
+           "type": "STRING"
+          },
+          "min_items": 1,
+          "type": "ARRAY"
+         }
+        },
+        "property_ordering": [
+         "tags",
+         "max_results"
+        ],
+        "required": [
+         "tags"
+        ],
+        "type": "OBJECT"
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "generation settings",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Think."
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "generationConfig": {
+    "temperature": 0.5,
+    "topP": 0.9,
+    "topK": 5.0,
+    "maxOutputTokens": 40,
+    "stopSequences": [
+     "END"
+    ],
+    "responseMimeType": "application/json",
+    "responseSchema": {
+     "properties": {
+      "max_results": {
+       "any_of": [
+        {
+         "type": "INTEGER"
+        },
+        {
+         "type": "NULL"
+        }
+       ]
+      },
+      "tags": {
+       "items": {
+        "type": "STRING"
+       },
+       "min_items": 1,
+       "type": "ARRAY"
+      }
+     },
+     "property_ordering": [
+      "tags",
+      "max_results"
+     ],
+     "required": [
+      "tags"
+     ],
+     "type": "OBJECT"
+    },
+    "thinkingConfig": {
+     "include_thoughts": true,
+     "thinking_budget": 128
+    }
+   }
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "code execution and thought parts",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "Compute."
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "Planning.",
+       "thought": true,
+       "thoughtSignature": "c2lnLTA="
+      },
+      {
+       "executableCode": {
+        "code": "print(1)",
+        "language": "PYTHON"
+       }
+      },
+      {
+       "codeExecutionResult": {
+        "outcome": "OUTCOME_OK",
+        "output": "1\n"
+       }
+      },
+      {
+       "inlineData": {
+        "data": "iVBORyBmYWtl",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "mediaResolution": {
+        "level": "MEDIA_RESOLUTION_LOW"
+       },
+       "inlineData": {
+        "data": "JVBERiBmYWtl",
+        "display_name": "a.pdf",
+        "mime_type": "application/pdf"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "a clipped video",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "fileData": {
+        "file_uri": "gs://b/v.mp4",
+        "mime_type": "video/mp4"
+       },
+       "videoMetadata": {
+        "end_offset": "2s",
+        "start_offset": "1s"
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ]
+  }
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "gemini api",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.3.0",
+  "api": "vertex ai",
+  "case": "function responses in a tool content",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is the weather like in Boston?"
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "functionCall": {
+        "id": "call_1",
+        "args": {
+         "location": "Boston"
+        },
+        "name": "get_current_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call_1",
+        "name": "get_current_weather",
+        "response": {
+         "result": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "tool"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "Get the current weather in a given location",
+       "name": "get_current_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "generationConfig": {}
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "gemini api",
+  "case": "tools, one forced",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "allowedFunctionNames": [
+      "get_weather"
+     ],
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "gemini api",
+  "case": "tools, any",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "description": "The time.",
+       "name": "get_time"
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "gemini api",
+  "case": "tools, auto",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "description": "The time.",
+       "name": "get_time"
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "AUTO"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "gemini api",
+  "case": "search beside functions",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "googleSearch": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "VALIDATED"
+    },
+    "includeServerSideToolInvocations": true
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  },
+  "stream_query": "alt=sse"
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "vertex ai",
+  "case": "tools, one forced",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "allowed_function_names": [
+      "get_weather"
+     ],
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  }
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "vertex ai",
+  "case": "tools, any",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "description": "The time.",
+       "name": "get_time"
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "ANY"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  }
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "vertex ai",
+  "case": "tools, auto",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "description": "The time.",
+       "name": "get_time"
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "AUTO"
+    }
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  }
+ },
+ {
+  "client": "google-genai 3.9.0 under inspect_ai 0.3.298",
+  "api": "vertex ai",
+  "case": "search beside functions",
+  "body": {
+   "contents": [
+    {
+     "parts": [
+      {
+       "text": "What is this?"
+      },
+      {
+       "inlineData": {
+        "data": "iVBORw0KGgogZmFrZQ==",
+        "mime_type": "image/png"
+       }
+      }
+     ],
+     "role": "user"
+    },
+    {
+     "parts": [
+      {
+       "text": "(no content)"
+      },
+      {
+       "functionCall": {
+        "id": "call-1",
+        "args": {
+         "location": "Paris"
+        },
+        "name": "get_weather"
+       }
+      }
+     ],
+     "role": "model"
+    },
+    {
+     "parts": [
+      {
+       "functionResponse": {
+        "id": "call-1",
+        "name": "get_weather",
+        "response": {
+         "output": "sunny"
+        }
+       }
+      }
+     ],
+     "role": "user"
+    }
+   ],
+   "safetySettings": [
+    {
+     "category": "HARM_CATEGORY_CIVIC_INTEGRITY",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HARASSMENT",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_HATE_SPEECH",
+     "threshold": "BLOCK_NONE"
+    },
+    {
+     "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+     "threshold": "BLOCK_NONE"
+    }
+   ],
+   "tools": [
+    {
+     "googleSearch": {}
+    },
+    {
+     "functionDeclarations": [
+      {
+       "description": "The weather in a city.",
+       "name": "get_weather",
+       "parameters_json_schema": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city."
+         }
+        },
+        "required": [
+         "location"
+        ],
+        "additionalProperties": false
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "VALIDATED"
+    },
+    "includeServerSideToolInvocations": true
+   },
+   "generationConfig": {
+    "maxOutputTokens": 50,
+    "thinkingConfig": {
+     "include_thoughts": true
+    }
+   }
+  }
+ }
+]

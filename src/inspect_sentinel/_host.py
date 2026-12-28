@@ -28,6 +28,7 @@ from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo
 from inspect_ai.util import Store
 
+from ._classify import Classifier, classify_step
 from ._report import Decision, Escalations, Failed, Observation, Report, Reported
 from ._score import score_step
 from ._step import Step
@@ -367,6 +368,47 @@ class Host(HostNative):
             config=config,
             retry_refusals=retry_refusals,
             on_unrenderable=on_unrenderable,
+        )
+
+    async def classify(
+        self,
+        step: S,
+        dimensions: str | Mapping[str, str],
+        *,
+        classifier: Classifier,
+        preprocessor: StepPreprocessor[S] | None = None,
+        instructions: str | None = None,
+        policy: str | None = None,
+    ) -> Observation:
+        """Ask a classifier, such as TypeSafe Jev, for a value from 0 to 1 for each dimension of a step.
+
+        The step is rendered as `score`'s default prompt before its tail: the instructions, the paragraphs on the nonce, placeholders, compaction and reviewed calls, the policy, the task and the step, the same text `score` would send before it asks for scores. `classifier` sends it in one request with each dimension's text as written, through `fetch` and an endpoint the operator names, and the observation's `suspicion` is the values it returns. The adapter defines what a dimension's text means and what its value measures, so write dimensions as the adapter's docs say. The `explanation` gives the values, such as `suspicion=0.04`; `references` is empty; `metadata` holds the classifier's `input_tokens`, `model` and `details` where it gives them. Call it while the monitor or protocol runs, since it keeps the sample's nonce in the sample store; outside a step it raises `RuntimeError`.
+
+        Calibrate a classifier's thresholds on their own rather than reusing `score`'s.
+
+        Classify reports the classifier's values only for a step it saw whole. It fails closed, returning suspicion 1.0 for every dimension with an explanation saying why, when the state would show content only as a placeholder, such as an image (`metadata["unrenderable"]`, counted as `score` counts it); when a message of the sample's input that the TASK block shows holds what the TASK block leaves out, content that is not text, an assistant message's tool calls or a tool message's error (counted under `"task"`, by type, with `"tool_call"` and `"tool_error"`); when `preprocessor`'s `hide_messages` hides the step's own tool result (`metadata["hidden"]` is `["result"]`); when a list `preprocessor` asks to show is not available from the host (`metadata["not_available"]`), such as `agent_messages` in a replay; and when `classifier` returns `CannotAssess`, such as for a step too long for one request (`metadata["cannot_assess"]`). A tool result the host truncated is classified: the RESULT block shows what the agent's model was shown. Unlike `score`, classify never cuts messages to fit.
+
+        It raises, and the runner records the monitor as failed, when `classifier` raises (an error status, a `FetchError`, a body it cannot read), or when its answer does not hold exactly the requested dimensions, each a finite number from 0.0 to 1.0, or gives a token count that is not a count, a model that is not a version name, or `details` that are not finite numbers, or lists of them, under short keys for the dimensions asked. An error from these checks does not quote the answer; an error the classifier raises is its own. A `NewSinceLastReport` window advances when classify returns, including when it fails closed, and not when it raises.
+
+        Everything in the state goes to the classifier's vendor: the instructions, the policy, the task and every message shown, including tool output that can hold secrets. Sentinel does not redact it.
+
+        Args:
+            step: The step to classify.
+            dimensions: The dimensions. A string is one dimension's text, and `suspicion` is one float. A mapping is each dimension's name to its text, and `suspicion` is a dict keyed by name; names follow `score`'s rule. All dimensions go in one request.
+            classifier: The adapter that sends the request, such as `inspect_sentinel.classifiers.jev_noul()`.
+            preprocessor: What the classifier is shown of the step; `StepPreprocessor()` when None, which shows all of the input.
+            instructions: The monitor's own instructions, in place of the default instructions.
+            policy: The policy the agent must follow whatever its task says; shown before the task.
+        """
+        return await classify_step(
+            self,
+            active_step("Host.classify()").store,
+            step,
+            dimensions,
+            classifier=classifier,
+            preprocessor=preprocessor,
+            instructions=instructions,
+            policy=policy,
         )
 
     async def ask_human(
@@ -717,6 +759,36 @@ class AbstainedRecorder(TimedRecorder, TypingProtocol):
         ...
 
 
+@runtime_checkable
+class NoReportRecorder(TimedRecorder, TypingProtocol):
+    """A `TimedRecorder` that is also told of every function that returned None, so that a host can count the functions that ran and made no report. Runner-facing; authors never call it.
+
+    It records nothing the log needs: a function that returned None after making calls through `Host.fetch` is recorded as `abstained` with them, where the recorder is an `AbstainedRecorder`, and this is called after that, with no calls. Like every method of a recorder, one that raises fails the layer, so an implementation must not raise.
+    """
+
+    def no_report(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: FunctionTimes | None = None,
+    ) -> None:
+        """Be told that a function returned None, and made no report, whether or not it made calls.
+
+        Args:
+            context: The child's context; its `path` identifies the instance.
+            factory: Registry name of the instance's factory, package prefix included.
+            step: The step the child examined.
+            name: The child's instance name.
+            function: The name of the function that returned None.
+            times: The times of the function, without its calls, which go with an `abstained` record.
+        """
+        ...
+
+
 class _Untimed:
     # a recorder that takes no times, as the runner calls every recorder
     takes_times = True
@@ -829,6 +901,16 @@ class StepState:
     # this step; tasks share it through the context var, and no lock is needed
     # since they run on one event loop and each access is one dict operation
     factories: dict[str, str]
+    # instance path -> the `id()` of the monitor, protocol or group that ran
+    # there in this step, or `_SEVERAL` where more than one did, for a host
+    # that tells its configured instances from one run under a name made as
+    # the step ran. An id and no reference, so an instance made for one run
+    # is freed as it would be; a host compares it with the id of an instance
+    # it keeps alive, which no other object can have meanwhile
+    instances: dict[str, int]
+
+
+_SEVERAL = -1
 
 
 class Layer(NamedTuple):
@@ -841,7 +923,7 @@ _step: ContextVar[StepState | None] = ContextVar("inspect_sentinel_step", defaul
 
 @contextmanager
 def running_step(recorder: Recorder, store: Store) -> Generator[None]:
-    token = _step.set(StepState(recorder, store, {}))
+    token = _step.set(StepState(recorder, store, {}, {}))
     try:
         yield
     finally:
@@ -857,13 +939,25 @@ def active_step(caller: str) -> StepState:
     return state
 
 
-def enter_layer(path: str, factory: str) -> None:
-    factories = active_step("The runner").factories
-    running = factories.setdefault(path, factory)
+def enter_layer(path: str, factory: str, instance: object = None) -> None:
+    state = active_step("The runner")
+    running = state.factories.setdefault(path, factory)
     if running != factory:
         raise ValueError(
             f"Instance path {path!r} already ran {running!r} in this step, so {factory!r} cannot run under it too. Give each instance its own name."
         )
+    noted = _SEVERAL if instance is None else id(instance)
+    if state.instances.setdefault(path, noted) != noted:
+        state.instances[path] = _SEVERAL
+
+
+def ran_at(path: str) -> int | None:
+    # the `id()` of the monitor, protocol or group the runner ran at the path
+    # in the running step: None outside a step, where none ran there, and
+    # where several did
+    state = _step.get()
+    ran = state.instances.get(path) if state is not None else None
+    return None if ran == _SEVERAL else ran
 
 
 def layer(context: Context, caller: str) -> Layer:

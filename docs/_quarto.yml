@@ -36,6 +36,7 @@ inspect-docs:
         - href: monitors.qmd
         - href: llm-monitors.qmd
         - href: services.qmd
+        - href: classifiers.qmd
         - href: protocols.qmd
         - href: human-decisions.qmd
         - href: state.qmd

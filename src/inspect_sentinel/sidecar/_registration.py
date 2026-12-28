@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias
 
 from inspect_ai.model import ChatMessage
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError
 
 from .._config import parse_config_file
 from .._context import EvalContext, InspectSample
@@ -106,6 +108,9 @@ class RegisteredTask:
     sample_ids: set[str | int] = field(init=False)
     """The samples the eval runs: those the registration named, and any a sample's registration added."""
 
+    added: list[str | int] = field(default_factory=list[str | int])
+    """The samples a sample's registration added to those the task's registration named, in the order they were added."""
+
     held: int = field(init=False)
     """How many bytes the registration holds, as JSON: the task's registration, the facts of each sample that are held, the id of each sample a sample's registration added, each run in progress, and each sample in `freed`. A sample in `until_expiry` adds nothing to its facts, which are held with it."""
 
@@ -118,12 +123,20 @@ class RegisteredTask:
     freed: set[str | int] = field(default_factory=set[str | int])
     """The samples whose facts were freed, until the sample's registration is complete again. A sample whose facts never arrived is in neither this nor `samples`."""
 
+    changed: int = field(default=0, init=False)
+    """How many times the facts held of its samples changed: a sample's registration completed, or its facts freed. A reader that kept what it made of them tells by it that they are as they were."""
+
     _sample_of: dict[str, str | int] = field(default_factory=dict[str, str | int])
 
     def __post_init__(self) -> None:
         # a set, as a dataset can have many samples, and each is looked up
         self.sample_ids = set(self.registration.sample_ids)
         self.held = _bytes(self.registration)
+
+    @property
+    def in_progress(self) -> int:
+        """How many runs of the task's samples are counted as in progress."""
+        return len(self._sample_of)
 
     def keep_from(self, before: RegisteredTask) -> None:
         """Keep what the registration this one replaces held of the samples this one still names: their facts, their runs in progress, and which were freed or are kept until expiry."""
@@ -172,8 +185,11 @@ class RegisteredTask:
         """
         id = sample.sample_id
         self.held = self.holding(sample, run)
-        self.sample_ids.add(id)
+        if id not in self.sample_ids:
+            self.sample_ids.add(id)
+            self.added.append(id)
         self.samples[id] = sample
+        self.changed += 1
         self.freed.discard(id)
         counted = self._counted(id, run)
         if counted is None:
@@ -223,6 +239,7 @@ class RegisteredTask:
             return True
         facts = self.samples.pop(id, None)
         if facts is not None:
+            self.changed += 1
             self.freed.add(id)
             self.held += _size(id) - _bytes(facts)
         return True
@@ -277,6 +294,22 @@ class FileTask(TaskFacts):
         description="For a tool of the task's own that has the name of one of inspect_ai's, the tool's registry name, by the name the model sees.",
     )
 
+    _path: str | None = PrivateAttr(default=None)
+
+    @property
+    def path(self) -> str | None:
+        """The absolute path of the tasks file the task was read from, not resolved through links. None for a task that wasn't read from a file."""
+        return self._path
+
+    @property
+    def file(self) -> str | None:
+        """The name of the tasks file the task was read from, without its folder. None for a task that wasn't read from a file."""
+        return os.path.basename(self._path) if self._path is not None else None
+
+    def read_from(self, path: str | Path) -> None:
+        """Record the tasks file the task was read from. For one read from a URL, or a chain of them (`simplecache::https://host/folder/file`), only what can't hold a credential is recorded: the scheme and host the file is read from and the file's name, without a user and password, the folders of its path, a query or a fragment. One whose host can't be told is recorded as its file's name alone."""
+        self._path = _file_location(path)
+
 
 class TasksFile(BaseModel):
     """A tasks file: tasks registered with the server beforehand. The tasks folder holds any number of them."""
@@ -317,6 +350,115 @@ def read_tasks_folder(folder: str | Path) -> dict[str, FileTask]:
 _TASKS_FILES = frozenset({".yaml", ".yml", ".json"})
 
 
+_CUT = re.compile(r"[?#]")
+# where a URL's query or fragment begins
+
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+_HOST = re.compile(r"[A-Za-z0-9._\-\[\]:]*")
+_FOLDER = re.compile(r"/|%2[Ff]")
+# what ends a folder of a path, written or encoded
+
+HIDDEN_LOCATION = "…"
+# shown in place of what can't be read without a risk of showing a credential
+
+
+class ShownUrl(NamedTuple):
+    """What of a URL in a text can be shown. `scheme`, `host` and `name` are of the URL the file is read from, the last link of a chain. `host` is None where nothing but the scheme can be shown, and the scheme is then the first one, empty where the text has none. `scheme` is None where the last link of a chain is a local path."""
+
+    start: int
+    """Where the URL's scheme begins in the text."""
+    end: int
+    """Where its query or fragment begins, or the text's end."""
+    scheme: str | None
+    host: str | None
+    name: str
+
+
+def shown_url(text: str) -> ShownUrl | None:
+    """Read the first URL in a text, or the chain of URLs it begins (`zip://a.json::https://host/folder/file`), for showing without what may be a credential: its scheme, its host and its file's name, and no user, password, folder, query or fragment. None where the text holds no `://`.
+
+    Where the text can be read two ways, one of which would show part of a credential, only the scheme is shown: an `@` after a `?` or a `#` (a password that holds one, or a query that holds an `@`), an `@` after a `/` (a password that holds one, or a folder that holds an `@`), a user and password in a chain of more than one URL, a folder in a link of a chain before its last, a host with a character no host has, or a scheme that isn't one. Nothing here compares more than once over the text.
+    """
+    mark = text.find("://")
+    if mark < 0:
+        return None
+    start = mark
+    while start > 0 and (
+        (text[start - 1].isascii() and text[start - 1].isalnum())
+        or text[start - 1] in "+.-"
+    ):
+        start -= 1
+    while start < mark and not text[start].isalpha():
+        start += 1
+    rest = text[mark + 3 :]
+    cut = _CUT.search(rest)
+    end = cut.start() if cut else len(rest)
+    body, tail = rest[:end], rest[end:]
+    first = text[start:mark]
+
+    def hidden() -> ShownUrl:
+        return ShownUrl(start, mark + 3 + end, first, None, "")
+
+    if not first or "@" in tail:
+        return hidden()
+    scheme: str | None = first
+    if "::" in body or "://" in body:
+        *earlier, last = body.split("::")
+        # a link before the last names a file inside the next one. With a
+        # folder it may be one URL whose folder holds `::`, read as a chain
+        if "@" in body or any(
+            "/" in link.partition("://")[2] or ("://" not in link and "/" in link)
+            for link in earlier
+        ):
+            return hidden()
+        scheme, found, body = last.partition("://")
+        if not found:
+            # the chain ends in a local path
+            return ShownUrl(start, mark + 3 + end, None, None, last.rpartition("/")[2])
+        if not _SCHEME.fullmatch(scheme) or "://" in body:
+            return hidden()
+    user, at, where = body.rpartition("@")
+    if at and "/" in user:
+        return hidden()
+    host, _, path = where.partition("/")
+    if not _HOST.fullmatch(host):
+        return hidden()
+    name = _FOLDER.split(path)[-1].partition(";")[0]
+    return ShownUrl(start, mark + 3 + end, scheme, host, name)
+
+
+def _file_location(path: str | Path) -> str:
+    # a local file's absolute path. Of anything else, as a URL or a chain of
+    # them (`simplecache::https://host/folder/file`), only what can't hold a
+    # credential: the scheme and host the file is read from and the file's
+    # name, without a user and password, the folders of its path, a query or
+    # a fragment. One whose host can't be told is its file's name alone, and
+    # one that can't be read without a risk of showing a credential is hidden
+    text = str(path)
+    if "://" not in text and "::" not in text:
+        return os.path.abspath(path)
+    read = shown_url(text)
+    if read is None:
+        # a chain with no URL in it
+        cut = _CUT.search(text)
+        end = cut.start() if cut else len(text)
+        if "@" in text[end:]:
+            return HIDDEN_LOCATION
+        last = text[:end].split("::")[-1]
+        return last.rpartition("/")[2].rpartition("@")[2]
+    if read.scheme is None:
+        return read.name
+    if read.host is None:
+        return f"{read.scheme}://{HIDDEN_LOCATION}" if read.scheme else HIDDEN_LOCATION
+    if not read.host:
+        return read.name
+    return (
+        f"{read.scheme}://{read.host}/{read.name}"
+        if read.name
+        else f"{read.scheme}://{read.host}"
+    )
+
+
 def read_tasks_file(path: str | Path) -> dict[str, FileTask]:
     """Read a tasks file, YAML or JSON.
 
@@ -341,5 +483,6 @@ def read_tasks_file(path: str | Path) -> dict[str, FileTask]:
             raise ValueError(
                 f"{path}: the task {task.task!r} is named twice. A request names only a task's name, so two tasks can't share one."
             )
+        task.read_from(path)
         tasks[task.task] = task
     return tasks

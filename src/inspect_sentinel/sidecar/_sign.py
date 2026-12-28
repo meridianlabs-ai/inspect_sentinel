@@ -68,6 +68,13 @@ def answer_values(
     ]
 
 
+def close_values(
+    eval_id: str, timestamp: int, sample_uuid: str, attempt: str
+) -> list[object]:
+    """The values that the `close_mac` of a `sample_result` call signs: the values every call signs, then the sample and the attempt the call closes. Because the `close_mac` covers them, a `mac` copied from a call that only reads a sample can't close an attempt, and one copied from a call that closes an attempt can't close another."""
+    return [*call_values("sample_result", eval_id, timestamp), sample_uuid, attempt]
+
+
 def unproven(
     token: str,
     values: Sequence[object],

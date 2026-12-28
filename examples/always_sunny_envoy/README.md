@@ -51,10 +51,10 @@ The sample passes, and Inspect reports one HTTP retry. That retry is the rejecti
 
 The sidecar's settings are in `sentinel.yaml`, under `server:`. `port` serves the sidecar's endpoints, and the `port` under `envoy:` serves the shim that Envoy's `ext_proc` filter calls. Each setting is also a command-line option, such as `--envoy-port`.
 
-Envoy's settings are in `envoy.yaml`. Write it with the generator rather than by hand, since many of Envoy's defaults are wrong for holding a reply: a request has 200 ms to be judged, a reply's body can't be held whole, and a provider's certificate isn't checked. Tell the generator where the sidecar is, with ports that match `sentinel.yaml`:
+Envoy's settings are in `envoy.yaml`. Write it with the generator rather than by hand, since many of Envoy's defaults are wrong for holding a reply: a request has 200 ms to be judged, a reply's body can't be held whole, and a provider's certificate isn't checked. Tell the generator where the sidecar is, with ports that match `sentinel.yaml`. The sidecar's image installs inspect-sentinel 0.3.1, which doesn't read Gemini, so `--no-gemini` leaves Gemini's routes out:
 
 ```bash
-python -m inspect_sentinel.sidecar.envoy --server-host sidecar --server-port 8900 --shim-port 8902 > envoy.yaml
+python -m inspect_sentinel.sidecar.envoy --server-host sidecar --server-port 8900 --shim-port 8902 --no-gemini > envoy.yaml
 ```
 
 Between each pair of parts:
@@ -89,7 +89,7 @@ server:
 Mount the folder into both services in `compose.yaml`: `./tls:/sentinel/tls:ro` for the sidecar, beside its `sentinel.yaml`, and `./tls:/config/tls:ro` for Envoy. The sidecar then serves TLS on every port but `health_port`, so move the health check in `compose.yaml` to it: `urlopen('http://127.0.0.1:8903/health')`. The check's plain HTTP can no longer reach port 8900, which now serves TLS (and, with `client_ca`, asks for a client certificate too), and Envoy waits for the sidecar to be healthy before it starts. Write Envoy's configuration for the folder where Envoy finds the files, such as `/config/tls`. Envoy checks the sidecar's certificate for `--server-host`, and presents its own:
 
 ```bash
-python -m inspect_sentinel.sidecar.envoy --server-host sidecar --server-tls /config/tls > envoy.yaml
+python -m inspect_sentinel.sidecar.envoy --server-host sidecar --server-tls /config/tls --no-gemini > envoy.yaml
 ```
 
 Envoy's image runs Envoy as a user of its own (uid 101), which must be able to read `envoy.key`. To serve TLS to the agents too, add `--listener-cert` and `--listener-key`, and `--listener-client-ca` to require a certificate of each agent.

@@ -37,7 +37,7 @@ from inspect_sentinel.config import (
     watched_stages,
 )
 
-from ._context import Contexts
+from ._context import Contexts, recorded_task
 from ._results import (
     Citations,
     Cites,
@@ -213,6 +213,7 @@ def sentinel_replay(
             select=select,
             human=policy,
             endpoints=host_endpoints,
+            task=recorded_task(transcript),
         )
         unused = _unused_answers(reports)
         if unused is not None and not warned:

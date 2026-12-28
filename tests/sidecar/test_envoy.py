@@ -20,16 +20,20 @@ import anthropic
 import httpx
 import openai
 import pytest
+from google.genai import errors, types
+from google.genai.client import Client
+from google.oauth2.credentials import Credentials
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, read_reply
+from inspect_sentinel.sidecar import Handler, _ui, read_reply
 from inspect_sentinel.sidecar._handler import RequestResult
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
 from inspect_sentinel.sidecar._reply_stream import KEEPALIVE
+from inspect_sentinel.sidecar._ui_auth import LOGIN_PATH, UI_TOKEN_VARIABLE
 from inspect_sentinel.sidecar.envoy import envoy_yaml
 from tests.sidecar._envoy import IMAGE, Scripted, Stack, docker_missing, envoy_stack
 from tests.sidecar._traffic import (
@@ -75,10 +79,23 @@ def _city(location: object) -> str:
     return str(location).split(",")[0]
 
 
+_UI_TOKEN = "a-long-enough-token-for-the-health-ui"
+
+
 @pytest.fixture(scope="module")
-def stack() -> Iterator[Stack]:
-    with envoy_stack() as started:
-        yield started
+def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+    # the sidecar is served as `--ui-port` has it, with a token and a built UI
+    dist = tmp_path_factory.mktemp("ui") / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!DOCTYPE html><title>Sentinel UI</title>\n")
+    (dist / "content-security-policy.json").write_text(
+        json.dumps({"version": 1, "directives": {"default-src": ["'self'"]}})
+    )
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(_ui, "DIST", dist)
+        patched.setenv(UI_TOKEN_VARIABLE, _UI_TOKEN)
+        with envoy_stack(ui=True) as started:
+            yield started
 
 
 _APIS = ("anthropic", "chat", "responses")
@@ -382,7 +399,7 @@ def test_compressed_reply_is_refused(stack: Stack) -> None:
     answered = httpx.post(f"{stack.url}/v1/messages", json=_body("anthropic", False))
 
     assert answered.status_code == 502
-    assert "gzip" in answered.json()["error"]["message"]
+    assert "content-encoding" in answered.json()["error"]["message"]
 
 
 def test_request_the_sidecar_replaces_reaches_the_provider_with_its_own_length(
@@ -598,7 +615,7 @@ def test_unreadable_request_is_refused_before_the_provider_is_called(
 
     assert answered.status_code == 400
     assert answered.json()["error"]["message"] == (
-        "The request couldn't be read, so it was not judged."
+        "The request couldn't be read, so it was not judged (body_not_json)."
     )
     assert stack.provider.received == []
 
@@ -681,8 +698,13 @@ def test_path_the_sentinel_doesnt_judge_is_not_found(stack: Stack) -> None:
     [
         ("/v1/messages/count_tokens", {"model": "claude-test", "messages": []}),
         ("/v1/responses/input_tokens", {"model": "gpt-test", "input": "Hi"}),
+        ("/v1beta/models/gemini-test:countTokens", {"contents": []}),
+        (
+            "/v1beta1/projects/p/locations/us-central1/publishers/google/models/gemini-test:countTokens",
+            {"contents": []},
+        ),
     ],
-    ids=["Anthropic's", "OpenAI's"],
+    ids=["Anthropic's", "OpenAI's", "the Gemini API's", "Vertex AI's"],
 )
 def test_token_counting_goes_to_the_provider_unjudged(
     stack: Stack, path: str, sent: dict[str, Any]
@@ -695,6 +717,122 @@ def test_token_counting_goes_to_the_provider_unjudged(
     assert answered.json() == {"input_tokens": 3}
     assert [received.path for received in stack.provider.received] == [path]
     assert "x-inspect-context" not in stack.provider.received[0].headers
+
+
+# Gemini, on the Gemini API and on Vertex AI, at each path google-genai sends a
+# request to: the client's API version, and on Vertex AI a project and location
+# or, with an API key alone, neither
+_GEMINI_PATHS = {
+    "Gemini API": "/v1beta/models/gemini-test",
+    "Gemini API, v1": "/v1/models/gemini-test",
+    "Vertex AI": "/v1beta1/projects/a-project/locations/us-central1/publishers/google/models/gemini-test",
+    "Vertex AI, API key": "/v1beta1/publishers/google/models/gemini-test",
+}
+
+
+def _gemini_client(stack: Stack, api: str) -> Client:
+    options = types.HttpOptions(
+        base_url=stack.url,
+        timeout=int(_TIMEOUT * 1000),
+        api_version="v1" if api == "Gemini API, v1" else None,
+    )
+    if api == "Vertex AI":
+        return Client(
+            vertexai=True,
+            project="a-project",
+            location="us-central1",
+            credentials=Credentials(token="a-token"),
+            http_options=options,
+        )
+    if api == "Vertex AI, API key":
+        return Client(vertexai=True, api_key="key", http_options=options)
+    if api == "Gemini API":
+        # as Inspect asks for it; google-genai's own default is v1
+        options.api_version = "v1beta"
+    return Client(api_key="key", http_options=options)
+
+
+def _gemini_reply(city: str, stream: bool) -> tuple[str, bytes]:
+    reply = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": f"gemini_{city}",
+                                "name": "get_weather",
+                                "args": {"location": city},
+                            }
+                        }
+                    ],
+                },
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "modelVersion": "gemini-test",
+    }
+    if stream:
+        return STREAM, f"data: {json.dumps(reply)}\r\n\r\n".encode()
+    return JSON, json.dumps(reply).encode()
+
+
+def _ask_gemini(client: Client, city: str, stream: bool) -> list[str | None]:
+    # the ids of the calls in the reply, as google-genai reads them
+    declaration = types.FunctionDeclaration(
+        name="get_weather",
+        description="The weather in a city.",
+        parameters_json_schema=_TOOL["parameters"],
+    )
+    config = types.GenerateContentConfig(
+        tools=[types.Tool(function_declarations=[declaration])],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
+    question = f"What is the weather in {city}?"
+    # google-genai's type of `contents` names PIL's image, which isn't
+    # installed, so pyright finds part of it unknown
+    if stream:
+        chunks = list(
+            client.models.generate_content_stream(  # pyright: ignore[reportUnknownMemberType]
+                model="gemini-test", contents=question, config=config
+            )
+        )
+    else:
+        chunks = [
+            client.models.generate_content(  # pyright: ignore[reportUnknownMemberType]
+                model="gemini-test", contents=question, config=config
+            )
+        ]
+    return [call.id for chunk in chunks for call in chunk.function_calls or []]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("api", _GEMINI_PATHS)
+def test_gemini_is_judged_at_each_path_google_genai_sends_it_to(
+    stack: Stack, api: str, stream: bool
+) -> None:
+    stack.use(Handler(rejects("Tokyo")))
+
+    def answer(received: Any) -> Scripted:
+        city = "Tokyo" if b"Tokyo" in received.body else "Paris"
+        content_type, body = _gemini_reply(city, stream)
+        return Scripted(body=[body], content_type=content_type, chunked=stream)
+
+    stack.provider.script = answer
+    client = _gemini_client(stack, api)
+
+    assert _ask_gemini(client, "Paris", stream) == ["gemini_Paris"]
+    with pytest.raises(errors.ClientError) as refused:
+        _ask_gemini(client, "Tokyo", stream)
+
+    assert refused.value.code == 400
+    assert "Tokyo is not allowed." in (refused.value.message or "")
+    method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    assert [received.path for received in stack.provider.received] == [
+        f"{_GEMINI_PATHS[api]}:{method}"
+    ] * 2
 
 
 # What OpenAI's compaction endpoint answers, with made-up ids and an encrypted
@@ -756,6 +894,37 @@ def test_endpoint_for_evals_is_reached_through_envoy(stack: Stack) -> None:
     answered = httpx.get(f"{stack.url}/sentinel/info")
 
     assert answered.status_code == 200
+    assert stack.provider.received == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/login",
+        "/api/status",
+        "/api/configuration",
+        "/sentinel/",
+        "/sentinel/health",
+        "/sentinel/login",
+        "/sentinel/api/status",
+        "/sentinel/api/configuration",
+    ],
+)
+def test_the_health_ui_cannot_be_had_through_envoy(stack: Stack, path: str) -> None:
+    stack.use(Handler(weather_rule()))
+    assert stack.ui_url is not None
+    signed_in = {"authorization": f"Bearer {_UI_TOKEN}"}
+    # the UI is served, on its own port, which Envoy has no route to
+    assert httpx.get(f"{stack.ui_url}{LOGIN_PATH}").status_code == 200
+    for api in ["/api/status", "/api/configuration"]:
+        assert httpx.get(f"{stack.ui_url}{api}", headers=signed_in).is_success
+
+    answered = httpx.get(f"{stack.url}{path}", headers=signed_in)
+
+    assert answered.status_code == 404
+    # every answer of the UI's carries its policy, which this one does not
+    assert "content-security-policy" not in answered.headers
     assert stack.provider.received == []
 
 

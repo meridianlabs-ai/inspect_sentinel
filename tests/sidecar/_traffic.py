@@ -5,7 +5,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 from inspect_ai.model import (
@@ -37,6 +37,14 @@ OPENAI_RECORDED = {
     "responses": "openai-responses.json",
     "responses stream": "openai-responses.sse",
 }
+
+
+def google_recorded() -> list[dict[str, Any]]:
+    """The requests google-genai sent a stand-in for the Gemini API and for Vertex AI, recorded as they arrived over HTTP: from google-genai 3.9.0 and 3.3.0 called directly, and from inspect_ai's Google provider. Each has its `client`, `api`, `case` and `body`, and the query string of its streamed form."""
+    return cast(
+        "list[dict[str, Any]]",
+        json.loads((DATA / "google-genai-requests.json").read_text()),
+    )
 
 
 def anthropic_recorded(name: str) -> bytes:
@@ -547,6 +555,6 @@ class FailsAt(Handler):
         self._called("reply_stream")
         return super().reply_stream(start, **limits)
 
-    def reply_not_judged(self, id: str, reason: Any) -> Any:
+    def reply_not_judged(self, id: str, reason: Any, unread: Any = None) -> Any:
         self._called("reply_not_judged")
-        return super().reply_not_judged(id, reason)
+        return super().reply_not_judged(id, reason, unread)

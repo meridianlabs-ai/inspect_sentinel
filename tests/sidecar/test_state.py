@@ -19,6 +19,7 @@ from inspect_sentinel.sidecar import Handler, Pass, UnreadableError, _state
 from inspect_sentinel.sidecar._handler import Call, sample_totals
 from inspect_sentinel.sidecar._host import Stage
 from inspect_sentinel.sidecar._inspect_client import signed_sample
+from inspect_sentinel.sidecar._registration import RegisteredTask, TaskRegistration
 from inspect_sentinel.sidecar._state import (
     Attempt,
     MemoryState,
@@ -706,3 +707,27 @@ def test_a_call_id_used_again_is_kept_as_the_latest() -> None:
 
     assert list(conversation.made) == ["a", "c"]
     assert conversation.made["a"].message_id == "m2"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("read", [False, True], ids=["unread", "read"])
+async def test_reading_the_kept_tasks_decides_nothing_a_later_request_finds(
+    monkeypatch: pytest.MonkeyPatch, read: bool
+) -> None:
+    now = _clock(monkeypatch)
+    state = MemoryState(expiry=100)
+    facts = RegisteredTask(
+        TaskRegistration(task="philadelphia", sample_ids=[], epochs=1)
+    )
+    assert await state.register("eval_789", "philadelphia", facts, 5, 10) == "kept"
+    now[0] += 6
+
+    # past its expiry, and no request has named a task since
+    if read:
+        assert state.kept_tasks() == []
+
+    # a model call that pauses for a person now keeps the registration, as it
+    # does where nothing was read
+    await state.pin(_state.Pinned("eval_789", "philadelphia", "run", "irid-1", ()))
+    assert await state.registration("eval_789", "philadelphia") is facts
+    assert [kept.registered for kept in state.kept_tasks()] == [facts]

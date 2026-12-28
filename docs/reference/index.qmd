@@ -80,6 +80,14 @@ A `Step` here is the payload a monitor or protocol receives, and `Context` is wh
 ### HumanQuestion
 ### HumanChannel
 
+## Classifiers
+
+What `Host.classify()` calls: an adapter that sends a step to one classifier and returns its answer. The adapters for TypeSafe Jev, `jev_noul` and `jev_score`, are in [`inspect_sentinel.classifiers`](classifiers.qmd).
+
+### Classifier
+### Classified
+### CannotAssess
+
 ## Helpers for rules
 
 Pure functions for rules that check tool calls, and builders of steps for testing them.

@@ -218,6 +218,23 @@ CallKey: TypeAlias = tuple[str, ...]
 """What tells an agent's model call from every other: every try of the call has the same."""
 
 
+@dataclass(frozen=True)
+class InFlight:
+    """The agent model calls in flight, as one moment finds them."""
+
+    judging: int
+    """The calls being judged, counted as `max_agent_calls` counts them: a call whose request or reply is being judged, whether or not its client still waits, takes one place, or more if it was sent more than `TRIES_SHARING_A_PLACE` times at once. A call whose judging waits for a person isn't counted. Replies are judged past the limit, so this can be more than `max_agent_calls` for a while."""
+
+    awaiting_reply: int
+    """The tries passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. Each try counts, so a call its client sent three times counts three times here, though it takes one place in `judging`."""
+
+    awaiting_review: int
+    """The calls whose judging is waiting for a person: at a question put to an eval, or at a `human()` channel."""
+
+    max_agent_calls: int
+    """How many calls are judged at once, which `judging` is measured against. At least 1: there is no unlimited."""
+
+
 class JudgedNow:
     """The agent model calls being judged now, which the sidecar takes only so many of at once.
 
@@ -240,7 +257,26 @@ class JudgedNow:
         mine = tries.get(call, 0)
         if _places(mine + 1) == _places(mine):
             return False
-        return sum(_places(each) for each in tries.values()) >= self._limit
+        return _taken(tries) >= self._limit
+
+    @property
+    def limit(self) -> int:
+        """How many calls are judged at once: `max_agent_calls`."""
+        return self._limit
+
+    def taken(self) -> int:
+        """How many places the calls being judged take now, which `limit` is measured against: one for each call, or more for a call sent more than `TRIES_SHARING_A_PLACE` times at once. A judging waiting for a person takes none. More than `limit` while replies, which are always judged, take places past it."""
+        return _taken(self._tries())
+
+    def waiting_for_person(self) -> int:
+        """How many calls have a judging that is waiting for a person now."""
+        return len(
+            {
+                call
+                for budget, call in self._judgings.items()
+                if budget.waiting_for_person
+            }
+        )
 
     def begin(self, call: CallKey, budget: Budget) -> None:
         """Count a judging of `call` from now, until `end` is given the same budget."""
@@ -258,6 +294,11 @@ class JudgedNow:
             if not budget.waiting_for_person:
                 tries[call] = tries.get(call, 0) + 1
         return tries
+
+
+def _taken(tries: Mapping[CallKey, int]) -> int:
+    # the places that many tries of each call take
+    return sum(_places(each) for each in tries.values())
 
 
 def _places(tries: int) -> int:

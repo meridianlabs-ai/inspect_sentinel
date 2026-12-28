@@ -27,6 +27,7 @@ from ._host import (
     HostResponse,
     HumanAnswer,
 )
+from ._prompt import recorded_task
 from ._protocols import observe_only
 from ._replay_step import ReplayStep
 from ._report import Decision, Escalations, Failed, Report, Reported
@@ -110,6 +111,7 @@ async def replay_monitor(
     select: Callable[[ReplayStep], bool] | None = None,
     human: HumanFallback = "reject",
     endpoints: Endpoints | HostEndpoints | None = None,
+    task: list[ChatMessage] | None = None,
 ) -> list[ReplayReport]:
     """Run a sentinel over steps rebuilt from a transcript, and return what it reported at each.
 
@@ -128,6 +130,7 @@ async def replay_monitor(
         select: Which steps to run the sentinel at; all when None. The others are skipped, not run, so a monitor's state does not see them, and have no report. Bind it to the transcript the steps are from.
         human: How to answer `human()` where no answer was recorded; see above.
         endpoints: The endpoints `Host.fetch` may call: the path of a YAML or JSON file that holds a mapping of names to endpoints, or the mapping itself, as `HostEndpoints` takes them, from which the replay makes its own `HostEndpoints` and closes it when the replay ends; or a `HostEndpoints`, which the replay uses and leaves open. None for no endpoints.
+        task: The task as recorded, for the TASK block of `Host.score` and `Host.classify`, where `context.sample_input` holds only its text, as for a transcript imported from another source. None to render `context.sample_input`.
 
     Returns:
         One report per step `select` chose, in the order given.
@@ -136,10 +139,10 @@ async def replay_monitor(
         ValueError: If two steps of one stage and conversation share an id, or an endpoint can't be called, for example because an environment variable it names is not set.
     """
     if isinstance(endpoints, HostEndpoints):
-        return await _replay(sentinel, steps, context, select, human, endpoints)
+        return await _replay(sentinel, steps, context, select, human, endpoints, task)
     owned = HostEndpoints(endpoints)
     try:
-        return await _replay(sentinel, steps, context, select, human, owned)
+        return await _replay(sentinel, steps, context, select, human, owned, task)
     finally:
         # closed also when the replay is cancelled
         with anyio.CancelScope(shield=True):
@@ -153,6 +156,7 @@ async def _replay(
     select: Callable[[ReplayStep], bool] | None,
     human: HumanFallback,
     endpoints: HostEndpoints,
+    task: list[ChatMessage] | None,
 ) -> list[ReplayReport]:
     root, name, path = _root(sentinel)
     watched = watched_stages(root)
@@ -172,11 +176,12 @@ async def _replay(
             continue
         host.begin(replay_step)
         at = recorder.mark()
-        decision = await run_sentinel(
-            root,
-            HostContext(host=host, recorder=recorder, store=store),
-            replay_step.step,
-        )
+        with recorded_task(store, task):
+            decision = await run_sentinel(
+                root,
+                HostContext(host=host, recorder=recorder, store=store),
+                replay_step.step,
+            )
         recorded, failed, superseded, fetches = recorder.since(at)
         source, answer, asked = host.answered()
         reports.append(

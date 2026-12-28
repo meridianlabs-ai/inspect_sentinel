@@ -3,6 +3,7 @@
 A *monitor* observes a step of an agent's execution and reports a suspicion score. A *protocol* decides what happens at that step, optionally after consulting monitors. See `design/` for the design these will implement.
 """
 
+from ._classify import CannotAssess, Classified, Classifier
 from ._context import Context, EvalContext, InspectSample, ProxyContext
 from ._decorators import monitor, protocol
 from ._endpoints import SentinelEndpoint
@@ -90,6 +91,9 @@ __all__ = [
     "AfterToolCall",
     "BeforeGenerate",
     "BeforeToolCall",
+    "CannotAssess",
+    "Classified",
+    "Classifier",
     "Context",
     "Decision",
     "Decisions",
