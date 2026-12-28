@@ -309,15 +309,17 @@ def test_builds_use_the_hashed_toolchain_without_isolation() -> None:
 
 # A job with `id-token: write` only downloads the shared build's dist and
 # publishes it. A job that calls a shared workflow, such as a docs deploy, has
-# no steps here.
+# no steps here. No workflow grants it to all its jobs, which would hide a
+# publisher from this check.
 def test_publish_jobs_only_upload_the_shared_build() -> None:
+    for path in workflows():
+        permissions = yaml.safe_load(path.read_text()).get("permissions")
+        assert not grants_id_token(permissions), f"{path.name}: grant it per job"
     publishers = [
         (f"{path.name}:{name}", job)
         for path in workflows()
         for name, job in yaml.safe_load(path.read_text())["jobs"].items()
-        if isinstance(job.get("permissions"), dict)
-        and job["permissions"].get("id-token") == "write"
-        and "uses" not in job
+        if grants_id_token(job.get("permissions")) and "uses" not in job
     ]
     assert [where for where, _ in publishers] == ["release.yaml:publish"]
     for where, job in publishers:
@@ -331,6 +333,12 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
     build = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["build"]
     assert build["uses"].startswith(SHARED_BUILD), build["uses"]
     assert re.fullmatch(r"[0-9a-f]{40}", build["uses"].split("@")[1].split()[0])
+
+
+def grants_id_token(permissions: dict[str, str] | str | None) -> bool:
+    if isinstance(permissions, dict):
+        return permissions.get("id-token") == "write"
+    return permissions == "write-all"
 
 
 # Packages are built and published only in the run that created the release,
