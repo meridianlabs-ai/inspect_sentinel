@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import traceback
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, cast
 
 from ._exchange import Refuse
@@ -74,10 +76,28 @@ def refusal_for(ex: Exception, what: str, id: str, *, reply: bool) -> Refuse:
         # The message is kept here, since it may quote the request or the
         # reply. The code and the detail never do: the detail is one of the
         # words `_unreadable.DETAILS` holds, or `unknown`.
-        logger.warning("The %s %r was not judged: %s", what, id, ex)
+        logger.warning("The %s %r was not judged: %s%s", what, id, ex, raised_by(ex))
         return Refuse(502 if reply else 400, unreadable_message(what, ex))
     logger.error("The %s %r was not judged.", what, id, exc_info=ex)
     return Refuse(500, f"The sentinel failed, so the {what} was not judged.")
+
+
+def raised_by(ex: Exception) -> str:
+    """For the log, what a reader raised that the error was made from: the kind of exception and where in the code it was raised, as ` (RuntimeError, raised in content_block_to_contents at anthropic_api_impl.py:744)`. Empty where the error wraps none.
+
+    Never the exception's own message, which may quote the request or the reply: a class's name, a function's and a file's are the code's.
+
+    Args:
+        ex: The error.
+    """
+    cause = ex.__cause__
+    if cause is None:
+        return ""
+    frames = traceback.extract_tb(cause.__traceback__)
+    if not frames:
+        return f" ({type(cause).__name__})"
+    last = frames[-1]
+    return f" ({type(cause).__name__}, raised in {last.name} at {Path(last.filename).name}:{last.lineno})"
 
 
 def unreadable_message(what: str, ex: UnreadableError) -> str:

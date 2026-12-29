@@ -125,6 +125,7 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
         if entry.get("role") == "assistant" and isinstance(entry.get("content"), list):
             _check_blocks(entry["content"], "request")
         _check_documents(entry.get("content"))
+        entry = _references_as_text(entry)
         texts.extend(_texts(entry))
         if entry.get("role") == "system":
             _check_system(entry.get("content"), changes=True)
@@ -263,6 +264,67 @@ def _changes_as_text(message: dict[str, Any]) -> dict[str, Any]:
             block = {"type": "text", "text": _written(_settled_change(block))}
         blocks.append(block)
     return {**message, "content": blocks}
+
+
+# The kinds of block in a tool result that inspect_ai's Anthropic converter
+# reads. It raises on any other. See content_block_to_contents() in
+# inspect_ai's src/inspect_ai/agent/_bridge/anthropic_api_impl.py.
+_RESULT_BLOCKS = frozenset({"text", "image", "document"})
+
+
+def _references_as_text(message: dict[str, Any]) -> dict[str, Any]:
+    # A tool search's result names each tool it found in a `tool_reference`
+    # block, which holds the tool's name and nothing else: the definition is
+    # in the request's `tools`, marked `defer_loading`, and is read there.
+    # inspect_ai's Anthropic converter raises on the block. So each is given
+    # to it as a text block that holds the block as the request wrote it, in
+    # its place in the result, as a tool change is (_changes_as_text): a
+    # monitor then reads which tools the search returned, where the model is
+    # sent them. Any other kind the converter doesn't read is refused here,
+    # by its kind. See "Tool search tool" in Anthropic's documentation, and
+    # ToolReferenceBlockParam in the SDK.
+    content: object = message.get("content")
+    if not isinstance(content, list):
+        return message
+    blocks: list[object] = []
+    for block in cast("list[object]", content):
+        blocks.append(_with_references_as_text(block))
+    return {**message, "content": blocks}
+
+
+def _with_references_as_text(block: object) -> object:
+    if not isinstance(block, dict):
+        return block
+    result = cast("dict[str, Any]", block)
+    held: object = result.get("content")
+    if result.get("type") != "tool_result" or not isinstance(held, list):
+        return result
+    return {
+        **result,
+        "content": [_result_block(inner) for inner in cast("list[object]", held)],
+    }
+
+
+def _result_block(block: object) -> object:
+    if not isinstance(block, dict):
+        return block
+    found = cast("dict[str, Any]", block)
+    kind: object = found.get("type")
+    if kind == "tool_reference":
+        reference = _unmarked(found)
+        if not isinstance(reference.get("tool_name"), str):
+            raise UnreadableError(
+                "The request holds a tool reference that names no tool.",
+                code="malformed",
+            )
+        return {"type": "text", "text": _written(reference)}
+    if not isinstance(kind, str) or kind not in _RESULT_BLOCKS:
+        raise UnreadableError(
+            f"The request holds a tool result with content of a kind that can't be read: {kind!r}.",
+            code="content_kind",
+            detail=known(kind),
+        )
+    return found
 
 
 def _settled_change(block: object) -> dict[str, Any]:

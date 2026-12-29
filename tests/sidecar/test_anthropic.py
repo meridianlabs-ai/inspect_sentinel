@@ -6,6 +6,7 @@ import pytest
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageSystem,
+    ChatMessageTool,
     ChatMessageUser,
     ContentData,
     ContentDocument,
@@ -1489,3 +1490,150 @@ async def test_a_text_with_two_internal_values_is_read_as_two_parts() -> None:
         for part in messages[-1].content
         if isinstance(part, ContentText)
     ] == [("Rain.", {"id": 1}), ("Hail.", {"id": 2})]
+
+
+def _searched(content: object) -> bytes:
+    # a request that sends back a tool search's result
+    return json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "What's the weather?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "ToolSearch",
+                            "input": {"query": "weather"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": content,
+                        }
+                    ],
+                },
+            ]
+        }
+    ).encode()
+
+
+@pytest.mark.anyio
+async def test_a_tool_searchs_references_are_read_where_they_are() -> None:
+    # Claude Code's tool search answers with the tools it found, by name.
+    # The cache mark a client moves from request to request is no part of
+    # what the model is sent.
+    messages = await read_request(
+        "anthropic",
+        _searched(
+            [
+                {"type": "text", "text": "Found two."},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {
+                    "tool_name": "get_time",
+                    "type": "tool_reference",
+                    "cache_control": {"type": "ephemeral"},
+                },
+            ]
+        ),
+    )
+
+    result = messages[-1]
+    assert isinstance(result, ChatMessageTool)
+    assert isinstance(result.content, list)
+    texts = [c.text for c in result.content if isinstance(c, ContentText)]
+    assert texts[0] == "Found two."
+    assert [json.loads(text) for text in texts[1:]] == [
+        {"type": "tool_reference", "tool_name": "get_weather"},
+        {"type": "tool_reference", "tool_name": "get_time"},
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_tool_reference_reads_the_same_however_a_request_writes_it() -> None:
+    one = await read_request(
+        "anthropic",
+        _searched([{"type": "tool_reference", "tool_name": "get_weather"}]),
+    )
+    other = await read_request(
+        "anthropic",
+        _searched(
+            [
+                {
+                    "cache_control": {"type": "ephemeral"},
+                    "tool_name": "get_weather",
+                    "type": "tool_reference",
+                }
+            ]
+        ),
+    )
+
+    assert one[-1].text == other[-1].text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("content", "says", "code", "detail"),
+    [
+        pytest.param(
+            [{"type": "tool_reference"}],
+            "tool reference that names no tool",
+            "malformed",
+            None,
+            id="a reference with no name",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": ["get_weather"]}],
+            "tool reference that names no tool",
+            "malformed",
+            None,
+            id="a reference whose name is not a string",
+        ),
+        pytest.param(
+            [{"type": "search_result", "source": "x", "title": "y"}],
+            "tool result with content of a kind that can't be read: 'search_result'",
+            "content_kind",
+            "search_result",
+            id="a kind the converter doesn't read",
+        ),
+        pytest.param(
+            [{"type": "made_up_by_the_request", "text": "x"}],
+            "tool result with content of a kind that can't be read",
+            "content_kind",
+            "unknown",
+            id="a kind the server doesn't know",
+        ),
+        pytest.param(
+            [{"type": ["tool_reference"], "tool_name": "get_weather"}],
+            "tool result with content of a kind that can't be read",
+            "content_kind",
+            "unknown",
+            id="a kind that is not a string",
+        ),
+    ],
+)
+async def test_a_tool_result_block_that_cannot_be_read_says_which_kind(
+    content: object, says: str, code: str, detail: str | None
+) -> None:
+    with pytest.raises(UnreadableError, match=says) as raised:
+        await read_request("anthropic", _searched(content))
+
+    assert raised.value.unread.code == code
+    assert raised.value.unread.detail == detail
+
+
+@pytest.mark.anyio
+async def test_a_tool_result_of_text_and_images_is_read_as_before() -> None:
+    messages = await read_request(
+        "anthropic",
+        _searched([{"type": "text", "text": "Sunny."}]),
+    )
+
+    assert messages[-1].text == "Sunny."
+    assert (await read_request("anthropic", _searched("Sunny.")))[-1].text == "Sunny."

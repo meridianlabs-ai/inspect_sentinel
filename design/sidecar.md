@@ -411,7 +411,22 @@ What is still unreadable:
 
 **A tool change and text that says the same are told apart only by that refusal.** The sidecar matches one request's messages to another's by what they say, and a tool change is read as text. Within an Anthropic conversation, text that would match a change is refused, in the system prompt and in a system message. A client that wrote such text in another provider's format, and then went on with the same conversation in Anthropic's format with the change in its place, would have the change taken for a message a monitor had already read. That takes a client that writes its requests to deceive, and a conversation that changes format partway. Closing it needs a tool change to be content of its own kind in a message, which a monitor's rendering would also have to show, and is not yet designed.
 
+
 Not read, as before: a system message's `clear_at` and `output_config`. Anthropic's documentation says the API refuses a message that changes tools and is scoped to a turn with `clear_at`. A provider that took one would stop applying its changes after the next user message, and the step would still be told of its tools.
+
+#### A tool search's result
+
+A client that defers its tools (`defer_loading`) lets the model search for one, and sends the search's result back as a `tool_result` whose content names each tool found in a `tool_reference` block:
+
+```json
+{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "tool_reference", "tool_name": "db_query"}]}
+```
+
+Claude Code does this. The block holds the tool's name and nothing else: the definition is an entry of the request's `tools`, marked `defer_loading`, and is read there as any declared tool is. inspect_ai's converter raises on the block, so the sidecar reads it itself: as a text block in its place in the result, whose text is the block as JSON, every field the request gave it but its cache mark, with its keys in one order. A monitor that reads the tool's result reads which tools the search returned, where the model is sent them.
+
+What is still unreadable in a tool result: a reference whose `tool_name` is not a string (`malformed`), and a block of any kind but text, image, document and `tool_reference` (`content_kind`, with the kind as its detail where the server knows it), which the converter would raise on.
+
+**A reference and text that says the same read the same.** A tool's result is the tool's own words, so text in it that is a reference as JSON is not refused, as system text that is a tool change is: a tool that prints JSON would have its conversation refused from then on. A monitor can't tell the two apart. Either way it has read the name, and the definition the name stands for is in `tools` whether or not the search returned it.
 
 ### Reasoning from Claude Haiku 4.5
 
