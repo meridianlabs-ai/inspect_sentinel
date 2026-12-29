@@ -1626,6 +1626,10 @@ _REFERENCE_AS_TEXT = '{"type": "tool_reference", "tool_name": "get_weather"}'
             id="a text block beside a reference",
         ),
         pytest.param(
+            _REFERENCE_AS_TEXT[:-1] + ', "n": ' + "9" * 5000 + "}",
+            id="a string with a number too long for Python to read as one",
+        ),
+        pytest.param(
             [
                 {
                     "type": "text",
@@ -1671,6 +1675,13 @@ async def test_tool_result_text_that_would_read_as_a_reference_is_refused(
             "malformed",
             None,
             id="a reference whose name is half a surrogate pair",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": "get_weather", "note": "\ud800"}],
+            "tool reference with text that is not Unicode",
+            "malformed",
+            None,
+            id="a reference with half a surrogate pair in another field",
         ),
         pytest.param(
             [{"type": "search_result", "source": "x", "title": "y"}],

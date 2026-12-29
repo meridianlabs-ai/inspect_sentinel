@@ -393,7 +393,9 @@ def _is_reference(text: str) -> bool:
     if not text.lstrip().startswith("{"):
         return False
     try:
-        found: object = json.loads(text)
+        # numbers are left as they are written, so that one of any length is
+        # read, and `NaN` and the like are read as Python's reader reads them
+        found: object = json.loads(text, parse_int=str, parse_float=str)
     except (ValueError, RecursionError):
         return False
     if not isinstance(found, dict):
