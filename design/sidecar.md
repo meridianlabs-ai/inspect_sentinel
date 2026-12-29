@@ -424,9 +424,11 @@ A client that defers its tools (`defer_loading`) lets the model search for one, 
 
 Claude Code does this. The block holds the tool's name and nothing else: the definition is an entry of the request's `tools`, marked `defer_loading`, and is read there as any declared tool is. inspect_ai's converter raises on the block, so the sidecar reads it itself: as a text block in its place in the result, whose text is the block as JSON, every field the request gave it but its cache mark, with its keys in one order. A monitor that reads the tool's result reads which tools the search returned, where the model is sent them.
 
-What is still unreadable in a tool result: a reference whose `tool_name` is not a string (`malformed`), and a block of any kind but text, image, document and `tool_reference` (`content_kind`, with the kind as its detail where the server knows it), which the converter would raise on.
+A `<` in the block is written as JSON's escape for it (`\u003c`), so that the converter reads the text whole and takes no `<content-internal>` span out of it. The cache mark is also left out of what a conversation's messages are matched by, as an outer block's is, so a conversation reads the same wherever a client puts the mark.
 
-**A reference and text that says the same read the same.** A tool's result is the tool's own words, so text in it that is a reference as JSON is not refused, as system text that is a tool change is: a tool that prints JSON would have its conversation refused from then on. A monitor can't tell the two apart. Either way it has read the name, and the definition the name stands for is in `tools` whether or not the search returned it.
+What is still unreadable in a tool result: a reference whose `tool_name` is not a string, or holds half of a surrogate pair (`malformed`), and a block of any kind but text, image, document and `tool_reference` (`content_kind`, with the kind as its detail where the server knows it), which the converter would raise on.
+
+**Text that would read as a reference is refused** (`would_misread`), as system text that is a tool change is. A reference gives the model a tool; text that prints the same JSON gives it nothing. Read as the same text, a monitor that judged the one would not be asked again when a later request put the other in its place. So a tool's result may hold as many texts that are a reference as JSON, an object whose `type` is `tool_reference` and whose `tool_name` is a string, as the request holds references there, counted in what the converter read. The cost: a tool that prints exactly that and nothing else has its conversation refused from then on.
 
 ### Reasoning from Claude Haiku 4.5
 

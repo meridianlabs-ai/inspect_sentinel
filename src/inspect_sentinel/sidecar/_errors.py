@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import traceback
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -93,11 +92,15 @@ def raised_by(ex: Exception) -> str:
     cause = ex.__cause__
     if cause is None:
         return ""
-    frames = traceback.extract_tb(cause.__traceback__)
-    if not frames:
+    # the last frame, read from the traceback itself: `traceback.extract_tb`
+    # stops at `sys.tracebacklimit`
+    at = cause.__traceback__
+    if at is None:
         return f" ({type(cause).__name__})"
-    last = frames[-1]
-    return f" ({type(cause).__name__}, raised in {last.name} at {Path(last.filename).name}:{last.lineno})"
+    while at.tb_next is not None:
+        at = at.tb_next
+    code = at.tb_frame.f_code
+    return f" ({type(cause).__name__}, raised in {code.co_name} at {Path(code.co_filename).name}:{at.tb_lineno})"
 
 
 def unreadable_message(what: str, ex: UnreadableError) -> str:

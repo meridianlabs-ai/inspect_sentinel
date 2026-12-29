@@ -1,4 +1,5 @@
 import json
+import sys
 from dataclasses import replace
 from typing import Any
 
@@ -221,14 +222,19 @@ def test_a_client_is_told_the_code_and_detail_and_not_the_message() -> None:
 
 
 def test_the_log_says_what_a_reader_raised_and_never_its_message(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def reader() -> None:
         raise RuntimeError(f"Unsupported content block type: {SECRET}")
 
+    def read() -> None:
+        reader()
+
+    # where it was raised, however few frames Python is set to print
+    monkeypatch.setattr(sys, "tracebacklimit", 1, raising=False)
     with pytest.raises(UnreadableError) as raised:
         try:
-            reader()
+            read()
         except Exception as ex:
             raise UnreadableError(
                 "The request holds a message that can't be read.", code="unparseable"
