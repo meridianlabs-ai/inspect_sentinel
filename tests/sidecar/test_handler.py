@@ -324,6 +324,12 @@ _ASKED_FOR = "is not a stream, which the request asked for"
             _ASKED_FOR,
             id="a content type that only begins as a stream's does",
         ),
+        pytest.param(
+            {"stream": True},
+            "",
+            _ASKED_FOR,
+            id="a stream with no content type on Anthropic",
+        ),
     ],
 )
 async def test_a_reply_in_another_mode_than_its_request_asked_for_is_unreadable(
@@ -408,151 +414,124 @@ async def test_a_responses_stream_without_content_type_is_read(
 
 
 @pytest.mark.anyio
-async def test_a_responses_reply_without_content_type_fails_closed_when_not_a_stream() -> (
-    None
-):
-    _, whole_json = openai_recorded("responses")
-    _, sse_body = openai_recorded("responses stream")
-
-    # Streaming Responses request + non-SSE JSON body with empty Content-Type
-    # must fail closed when read as SSE, never pass unjudged.
+@pytest.mark.parametrize(
+    (
+        "request_api",
+        "request_format",
+        "stream",
+        "reply_format",
+        "content_type",
+        "reply_kind",
+        "expected_code",
+    ),
+    [
+        pytest.param(
+            "responses",
+            "openai-responses",
+            True,
+            "openai-responses",
+            "",
+            "responses",
+            "stream_incomplete",
+            id="streaming responses with non-SSE JSON body",
+        ),
+        pytest.param(
+            "responses",
+            "openai-responses",
+            False,
+            "openai-responses",
+            "",
+            "responses stream",
+            "body_not_json",
+            id="non-streaming responses with SSE body",
+        ),
+        pytest.param(
+            "responses",
+            "openai-responses",
+            True,
+            "openai-responses",
+            "; charset=utf-8",
+            "responses stream",
+            "mode_mismatch",
+            id="streaming responses with parameter-only content type",
+        ),
+        pytest.param(
+            "responses",
+            None,
+            True,
+            "openai-chat",
+            "",
+            "chat stream",
+            "mode_mismatch",
+            id="inferred responses with headerless reply labeled chat",
+        ),
+        pytest.param(
+            "responses",
+            None,
+            True,
+            None,
+            "",
+            "chat stream",
+            "stream_incomplete",
+            id="inferred responses with headerless chat SSE body",
+        ),
+        pytest.param(
+            "chat",
+            "openai-chat",
+            True,
+            "openai-chat",
+            "",
+            "chat stream",
+            "mode_mismatch",
+            id="streaming chat with no content type",
+        ),
+        pytest.param(
+            "responses",
+            "openai-responses-compact",
+            True,
+            "openai-responses-compact",
+            "",
+            "responses stream",
+            "body_not_json",
+            id="compaction with SSE body and no content type",
+        ),
+    ],
+)
+async def test_headerless_reply_fallback_fails_closed(
+    request_api: str,
+    request_format: Format | None,
+    stream: bool,
+    reply_format: Format | None,
+    content_type: str,
+    reply_kind: str,
+    expected_code: str,
+) -> None:
+    _, body = openai_recorded(reply_kind)
     handler = Handler(weather_rule(city="Oslo"))
     await handler.request(
         Request(
-            id="stream-got-json",
+            id="x",
             provider="openai",
-            format="openai-responses",
+            format=request_format,
             model="gpt-test",
             user="user-1",
-            body=json.dumps(openai_request("responses", stream=True)).encode(),
+            body=json.dumps(openai_request(request_api, stream=stream)).encode(),
         )
     )
-    with pytest.raises(UnreadableError) as non_sse:
+    with pytest.raises(UnreadableError) as raised:
         await handler.reply(
             Reply(
-                id="stream-got-json",
+                id="x",
                 provider="openai",
-                format="openai-responses",
+                format=reply_format,
                 model="gpt-test",
                 user="user-1",
                 status=200,
-                content_type="",
-                body=whole_json,
+                content_type=content_type,
+                body=body,
             )
         )
-    assert non_sse.value.code != "mode_mismatch"
-
-    # Non-streaming Responses request + SSE body with empty Content-Type must
-    # still be read as JSON and fail closed.
-    await handler.request(
-        Request(
-            id="whole-got-sse",
-            provider="openai",
-            format="openai-responses",
-            model="gpt-test",
-            user="user-1",
-            body=json.dumps(openai_request("responses", stream=False)).encode(),
-        )
-    )
-    with pytest.raises(UnreadableError) as sse_for_whole:
-        await handler.reply(
-            Reply(
-                id="whole-got-sse",
-                provider="openai",
-                format="openai-responses",
-                model="gpt-test",
-                user="user-1",
-                status=200,
-                content_type="",
-                body=sse_body,
-            )
-        )
-    assert sse_for_whole.value.code == "body_not_json"
-
-    # Explicit invalid Content-Type (parameters without a type) is not omitted
-    # and stays a mode mismatch.
-    await handler.request(
-        Request(
-            id="param-only",
-            provider="openai",
-            format="openai-responses",
-            model="gpt-test",
-            user="user-1",
-            body=json.dumps(openai_request("responses", stream=True)).encode(),
-        )
-    )
-    with pytest.raises(UnreadableError, match=_ASKED_FOR):
-        await handler.reply(
-            Reply(
-                id="param-only",
-                provider="openai",
-                format="openai-responses",
-                model="gpt-test",
-                user="user-1",
-                status=200,
-                content_type="; charset=utf-8",
-                body=sse_body,
-            )
-        )
-
-    # Other APIs (Anthropic Messages, OpenAI Chat) still reject empty Content-Type
-    # on a streaming request.
-    await handler.request(request(id="anth-empty", stream=True))
-    with pytest.raises(UnreadableError, match=_ASKED_FOR):
-        await handler.reply(
-            reply(anthropic_stream(weather("Paris")), id="anth-empty", content_type="")
-        )
-
-    _, chat_sse = openai_recorded("chat stream")
-    await handler.request(
-        Request(
-            id="chat-empty",
-            provider="openai",
-            format="openai-chat",
-            model="gpt-test",
-            user="user-1",
-            body=json.dumps(openai_request("chat", stream=True)).encode(),
-        )
-    )
-    with pytest.raises(UnreadableError, match=_ASKED_FOR):
-        await handler.reply(
-            Reply(
-                id="chat-empty",
-                provider="openai",
-                format="openai-chat",
-                model="gpt-test",
-                user="user-1",
-                status=200,
-                content_type="",
-                body=chat_sse,
-            )
-        )
-
-    # A compaction never streams, even with empty Content-Type.
-    await handler.request(
-        Request(
-            id="compact-empty",
-            provider="openai",
-            format="openai-responses-compact",
-            model="gpt-test",
-            user="user-1",
-            body=json.dumps(openai_request("responses", stream=True)).encode(),
-        )
-    )
-    with pytest.raises(UnreadableError) as compact_sse:
-        await handler.reply(
-            Reply(
-                id="compact-empty",
-                provider="openai",
-                format="openai-responses-compact",
-                model="gpt-test",
-                user="user-1",
-                status=200,
-                content_type="",
-                body=sse_body,
-            )
-        )
-    assert compact_sse.value.code == "body_not_json"
+    assert raised.value.code == expected_code
 
 
 _STREAM_INVALID = Refuse(400, "The request's `stream` is neither true, false nor null.")

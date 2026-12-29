@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import anthropic
 import httpx
@@ -888,13 +888,10 @@ def test_openai_compaction_is_judged_before_it_reaches_the_provider(
         assert stack.provider.received == []
 
 
-@pytest.mark.parametrize("release", ["whole", "early"])
-def test_codex_responses_without_content_type_is_judged(
-    stack: Stack, release: Literal["whole", "early"]
-) -> None:
+def test_codex_responses_without_content_type_is_judged(stack: Stack) -> None:
     # OpenAI's ChatGPT Codex backend streams Responses SSE with no Content-Type
     # header at all.
-    stack.use(Handler(rejects("Tokyo"), release=release))
+    stack.use(Handler(rejects("Tokyo")))
     _, body = _recorded("responses", True)
     stack.provider.script = lambda _: Scripted(
         body=_split(body), content_type="", chunked=True
@@ -922,6 +919,34 @@ def test_codex_responses_without_content_type_is_judged(
     assert [received.path for received in stack.provider.received] == [
         "/backend-api/codex/responses"
     ]
+
+
+def test_codex_responses_without_content_type_releases_early_through_envoy(
+    stack: Stack,
+) -> None:
+    released = threading.Event()
+    judged: list[str] = []
+    stack.use(Handler(waits_for(released, judged), release="early"))
+    _, sent = _recorded("responses", True)
+    stack.provider.script = lambda _: Scripted(
+        body=_split(sent), content_type="", chunked=True
+    )
+
+    seen = b""
+    with httpx.stream(
+        "POST",
+        f"{stack.url}/backend-api/codex/responses",
+        json=_body("responses", True),
+        timeout=_TIMEOUT,
+    ) as answered:
+        chunks = answered.iter_raw()
+        while b"response.created" not in seen:
+            seen += next(chunks)
+        assert not judged and b"function_call" not in seen
+        released.set()
+        seen += b"".join(chunks)
+
+    assert seen == sent
 
 
 @pytest.mark.parametrize(

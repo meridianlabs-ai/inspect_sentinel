@@ -5442,7 +5442,7 @@ async def test_a_held_stream_is_answered_with_its_events_from_first_to_last() ->
 async def test_a_held_responses_stream_without_content_type_is_served_as_event_stream() -> (
     None
 ):
-    handler = _reviewed()
+    handler = Handler(human(stages=["model_output"]))
     _, events = openai_recorded("responses stream")
     asked = Request(
         id="x",
@@ -5467,16 +5467,9 @@ async def test_a_held_responses_stream_without_content_type_is_served_as_event_s
     async with _serving(handler) as client:
         assert isinstance(await handler.request(asked), Pass)
         assert await handler.reply(answered_by_provider) is PENDING
-        while True:
-            pending = await _list_pending(client)
-            if pending:
-                for question in pending:
-                    await _answer(client, question["id"], "approve")
-                continue
-            status = await _result(client)
-            if status.get("state") == "decided":
-                break
-            await anyio.sleep(0.01)
+        (question,) = await _list_pending(client)
+        await _answer(client, question["id"], "approve")
+        await _result(client, until="decided")
 
         got = await _judged_reply(client)
 

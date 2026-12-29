@@ -1400,3 +1400,97 @@ async def test_responses_reply_without_content_type_under_early_release_handles_
     with pytest.raises(ExceptionGroup) as raised:
         await _streamed(bad_handler.reply_stream(bad_start), whole_json, 61)
     assert raised.group_contains(UnreadableError)
+
+
+@pytest.mark.anyio
+async def test_headerless_early_release_holds_a_compaction_whole_without_keepalives() -> (
+    None
+):
+    # A compaction request with stream=True whose headerless reply is labeled
+    # openai-responses must still be held whole with no SSE keepalives.
+    compacted = json.dumps(
+        {
+            "id": "resp_compaction_1",
+            "object": "response.compaction",
+            "created_at": 1,
+            "output": [
+                {
+                    "id": "cmp_1",
+                    "type": "compaction",
+                    "encrypted_content": "not-a-real-compaction",
+                }
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        }
+    ).encode()
+    compact_handler = Handler(
+        noting([], "reject", "Cairo"), release="early", keepalive=0.02
+    )
+    await compact_handler.request(
+        Request(
+            id="compact",
+            provider="openai",
+            format="openai-responses-compact",
+            model="gpt-test",
+            user="user-1",
+            body=json.dumps(openai_request("responses", stream=True)).encode(),
+        )
+    )
+    compact_stream = compact_handler.reply_stream(
+        ReplyStart(
+            id="compact",
+            provider="openai",
+            format="openai-responses",
+            model="gpt-test",
+            user="user-1",
+            status=200,
+            content_type="",
+        )
+    )
+    compact_outputs: list[Output] = []
+
+    async def collect_compact() -> None:
+        async for output in compact_stream:
+            compact_outputs.append(output)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(compact_stream.run)
+            group.start_soon(collect_compact)
+            await anyio.sleep(0.08)
+            await compact_stream.feed(compacted)
+            await compact_stream.end()
+    assert compact_outputs == [Release(compacted), Finished()]
+
+
+@pytest.mark.anyio
+async def test_headerless_early_release_holds_a_mismatched_chat_request_whole() -> None:
+    # A streaming Chat request whose headerless reply is labeled openai-responses
+    # must release nothing early and fail with mode_mismatch rather than an
+    # in-stream ErrorEvent.
+    _, responses_sse = openai_recorded("responses stream")
+    chat_handler = Handler(
+        noting([], "reject", "Cairo"), release="early", keepalive=None
+    )
+    await chat_handler.request(
+        Request(
+            id="chat",
+            provider="openai",
+            format="openai-chat",
+            model="gpt-test",
+            user="user-1",
+            body=json.dumps(openai_request("chat", stream=True)).encode(),
+        )
+    )
+    chat_start = ReplyStart(
+        id="chat",
+        provider="openai",
+        format="openai-responses",
+        model="gpt-test",
+        user="user-1",
+        status=200,
+        content_type="",
+    )
+    with pytest.raises(ExceptionGroup) as raised:
+        await _streamed(chat_handler.reply_stream(chat_start), responses_sse, 61)
+    assert raised.group_contains(UnreadableError, match="not a stream")

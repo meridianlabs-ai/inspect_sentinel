@@ -160,7 +160,7 @@ class ReplyStream:
                 is_event_stream(start.content_type)
                 # OpenAI's ChatGPT Codex backend streams Responses SSE with no
                 # Content-Type header; `_hold_unless_asked_for` still holds it
-                # whole unless the request asked for a stream.
+                # whole unless the held request is a streaming Responses call.
                 or (
                     not start.content_type.strip()
                     and start.format == "openai-responses"
@@ -264,10 +264,15 @@ class ReplyStream:
         # The client of a request for a whole reply reads its reply whole, so a
         # stream is never what it reads. A stream whose request isn't known,
         # such as one no longer kept, can't be said to have been asked for.
-        # Each is held whole, and refused as unreadable when it is judged.
+        # When Content-Type was omitted, only a held streaming Responses request
+        # qualifies (never a compaction or another API). Each other reply is
+        # held whole, and refused as unreadable when it is judged.
         if not self._early:
             return
-        if not await self._handler.asked_for_stream(self._start.id):
+        expected: Format | None = (
+            None if is_event_stream(self._start.content_type) else "openai-responses"
+        )
+        if not await self._handler.asked_for_stream(self._start.id, format=expected):
             self._early = False
             self._keepalive = None
             # a feed that waits for output to drain has none to wait for now
