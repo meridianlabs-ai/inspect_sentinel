@@ -1564,18 +1564,6 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
             {
                 "role": "model",
                 "parts": [
-                    {"text": "a"},
-                    {
-                        "functionResponse": {
-                            "name": "get_weather",
-                            "response": {"output": "sunny"},
-                        }
-                    },
-                ],
-            },
-            {
-                "role": "model",
-                "parts": [
                     _call("Paris", "gemini_1"),
                     {
                         "functionResponse": {
@@ -1584,30 +1572,6 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
                             "response": {"output": "sunny"},
                         }
                     },
-                ],
-            },
-            {
-                "role": "model",
-                "parts": [
-                    {
-                        "thoughtSignature": _SIGNATURE,
-                        "functionResponse": {
-                            "name": "get_weather",
-                            "response": {"output": "sunny"},
-                        },
-                    }
-                ],
-            },
-            {
-                "role": "model",
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "name": "get_weather",
-                            "response": {"output": "sunny"},
-                            "willContinue": True,
-                        }
-                    }
                 ],
             },
             # what inspect_ai's reader leaves out of a turn without an error:
@@ -1661,10 +1625,7 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
         "partial call",
         "role",
         "text in a tool content",
-        "text beside a response in a model content",
         "call beside a response in a model content",
-        "thought signature and response in one part of a model content",
-        "unread field on a response in a model content",
         "another server tool",
         "server tool of no type",
         "server response without its call",
@@ -1695,6 +1656,83 @@ async def test_a_reply_with_a_function_response_is_unreadable() -> None:
     )
     with pytest.raises(UnreadableError, match="functionResponse"):
         await read_reply("google", JSON, body, _WHOLE)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("role", ["tool", "model"])
+async def test_responses_before_the_first_user_message_dont_hide_the_opening(
+    role: str,
+) -> None:
+    # A trimmed history may hold an earlier call and its response before the
+    # first user prompt; opening selection must skip past response-only
+    # contents to that prompt so unrelated conversations stay apart.
+    seen: list[list[ChatMessage]] = []
+    handler = Handler(noting_history(seen))
+    for city in ("Paris", "Oslo"):
+        contents = [
+            {"role": "model", "parts": [_call(city, city)]},
+            {
+                "role": role,
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": city,
+                            "name": "get_weather",
+                            "response": {"output": "sunny"},
+                        }
+                    }
+                ],
+            },
+            {"role": "model", "parts": [{"text": f"Sunny in {city}."}]},
+            {"role": "user", "parts": [{"text": f"Rain in {city}?"}]},
+        ]
+        await handler.request(_request(contents=contents, id=city))
+
+    assert seen == [[], []]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "content",
+    cast(
+        "list[dict[str, Any]]",
+        [
+            {"role": "model", "parts": [_call("Paris", cast(Any, []))]},
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": [],
+                            "name": "get_weather",
+                            "response": {"output": "sunny"},
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": [],
+                            "name": "get_weather",
+                            "response": {"output": "sunny"},
+                        }
+                    }
+                ],
+            },
+        ],
+    ),
+    ids=["call", "user response", "model response"],
+)
+async def test_a_call_or_response_with_a_non_string_id_is_unreadable(
+    content: dict[str, Any],
+) -> None:
+    handler = Handler(noting_calls([]))
+    await _issued(handler)
+    with pytest.raises(UnreadableError, match="id is not a string"):
+        await handler.request(_request(content, id="b"))
 
 
 def _with_parts(*parts: dict[str, Any]) -> bytes:

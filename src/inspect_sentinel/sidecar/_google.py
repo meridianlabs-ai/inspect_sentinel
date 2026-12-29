@@ -377,6 +377,13 @@ def _check_part(
             code="unread_field",
             detail=known("functionCall"),
         )
+    if call is not None and not isinstance(
+        cast("dict[str, Any]", call).get("id"), str | None
+    ):
+        raise UnreadableError(
+            f"The {what} holds a function call whose id is not a string.",
+            code="malformed",
+        )
     for kind, fields in _SERVER_TOOL_FIELDS.items():
         held = found.get(kind)
         if held is not None and (
@@ -404,6 +411,13 @@ def _check_part(
             f"The {what} holds a function response with a field that can't be read.",
             code="unread_field",
             detail=known("functionResponse"),
+        )
+    if response is not None and not isinstance(
+        cast("dict[str, Any]", response).get("id"), str | None
+    ):
+        raise UnreadableError(
+            f"The {what} holds a function response whose id is not a string.",
+            code="malformed",
         )
     nested: object = (
         cast("dict[str, Any]", response).get("parts")
@@ -707,21 +721,26 @@ def strip_ids(body: bytes, issued: Collection[str]) -> bytes | None:
     for content in cast("list[object]", contents if isinstance(contents, list) else []):
         for part in _parts(content):
             for named in (_call(part), _result(part)):
-                if named is not None and named.get("id") in issued:
+                if (
+                    named is not None
+                    and isinstance(id := named.get("id"), str)
+                    and id in issued
+                ):
                     del named["id"]
                     changed = True
     return json.dumps(request).encode() if changed else None
 
 
 def role_of(entry: object) -> object:
-    # a content that gives no role is the user's, and so is one in the role
-    # `tool`, or in `model` holding functions' responses alone
+    # a content that gives no role is the user's; one in the role `tool`, or
+    # in `model` holding functions' responses alone, is `tool`, so opening
+    # selection skips past it to the first user message
     if not isinstance(entry, dict):
         return None
     content = cast("dict[str, Any]", entry)
     role: object = content.get("role") or "user"
     if role == "tool" or (role == "model" and _model_results(content)):
-        return "user"
+        return "tool"
     return role
 
 
@@ -1175,8 +1194,8 @@ async def rejected_turn(
 
 
 def turn_at(entries: list[Any], sent: int) -> Spliced | None:
-    # the model's content at `sent`, and the user's content after it that
-    # holds the responses to its calls
+    # the model's content at `sent`, and the content after it (user, tool, or
+    # model-role responses) that holds the responses to its calls
     turn: object = entries[sent] if sent < len(entries) else None
     if not isinstance(turn, dict) or role_of(cast(object, turn)) != "model":
         return None
@@ -1184,7 +1203,7 @@ def turn_at(entries: list[Any], sent: int) -> Spliced | None:
     after: object = entries[sent + 1] if sent + 1 < len(entries) else None
     following = (
         cast("dict[str, Any]", after)
-        if isinstance(after, dict) and role_of(cast(object, after)) == "user"
+        if isinstance(after, dict) and role_of(cast(object, after)) in ("user", "tool")
         else None
     )
     results: list[Any] = list(_parts(following)) if following is not None else []
@@ -1226,7 +1245,7 @@ def result_of(element: object) -> tuple[str | None, object]:
 
 
 def results_in(entry: object) -> list[object]:
-    if role_of(entry) != "user":
+    if role_of(entry) not in ("user", "tool"):
         return []
     return [part for part in _parts(entry) if result_of(part)[0] is not None]
 
