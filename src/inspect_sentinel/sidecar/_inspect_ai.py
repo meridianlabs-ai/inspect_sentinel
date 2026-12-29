@@ -307,9 +307,26 @@ def anthropic_offered(
     )
 
 
-# The versions of Anthropic's web fetch tool that are read here. A later one
-# may declare settings these don't have, so it is unreadable until it is added.
+# The versions of Anthropic's web fetch tool that are read here, and the
+# settings a declaration of one may hold: those of the SDK's
+# `BetaWebFetchTool20260209Param` (2.25.0). A later version, or a declaration
+# that holds anything else, is unreadable until it is added.
 _WEB_FETCH: Final = frozenset({"web_fetch_20250910", "web_fetch_20260209"})
+_WEB_FETCH_SETTINGS: Final = frozenset(
+    {
+        "type",
+        "name",
+        "allowed_callers",
+        "allowed_domains",
+        "blocked_domains",
+        "cache_control",
+        "citations",
+        "defer_loading",
+        "max_content_tokens",
+        "max_uses",
+        "strict",
+    }
+)
 
 # where a web fetch declaration is kept in its tool's options, as written
 _WEB_FETCH_OPTION: Final = "anthropic_web_fetch"
@@ -327,10 +344,21 @@ def _web_fetch(declaration: object) -> ToolInfo | None:
         return None
     found = cast("dict[str, Any]", declaration)
     kind: object = found.get("type")
-    if not isinstance(kind, str) or kind not in _WEB_FETCH:
+    if not isinstance(kind, str) or not kind.startswith("web_fetch_"):
         return None
-    if found.get("name") != "web_fetch":
-        return None
+    # The bridge tells its tools apart by name before type, so a fetch it was
+    # left to read could be offered as another tool, or as none. Any of the
+    # kind that isn't read here is unreadable.
+    if (
+        kind not in _WEB_FETCH
+        or found.get("name") != "web_fetch"
+        or not set(found) <= _WEB_FETCH_SETTINGS
+    ):
+        raise UnreadableError(
+            f"The request offers a tool that can't be read: anthropic {_kind(found)}.",
+            code="tool_unreadable",
+            detail=known(_kind(found)),
+        )
     return ToolInfo(
         name="web_fetch",
         description="Anthropic web fetch server tool.",

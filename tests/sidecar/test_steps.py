@@ -588,6 +588,22 @@ def test_a_declared_web_fetch_is_offered_by_name_with_its_settings(
             "web_fetch_20260209",
             id="another name than the provider gives it",
         ),
+        pytest.param(
+            # inspect_ai's bridge would read it as its bash tool, by its name
+            {"type": "web_fetch_20260209", "name": "bash"},
+            "web_fetch_20260209",
+            id="the name of another tool",
+        ),
+        pytest.param(
+            {"type": "web_fetch_20260209", "name": "web_fetch", "input_schema": {}},
+            "web_fetch_20260209",
+            id="a setting that isn't known",
+        ),
+        pytest.param(
+            {"type": "web_fetch_20990101", "name": "x", "functionDeclarations": []},
+            "web_fetch_20990101",
+            id="a version that isn't known, declared as no tools",
+        ),
     ],
 )
 def test_a_web_fetch_declared_another_way_is_still_unreadable(
@@ -602,7 +618,22 @@ def test_a_web_fetch_declared_another_way_is_still_unreadable(
 
 @pytest.mark.anyio
 async def test_a_page_the_provider_fetched_is_read_and_not_judged_as_a_call() -> None:
-    handler = Handler(reports_histories())
+    @protocol
+    def reports_content() -> Protocol:
+        async def after(
+            context: Context, step: AfterGenerate, escalations: Escalations
+        ) -> Decision | None:
+            return Decision.proceed(
+                "|".join(
+                    f"{content.type}:{getattr(content, 'name', '')}:{getattr(content, 'result', '')}"
+                    for content in step.output.message.content
+                    if not isinstance(content, str)
+                )
+            )
+
+        return after
+
+    handler = Handler(reports_content())
     assert await handler.request(request(tools=[*_TOOLS, _FETCH])) == Pass()
 
     answer = await handler.reply(
@@ -641,7 +672,10 @@ async def test_a_page_the_provider_fetched_is_read_and_not_judged_as_a_call() ->
     assert answer == Pass()
     records = await handler.records("x")
     assert records is not None
-    assert [record.stage for record in records] == ["model_input", "model_output"]
+    # the page is content of the model's turn, shown to a step, and no call
+    assert [record.stage for record in records] == ["model_output"]
+    [shown] = _explanations(records)
+    assert shown.startswith("tool_use:web_fetch:") and "Rain in Oslo." in shown
 
 
 def _call(name: str, arguments: dict[str, Any]) -> bytes:
