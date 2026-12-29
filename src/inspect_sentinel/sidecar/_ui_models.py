@@ -1058,7 +1058,7 @@ class SessionResponse(BaseModel):
     """For an `eval`, its samples among those the server holds, the one whose first call ended latest first: the server holds the samples whose calls ended latest, 500 of all sessions' together. Empty otherwise."""
 
     calls: list[EndedCall]
-    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty otherwise."""
+    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together, and for longer the 500 the sentinel stopped that ended latest, so an older stopped call can be listed where a later call is not. Empty otherwise."""
 
 
 class SampleResponse(BaseModel):
@@ -1078,7 +1078,7 @@ class SampleResponse(BaseModel):
     """The eval's session the sample is of. None with no sample, and where the server no longer holds the session."""
 
     calls: list[EndedCall]
-    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty with no sample."""
+    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together, and for longer the 500 the sentinel stopped that ended latest, so an older stopped call can be listed where a later call is not. Empty with no sample."""
 
 
 class CallStep(BaseModel):
