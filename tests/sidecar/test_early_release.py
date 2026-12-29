@@ -1310,3 +1310,93 @@ async def test_a_turn_not_judged_after_a_keepalive_says_so_in_its_error_event() 
     assert outputs[0] == Release(KEEPALIVE)
     last = outputs[-1]
     assert isinstance(last, ErrorEvent) and last.not_judged == "error"
+
+
+@pytest.mark.anyio
+async def test_responses_stream_without_content_type_releases_early() -> None:
+    asked, answered = _exchange("responses", inspect=False)
+    asked = replace(asked, format="openai-responses")
+    no_type = replace(answered, content_type="")
+
+    # Opening events go out before the turn ends or tool calls are judged.
+    go, judged = anyio.Event(), anyio.Event()
+    handler = Handler(waits_for(go, judged), release="early", keepalive=None)
+    await handler.request(asked)
+    stream = handler.reply_stream(_start(no_type))
+    events = no_type.body.split(b"\n\n")
+    first_call = next(
+        i for i, event in enumerate(events) if b'"function_call"' in event
+    )
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stream.run)
+            outputs = stream.__aiter__()
+            await stream.feed(b"\n\n".join(events[: first_call + 1]) + b"\n\n")
+            first = await outputs.__anext__()
+            assert isinstance(first, Release)
+            assert b"response.created" in first.data
+            assert b"function_call" not in first.data
+            assert not judged.is_set()
+            await stream.feed(b"\n\n".join(events[first_call + 1 :]))
+            await stream.end()
+            await judged.wait()
+            go.set()
+            rest = [output async for output in outputs]
+            assert b"function_call" in _sent(rest) and rest[-1] == Finished()
+            assert _sent([first, *rest]) == no_type.body
+
+    # Rejecting one tool call still edits the held tail cleanly.
+    rejecting = Handler(noting([], "reject", "Tokyo"), release="early", keepalive=None)
+    await rejecting.request(asked)
+    edited = await _streamed(rejecting.reply_stream(_start(no_type)), no_type.body, 61)
+    assert edited[-1] == Finished()
+    assert b"Tokyo" not in _sent(edited)
+    assert b"Paris" in _sent(edited) and b"Lima" in _sent(edited)
+
+
+@pytest.mark.anyio
+async def test_responses_reply_without_content_type_under_early_release_handles_non_streams() -> (
+    None
+):
+    _, whole_json = openai_recorded("responses")
+
+    # Non-streaming request with empty Content-Type is held whole and passes.
+    whole_handler = Handler(
+        noting([], "reject", "Cairo"), release="early", keepalive=None
+    )
+    whole_req = Request(
+        id="whole",
+        provider="openai",
+        format="openai-responses",
+        model="gpt-test",
+        user="user-1",
+        body=json.dumps(openai_request("responses", stream=False)).encode(),
+    )
+    await whole_handler.request(whole_req)
+    whole_start = ReplyStart(
+        id="whole",
+        provider="openai",
+        format="openai-responses",
+        model="gpt-test",
+        user="user-1",
+        status=200,
+        content_type="",
+    )
+    outputs = await _streamed(whole_handler.reply_stream(whole_start), whole_json, 61)
+    assert outputs == [Release(whole_json), Finished()]
+
+    # Streaming request whose reply omits Content-Type and sends JSON instead of
+    # SSE releases nothing early and fails closed.
+    bad_handler = Handler(
+        noting([], "reject", "Cairo"), release="early", keepalive=None
+    )
+    bad_req = replace(
+        whole_req,
+        id="bad",
+        body=json.dumps(openai_request("responses", stream=True)).encode(),
+    )
+    await bad_handler.request(bad_req)
+    bad_start = replace(whole_start, id="bad")
+    with pytest.raises(ExceptionGroup) as raised:
+        await _streamed(bad_handler.reply_stream(bad_start), whole_json, 61)
+    assert raised.group_contains(UnreadableError)

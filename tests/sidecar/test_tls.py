@@ -924,6 +924,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
                 "post_quantum": "required",
                 "anthropic": "http://provider",
                 "openai": None,
+                "chatgpt": None,
                 "gemini": None,
             },
             "None of them uses it",
@@ -1159,7 +1160,7 @@ def test_envoy_offers_and_takes_the_key_exchange_post_quantum_says(
     for name in ("sentinel_shim", "sentinel_sidecar"):
         assert params(clusters[name]["transport_socket"]) == (groups, sidecar_versions)
     # a provider over TLS 1.3 alone, with the same key exchange
-    for name in ("anthropic", "openai"):
+    for name in ("anthropic", "openai", "chatgpt", "gemini"):
         assert params(clusters[name]["transport_socket"]) == (
             groups,
             ("TLSv1_3", "TLSv1_3"),

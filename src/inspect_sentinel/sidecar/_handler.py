@@ -1320,6 +1320,7 @@ class Handler:
         """
         received = time.time()
         held = await self._released(reply.id)
+        reply = _reply_with_stream_type(reply, held)
         attempt = held.attempt if held is not None else None
         # for the record log: a reply to a request never seen still reached
         # its stage
@@ -4730,6 +4731,23 @@ def _reply_format(held: Held, reply: Reply) -> Format | None:
     # what the proxy said of the request it answers, before what it says of
     # the reply, so that a reply is read as what was asked for
     return held.asked if held.asked is not None else reply.format
+
+
+def _reply_with_stream_type(reply: Reply, held: Held | None) -> Reply:
+    # OpenAI's ChatGPT Codex backend streams Responses replies as SSE with no
+    # Content-Type header at all. Where a Responses request asked for a stream
+    # and a 2xx reply omitted Content-Type, treat it as an event stream; a
+    # non-SSE body still fails closed when read as SSE.
+    if (
+        held is not None
+        and succeeded(reply.status)
+        and held.stream
+        and held.format == "openai-responses"
+        and _reply_format(held, reply) != "openai-responses-compact"
+        and not reply.content_type.strip()
+    ):
+        return replace(reply, content_type="text/event-stream")
+    return reply
 
 
 def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:

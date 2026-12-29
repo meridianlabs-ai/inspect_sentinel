@@ -170,7 +170,7 @@ async def _write_reply(writer: asyncio.StreamWriter, reply: Scripted) -> None:
     chunked = reply.chunked or reply.trailers is not None
     head = [
         f"HTTP/1.1 {reply.status} Status",
-        f"content-type: {reply.content_type}",
+        *([f"content-type: {reply.content_type}"] if reply.content_type else []),
         *(f"{name}: {value}" for name, value in reply.headers.items()),
     ]
     if chunked:
@@ -487,6 +487,7 @@ def envoy_stack(
             shim_port=ports["shim"],
             anthropic=f"http://host.docker.internal:{ports['provider']}",
             openai=f"http://host.docker.internal:{ports['provider']}",
+            chatgpt=f"http://host.docker.internal:{ports['provider']}",
             gemini=f"http://host.docker.internal:{ports['provider']}",
             vertex=f"http://host.docker.internal:{ports['provider']}",
             max_body_bytes=max_body_bytes,

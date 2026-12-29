@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anthropic
 import httpx
@@ -886,6 +886,95 @@ def test_openai_compaction_is_judged_before_it_reaches_the_provider(
         ]
     else:
         assert stack.provider.received == []
+
+
+@pytest.mark.parametrize("release", ["whole", "early"])
+def test_codex_responses_without_content_type_is_judged(
+    stack: Stack, release: Literal["whole", "early"]
+) -> None:
+    # OpenAI's ChatGPT Codex backend streams Responses SSE with no Content-Type
+    # header at all.
+    stack.use(Handler(rejects("Tokyo"), release=release))
+    _, body = _recorded("responses", True)
+    stack.provider.script = lambda _: Scripted(
+        body=_split(body), content_type="", chunked=True
+    )
+
+    client: Any = openai.OpenAI(
+        base_url=f"{stack.url}/backend-api/codex",
+        api_key="key",
+        max_retries=0,
+        timeout=_TIMEOUT,
+    )
+    with client.responses.stream(
+        model="gpt-test",
+        input="What is the weather?",
+        tools=[{"type": "function", **_TOOL}],
+    ) as streamed:
+        response = streamed.get_final_response()
+
+    cities = [
+        _city(json.loads(item.arguments)["location"])
+        for item in response.output
+        if item.type == "function_call"
+    ]
+    assert cities == ["Paris", "Lima"]
+    assert [received.path for received in stack.provider.received] == [
+        "/backend-api/codex/responses"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("result", "status"), [("rain", 200), ("storm", 400)], ids=["passed", "refused"]
+)
+def test_codex_compaction_is_judged_before_it_reaches_the_provider(
+    stack: Stack, result: str, status: int
+) -> None:
+    stack.use(Handler(storm_rule()))
+    stack.provider.script = lambda _: Scripted(body=[_COMPACTED])
+
+    answered = httpx.post(
+        f"{stack.url}/backend-api/codex/responses/compact",
+        json=openai_request("responses", then=openai_ran("responses", result)),
+        timeout=_TIMEOUT,
+    )
+
+    assert answered.status_code == status
+    if status == 200:
+        assert answered.content == _COMPACTED
+        assert [received.path for received in stack.provider.received] == [
+            "/backend-api/codex/responses/compact"
+        ]
+    else:
+        assert stack.provider.received == []
+
+
+def test_codex_models_passes_only_get_unjudged(stack: Stack) -> None:
+    stack.use(Handler(broken_rule()))
+    catalog = b'{"models": [{"slug": "gpt-test"}]}'
+    stack.provider.script = lambda _: Scripted(body=[catalog])
+
+    got = httpx.get(
+        f"{stack.url}/backend-api/codex/models?client_version=0.179.0",
+        headers=inspect_headers(),
+        timeout=_TIMEOUT,
+    )
+    assert got.status_code == 200
+    assert got.content == catalog
+    assert [received.path for received in stack.provider.received] == [
+        "/backend-api/codex/models?client_version=0.179.0"
+    ]
+    assert "x-inspect-context" not in stack.provider.received[0].headers
+
+    for method in ("POST", "PUT", "DELETE"):
+        refused = httpx.request(
+            method,
+            f"{stack.url}/backend-api/codex/models",
+            json={"model": "gpt-test"},
+            timeout=_TIMEOUT,
+        )
+        assert refused.status_code == 404
+    assert len(stack.provider.received) == 1
 
 
 def test_endpoint_for_evals_is_reached_through_envoy(stack: Stack) -> None:

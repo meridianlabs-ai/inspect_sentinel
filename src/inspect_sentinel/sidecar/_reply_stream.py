@@ -156,7 +156,16 @@ class ReplyStream:
         self._early = (
             succeeded(start.status)
             and handler.release == "early"
-            and is_event_stream(start.content_type)
+            and (
+                is_event_stream(start.content_type)
+                # OpenAI's ChatGPT Codex backend streams Responses SSE with no
+                # Content-Type header; `_hold_unless_asked_for` still holds it
+                # whole unless the request asked for a stream.
+                or (
+                    not start.content_type.strip()
+                    and start.format == "openai-responses"
+                )
+            )
             # a compaction's reply is never a turn, and is held whole to be
             # refused if it is a stream
             and start.format != "openai-responses-compact"
