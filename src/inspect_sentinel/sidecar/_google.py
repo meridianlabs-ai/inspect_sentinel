@@ -334,6 +334,8 @@ def _check_content(content: dict[str, Any], what: str, *, reply: bool = False) -
         raise UnreadableError(
             f"The {what} holds content whose parts are not a list.", code="malformed"
         )
+    if not reply and role == "model" and _model_results(content):
+        role = "tool"
     allowed = (
         _MODEL_PARTS
         if role == "model"
@@ -594,6 +596,23 @@ def _result(part: object) -> dict[str, Any] | None:
     return held[1] if held is not None else None
 
 
+def _model_results(content: dict[str, Any]) -> bool:
+    # Some clients (such as Antigravity CLI, over Go google-genai) send a
+    # content of function responses in the role `model` rather than `user` or
+    # `tool`, which Gemini accepts. Read such a request content as tool
+    # responses only when it holds function response parts alone, so a model
+    # turn that mixes anything else with a response is still unreadable.
+    parts: object = content.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return False
+    return all(
+        isinstance(part, dict)
+        and len(cast("dict[str, Any]", part)) == 1
+        and _result(cast(object, part)) is not None
+        for part in cast("list[object]", parts)
+    )
+
+
 def _id(named: dict[str, Any] | None) -> str | None:
     # an id that names a call: a string that isn't empty, as protobuf's JSON
     # leaves out an empty one
@@ -696,11 +715,14 @@ def strip_ids(body: bytes, issued: Collection[str]) -> bytes | None:
 
 def role_of(entry: object) -> object:
     # a content that gives no role is the user's, and so is one in the role
-    # `tool`, which holds only functions' responses
+    # `tool`, or in `model` holding functions' responses alone
     if not isinstance(entry, dict):
         return None
-    role: object = cast("dict[str, Any]", entry).get("role") or "user"
-    return "user" if role == "tool" else role
+    content = cast("dict[str, Any]", entry)
+    role: object = content.get("role") or "user"
+    if role == "tool" or (role == "model" and _model_results(content)):
+        return "user"
+    return role
 
 
 async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
