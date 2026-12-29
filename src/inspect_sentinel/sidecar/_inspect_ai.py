@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from inspect_ai._util.content import Content
 from inspect_ai.model import (
@@ -30,6 +30,8 @@ from inspect_ai.tool import (
     ToolCallViewer,
     ToolChoice,
     ToolInfo,
+    ToolParam,
+    ToolParams,
 )
 from pydantic import JsonValue
 
@@ -274,6 +276,9 @@ def anthropic_offered(
     )
 
     def read(declaration: Any) -> list[ToolInfo | Tool]:
+        fetch = _web_fetch(declaration)
+        if fetch is not None:
+            return [fetch]
         return tools_from_anthropic_tools(
             [declaration],
             None,
@@ -299,6 +304,45 @@ def anthropic_offered(
         ],
         tool_choice_from_anthropic_tool_choice(request.get("tool_choice")),
         generate_config_from_anthropic(request),
+    )
+
+
+# The versions of Anthropic's web fetch tool that are read here. A later one
+# may declare settings these don't have, so it is unreadable until it is added.
+_WEB_FETCH: Final = frozenset({"web_fetch_20250910", "web_fetch_20260209"})
+
+# where a web fetch declaration is kept in its tool's options, as written
+_WEB_FETCH_OPTION: Final = "anthropic_web_fetch"
+
+
+def _web_fetch(declaration: object) -> ToolInfo | None:
+    # inspect_ai's bridge reads a declaration of Anthropic's web fetch as no
+    # tool: Inspect has no fetch tool of its own, and its Anthropic provider
+    # sends fetch along with a web search. A step would then be told the model
+    # is offered one tool fewer than it is, so the declaration is read here: a
+    # tool of the name the model calls it by, taking the URL the model gives,
+    # with the declaration as written in its options, as inspect_ai keeps an
+    # advisor's. The pages it fetched are read from the messages by inspect_ai.
+    if not isinstance(declaration, dict):
+        return None
+    found = cast("dict[str, Any]", declaration)
+    kind: object = found.get("type")
+    if not isinstance(kind, str) or kind not in _WEB_FETCH:
+        return None
+    if found.get("name") != "web_fetch":
+        return None
+    return ToolInfo(
+        name="web_fetch",
+        description="Anthropic web fetch server tool.",
+        parameters=ToolParams(
+            properties={"url": ToolParam(type="string", description="URL to fetch.")},
+            required=["url"],
+        ),
+        options={
+            _WEB_FETCH_OPTION: {
+                key: value for key, value in found.items() if key != "cache_control"
+            }
+        },
     )
 
 
