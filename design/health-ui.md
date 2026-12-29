@@ -529,14 +529,14 @@ Under the table the page says how many calls it holds of how many have ended, wh
 | Outcome | Means |
 |---|---|
 | `proceed` | The call went ahead |
-| `step rejected` | The call went ahead, but one or more of its steps were rejected. Shown as "2 checks rejected" where more than one was; the filter value stays `step rejected` |
+| `check rejected` | The call went ahead, but one or more of its steps were rejected. Shown as "2 checks rejected" where more than one was; the filter value stays `check rejected` |
 | `reject` | The call was rejected |
 | `terminate` | The sentinel stopped the run |
 | `refused` | The server turned the call away: it couldn't read the request or the reply, the request wasn't from a registered sample, the server was at its limit, or it gave no reason. Not judged with reason `unreadable`, `unregistered`, `busy` or `other`. It has the errors mark |
 | `error` | The sentinel raised an error or ran out of time while judging the call. Not judged with reason `error` or `judging_timeout`. It has the errors mark |
 | `not judged` | The call ended for a reason outside the server, such as the client or the provider, before the sentinel finished judging it |
 
-A reply that went on with one of its tool calls rejected reads `step rejected`; its page has the rejected tool call itself. The attempt and the last step started are on the call's page, not in the list.
+A reply that went on with one of its tool calls rejected reads `check rejected`; its page has the rejected tool call itself. The attempt and the last step started are on the call's page, not in the list.
 
 The server's fixed word for why a call was not judged is shown in ordinary words. The Reason filter offers the same words and picks by the kind of reason, so "request or reply unreadable" finds every unreadable call, whatever its code:
 
@@ -914,7 +914,7 @@ The page reads `GET /api/call?number=N`, served under the rules of every route h
 
 **Never sent.** Anything that was said: a message, a tool call or its id, name or arguments, a tool's result, an explanation or a monitor's reasoning, a reference, metadata, what the agent was told, an exception. A model's name, a header, an environment value, a token, a run's uuid, a file's path, a session's name. Every string in the answer is one of the server's own fixed words, a name from the configuration the operator wrote (a monitor's or a protocol's path, cut to 200 characters), or passed a shape check that prose can't pass.
 
-**Memory and cost.** Steps are kept only for the 500 calls held, and for calls in progress, and only while the UI is served. A try that is discarded because it joined another try's call is no call of its own, and what was noted of its steps is dropped as it is discarded. A call keeps its first 128 steps judged, each with its first 20 monitors; past those, a step is counted for the Decisions table and for the call's row in the Calls list and not noted, and `steps_begun` says how many there were. A call's notes make way with its row. The steps are most of what the health UI holds: at the very most 500 × 128 × 20 scores, 1,280,000 small values or some 250 megabytes as measured, and that only if every call held judged 128 steps with 20 monitors reporting on each. The limit was 32 until real calls passed it: an agent that sends back dozens of tool results in one request has a step for each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. Noting a step is a few comparisons over what the runner recorded, with nothing awaited and no lock, and nothing in it can raise. Reading a call finds it among the 500.
+**Memory and cost.** Steps are kept only for the 500 calls held, and for calls in progress, and only while the UI is served. A try that is discarded because it joined another try's call is no call of its own, and what was noted of its steps is dropped as it is discarded. A call keeps its first 128 steps judged, each with its first 20 monitors; past those, a step is counted for the Decisions table and for the call's row in the Calls list and not noted, and `steps_begun` says how many there were. A call's notes make way with its row. The steps are most of what the health UI holds: at the very most 500 × 128 × 20 scores, 1,280,000 small values or some 250 megabytes as measured with monitor paths of some 20 characters, twice that with paths of the 200 characters a path may have, and that only if every call held judged 128 steps with 20 monitors reporting on each. Python's garbage collector then has more to pass over: its longest pause was measured at some 190 ms against 76 ms at 32, in which no call is judged. The limit was 32 until real calls passed it: an agent that sends back dozens of tool results in one request has a step for each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. Noting a step is a few comparisons over what the runner recorded, with nothing awaited and no lock, and nothing in it can raise. Reading a call finds it among the 500.
 
 ### What the server does not hold today
 
