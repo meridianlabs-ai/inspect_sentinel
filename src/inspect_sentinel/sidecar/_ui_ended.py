@@ -16,7 +16,7 @@ from ._unreadable import UNREADABLE_CODES, Unread
 from ._unreadable import known as safe_detail
 
 MAX_CALLS: Final = 500
-"""How many calls are kept: the latest to end, an older one making way for each new one."""
+"""How many calls are kept of each of two lists, an older one making way for each new one: the latest to end, and the latest to end that the sentinel stopped."""
 
 MAX_STEPS: Final = 128
 """The most steps kept of one call: the first it judged, and then those it began and didn't judge. A later one isn't kept, and the call says how many there were."""
@@ -230,14 +230,20 @@ class EndedCall:
     """Whether its request was passed on to the provider, so that the model was called."""
 
 
+STOPPED: Final = frozenset({"reject", "terminate"})
+"""The marks of a call the sentinel stopped: one it rejected, one it let go ahead with a step rejected, and one it ended the run at. Not `errors`: a server that fails many calls would fill the list with them, and the Overview counts those by reason."""
+
+
 class EndedCalls:
     """The agent model calls that ended latest, for the health UI's Calls page.
+
+    Two lists are held, each of `capacity` calls at most: the calls that ended latest, of any kind, and the calls the sentinel stopped (`STOPPED`) that ended latest. On a busy server the first turns over in minutes, and a rejected call would be gone before anyone looked for it; the second keeps it until as many later ones were stopped. A call in both is held once.
 
     A call is kept as it ends, where it is counted for the health UI's Calls chart, so the two agree; one in progress isn't kept yet. Of each it keeps what `EndedCall` holds: no message, model, tool call or its id, explanation, header or exception, and neither a sample's uuid nor the name a caller gave a session.
 
     Its steps are kept with it, for the call's own page. Each step judged is noted on the call's `Tried` as it is judged (`judged`), and taken from there as the call ends, so a call that never ends here leaves nothing behind but what its `Tried` holds.
 
-    Its memory is bounded, an older call making way for each new one: `capacity` rows, each a few short checked strings and numbers, and `MAX_STEPS` steps of `MAX_MONITORS` monitors' scores each. The steps are most of it. With the defaults that is 500 × 128 × 20, 1,280,000 scores or some 250 megabytes as measured with monitor paths of some 20 characters, twice that with the longest paths kept, at the very most: only if every call held judged 128 steps with 20 monitors reporting on each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. What a call's list row says of its steps (how many were rejected, where it was first stopped and by whom, and its highest score) is four more values a call, worked out as each step is judged so that a step past `MAX_STEPS` still counts. Keeping a call is one append, with nothing awaited and no lock, and nothing in it can raise.
+    Its memory is bounded, an older call making way for each new one in each of its two lists: `capacity` rows in each, twice `capacity` calls at most as a call in both is held once, each a few short checked strings and numbers, and `MAX_STEPS` steps of `MAX_MONITORS` monitors' scores each. The steps are most of it. With the defaults the latest calls are 500 × 128 × 20, 1,280,000 scores or some 250 megabytes as measured with monitor paths of some 20 characters, twice that with the longest paths kept, at the very most: only if every call held judged 128 steps with 20 monitors reporting on each. The stopped calls that have left the latest can be as much again, 2,560,000 scores in all, and that only if 500 older stopped calls each hold as many. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. What a call's list row says of its steps (how many were rejected, where it was first stopped and by whom, and its highest score) is four more values a call, worked out as each step is judged so that a step past `MAX_STEPS` still counts. Keeping a call is one append, and a second for one the sentinel stopped, with nothing awaited and no lock, and nothing in it can raise.
     """
 
     def __init__(
@@ -273,8 +279,11 @@ class EndedCalls:
         self._wall = wall
         self._since = wall() if since is None else since
         self._kept: deque[EndedCall] = deque(maxlen=capacity)
+        # the calls the sentinel stopped, those of `_kept` among them
+        self._stopped: deque[EndedCall] = deque(maxlen=capacity)
         self._capacity = capacity
         self._total = 0
+        self._stopped_total = 0
 
     @property
     def since(self) -> float:
@@ -290,6 +299,11 @@ class EndedCalls:
     def total(self) -> int:
         """How many calls have ended since keeping began, those no longer held among them."""
         return self._total
+
+    @property
+    def stopped_total(self) -> int:
+        """How many calls the sentinel stopped have ended since keeping began, those no longer held among them."""
+        return self._stopped_total
 
     def judged(
         self,
@@ -389,54 +403,63 @@ class EndedCalls:
             if len(steps) < MAX_STEPS:
                 steps.append(CallStep(begun.stage, False, None, None, (), None))
         stopped = detail.stopped(decided == "terminate") if detail is not None else None
-        self._kept.append(
-            EndedCall(
-                number=self._total,
-                ended=self._wall(),
-                name=run_name(run, sample),
-                session=self._session_of(run, sample)
-                if self._session_of is not None
-                else None,
-                sample=self._sample_of(sample)
-                if self._sample_of is not None and sample is not None
-                else None,
-                attempt=sample.attempt_number if sample is not None else None,
-                stage=last,
-                outcome=decided,
-                reason=_reason(reason) if decided is None else None,
-                unread=_unread(unread)
-                if decided is None and reason == "unreadable"
-                else None,
-                mark=call_mark(outcome, reason, rejected),
-                judging_time=_seconds(judging_time),
-                call_id=plain_id(call_id),
-                steps=tuple(steps),
-                steps_begun=steps_begun,
-                rejected_steps=detail.rejected if detail is not None else 0,
-                stopped_at=stopped[0] if stopped is not None else None,
-                stopped_by=stopped[1] if stopped is not None else None,
-                top_score=detail.top_score if detail is not None else None,
-                request_passed=tried.standing.request_passed,
-            )
+        call = EndedCall(
+            number=self._total,
+            ended=self._wall(),
+            name=run_name(run, sample),
+            session=self._session_of(run, sample)
+            if self._session_of is not None
+            else None,
+            sample=self._sample_of(sample)
+            if self._sample_of is not None and sample is not None
+            else None,
+            attempt=sample.attempt_number if sample is not None else None,
+            stage=last,
+            outcome=decided,
+            reason=_reason(reason) if decided is None else None,
+            unread=_unread(unread)
+            if decided is None and reason == "unreadable"
+            else None,
+            mark=call_mark(outcome, reason, rejected),
+            judging_time=_seconds(judging_time),
+            call_id=plain_id(call_id),
+            steps=tuple(steps),
+            steps_begun=steps_begun,
+            rejected_steps=detail.rejected if detail is not None else 0,
+            stopped_at=stopped[0] if stopped is not None else None,
+            stopped_by=stopped[1] if stopped is not None else None,
+            top_score=detail.top_score if detail is not None else None,
+            request_passed=tried.standing.request_passed,
         )
+        self._kept.append(call)
+        if call.mark in STOPPED:
+            self._stopped_total += 1
+            self._stopped.append(call)
 
     def read(self) -> list[EndedCall]:
-        """The calls held, the one that ended latest first."""
-        return list(reversed(self._kept))
+        """The calls held, the one that ended latest first: the latest of any kind, and then the older ones the sentinel stopped."""
+        latest = list(reversed(self._kept))
+        if not latest:
+            return latest
+        oldest = latest[-1].number
+        return latest + [
+            call for call in reversed(self._stopped) if call.number < oldest
+        ]
 
     def of_session(self, session: int) -> list[EndedCall]:
         """The calls held of one session, the one that ended latest first."""
-        return [call for call in reversed(self._kept) if call.session == session]
+        return [call for call in self.read() if call.session == session]
 
     def of_sample(self, sample: int) -> list[EndedCall]:
         """The calls held of one sample's row, the one that ended latest first."""
-        return [call for call in reversed(self._kept) if call.sample == sample]
+        return [call for call in self.read() if call.sample == sample]
 
     def find(self, number: int) -> EndedCall | None:
         """The call of a number, or None where none of that number is held."""
-        for call in self._kept:
-            if call.number == number:
-                return call
+        for held in (self._kept, self._stopped):
+            for call in held:
+                if call.number == number:
+                    return call
         return None
 
 

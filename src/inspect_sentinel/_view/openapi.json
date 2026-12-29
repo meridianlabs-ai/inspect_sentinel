@@ -1303,6 +1303,10 @@
             "title": "Total",
             "type": "integer"
           },
+          "stopped_total": {
+            "title": "Stopped Total",
+            "type": "integer"
+          },
           "calls": {
             "items": {
               "$ref": "#/components/schemas/EndedCall"
@@ -1315,6 +1319,7 @@
           "since",
           "capacity",
           "total",
+          "stopped_total",
           "calls"
         ],
         "title": "EndedCallsResponse",

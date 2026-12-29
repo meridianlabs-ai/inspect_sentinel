@@ -1029,13 +1029,16 @@ class EndedCallsResponse(BaseModel):
     """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions and calls that ended and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
 
     capacity: int
-    """The most calls the server holds. An older one makes way for each new one."""
+    """The most calls the server holds of each of its two lists: the calls that ended latest, and the calls the sentinel stopped that ended latest. In each, an older one makes way for each new one."""
 
     total: int
     """How many calls have ended since the server began keeping them, those no longer held among them."""
 
+    stopped_total: int
+    """How many of those the sentinel stopped: calls it rejected, calls it let go ahead with a step rejected, and calls it ended the run at. Those no longer held are among them."""
+
     calls: list[EndedCall]
-    """The calls held, the one that ended latest first, `capacity` at most."""
+    """The calls held, the one that ended latest first: the latest `capacity` of any kind, and then the older ones the sentinel stopped, the latest `capacity` of those. Twice `capacity` at most."""
 
 
 class SessionResponse(BaseModel):
@@ -1055,7 +1058,7 @@ class SessionResponse(BaseModel):
     """For an `eval`, its samples among those the server holds, the one whose first call ended latest first: the server holds the samples whose calls ended latest, 500 of all sessions' together. Empty otherwise."""
 
     calls: list[EndedCall]
-    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty otherwise."""
+    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together, and for longer the 500 the sentinel stopped that ended latest, so an older stopped call can be listed where a later call is not. Empty otherwise."""
 
 
 class SampleResponse(BaseModel):
@@ -1075,7 +1078,7 @@ class SampleResponse(BaseModel):
     """The eval's session the sample is of. None with no sample, and where the server no longer holds the session."""
 
     calls: list[EndedCall]
-    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty with no sample."""
+    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together, and for longer the 500 the sentinel stopped that ended latest, so an older stopped call can be listed where a later call is not. Empty with no sample."""
 
 
 class CallStep(BaseModel):
