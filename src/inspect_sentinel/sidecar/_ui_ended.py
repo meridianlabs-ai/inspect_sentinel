@@ -18,7 +18,7 @@ from ._unreadable import known as safe_detail
 MAX_CALLS: Final = 500
 """How many calls are kept: the latest to end, an older one making way for each new one."""
 
-MAX_STEPS: Final = 32
+MAX_STEPS: Final = 128
 """The most steps kept of one call: the first it judged, and then those it began and didn't judge. A later one isn't kept, and the call says how many there were."""
 
 StepAction = Literal["proceed", "modify", "reject", "terminate"]
@@ -237,7 +237,7 @@ class EndedCalls:
 
     Its steps are kept with it, for the call's own page. Each step judged is noted on the call's `Tried` as it is judged (`judged`), and taken from there as the call ends, so a call that never ends here leaves nothing behind but what its `Tried` holds.
 
-    Its memory is bounded, an older call making way for each new one: `capacity` rows, each a few short checked strings and numbers, and `MAX_STEPS` steps of `MAX_MONITORS` monitors' scores each. The steps are most of it. With the defaults that is 500 × 32 × 20, 320,000 scores or some tens of megabytes, at the very most: only if every call held judged 32 steps with 20 monitors reporting on each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. What a call's list row says of its steps (how many were rejected, where it was first stopped and by whom, and its highest score) is four more values a call, worked out as each step is judged so that a step past `MAX_STEPS` still counts. Keeping a call is one append, with nothing awaited and no lock, and nothing in it can raise.
+    Its memory is bounded, an older call making way for each new one: `capacity` rows, each a few short checked strings and numbers, and `MAX_STEPS` steps of `MAX_MONITORS` monitors' scores each. The steps are most of it. With the defaults that is 500 × 128 × 20, 1,280,000 scores or some 250 megabytes as measured, at the very most: only if every call held judged 128 steps with 20 monitors reporting on each. A sentinel of three monitors whose calls have half a dozen steps holds some 9,000. What a call's list row says of its steps (how many were rejected, where it was first stopped and by whom, and its highest score) is four more values a call, worked out as each step is judged so that a step past `MAX_STEPS` still counts. Keeping a call is one append, with nothing awaited and no lock, and nothing in it can raise.
     """
 
     def __init__(

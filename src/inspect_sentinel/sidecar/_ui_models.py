@@ -1006,7 +1006,7 @@ class EndedCall(BaseModel):
     """The id the record log's entries name the call by: its `request_id` for an eval's call, otherwise its `exchange`. None where it doesn't look like an id."""
 
     rejected_steps: int
-    """How many steps of the call the sentinel rejected, counting any past the 32 the call's page shows."""
+    """How many steps of the call the sentinel rejected, counting any past the 128 the call's page shows."""
 
     stopped_at: StageName | None
     """For a call that ended as a `terminate`, the stage of the step the sentinel ended the run at, and None where no step of the call did, as where its eval ended the sample. For any other call, the stage of the first step the sentinel rejected, and None where it rejected none."""
@@ -1120,7 +1120,7 @@ class CallResponse(BaseModel):
     """The call, or None where the server holds none of that number: one never given, or one that has made way for others."""
 
     steps: list[CallStep]
-    """The steps the sentinel judged of the call, in the order it judged them, with each step it began and didn't judge of a reply that was asked for again placed after that reply's judged steps and before the later reply's; last, those it began and didn't judge as the call ended. 32 in all at most. Empty with no call."""
+    """The steps the sentinel judged of the call, in the order it judged them, with each step it began and didn't judge of a reply that was asked for again placed after that reply's judged steps and before the later reply's; last, those it began and didn't judge as the call ended. 128 in all at most. Empty with no call."""
 
     steps_begun: int
     """How many steps the sentinel began of the call, those not sent among them. 0 with no call."""
