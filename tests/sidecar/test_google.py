@@ -1312,8 +1312,9 @@ async def test_responses_in_a_non_user_content_go_back_in_it(role: str) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "then a stream"])
+@pytest.mark.parametrize("role", ["user", "tool", "model"])
 async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made_it(
-    stream: bool,
+    stream: bool, role: str
 ) -> None:
     handler = await holding(Handler(weather_rule("reject", "Tokyo")))
     await handler.request(_request(id="a", headers=inspect_headers()))
@@ -1330,7 +1331,8 @@ async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made
     assert isinstance(refused, Refuse)
 
     # The eval holds the turn under the ids issued for its calls, Tokyo's
-    # redacted, and writes it back as inspect_ai's Google provider writes it.
+    # redacted, and writes it back as inspect_ai's Google provider writes it,
+    # or with the responses in a `tool` or `model` content.
     found = await handler.request_result("request_456", "eval_789")
     assert not isinstance(found, str) and found.latest.judged is not None
     withheld = found.latest.judged.withheld
@@ -1347,6 +1349,7 @@ async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made
         for call in held.tool_calls or []
     ]
     written = await gemini_contents([held, *rejections])
+    written = [written[0], {**written[1], "role": role}]
     answer = await handler.request(
         _request(
             *written,
@@ -1371,6 +1374,7 @@ async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made
             {"functionCall": {"name": "get_weather", "args": {"location": "Tokyo"}}},
         ],
     }
+    assert results["role"] == role
     assert [part["functionResponse"].get("id") for part in results["parts"]] == [
         None,
         None,
@@ -1659,9 +1663,11 @@ async def test_a_reply_with_a_function_response_is_unreadable() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("role", ["tool", "model"])
+@pytest.mark.parametrize(
+    "role", [None, "user", "tool", "model"], ids=["no role", "user", "tool", "model"]
+)
 async def test_responses_before_the_first_user_message_dont_hide_the_opening(
-    role: str,
+    role: str | None,
 ) -> None:
     # A trimmed history may hold an earlier call and its response before the
     # first user prompt; opening selection must skip past response-only
@@ -1669,26 +1675,40 @@ async def test_responses_before_the_first_user_message_dont_hide_the_opening(
     seen: list[list[ChatMessage]] = []
     handler = Handler(noting_history(seen))
     for city in ("Paris", "Oslo"):
+        response_content: dict[str, Any] = {
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": city,
+                        "name": "get_weather",
+                        "response": {"output": "sunny"},
+                    }
+                }
+            ]
+        }
+        if role is not None:
+            response_content["role"] = role
         contents = [
             {"role": "model", "parts": [_call(city, city)]},
-            {
-                "role": role,
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "id": city,
-                            "name": "get_weather",
-                            "response": {"output": "sunny"},
-                        }
-                    }
-                ],
-            },
+            response_content,
             {"role": "model", "parts": [{"text": f"Sunny in {city}."}]},
             {"role": "user", "parts": [{"text": f"Rain in {city}?"}]},
         ]
         await handler.request(_request(contents=contents, id=city))
 
     assert seen == [[], []]
+
+
+@pytest.mark.anyio
+async def test_a_model_content_with_empty_parts_stays_an_assistant_message() -> None:
+    messages = await read_request(
+        "google",
+        json.dumps({"contents": [_ASKED, {"role": "model", "parts": []}]}).encode(),
+        _WHOLE,
+    )
+
+    assert len(messages) == 2
+    assert isinstance(messages[1], ChatMessageAssistant)
 
 
 @pytest.mark.anyio

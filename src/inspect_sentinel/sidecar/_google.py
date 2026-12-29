@@ -334,7 +334,7 @@ def _check_content(content: dict[str, Any], what: str, *, reply: bool = False) -
         raise UnreadableError(
             f"The {what} holds content whose parts are not a list.", code="malformed"
         )
-    if not reply and role == "model" and _model_results(content):
+    if not reply and role == "model" and _only_results(content):
         role = "tool"
     allowed = (
         _MODEL_PARTS
@@ -610,12 +610,12 @@ def _result(part: object) -> dict[str, Any] | None:
     return held[1] if held is not None else None
 
 
-def _model_results(content: dict[str, Any]) -> bool:
-    # Some clients (such as Antigravity CLI, over Go google-genai) send a
-    # content of function responses in the role `model` rather than `user` or
-    # `tool`, which Gemini accepts. Read such a request content as tool
-    # responses only when it holds function response parts alone, so a model
-    # turn that mixes anything else with a response is still unreadable.
+def _only_results(content: dict[str, Any]) -> bool:
+    # True when a content holds a non-empty list of functionResponse parts
+    # alone (with no other fields on any part). Used in `_check_content` so
+    # model-role response contents are read as tool responses without allowing
+    # mixed model turns, and in `role_of` so opening selection skips past
+    # response-only contents in any role.
     parts: object = content.get("parts")
     if not isinstance(parts, list) or not parts:
         return False
@@ -733,13 +733,13 @@ def strip_ids(body: bytes, issued: Collection[str]) -> bytes | None:
 
 def role_of(entry: object) -> object:
     # a content that gives no role is the user's; one in the role `tool`, or
-    # in `model` holding functions' responses alone, is `tool`, so opening
+    # any content holding functions' responses alone, is `tool`, so opening
     # selection skips past it to the first user message
     if not isinstance(entry, dict):
         return None
     content = cast("dict[str, Any]", entry)
     role: object = content.get("role") or "user"
-    if role == "tool" or (role == "model" and _model_results(content)):
+    if role == "tool" or _only_results(content):
         return "tool"
     return role
 
