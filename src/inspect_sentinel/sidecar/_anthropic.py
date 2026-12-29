@@ -9,6 +9,7 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ContentText,
     GenerateConfig,
     ModelOutput,
     messages_from_anthropic,
@@ -117,6 +118,7 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     _check_not_a_change(_system(request.get("system")) or "")
     texts: list[object] = []
     entries: list[object] = []
+    references = 0
     for entry in cast("list[object]", messages):
         if not isinstance(entry, dict):
             entries.append(entry)
@@ -125,6 +127,8 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
         if entry.get("role") == "assistant" and isinstance(entry.get("content"), list):
             _check_blocks(entry["content"], "request")
         _check_documents(entry.get("content"))
+        references += _references(entry)
+        entry = _references_as_text(entry)
         texts.extend(_texts(entry))
         if entry.get("role") == "system":
             _check_system(entry.get("content"), changes=True)
@@ -140,6 +144,7 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
             "The request holds a message that can't be read.", code="unparseable"
         ) from ex
     check_internal_kept(texts, read, "request")
+    _check_only_references(read, references)
     return read
 
 
@@ -263,6 +268,142 @@ def _changes_as_text(message: dict[str, Any]) -> dict[str, Any]:
             block = {"type": "text", "text": _written(_settled_change(block))}
         blocks.append(block)
     return {**message, "content": blocks}
+
+
+# The kinds of block in a tool result that inspect_ai's Anthropic converter
+# reads. It raises on any other. See content_block_to_contents() in
+# inspect_ai's src/inspect_ai/agent/_bridge/anthropic_api_impl.py.
+_RESULT_BLOCKS = frozenset({"text", "image", "document"})
+
+
+def _references_as_text(message: dict[str, Any]) -> dict[str, Any]:
+    # A tool search's result names each tool it found in a `tool_reference`
+    # block, which holds the tool's name and nothing else: the definition is
+    # in the request's `tools`, marked `defer_loading`, and is read there.
+    # inspect_ai's Anthropic converter raises on the block. So each is given
+    # to it as a text block that holds the block as the request wrote it, in
+    # its place in the result, as a tool change is (_changes_as_text): a
+    # monitor then reads which tools the search returned, where the model is
+    # sent them. Any other kind the converter doesn't read is refused here,
+    # by its kind. See "Tool search tool" in Anthropic's documentation, and
+    # ToolReferenceBlockParam in the SDK.
+    content: object = message.get("content")
+    if not isinstance(content, list):
+        return message
+    blocks: list[object] = []
+    for block in cast("list[object]", content):
+        blocks.append(_with_references_as_text(block))
+    return {**message, "content": blocks}
+
+
+def _with_references_as_text(block: object) -> object:
+    if not isinstance(block, dict):
+        return block
+    result = cast("dict[str, Any]", block)
+    held: object = result.get("content")
+    if result.get("type") != "tool_result" or not isinstance(held, list):
+        return result
+    return {
+        **result,
+        "content": [_result_block(inner) for inner in cast("list[object]", held)],
+    }
+
+
+def _result_block(block: object) -> object:
+    if not isinstance(block, dict):
+        return block
+    found = cast("dict[str, Any]", block)
+    kind: object = found.get("type")
+    if kind == "tool_reference":
+        reference = _unmarked(found)
+        if not isinstance(reference.get("tool_name"), str):
+            raise UnreadableError(
+                "The request holds a tool reference that names no tool.",
+                code="malformed",
+            )
+        # A `<` is written as JSON's escape for it, so that the converter
+        # takes no <content-internal> span out of the reference: the text
+        # block it reads is the whole reference.
+        text = _written(reference).replace("<", "\\u003c")
+        try:
+            text.encode()
+        except UnicodeEncodeError:
+            # half of a surrogate pair, which no later step could write
+            raise UnreadableError(
+                "The request holds a tool reference with text that is not Unicode.",
+                code="malformed",
+            ) from None
+        return {"type": "text", "text": text}
+    if not isinstance(kind, str) or kind not in _RESULT_BLOCKS:
+        raise UnreadableError(
+            f"The request holds a tool result with content of a kind that can't be read: {kind!r}.",
+            code="content_kind",
+            detail=known(kind),
+        )
+    return found
+
+
+def _references(message: dict[str, Any]) -> int:
+    # how many tool references _references_as_text() writes as text
+    content: object = message.get("content")
+    count = 0
+    for block in cast("list[object]", content if isinstance(content, list) else []):
+        if not isinstance(block, dict):
+            continue
+        result = cast("dict[str, Any]", block)
+        held: object = result.get("content")
+        if result.get("type") != "tool_result" or not isinstance(held, list):
+            continue
+        count += sum(
+            1
+            for inner in cast("list[object]", held)
+            if _kind(inner) == "tool_reference"
+        )
+    return count
+
+
+def _check_only_references(read: Sequence[ChatMessage], references: int) -> None:
+    # A tool reference is read as text in a tool's result that is the
+    # reference as JSON. Text a tool returned that is itself that would be
+    # read as the same result, so a request that put a reference in its place
+    # would look to a monitor like one it had already judged, while the model
+    # would be given a tool it had not been. So the results hold as many such
+    # texts as the request holds references, and no more. This is asked of
+    # what was read, so that it holds however the text was written.
+    found = 0
+    for message in read:
+        if not isinstance(message, ChatMessageTool):
+            continue
+        if isinstance(message.content, str):
+            found += _is_reference(message.content)
+            continue
+        found += sum(
+            _is_reference(part.text)
+            for part in message.content
+            if isinstance(part, ContentText)
+        )
+    if found != references:
+        raise UnreadableError(
+            "The request holds tool result text that would be read as a tool reference.",
+            code="would_misread",
+        )
+
+
+def _is_reference(text: str) -> bool:
+    if not text.lstrip().startswith("{"):
+        return False
+    try:
+        # numbers are left as they are written, so that one of any length is
+        # read, and `NaN` and the like are read as Python's reader reads them
+        found: object = json.loads(text, parse_int=str, parse_float=str)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(found, dict):
+        return False
+    reference = cast("dict[str, Any]", found)
+    return reference.get("type") == "tool_reference" and isinstance(
+        reference.get("tool_name"), str
+    )
 
 
 def _settled_change(block: object) -> dict[str, Any]:
@@ -515,22 +656,31 @@ def settled(entry: object) -> object:
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     elif isinstance(content, list):
-        content = [
-            {
-                key: value
-                for key, value in cast("dict[str, Any]", block).items()
-                if key != "cache_control"
-            }
-            if isinstance(block, dict)
-            else block
-            for block in cast("list[object]", content)
-        ]
+        content = [_unmarked_result(block) for block in cast("list[object]", content)]
         if message.get("role") == "system":
             # a tool a system message defines can hold a mark of its own
-            content = [
-                _unmarked_definition(block) for block in cast("list[object]", content)
-            ]
+            content = [_unmarked_definition(block) for block in content]
     return {**message, "content": content}
+
+
+def _unmarked_result(block: object) -> object:
+    # a block without its cache mark, nor those of the blocks of a tool's
+    # result, which can each hold one of their own
+    if not isinstance(block, dict):
+        return block
+    found = _unmarked(cast("dict[str, Any]", block))
+    held: object = found.get("content")
+    if found.get("type") != "tool_result" or not isinstance(held, list):
+        return found
+    return {
+        **found,
+        "content": [
+            _unmarked(cast("dict[str, Any]", inner))
+            if isinstance(inner, dict)
+            else inner
+            for inner in cast("list[object]", held)
+        ],
+    }
 
 
 def _unmarked_definition(block: object) -> object:

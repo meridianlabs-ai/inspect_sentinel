@@ -411,7 +411,24 @@ What is still unreadable:
 
 **A tool change and text that says the same are told apart only by that refusal.** The sidecar matches one request's messages to another's by what they say, and a tool change is read as text. Within an Anthropic conversation, text that would match a change is refused, in the system prompt and in a system message. A client that wrote such text in another provider's format, and then went on with the same conversation in Anthropic's format with the change in its place, would have the change taken for a message a monitor had already read. That takes a client that writes its requests to deceive, and a conversation that changes format partway. Closing it needs a tool change to be content of its own kind in a message, which a monitor's rendering would also have to show, and is not yet designed.
 
+
 Not read, as before: a system message's `clear_at` and `output_config`. Anthropic's documentation says the API refuses a message that changes tools and is scoped to a turn with `clear_at`. A provider that took one would stop applying its changes after the next user message, and the step would still be told of its tools.
+
+#### A tool search's result
+
+A client that defers its tools (`defer_loading`) lets the model search for one, and sends the search's result back as a `tool_result` whose content names each tool found in a `tool_reference` block:
+
+```json
+{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "tool_reference", "tool_name": "db_query"}]}
+```
+
+Claude Code does this. The block holds the tool's name and nothing else: the definition is an entry of the request's `tools`, marked `defer_loading`, and is read there as any declared tool is. inspect_ai's converter raises on the block, so the sidecar reads it itself: as a text block in its place in the result, whose text is the block as JSON, every field the request gave it but its cache mark, with its keys in one order. A monitor that reads the tool's result reads which tools the search returned, where the model is sent them.
+
+A `<` in the block is written as JSON's escape for it (`\u003c`), so that the converter reads the text whole and takes no `<content-internal>` span out of it. The cache mark is also left out of what a conversation's messages are matched by, as an outer block's is, so a conversation reads the same wherever a client puts the mark.
+
+What is still unreadable in a tool result: a reference whose `tool_name` is not a string, or that holds half of a surrogate pair in any of its fields (`malformed`), and a block of any kind but text, image, document and `tool_reference` (`content_kind`, with the kind as its detail where the server knows it), which the converter would raise on.
+
+**Text that would read as a reference is refused** (`would_misread`), as system text that is a tool change is. A reference gives the model a tool; text that prints the same JSON gives it nothing. Read as the same text, a monitor that judged the one would not be asked again when a later request put the other in its place. So a tool's result may hold as many texts that are a reference as JSON, an object whose `type` is `tool_reference` and whose `tool_name` is a string, as the request holds references there, counted in what the converter read. The cost: a tool that prints exactly that and nothing else has its conversation refused from then on. Not covered: a conversation that sends the text in another provider's format and then the reference in Anthropic's. A client speaks one format, and the name was judged either way.
 
 ### Reasoning from Claude Haiku 4.5
 
