@@ -88,6 +88,8 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    openai_recorded,
+    openai_request,
     ran,
     reply,
     request,
@@ -5434,6 +5436,46 @@ async def test_a_held_stream_is_answered_with_its_events_from_first_to_last() ->
     assert answered.status_code == 200
     assert answered.headers["content-type"] == STREAM
     assert answered.content == events
+
+
+@pytest.mark.anyio
+async def test_a_held_responses_stream_without_content_type_is_served_as_event_stream() -> (
+    None
+):
+    handler = Handler(human(stages=["model_output"]))
+    _, events = openai_recorded("responses stream")
+    asked = Request(
+        id="x",
+        provider="openai",
+        format="openai-responses",
+        model="gpt-test",
+        user="user-1",
+        body=json.dumps(openai_request("responses", stream=True)).encode(),
+        headers=inspect_headers(irid="irid-1"),
+    )
+    answered_by_provider = Reply(
+        id="x",
+        provider="openai",
+        format="openai-responses",
+        model="gpt-test",
+        user="user-1",
+        status=200,
+        content_type="",
+        body=events,
+        headers={},
+    )
+    async with _serving(handler) as client:
+        assert isinstance(await handler.request(asked), Pass)
+        assert await handler.reply(answered_by_provider) is PENDING
+        (question,) = await _list_pending(client)
+        await _answer(client, question["id"], "approve")
+        await _result(client, until="decided")
+
+        got = await _judged_reply(client)
+
+    assert got.status_code == 200
+    assert got.headers["content-type"] == "text/event-stream"
+    assert got.content == events
 
 
 @pytest.mark.anyio

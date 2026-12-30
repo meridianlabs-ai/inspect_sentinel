@@ -98,6 +98,13 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
 )
 @click.option("--no-openai", is_flag=True, help="Leave OpenAI's routes out.")
 @click.option(
+    "--chatgpt",
+    default="https://chatgpt.com",
+    metavar="URL",
+    help="OpenAI's ChatGPT Codex backend. An http URL is reached without TLS.",
+)
+@click.option("--no-chatgpt", is_flag=True, help="Leave ChatGPT Codex's routes out.")
+@click.option(
     "--gemini",
     default="https://generativelanguage.googleapis.com",
     metavar="URL",
@@ -162,6 +169,8 @@ def envoy_config_command(
     no_anthropic: bool,
     openai: str,
     no_openai: bool,
+    chatgpt: str,
+    no_chatgpt: bool,
     gemini: str,
     no_gemini: bool,
     vertex: str | None,
@@ -237,6 +246,7 @@ def envoy_config_command(
                 shim_port=shim_port,
                 anthropic=None if no_anthropic else anthropic,
                 openai=None if no_openai else openai,
+                chatgpt=None if no_chatgpt else chatgpt,
                 gemini=None if no_gemini else gemini,
                 vertex=vertex,
                 max_body_bytes=max_body_bytes,

@@ -176,6 +176,8 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
     (["--no-anthropic"], {"anthropic": None}),
     (["--openai", "http://openai.test"], {"openai": "http://openai.test"}),
     (["--no-openai"], {"openai": None}),
+    (["--chatgpt", "http://chatgpt.test"], {"chatgpt": "http://chatgpt.test"}),
+    (["--no-chatgpt"], {"chatgpt": None}),
     (["--gemini", "http://gemini.test"], {"gemini": "http://gemini.test"}),
     (["--no-gemini"], {"gemini": None}),
     (["--vertex", "http://vertex.test"], {"vertex": "http://vertex.test"}),

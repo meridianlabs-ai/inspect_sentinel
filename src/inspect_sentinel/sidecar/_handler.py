@@ -1320,6 +1320,7 @@ class Handler:
         """
         received = time.time()
         held = await self._released(reply.id)
+        reply = _reply_with_stream_type(reply, held)
         attempt = held.attempt if held is not None else None
         # for the record log: a reply to a request never seen still reached
         # its stage
@@ -1911,13 +1912,17 @@ class Handler:
         if budget is not None:
             budget.reply_released()
 
-    async def asked_for_stream(self, id: str) -> bool:
+    async def asked_for_stream(self, id: str, *, format: Format | None = None) -> bool:
         """Whether a request is held for an exchange's reply and asked for a stream, by the proxy's id for the exchange.
 
-        False when the request asked for a whole reply, and when this handler was never shown a request for the id or no longer keeps it.
+        False when the request asked for a whole reply, when `format` is given and the held request is in another API, and when this handler was never shown a request for the id or no longer keeps it.
         """
         held = await self._awaiting_reply(id)
-        return held is not None and held.stream
+        return (
+            held is not None
+            and held.stream
+            and (format is None or held.format == format)
+        )
 
     async def _awaiting_reply(self, id: str) -> Held | None:
         # the request an exchange's reply answers, which stays kept
@@ -4730,6 +4735,26 @@ def _reply_format(held: Held, reply: Reply) -> Format | None:
     # what the proxy said of the request it answers, before what it says of
     # the reply, so that a reply is read as what was asked for
     return held.asked if held.asked is not None else reply.format
+
+
+def _reply_with_stream_type(reply: Reply, held: Held | None) -> Reply:
+    # OpenAI's ChatGPT Codex backend streams Responses replies as SSE with no
+    # Content-Type header at all. Where a Responses request asked for a stream
+    # and a 2xx reply omitted Content-Type without naming another format, read
+    # it specifically as a Responses event stream; a non-SSE body or another
+    # API's events still fail closed when parsed as Responses SSE.
+    if (
+        held is not None
+        and succeeded(reply.status)
+        and held.stream
+        and held.format == "openai-responses"
+        and _reply_format(held, reply) in (None, "openai-responses")
+        and not reply.content_type.strip()
+    ):
+        return replace(
+            reply, content_type="text/event-stream", format="openai-responses"
+        )
+    return reply
 
 
 def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:
