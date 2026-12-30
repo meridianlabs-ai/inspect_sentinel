@@ -1006,7 +1006,7 @@ class EndedCall(BaseModel):
     """The id the record log's entries name the call by: its `request_id` for an eval's call, otherwise its `exchange`. None where it doesn't look like an id."""
 
     rejected_steps: int
-    """How many steps of the call the sentinel rejected, counting any past the 32 the call's page shows."""
+    """How many steps of the call the sentinel rejected, counting any past the 128 the call's page shows."""
 
     stopped_at: StageName | None
     """For a call that ended as a `terminate`, the stage of the step the sentinel ended the run at, and None where no step of the call did, as where its eval ended the sample. For any other call, the stage of the first step the sentinel rejected, and None where it rejected none."""
@@ -1029,13 +1029,16 @@ class EndedCallsResponse(BaseModel):
     """When the server began keeping them, as it started its UI. It is the same instant in the answers that list sessions and calls that ended and in the answer for one session, so a list whose `since` differs from another's is of a server that started again, whose numbers begin again from 1."""
 
     capacity: int
-    """The most calls the server holds. An older one makes way for each new one."""
+    """The most calls the server holds of each of its two lists: the calls that ended latest, and the calls the sentinel stopped that ended latest. In each, an older one makes way for each new one."""
 
     total: int
     """How many calls have ended since the server began keeping them, those no longer held among them."""
 
+    stopped_total: int
+    """How many of those the sentinel stopped: calls it rejected, calls it let go ahead with a step rejected, and calls it ended the run at. Those no longer held are among them."""
+
     calls: list[EndedCall]
-    """The calls held, the one that ended latest first, `capacity` at most."""
+    """The calls held, the one that ended latest first: the latest `capacity` of any kind, and then the older ones the sentinel stopped, the latest `capacity` of those. Twice `capacity` at most."""
 
 
 class SessionResponse(BaseModel):
@@ -1055,7 +1058,7 @@ class SessionResponse(BaseModel):
     """For an `eval`, its samples among those the server holds, the one whose first call ended latest first: the server holds the samples whose calls ended latest, 500 of all sessions' together. Empty otherwise."""
 
     calls: list[EndedCall]
-    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty otherwise."""
+    """For an `agent`, its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together, and for longer the 500 the sentinel stopped that ended latest, so an older stopped call can be listed where a later call is not. Empty otherwise."""
 
 
 class SampleResponse(BaseModel):
@@ -1075,7 +1078,7 @@ class SampleResponse(BaseModel):
     """The eval's session the sample is of. None with no sample, and where the server no longer holds the session."""
 
     calls: list[EndedCall]
-    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together. Empty with no sample."""
+    """Its calls among those the server holds, the one that ended latest first: the server holds the 500 calls that ended latest, of all sessions' together, and for longer the 500 the sentinel stopped that ended latest, so an older stopped call can be listed where a later call is not. Empty with no sample."""
 
 
 class CallStep(BaseModel):
@@ -1120,7 +1123,7 @@ class CallResponse(BaseModel):
     """The call, or None where the server holds none of that number: one never given, or one that has made way for others."""
 
     steps: list[CallStep]
-    """The steps the sentinel judged of the call, in the order it judged them, with each step it began and didn't judge of a reply that was asked for again placed after that reply's judged steps and before the later reply's; last, those it began and didn't judge as the call ended. 32 in all at most. Empty with no call."""
+    """The steps the sentinel judged of the call, in the order it judged them, with each step it began and didn't judge of a reply that was asked for again placed after that reply's judged steps and before the later reply's; last, those it began and didn't judge as the call ended. 128 in all at most. Empty with no call."""
 
     steps_begun: int
     """How many steps the sentinel began of the call, those not sent among them. 0 with no call."""

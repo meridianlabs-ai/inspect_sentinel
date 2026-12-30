@@ -359,6 +359,44 @@ def test_an_older_call_makes_way_and_the_latest_is_first() -> None:
     assert (answered.total, answered.capacity) == (3, 2)
 
 
+def test_a_call_the_sentinel_stopped_is_held_after_later_calls_took_its_place() -> None:
+    # on a busy server the latest calls turn over in minutes, and a rejected
+    # call would be gone before anyone looked for it
+    calls, clock = _calls(capacity=2)
+    ends: list[tuple[str, str | None, str | None, bool]] = [
+        ("stopped", "terminate", None, False),
+        ("rejected", "reject", None, False),
+        ("step-rejected", "proceed", None, True),
+        ("failed", None, "unreadable", False),
+        ("a", "proceed", None, False),
+        ("b", "proceed", None, False),
+    ]
+    for id, outcome, reason, rejected in ends:
+        calls.ended(OPENING, None, id, Tried(), outcome, reason, rejected=rejected)
+        clock.now += 1
+
+    answered = read_ended(calls)
+
+    # the latest two of any kind, then the latest two the sentinel stopped:
+    # not the failed call, and not the stopped call that made way for those
+    assert [(row.number, row.call_id) for row in answered.calls] == [
+        (6, "b"),
+        (5, "a"),
+        (3, "step-rejected"),
+        (2, "rejected"),
+    ]
+    assert (answered.total, answered.stopped_total, answered.capacity) == (6, 3, 2)
+    assert calls.find(2) is not None and calls.find(1) is None
+
+
+def test_a_stopped_call_among_the_latest_is_listed_once() -> None:
+    calls, _ = _calls(capacity=2)
+    calls.ended(OPENING, None, "rejected", Tried(), "reject", None)
+    calls.ended(OPENING, None, "a", Tried(), "proceed", None)
+
+    assert [row.call_id for row in read_ended(calls).calls] == ["a", "rejected"]
+
+
 @pytest.mark.anyio
 async def test_the_handler_keeps_a_call_no_eval_names_as_it_ends() -> None:
     handler = Handler(weather_rule())

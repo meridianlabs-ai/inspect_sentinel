@@ -178,7 +178,16 @@ To find the server, Inspect asks at the path `/sentinel/` on the host and port o
 
 Inspect currently looks for a server only when both of these hold:
 
--   **The model's provider is supported.** That is Anthropic, OpenAI, and OpenAI-compatible providers. Anthropic models served through Bedrock or Vertex, OpenAI models served through Azure or Bedrock, and other providers such as Google are not supported yet.
+-   **The model's provider is supported.** Inspect looks for a server for three kinds of provider:
+
+    -   Anthropic.
+    -   OpenAI, and OpenAI-compatible providers.
+    -   Google, for a Gemini model on the Gemini API or on Vertex AI. This needs Inspect 0.3.299 or later, and what else it needs depends on the proxy:
+
+        -   Behind Envoy it works. For Vertex AI, also set `--vertex` for Envoy ([Envoy's Configuration](proxies.qmd#envoy-configuration)), and give the model its project and location, or an API key ([Starting the Server and Envoy](proxies.qmd#envoy-starting)).
+        -   Behind LiteLLM the model's calls are refused by default, because the guardrail doesn't judge LiteLLM's own Gemini routes ([Limits Behind LiteLLM](proxies.qmd#litellm-routes)). Use the Gemini model through an OpenAI-compatible provider there.
+
+    Two ways of reaching these models are not supported yet. One is an Anthropic model served through Bedrock, Vertex or Azure. The other is an OpenAI model served through Azure or Bedrock.
 -   **You set the model's base URL yourself**, with `--model-base-url` or a variable such as `ANTHROPIC_BASE_URL`. Without one, Inspect doesn't look for a server.
 
 Otherwise Inspect doesn't connect for that model, and the eval's log records no decisions for its calls.

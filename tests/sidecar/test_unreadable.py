@@ -1,11 +1,12 @@
 import json
+import sys
 from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from inspect_sentinel.sidecar import Handler, Request
-from inspect_sentinel.sidecar._errors import refusal_for
+from inspect_sentinel.sidecar._errors import raised_by, refusal_for
 from inspect_sentinel.sidecar._record_log import stage_fields
 from inspect_sentinel.sidecar._ui_api import read_calls, read_ended
 from inspect_sentinel.sidecar._ui_calls import ERRORS, REASONS, CallCounts, call_mark
@@ -218,6 +219,38 @@ def test_a_client_is_told_the_code_and_detail_and_not_the_message() -> None:
         "The request couldn't be read, so it was not judged (system_content_kind: tool_addition)."
     )
     assert refusal_for(error, "reply", "x", reply=True).status == 502
+
+
+def test_the_log_says_what_a_reader_raised_and_never_its_message(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reader() -> None:
+        raise RuntimeError(f"Unsupported content block type: {SECRET}")
+
+    def read() -> None:
+        reader()
+
+    # where it was raised, however few frames Python is set to print
+    monkeypatch.setattr(sys, "tracebacklimit", 1, raising=False)
+    with pytest.raises(UnreadableError) as raised:
+        try:
+            read()
+        except Exception as ex:
+            raise UnreadableError(
+                "The request holds a message that can't be read.", code="unparseable"
+            ) from ex
+    error = raised.value
+
+    with caplog.at_level("WARNING"):
+        refusal_for(error, "request", "x", reply=False)
+
+    assert raised_by(error).startswith(
+        " (RuntimeError, raised in reader at test_unreadable.py:"
+    )
+    assert raised_by(error) in caplog.text
+    assert SECRET not in caplog.text
+    # an error that wraps none says nothing more
+    assert raised_by(UnreadableError("x", code="malformed")) == ""
 
 
 class _Lines:

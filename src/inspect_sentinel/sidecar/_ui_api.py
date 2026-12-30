@@ -375,6 +375,7 @@ def read_ended(calls: EndedCalls) -> EndedCallsResponse:
         since=datetime.fromtimestamp(calls.since, timezone.utc),
         capacity=calls.capacity,
         total=calls.total,
+        stopped_total=calls.stopped_total,
         calls=[_ended(call) for call in calls.read()],
     )
 

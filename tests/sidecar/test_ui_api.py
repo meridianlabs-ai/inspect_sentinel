@@ -229,6 +229,7 @@ ENDED = EndedCallsResponse(
     since=STARTED,
     capacity=500,
     total=2,
+    stopped_total=0,
     calls=[
         EndedCall(
             number=2,
