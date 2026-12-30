@@ -758,7 +758,7 @@ async def test_a_changed_call_held_after_earlier_entries_changed_is_unreadable(
     then = [*ran("Paris", said, "toolu_0"), *ran("Oslo", "Rain.", "toolu_1")]
 
     # its result can't be told to be the changed call's, so isn't judged
-    with pytest.raises(UnreadableError, match="which call ran"):
+    with pytest.raises(UnreadableError, match="can't match it to this conversation"):
         await handler.request(request("c", opening, then=then, sample=sample))
 
 
@@ -1557,7 +1557,7 @@ async def test_a_known_call_id_with_another_result_is_judged() -> None:
 async def test_a_result_without_its_call_cannot_be_judged() -> None:
     orphan = ran("Oslo", "rain", "toolu_1")[1:]
 
-    with pytest.raises(UnreadableError, match="isn't in the request: 'toolu_1'"):
+    with pytest.raises(UnreadableError, match="no earlier call of the id 'toolu_1'"):
         await Handler(storm_rule()).request(request(then=orphan))
 
 
@@ -2135,7 +2135,7 @@ async def test_a_request_that_holds_a_call_of_an_edited_turn_under_another_openi
     # conversation of its own, in the same run. It holds a call of the
     # edited turn, which its own model didn't make, so the call can't be
     # matched with the edit, as for a run an eval names.
-    with pytest.raises(UnreadableError, match="which call ran"):
+    with pytest.raises(UnreadableError, match="can't match it to this conversation"):
         await handler.request(
             _in_session(
                 request("b", then=history, system="You summarise conversations."),

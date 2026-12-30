@@ -3218,11 +3218,11 @@
     },
     "-32008": {
       "name": "registrations_full",
-      "description": "The sentinel server is at its limit of task registrations, and accepts another once one expires. Or, for `complete_registration`, the task's registration is at the size limit for one task. This is a failure, not a refusal: the deployment has not said that the task may not run."
+      "description": "The sentinel server is at its limit of task registrations or of evals' tokens, and accepts another once one expires. Or, for `complete_registration`, the task's registration is at the size limit for one task. This is a failure, not a refusal: the deployment has not said that the task may not run."
     },
     "-32002": {
       "name": "unknown_sample",
-      "description": "The sentinel server has no record of the sample. It answers with this error, not an empty result, so an eval never mistakes a forgotten sample for a clean one."
+      "description": "The sentinel server has no result for the sample of this eval: it never had one, the sample has ended, or its records expired. It answers with this error, not an empty result, so an eval never mistakes a forgotten sample for a clean one."
     },
     "-32009": {
       "name": "unknown_task",

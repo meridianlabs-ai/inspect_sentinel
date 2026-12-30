@@ -1136,7 +1136,7 @@ def test_a_request_litellm_kept_no_record_of_is_refused_unasked(
             )
 
     assert refused.value.status_code == 400
-    assert "no record" in str(refused.value.detail)
+    assert "no usable record" in str(refused.value.detail)
     assert calls == []
 
 
@@ -1779,7 +1779,7 @@ _NOT_A_REPLY = {"action": "replace", "body": base64.b64encode(b"[]").decode()}
             "reply",
             _result(_NOT_A_REPLY),
             200,
-            id="a replaced reply LiteLLM can't take",
+            id="a replaced reply LiteLLM can't read",
         ),
     ],
 )

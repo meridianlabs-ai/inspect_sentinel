@@ -403,7 +403,7 @@ def _problem(entry: dict[str, Any]) -> str | None:
             isinstance(number, bool) or not isinstance(number, int) or number < 1
         ):
             # which says a person was asked about the try, so it is read
-            return "a review entry's try_number isn't a try's number"
+            return "a review entry's try_number isn't a whole number from 1"
     return None
 
 

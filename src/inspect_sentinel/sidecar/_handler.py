@@ -2019,7 +2019,7 @@ class Handler:
                         # error its judging raised is part of that result. The exchange
                         # is answered as the call is, so the error is only logged here.
                         logger.warning(
-                            "Judging a try of the model call %s of the eval %s failed. Another try of the call is in progress, so this try gets the call's answer, and its error is only logged: %s",
+                            "Judging a try of the model call %s of the eval %s failed. Another try decides the outcome of the call, so this error is only logged: %s",
                             request_id,
                             sample.eval_id,
                             judging.error,
@@ -2246,7 +2246,7 @@ class Handler:
             )
         if outcome == "tokens_full":
             raise RegistrationsFullError(
-                f"This sentinel server is at its limit of {self._max_task_registrations} tasks registered by evals, or of as many evals' tokens. It accepts another once a registered task or a token expires."
+                f"This sentinel server is at its limit of {self._max_task_registrations} evals registering tasks. It accepts another once an earlier eval's token expires."
             )
         if outcome == "full":
             raise RegistrationsFullError(
@@ -2314,7 +2314,7 @@ class Handler:
         eval_id = signed.sample.eval_id
         kept = await self._state.eval_token(eval_id, renew=False)
         if kept is None:
-            return f"The eval {eval_id!r} isn't registered with this sentinel server, so it can't check the request's {INSPECT_CONTEXT} header. The server may have restarted, the registration may have expired, or the eval may have registered with a different server. The eval must register its task again."
+            return f"The eval {eval_id!r} isn't registered with this sentinel server, so it can't check the request's {INSPECT_CONTEXT} header. The server may have restarted, the registration may have expired, or the eval may have registered with a different server. The eval must register its task again with its token."
         problem = unproven(
             kept,
             request_values(signed.sample, signed.request_id, signed.timestamp),
@@ -2856,7 +2856,7 @@ class Handler:
             if kept is None:
                 if self._strictness != "open":
                     raise UnregisteredSampleError(
-                        f"This sentinel server judges only the requests of registered tasks, and the task {sample.task!r} of the eval {sample.eval_id!r} isn't registered with it."
+                        f"The request names the task {sample.task!r} of the eval {sample.eval_id!r}, and that task isn't registered with this sentinel server."
                     )
                 return None
             found = kept.eval_context(sample)
@@ -3120,7 +3120,7 @@ class Handler:
             run, conversation, edited, client, {back.id for back in put_back.values()}
         ):
             raise UnreadableError(
-                "The request has a call this sentinel server changed or removed, but earlier entries of its conversation have changed, so the sentinel server can't tell which call ran.",
+                "The request refers to a call of a turn this sentinel server edited, and the sentinel server can't match it to this conversation.",
                 code="history_mismatch",
             )
         amended = await amend_request(
@@ -3264,7 +3264,7 @@ class Handler:
                 continue
             if found is None:
                 raise UnreadableError(
-                    f"The request has a result for a call that isn't in the request: {entry.tool_call_id!r}.",
+                    f"The request has a tool result with no earlier call of the id {entry.tool_call_id!r}.",
                     code="history_mismatch",
                 )
             assistant, call, words = found

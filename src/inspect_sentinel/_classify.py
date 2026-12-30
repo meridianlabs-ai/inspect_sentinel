@@ -188,7 +188,7 @@ def _checked(suspicion: Mapping[str, float], names: list[str]) -> dict[str, floa
         raise RuntimeError(
             "The classifier's answer does not have exactly the dimensions asked for"
             + (f"; it is missing {', '.join(map(repr, missing))}" if missing else "")
-            + (f"; it has {extra} more than asked for" if extra else "")
+            + (f"; it has {extra} that were not asked for" if extra else "")
             + "."
         )
     bad = [name for name in names if not in_unit_range(suspicion[name])]

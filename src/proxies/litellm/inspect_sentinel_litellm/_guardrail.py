@@ -332,9 +332,7 @@ _KEPT_SKILLS = (
 )
 
 # the refusal of a call of a judged kind that LiteLLM kept no record of
-_NO_RECORD = (
-    "LiteLLM kept no record of this request, so it can't be judged and is refused."
-)
+_NO_RECORD = "LiteLLM kept no usable record of this request, so it can't be judged and is refused."
 
 
 # the refusal of an attempt at a model that LiteLLM shows the guardrail only
@@ -544,7 +542,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         **kwargs: Any,
     ) -> None:
         if not isinstance(api_base, str) or not api_base:
-            raise SettingsError("api_base must say where the sentinel server listens.")
+            raise SettingsError("api_base must be the sentinel server's URL.")
         # compared, not hashed, so a value of any kind is refused here
         if unreachable_fallback not in ("fail_closed", "fail_open"):
             raise SettingsError(
@@ -1878,7 +1876,7 @@ async def _answer_chunks(answer: aiohttp.ClientResponse) -> AsyncIterator[bytes]
         # cuts the stream short instead of ending it. A client reads that as a
         # failed connection.
         logger.warning(
-            "The sentinel server's stream ended before its end (%s).",
+            "The connection to the sentinel server failed before its stream finished (%s).",
             type(ex).__name__,
         )
         raise
@@ -2321,7 +2319,7 @@ def _replaced_whole(response: Any, body: bytes) -> Any:
             replaced._hidden_params = response._hidden_params
         return replaced
     except Exception:
-        raise _failed("a replaced reply LiteLLM can't take") from None
+        raise _failed("a replaced reply LiteLLM can't read") from None
 
 
 def _written_or_none(chunk: Any) -> bytes | None:
@@ -2364,7 +2362,7 @@ def _released(data: bytes, format: str, held: list[Any]) -> list[Any]:
             for event in events
         ]
     except Exception:
-        raise _failed("a release LiteLLM can't take") from None
+        raise _failed("a release LiteLLM can't read") from None
     if data.strip() and not released and b"[DONE]" not in data:
         # the sidecar releases whole events, so bytes that hold none are not
         # a release

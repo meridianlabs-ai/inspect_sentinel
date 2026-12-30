@@ -1520,7 +1520,7 @@ def _request_format(
         # was sent to, and so whether its client reads a stream, is known only
         # from the proxy
         raise UnreadableError(
-            "A Gemini request is read only where the proxy names its format, as its body doesn't say whether it was sent to `generateContent` or `streamGenerateContent`.",
+            "A Gemini request can be read only if the proxy gives its `format`: the body doesn't say whether it was sent to `generateContent` or `streamGenerateContent`.",
             code="no_reader",
             detail=known("google"),
         )

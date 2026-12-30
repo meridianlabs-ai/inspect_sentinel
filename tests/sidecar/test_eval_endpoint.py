@@ -283,7 +283,7 @@ async def test_a_registration_past_the_limit_fails_with_its_own_error() -> None:
     # a failure, which Inspect's `optional` covers, and not the refusal of a
     # sidecar that takes no registrations
     assert refused["error"]["code"] == REGISTRATIONS_FULL
-    assert "at its limit of 2 tasks" in refused["error"]["message"]
+    assert "at its limit of 2 evals registering tasks" in refused["error"]["message"]
     # a registration of a task kept already replaces it
     assert "result" in again
 
@@ -2251,7 +2251,7 @@ async def test_a_token_past_the_registration_limit_fails_with_its_own_error() ->
 
     assert all("result" in k for k in kept)
     assert refused["error"]["code"] == REGISTRATIONS_FULL
-    assert "or of as many evals' tokens" in refused["error"]["message"]
+    assert "once an earlier eval's token expires" in refused["error"]["message"]
     # a kept eval registers again as before
     assert "result" in again
 

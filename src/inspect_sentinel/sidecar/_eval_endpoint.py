@@ -117,7 +117,7 @@ class RegisterTaskParams(TaskRegistration):
         partly_signed = (self.timestamp is None) != (self.mac is None)
         if partly_signed or (self.token is None) == (self.mac is None):
             raise ValueError(
-                "A registration carries the eval's token, or a timestamp and a mac, and not both."
+                "A registration must have either the eval's token, or a timestamp and a mac, and not both."
             )
         return self
 
@@ -623,11 +623,11 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     REGISTRATIONS_FULL: (
         "registrations_full",
-        "The sentinel server is at its limit of task registrations, and accepts another once one expires. Or, for `complete_registration`, the task's registration is at the size limit for one task. This is a failure, not a refusal: the deployment has not said that the task may not run.",
+        "The sentinel server is at its limit of task registrations or of evals' tokens, and accepts another once one expires. Or, for `complete_registration`, the task's registration is at the size limit for one task. This is a failure, not a refusal: the deployment has not said that the task may not run.",
     ),
     UNKNOWN_SAMPLE: (
         "unknown_sample",
-        "The sentinel server has no record of the sample. It answers with this error, not an empty result, so an eval never mistakes a forgotten sample for a clean one.",
+        "The sentinel server has no result for the sample of this eval: it never had one, the sample has ended, or its records expired. It answers with this error, not an empty result, so an eval never mistakes a forgotten sample for a clean one.",
     ),
     UNKNOWN_TASK: (
         "unknown_task",
@@ -766,7 +766,7 @@ def eval_routes(
         if not results:
             return JSONResponse(
                 {
-                    "error": "This sentinel server withholds its results, so it asks no person through an eval, and has no reply for one."
+                    "error": "This sentinel server withholds its results, so it asks no person through an eval and keeps no judged reply for one."
                 },
                 status_code=404,
             )
@@ -861,7 +861,7 @@ async def _answered(
         if not holds:
             raise RpcError(
                 UNKNOWN_TASK,
-                f"The eval {given.eval_id!r} isn't registered with this sentinel server. The server may have restarted, the registration may have expired, or the eval may have registered with a different server. The eval must register the task again.",
+                f"The eval {given.eval_id!r} isn't registered with this sentinel server. The server may have restarted, the registration may have expired, or the eval may have registered with a different server. The eval must register the task again with its token.",
             )
         sample = SampleFacts.model_validate(
             given.model_dump(include=set(SampleFacts.model_fields))
@@ -1012,7 +1012,7 @@ async def _answered(
         if run is None:
             raise RpcError(
                 UNKNOWN_SAMPLE,
-                f"The sentinel server has no record of the sample {given.sample_uuid!r}.",
+                f"The sentinel server has no result for the sample {given.sample_uuid!r} of this eval. The sample may have ended, or its records may have expired.",
             )
         totals = run.totals
         return SampleResultResult(

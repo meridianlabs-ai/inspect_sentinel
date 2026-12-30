@@ -863,7 +863,7 @@ async def test_a_request_that_holds_no_issued_id_passes_as_it_came() -> None:
 
 @pytest.mark.anyio
 async def test_a_gemini_request_without_its_format_is_not_judged() -> None:
-    with pytest.raises(UnreadableError, match="names its format"):
+    with pytest.raises(UnreadableError, match="gives its `format`"):
         await Handler(noting_calls([])).request(replace(_request(), format=None))
 
 
