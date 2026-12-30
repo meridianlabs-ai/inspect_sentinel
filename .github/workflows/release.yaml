@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
+    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main
     with:
       approvers: "dragonstyle epatey"
     # Only the secrets the reusable workflow uses, not `secrets: inherit`, so
@@ -37,7 +37,7 @@ jobs:
     if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     permissions:
       contents: read
-    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
       python-version: "3.13"
@@ -78,7 +78,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: meridianlabs-ai/actions/slack-release-announce@888b8de00efe3afd755b66d88f6933635ce56e64 # main
+      - uses: meridianlabs-ai/actions/slack-release-announce@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           title: ":rocket: inspect-sentinel ${{ needs.release-please.outputs.tag_name }} released"
@@ -94,7 +94,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
       python-version: "3.13"
