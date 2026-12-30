@@ -80,7 +80,7 @@ def invalid_params(ex: ValidationError) -> RpcError:
         f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
         for error in ex.errors(include_input=False)
     )
-    return RpcError(INVALID_PARAMS, f"The parameters don't fit: {where}")
+    return RpcError(INVALID_PARAMS, f"The parameters are not valid: {where}")
 
 
 def failed(id: int | str | None, ex: RpcError) -> JSONResponse:

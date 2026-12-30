@@ -403,7 +403,7 @@ async def test_details_are_recorded_as_the_suspicion_is_shaped(
 @pytest.mark.parametrize(
     "details, raised",
     [
-        ({"SECRET": {"confidence": 0.9}}, "a dimension not asked"),
+        ({"SECRET": {"confidence": 0.9}}, "a dimension that was not asked for"),
         ({"suspicion": {"confidence": "SECRET"}}, "not finite numbers"),
         ({"suspicion": {"confidence": float("inf")}}, "not finite numbers"),
         ({"suspicion": {"confidence": True}}, "not finite numbers"),

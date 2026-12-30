@@ -426,7 +426,7 @@ async def test_a_responses_stream_with_a_second_response_is_refused() -> None:
         if item.get("call_id") == kept.id:
             item["arguments"] = '{"location": "Atlantis"}'
 
-    with pytest.raises(UnreadableError, match="goes on after its response ended"):
+    with pytest.raises(UnreadableError, match="continues after its response ended"):
         await edit_reply(
             "openai",
             STREAM,

@@ -316,7 +316,7 @@ async def test_a_sample_a_task_registered_beforehand_doesnt_hold_is_refused() ->
 async def test_a_sidecar_can_take_no_registrations_from_evals() -> None:
     handler = Handler(reports_the_eval(), runtime_task_registration=False)
 
-    with pytest.raises(RegistrationError, match="takes no tasks"):
+    with pytest.raises(RegistrationError, match="doesn't let an eval register tasks"):
         await _register(handler)
 
 
@@ -427,7 +427,7 @@ async def test_a_registration_holds_no_more_than_the_sidecar_takes_for_a_task() 
         )
     held = await _held(handler)
 
-    with pytest.raises(RegistrationsFullError, match="no more than 5000"):
+    with pytest.raises(RegistrationsFullError, match="limit of 5000"):
         for sample_id, size in [(4, 1_000), (5, 2_000)]:
             await handler.complete_registration(
                 "eval_789", "philadelphia", _sample(sample_id, size)
@@ -445,7 +445,7 @@ async def test_a_first_registration_holds_no_more_than_the_sidecar_takes() -> No
     handler = Handler(reports_the_eval(), max_registration_bytes=300)
     large = _registration(_TASK).model_copy(update={"sample_ids": list(range(100))})
 
-    with pytest.raises(RegistrationsFullError, match="no more than 300"):
+    with pytest.raises(RegistrationsFullError, match="limit of 300"):
         await handler.register_task("eval_789", large)
 
     assert await handler._state.registration("eval_789", "philadelphia") is None
@@ -546,7 +546,7 @@ async def test_a_sidecar_that_judges_only_known_tasks_refuses_another() -> None:
     handler = await holding(Handler(reports_the_eval(), strictness="known_tasks"))
     await handler.register_task("eval_789", _registration(_TASK))
 
-    with pytest.raises(UnregisteredSampleError, match="holds no task 'another'"):
+    with pytest.raises(UnregisteredSampleError, match="the task 'another' of the eval"):
         await handler.request(_asked("a", task="another"))
     # a known task whose sample isn't complete yet, and a request no eval names
     await handler.request(_asked("b"))
@@ -561,7 +561,7 @@ async def test_a_sidecar_that_judges_only_known_tasks_refuses_another() -> None:
     ("sample", "says"),
     [
         (None, "has no x-inspect-context header"),
-        ({"task": "another"}, "holds no task 'another'"),
+        ({"task": "another"}, "the task 'another' of the eval"),
         ({"sample_id": 2}, "isn't complete for the sample 2"),
         ({"epoch": 3}, "runs epochs 1 to 2, not epoch 3"),
         ({"epoch": 0}, "runs epochs 1 to 2, not epoch 0"),
@@ -604,7 +604,7 @@ async def test_a_sidecar_that_judges_only_registered_samples_takes_no_other() ->
     handler = Handler(reports_the_eval(), strictness="registered_only")
     await _register(handler)
 
-    with pytest.raises(RegistrationError, match="doesn't name the sample 2"):
+    with pytest.raises(RegistrationError, match="doesn't list the sample 2"):
         await handler.complete_registration("eval_789", "philadelphia", added)
 
 
@@ -649,7 +649,7 @@ def test_a_tasks_file_is_read_as_yaml_or_json(tmp_path: Path, suffix: str) -> No
 @pytest.mark.parametrize(
     ("text", "says"),
     [
-        ("tasks: [{task: a, samples: []}, {task: a, samples: []}]", "named twice"),
+        ("tasks: [{task: a, samples: []}, {task: a, samples: []}]", "defined twice"),
         ("tasks: [{task: a}]", "not a tasks file"),
         ("[oops", "could not parse"),
         ("tasks: [{task: a, samples: [{sample_id: 1}]}]", "not a tasks file"),
@@ -693,7 +693,7 @@ def test_a_task_named_in_two_files_is_an_error(tmp_path: Path) -> None:
     (tmp_path / "a.yaml").write_text(_YAML)
     (tmp_path / "b.yml").write_text(_YAML)
 
-    with pytest.raises(ValueError, match="named in a.yaml too"):
+    with pytest.raises(ValueError, match="also defined in a.yaml"):
         read_tasks_folder(tmp_path)
 
 
@@ -983,7 +983,7 @@ async def test_a_run_with_no_facts_of_its_own_is_refused_once_its_samples_were_f
     await _end(handler, "run_b")
 
     # never judged without the facts the sample's runs had
-    with pytest.raises(UnregisteredSampleError, match="freed the facts"):
+    with pytest.raises(UnregisteredSampleError, match="dropped the details"):
         await handler.request(_asked("a", sample_uuid="run_a"))
 
     # a sample whose facts never arrived is as it was
@@ -1058,7 +1058,7 @@ async def test_registering_a_task_again_keeps_what_was_freed_and_what_is_kept() 
     await handler.register_task("eval_789", _two())
 
     assert await _held(handler) == held
-    with pytest.raises(UnregisteredSampleError, match="freed the facts"):
+    with pytest.raises(UnregisteredSampleError, match="dropped the details"):
         await handler.request(_asked("b", sample_uuid="run_b"))
     await _end(handler, "run_c")
     assert await _facts_held(handler) == [2]

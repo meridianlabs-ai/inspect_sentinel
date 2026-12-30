@@ -207,7 +207,7 @@ _LATE_INPUT: dict[str, Any] = {
 @pytest.mark.parametrize(
     ("late", "says"),
     [
-        ([_LATE_INPUT], "changes a block after it stopped"),
+        ([_LATE_INPUT], "changes a block after the block ended"),
         (
             [
                 {
@@ -216,9 +216,9 @@ _LATE_INPUT: dict[str, Any] = {
                     "content_block": weather("Atlantis"),
                 }
             ],
-            "changes a block after it stopped",
+            "changes a block after the block ended",
         ),
-        ([], "goes on after its message stopped"),
+        ([], "continues after its message ended"),
         ([_LATE_INPUT | {"index": -1}], "by an index it doesn't have"),
         ([_LATE_INPUT | {"index": True}], "by an index it doesn't have"),
         ([_LATE_INPUT | {"index": 1}], "by an index it doesn't have"),
@@ -1205,12 +1205,12 @@ async def test_document_of_one_block_is_read() -> None:
         ),
         pytest.param(
             _system_of([{"type": "text", "text": "Be brief."}, _IMAGE]),
-            "system content of a kind that would not be read: 'image'",
+            "system content of a kind this sentinel server doesn't read: 'image'",
             id="system prompt with an image",
         ),
         pytest.param(
             _system_of([{"type": "text", "text": "Be brief."}, "Be kind."]),
-            "system content of a kind that would not be read: None",
+            "system content of a kind this sentinel server doesn't read: None",
             id="system prompt with an entry that is not a block",
         ),
         pytest.param(
@@ -1227,24 +1227,24 @@ async def test_document_of_one_block_is_read() -> None:
             _system_message(
                 [_added(_DEFINED), {"type": "future_block", "text": "Be brief."}]
             ),
-            "system content of a kind that would not be read: 'future_block'",
+            "system content of a kind this sentinel server doesn't read: 'future_block'",
             id="system message with a block it doesn't read after a tool change",
         ),
         pytest.param(
             _system_message([{"type": "future_block", "tool": _REFERENCE}]),
-            "system content of a kind that would not be read: 'future_block'",
+            "system content of a kind this sentinel server doesn't read: 'future_block'",
             id="system message with a block of a kind it doesn't read",
         ),
         pytest.param(
             _system_of([{"type": "text", "text": "Be brief."}, _added(_DEFINED)]),
-            "system content of a kind that would not be read: 'tool_addition'",
+            "system content of a kind this sentinel server doesn't read: 'tool_addition'",
             id="system prompt that adds a tool",
         ),
         pytest.param(
             _system_message(
                 [_added({"type": "mcp_toolset_reference", "server_name": "calendar"})]
             ),
-            "tool_addition of a kind that would not be read: 'mcp_toolset_reference'",
+            "tool_addition of a kind this sentinel server doesn't read: 'mcp_toolset_reference'",
             id="system message that adds an MCP server's tools",
         ),
         pytest.param(
@@ -1259,34 +1259,34 @@ async def test_document_of_one_block_is_read() -> None:
                     )
                 ]
             ),
-            "tool_removal of a kind that would not be read: 'mcp_tool_reference'",
+            "tool_removal of a kind this sentinel server doesn't read: 'mcp_tool_reference'",
             id="system message that removes an MCP server's tool",
         ),
         pytest.param(
             _system_message(
                 [{"type": "text", "text": json.dumps(_added(_REFERENCE), indent=1)}]
             ),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system message whose text is a tool change",
         ),
         pytest.param(
             _system_message(json.dumps(_removed(_REFERENCE))),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system message that is a tool change as a string",
         ),
         pytest.param(
             _system_of(json.dumps(_removed(_REFERENCE))),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system prompt that is a tool change as a string",
         ),
         pytest.param(
             _system_of([{"type": "text", "text": json.dumps(_added(_DEFINED))}]),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system prompt whose text is a tool change",
         ),
         pytest.param(
             _system_message([_removed(_DEFINED)]),
-            "tool_removal of a kind that would not be read: 'tool_definition'",
+            "tool_removal of a kind this sentinel server doesn't read: 'tool_definition'",
             id="system message that removes a tool by its definition",
         ),
         pytest.param(
@@ -1301,17 +1301,17 @@ async def test_document_of_one_block_is_read() -> None:
         ),
         pytest.param(
             _system_message([{"type": ["tool_addition"], "tool": _REFERENCE}]),
-            "system content of a kind that would not be read",
+            "system content of a kind this sentinel server doesn't read",
             id="system message with a block whose kind is not a string",
         ),
         pytest.param(
             _system_message([_added({"type": [], "name": "get_weather"})]),
-            "tool_addition of a kind that would not be read",
+            "tool_addition of a kind this sentinel server doesn't read",
             id="system message that adds a tool whose kind is not a string",
         ),
         pytest.param(
             _system_message([{"type": "tool_addition"}]),
-            "tool_addition of a kind that would not be read: None",
+            "tool_addition of a kind this sentinel server doesn't read: None",
             id="system message that adds no tool",
         ),
     ],
@@ -1645,7 +1645,9 @@ async def test_tool_result_text_that_would_read_as_a_reference_is_refused(
 ) -> None:
     # A monitor that judged the text would not be asked again when the
     # request put a reference in its place, which gives the model a tool.
-    with pytest.raises(UnreadableError, match="read as a tool reference") as raised:
+    with pytest.raises(
+        UnreadableError, match="mistaken for a tool reference"
+    ) as raised:
         await read_request("anthropic", _searched(content))
 
     assert raised.value.unread.code == "would_misread"

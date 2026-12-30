@@ -333,8 +333,7 @@ _KEPT_SKILLS = (
 
 # the refusal of a call of a judged kind that LiteLLM kept no record of
 _NO_RECORD = (
-    "A request with no record of it kept by LiteLLM's own handling of requests "
-    "can't be judged, so it is refused."
+    "LiteLLM kept no record of this request, so it can't be judged and is refused."
 )
 
 
@@ -1261,7 +1260,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         if answer.get("action") == "refuse":
             raise _refusal(answer)
         if answer.get("action") not in ("pass", "replace"):
-            raise _failed("an answer with no action this class knows")
+            raise _failed("an answer with no action the guardrail knows")
         return answer
 
     async def _call(
@@ -1506,7 +1505,7 @@ class _Relay:
                         self._ended_at = position
                         return
                     else:
-                        raise _failed("a release of a kind this class doesn't know")
+                        raise _failed("a release of a kind the guardrail doesn't know")
         except HTTPException as refused:
             yield self._refused(refused, committed)
         except SidecarError as why:
@@ -1657,7 +1656,11 @@ class _Relay:
                     self._unsent_bytes += size
                 if self._stopped is None:
                     if written is None:
-                        self._stop(_failed("a reply stream of a kind this can't write"))
+                        self._stop(
+                            _failed(
+                                "a reply stream of a kind the guardrail can't write"
+                            )
+                        )
                     else:
                         self._size += size
                         if self._size > limit:
@@ -2204,7 +2207,7 @@ def _whole(response: Any) -> bytes:
         return json.dumps(
             {name: value for name, value in reply.items() if name != "_hidden_params"}
         ).encode()
-    raise _failed("a reply of a kind this can't write")
+    raise _failed("a reply of a kind the guardrail can't write")
 
 
 def _event(chunk: Any) -> bytes:
@@ -2219,7 +2222,7 @@ def _event(chunk: Any) -> bytes:
         return f"data: {written}\n\n".encode()
     if isinstance(chunk, dict):
         return f"data: {json.dumps(chunk)}\n\n".encode()
-    raise _failed("a reply stream of a kind this can't write")
+    raise _failed("a reply stream of a kind the guardrail can't write")
 
 
 def _readable(item: Any) -> Any:
@@ -2365,7 +2368,7 @@ def _released(data: bytes, format: str, held: list[Any]) -> list[Any]:
     if data.strip() and not released and b"[DONE]" not in data:
         # the sidecar releases whole events, so bytes that hold none are not
         # a release
-        raise _failed("a release that holds no event")
+        raise _failed("a release with no event")
     return released
 
 

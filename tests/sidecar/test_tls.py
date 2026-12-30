@@ -669,12 +669,12 @@ def _tls_of(cert: Path, key: Path, client_ca: Path | None) -> ServerTls:
 @pytest.mark.parametrize(
     ("cert", "key", "client_ca", "error"),
     [
-        ("first", None, None, "--tls-cert and --tls-key are given together"),
-        (None, "first", None, "--tls-cert and --tls-key are given together"),
+        ("first", None, None, "--tls-cert and --tls-key must be given together"),
+        (None, "first", None, "--tls-cert and --tls-key must be given together"),
         (None, None, "first", "needs --tls-cert and --tls-key"),
         ("first", "second", None, "is not, in PEM, the private key"),
         ("first", "first", "missing", "can't be read"),
-        ("first", "first", "key", "doesn't hold CA certificates"),
+        ("first", "first", "key", "has no CA certificates"),
         ("first", "first", "leaf", "not a CA's"),
         ("first", "first", "unsigning", "not a CA's"),
         ("first", "encrypted", None, "is encrypted"),
@@ -809,7 +809,7 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
         if path.name in (SIDECAR_KEY, ENVOY_KEY)
     } == {SIDECAR_KEY: 0, ENVOY_KEY: 0}
     assert again == 2
-    assert "already holds" in capsys.readouterr().err
+    assert "already has" in capsys.readouterr().err
     # P-384 keys and SHA-384 signatures, as CNSA 1.0 asks
     for name in (CA_FILE, SIDECAR_CERT, ENVOY_CERT):
         made = x509.load_pem_x509_certificate((folder / name).read_bytes())
@@ -823,8 +823,8 @@ def test_the_command_writes_keys_for_their_owner_alone_and_replaces_nothing(
 @pytest.mark.parametrize(
     ("given", "error"),
     [
-        (["--days", "100000000"], "--days is from 1 to"),
-        (["--days", "0"], "--days is from 1 to"),
+        (["--days", "100000000"], "--days must be from 1 to"),
+        (["--days", "0"], "--days must be from 1 to"),
     ],
     ids=["too many days", "no days"],
 )
@@ -911,13 +911,16 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
 @pytest.mark.parametrize(
     ("settings", "error"),
     [
-        ({"sidecar_ca": "ca.crt", "sidecar_client_cert": "envoy.crt"}, "with its key"),
+        (
+            {"sidecar_ca": "ca.crt", "sidecar_client_cert": "envoy.crt"},
+            "its key must be given together",
+        ),
         (
             {"sidecar_client_cert": "envoy.crt", "sidecar_client_key": "envoy.key"},
             "needs the CA",
         ),
         ({"sidecar_name": "sidecar"}, "needs the CA"),
-        ({"listener_cert": "envoy.crt"}, "with its key"),
+        ({"listener_cert": "envoy.crt"}, "its key must be given together"),
         ({"listener_client_ca": "ca.crt"}, "needs the listener's own certificate"),
         (
             {
@@ -929,7 +932,7 @@ def test_the_sidecars_certificate_carries_a_name_longer_than_a_common_name(
             },
             "None of them uses it",
         ),
-        ({"post_quantum": "require"}, "preferred or required"),
+        ({"post_quantum": "require"}, "'preferred' or 'required'"),
     ],
     ids=[
         "a client certificate without its key",
@@ -1438,7 +1441,9 @@ async def test_the_ui_cookie_is_secure_only_under_tls(
 
 
 def test_the_ui_port_may_not_be_the_envoy_shims() -> None:
-    with pytest.raises(ValueError, match="--ui-port and --envoy-port are both 8910"):
+    with pytest.raises(
+        ValueError, match="--ui-port and --envoy-port can't both be 8910"
+    ):
         serve(Handler(weather_rule()), ui_port=8910, envoy_port=8910)
 
 

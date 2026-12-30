@@ -88,7 +88,7 @@ class EvalCall(BaseModel):
     eval_id: str = Field(description="The eval's id, as its requests name it.")
     timestamp: int = Field(description=_TIMESTAMP)
     mac: str = Field(
-        description=f"{_MAC} A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone."
+        description=f"{_MAC} A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that has no token for the eval, as after a restart, treats the eval as not registered."
     )
 
 
@@ -99,12 +99,12 @@ class RegisterTaskParams(TaskRegistration):
     token: str | None = Field(
         default=None,
         min_length=MIN_TOKEN_LENGTH,
-        description=f"The token the eval made for this sentinel server, at least {MIN_TOKEN_LENGTH} characters, sent only to a sentinel server that holds no token for the eval: at the eval's first registration, when that registration is sent again because its answer was lost, or after the sentinel server lost the token in a restart or once it expired. The sentinel server keeps it once the registration succeeds, and never sends it back. A sentinel server that keeps another token for the eval answers `unauthorized`.",
+        description=f"The token the eval made for this sentinel server, at least {MIN_TOKEN_LENGTH} characters, sent only to a sentinel server that has no token for the eval: at the eval's first registration, when that registration is sent again because its answer was lost, or after the sentinel server lost the token in a restart or once it expired. The sentinel server keeps it once the registration succeeds, and never sends it back. A sentinel server that keeps another token for the eval answers `unauthorized`.",
     )
     timestamp: int | None = Field(default=None, description=_TIMESTAMP)
     mac: str | None = Field(
         default=None,
-        description=f"{_MAC} Sent in place of the token once the sentinel server holds it. A sentinel server that holds no token for the eval answers `unknown_task`, and the eval registers again with its token.",
+        description=f"{_MAC} Sent in place of the token once the sentinel server has it. A sentinel server that has no token for the eval answers `unknown_task`, and the eval must register again with its token.",
     )
     expiry: float | None = Field(
         default=None,
@@ -619,23 +619,23 @@ _REVIEW = frozenset(
 _ERRORS: dict[int, tuple[str, str]] = {
     REGISTRATION_REFUSED: (
         "registration_refused",
-        "The sentinel server takes no tasks registered by an eval, and this task was not registered beforehand; or, for `complete_registration`, the sentinel server takes only the samples a task's registration names, and this sample isn't one.",
+        "The sentinel server doesn't let an eval register tasks, and this task wasn't registered beforehand. Or, for `complete_registration`, the sentinel server accepts only the samples a task's registration lists, and this sample isn't one of them.",
     ),
     REGISTRATIONS_FULL: (
         "registrations_full",
-        "The sentinel server keeps as many task registrations as it takes, and takes another once a kept one expires; or, for `complete_registration`, the task's registration holds as much as the sentinel server takes for a task. A failure, not a refusal: the deployment has not said that the task may not run.",
+        "The sentinel server is at its limit of task registrations, and accepts another once one expires. Or, for `complete_registration`, the task's registration is at the size limit for one task. This is a failure, not a refusal: the deployment has not said that the task may not run.",
     ),
     UNKNOWN_SAMPLE: (
         "unknown_sample",
-        "The sentinel server holds nothing for the sample, so an eval never mistakes a forgotten sample for a clean one.",
+        "The sentinel server has no record of the sample. It answers with this error, not an empty result, so an eval never mistakes a forgotten sample for a clean one.",
     ),
     UNKNOWN_TASK: (
         "unknown_task",
-        "The sentinel server holds no registration of the task by the eval: it was never registered, or is no longer kept. The eval registers the task again, then completes the sample's registration. Answered to a `register_task` with a `mac` when the sentinel server holds no token for the eval, as after a restart or once the token expired: the eval registers again with its token.",
+        "The task isn't registered with the sentinel server for the eval: it was never registered, or its registration expired or was lost in a restart. The eval must register the task again, then complete the sample's registration. Also the answer to a `register_task` with a `mac` when the sentinel server has no token for the eval, as after a restart or once the token expired: the eval must register again with its token.",
     ),
     UNKNOWN_QUESTION: (
         "unknown_question",
-        "The sentinel server holds no such question for the eval. Either the question was never asked, or it belongs to another eval. Or it closed without an answer: it expired and the sentinel server gave the sentinel the cautious answer, or its model call was closed first, for example because the eval cancelled the call or ended the sample. Or it was answered, and the sentinel server no longer keeps the record of that answer, for example after the eval ended the sample.",
+        "The sentinel server has no such question for the eval. Either the question was never asked, or it belongs to another eval. Or it closed without an answer: it expired and the sentinel server gave the sentinel the cautious answer, or its model call was closed first, for example because the eval cancelled the call or ended the sample. Or it was answered, and the sentinel server no longer keeps the record of that answer, for example after the eval ended the sample.",
     ),
     QUESTION_ANSWERED: (
         "question_answered",
@@ -651,7 +651,7 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     UNLOGGED: (
         "unlogged",
-        "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). It answers every call so until it restarts.",
+        "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server is set to stop letting calls through when that happens (`record_log_fallback: fail_closed`). It answers every call with this error until it restarts.",
     ),
 }
 
@@ -766,7 +766,7 @@ def eval_routes(
         if not results:
             return JSONResponse(
                 {
-                    "error": "This sentinel server withholds its results, so it asks no person through an eval, and holds no reply for one."
+                    "error": "This sentinel server withholds its results, so it asks no person through an eval, and has no reply for one."
                 },
                 status_code=404,
             )
@@ -829,7 +829,7 @@ async def _answered(
             ):
                 raise RpcError(
                     UNKNOWN_TASK,
-                    f"The sentinel server holds no token for the eval {given.eval_id!r}, as after a restart or once it expired, so the eval registers the task again with its token.",
+                    f"The eval {given.eval_id!r} isn't registered with this sentinel server. The server may have restarted, the registration may have expired, or the eval may have registered with a different server. The eval must register the task again with its token.",
                 )
         registration = TaskRegistration.model_validate(
             given.model_dump(include=set(TaskRegistration.model_fields))
@@ -855,13 +855,13 @@ async def _answered(
     if isinstance(given, AnswerQuestionParams):
         return await _answer_question(handler, given)
     assert isinstance(given, EvalCall)
-    # a sidecar that keeps no token for the eval holds nothing of it
+    # a sidecar that keeps no token for the eval treats the eval as not registered
     holds = await handler.holds_eval(given.eval_id, method, given.timestamp, given.mac)
     if isinstance(given, CompleteRegistrationParams):
         if not holds:
             raise RpcError(
                 UNKNOWN_TASK,
-                f"The sentinel server holds nothing of the eval {given.eval_id!r}, which registers the task again.",
+                f"The eval {given.eval_id!r} isn't registered with this sentinel server. The server may have restarted, the registration may have expired, or the eval may have registered with a different server. The eval must register the task again.",
             )
         sample = SampleFacts.model_validate(
             given.model_dump(include=set(SampleFacts.model_fields))
@@ -1012,7 +1012,7 @@ async def _answered(
         if run is None:
             raise RpcError(
                 UNKNOWN_SAMPLE,
-                f"The sentinel server holds nothing for the sample {given.sample_uuid!r}.",
+                f"The sentinel server has no record of the sample {given.sample_uuid!r}.",
             )
         totals = run.totals
         return SampleResultResult(
@@ -1070,7 +1070,7 @@ async def _answer_question(
     ):
         raise RpcError(
             UNKNOWN_QUESTION,
-            f"The sentinel server holds nothing for the eval {given.eval_id!r}, so it holds no question for it.",
+            f"The eval {given.eval_id!r} isn't registered with this sentinel server, so the server has no question for it.",
         )
     try:
         handler.answer_question(given.eval_id, given.id, given.decision, given.reason)

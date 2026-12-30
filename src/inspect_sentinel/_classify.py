@@ -186,9 +186,9 @@ def _checked(suspicion: Mapping[str, float], names: list[str]) -> dict[str, floa
     extra = sum(name not in names for name in suspicion)
     if missing or extra:
         raise RuntimeError(
-            "The classifier's answer does not hold exactly the dimensions asked"
+            "The classifier's answer does not have exactly the dimensions asked for"
             + (f"; it is missing {', '.join(map(repr, missing))}" if missing else "")
-            + (f"; it holds {extra} more than asked" if extra else "")
+            + (f"; it has {extra} more than asked for" if extra else "")
             + "."
         )
     bad = [name for name in names if not in_unit_range(suspicion[name])]
@@ -212,7 +212,9 @@ def _usage(answer: Classified) -> dict[str, Any]:
     # the token count and model version, checked: they come from the vendor's
     # response, so anything else would put response data in the log
     if not _count(answer.input_tokens):
-        raise RuntimeError("The classifier's input token count is not a count.")
+        raise RuntimeError(
+            "The classifier's input token count is not a whole number of 0 or more."
+        )
     if not _version(answer.model):
         raise RuntimeError(
             "The classifier's model is not a version name of 1 to 128 letters, digits and '._:/+-'."
@@ -236,7 +238,9 @@ def _details(
     if details is None:
         return {}
     if any(name not in names for name in details):
-        raise RuntimeError("The classifier's details name a dimension not asked.")
+        raise RuntimeError(
+            "The classifier's details name a dimension that was not asked for."
+        )
     if not all(_facts(facts) for facts in details.values()):
         raise RuntimeError(
             "The classifier's details are not finite numbers, or lists of them, under short names."

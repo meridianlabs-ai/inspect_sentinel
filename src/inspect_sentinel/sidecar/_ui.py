@@ -120,7 +120,9 @@ def _policy_string(text: str) -> str:
             raise ValueError(f"directive {name!r} is named twice")
         seen.add(name.lower())
         if name.lower() == "frame-ancestors":
-            raise ValueError("frame-ancestors is the server's to set, not the build's")
+            raise ValueError(
+                "frame-ancestors is set by the server, so the build must not set it"
+            )
         parts.append(
             " ".join([name, *(_token(s, f"a source of {name!r}") for s in sources)])
         )

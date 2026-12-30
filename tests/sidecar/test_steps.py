@@ -92,7 +92,7 @@ async def test_request_ended_before_the_model_is_called_is_not_sent(
     assert answer == Refuse(
         400, "A sentinel ended this session before the model was called."
     )
-    with pytest.raises(UnreadableError, match="never shown"):
+    with pytest.raises(UnreadableError, match="never saw"):
         await handler.reply(reply(message(weather("Oslo"))))
 
 

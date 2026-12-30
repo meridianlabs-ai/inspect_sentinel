@@ -397,7 +397,9 @@ async def test_a_compaction_reply_streamed_is_refused_with_nothing_released() ->
             await stream.feed(body)
             await stream.end()
 
-    assert raised.group_contains(UnreadableError, match="a stream, which it never is")
+    assert raised.group_contains(
+        UnreadableError, match="a compaction is never streamed"
+    )
     assert outputs == []
 
 
@@ -440,7 +442,7 @@ async def test_a_stream_the_request_did_not_ask_for_is_refused_with_nothing_rele
 async def test_a_stream_whose_request_is_not_known_is_refused_with_nothing_released() -> (
     None
 ):
-    # The handler was never shown a request by this id, so it can't say that
+    # The handler never saw a request by this id, so it can't say that
     # the client asked for a stream: none of it goes out early, and the reply
     # is refused once it has ended, as it is when held whole.
     handler = Handler(noting([], "reject", "Tokyo"), release="early")
@@ -463,7 +465,7 @@ async def test_a_stream_whose_request_is_not_known_is_refused_with_nothing_relea
             before_the_end = list(outputs)
             await stream.end()
 
-    assert raised.group_contains(UnreadableError, match="was never shown")
+    assert raised.group_contains(UnreadableError, match="never saw")
     assert before_the_end == [] and outputs == []
 
 

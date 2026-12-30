@@ -457,7 +457,7 @@ async def test_settings_for_judge_models_are_read_from_the_file_or_the_options(
         pytest.param(
             "",
             ["--model-role", "monitor={adaptive_connections: 50}"],
-            "names the role's model",
+            "must name the role's model",
             id="a role's mapping names no model",
         ),
         pytest.param(
@@ -469,7 +469,7 @@ async def test_settings_for_judge_models_are_read_from_the_file_or_the_options(
         pytest.param(
             "  model_roles:\n    monitor: noting/shared-a\n    reviewer:\n      model: noting/shared-b\n      config:\n        max_connections: 4\n",
             [],
-            "share a connection pool",
+            "share their provider's connection pool",
             id="two roles set one pool differently",
         ),
     ],
@@ -491,7 +491,7 @@ def test_a_file_of_settings_for_every_judge_model_holds_a_mapping(
     every = tmp_path / "generate.yaml"
     every.write_text("- max_retries\n")
 
-    with pytest.raises(ValueError, match="holds a mapping of settings"):
+    with pytest.raises(ValueError, match="must be a mapping of settings"):
         serve_handler("--sentinel", "no_tokyo", "--generate-config", str(every))
 
 
@@ -501,7 +501,7 @@ def test_a_role_in_the_file_holds_only_its_model_and_config(tmp_path: Path) -> N
         "sentinel:\n  name: no_tokyo\nserver:\n  model_roles:\n    monitor:\n      model: noting/judge\n      temperature: 0.2\n"
     )
 
-    with pytest.raises(ValueError, match="server stanza doesn't fit"):
+    with pytest.raises(ValueError, match="server stanza is not valid"):
         serve_options("--sentinel", str(config))
 
 
@@ -537,7 +537,7 @@ async def test_tasks_registered_beforehand_are_read_from_the_tasks_folder(
 async def test_a_sidecar_can_be_told_to_take_no_registrations() -> None:
     handler = serve_handler("--sentinel", "no_tokyo", "--no-runtime-task-registration")
 
-    with pytest.raises(RegistrationError, match="takes no tasks"):
+    with pytest.raises(RegistrationError, match="doesn't let an eval register tasks"):
         await handler.register_task(
             "eval_789", TaskRegistration(task="philadelphia", sample_ids=[], epochs=1)
         )
@@ -635,7 +635,9 @@ def test_a_sentinel_that_holds_an_eval_only_monitor_or_protocol_is_refused(
     config = tmp_path / "sentinel.yaml"
     config.write_text(f"sentinel:\n  {sentinel}\n")
 
-    with pytest.raises(ValueError, match=f"holds {named}, declared `portable=False`"):
+    with pytest.raises(
+        ValueError, match=f"includes {named}, declared `portable=False`"
+    ):
         serve_handler("--sentinel", str(config))
 
 
@@ -823,17 +825,17 @@ def test_a_registered_name_is_found_as_an_eval_finds_it() -> None:
 @pytest.mark.parametrize(
     ("text", "says"),
     [
-        ("sentinel:\n  name: no_tokyo\nserver:\n  colour: blue\n", "doesn't fit"),
-        ("sentinel:\n  name: no_tokyo\nserver:\n  time_limit: 5\n", "doesn't fit"),
+        ("sentinel:\n  name: no_tokyo\nserver:\n  colour: blue\n", "is not valid"),
+        ("sentinel:\n  name: no_tokyo\nserver:\n  time_limit: 5\n", "is not valid"),
         (
             "sentinel:\n  name: no_tokyo\nserver:\n  envoy:\n    colour: blue\n",
-            "doesn't fit",
+            "is not valid",
         ),
         (
             "sentinel:\n  name: no_tokyo\nserver: {}\nother: 1\n",
-            "and nothing else",
+            "can have nothing else",
         ),
-        ("server:\n  port: 9000\n", "and nothing else"),
+        ("server:\n  port: 9000\n", "can have nothing else"),
         ("sentinel:\n  name: no_tokyo\ntasks: [a]\n", "a folder's path"),
         (
             "sentinel:\n  name: no_tokyo\nserver:\n  run_header: a\n  agent_session_header:\n",
@@ -956,7 +958,7 @@ def test_an_unknown_field_of_an_endpoint_is_refused(tmp_path: Path) -> None:
         "sentinel:\n  name: no_tokyo\nserver:\n  endpoints:\n    classifier:\n      url: https://classifier.internal/\n      headers:\n        authorization: Bearer typed-out\n      colour: blue\n"
     )
 
-    with pytest.raises(ValueError, match="doesn't fit") as refused:
+    with pytest.raises(ValueError, match="is not valid") as refused:
         serve_options("--sentinel", str(config))
 
     assert "colour" in str(refused.value)

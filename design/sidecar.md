@@ -265,7 +265,7 @@ A request or reply the sidecar can't read is **unreadable**. It is treated like 
 | `unsupported_feature` | The request uses a feature of the API the sidecar doesn't read, as a legacy field. | The feature |
 | `tool_unreadable` | The request offers a tool the sidecar can't read. | The kind of tool |
 | `provider_kept_content` | The request names content the provider keeps, which the sidecar is not shown. |  |
-| `multiple_choices` | The reply holds more than one choice or candidate. |  |
+| `multiple_choices` | The reply has more than one choice or candidate. |  |
 | `call_arguments` | A tool call's arguments can't be read. |  |
 | `inspect_header` | The request's Inspect header can't be read, or came without its request id. |  |
 | `history_mismatch` | The request's conversation doesn't hold together, or doesn't match what the sidecar did to an earlier turn of it. |  |
@@ -2279,7 +2279,7 @@ For a task in the tasks folder, nothing is stored and `fixed` is true. The sampl
 | `unregistered` | The request named a task or sample the sidecar doesn't take ("How strict the sidecar is" above). |
 | `replaced_attempt` | The request or reply belongs to an attempt at the sample that a later attempt replaced, or to another attempt with the same number (section 7). |
 | `cancelled` | The eval cancelled the call with `cancel_paused_request` before it ended, at any state after a person was first asked about it. |
-| `result_under_review` | The request holds a tool's result that another model call of the sample is paused on, for a person. It was refused with a 503 and not judged, and goes on when it is sent again after the review has ended. |
+| `result_under_review` | The request has a tool's result that another model call of the sample is paused on, for a person. It was refused with a 503 and not judged, and goes on when it is sent again after the review has ended. |
 | `expired` | A model call a person was asked about waited for its request to be sent again, or for the provider's reply, and nothing named it for `--sample-expiry`. The sidecar closed it, with nothing decided. |
 | `busy` | The request arrived while the sidecar was judging as many agent model calls as it takes at once (`--max-agent-calls`). It was refused with a 429 and a `Retry-After`, and not judged. Nothing is wrong with it: the client sends it again. The refused try has no stages of its own. |
 

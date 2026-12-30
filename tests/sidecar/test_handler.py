@@ -251,7 +251,7 @@ def _reply_body(depth: int) -> bytes:
         (
             _streamed_event(MAX_DEPTH + 1),
             STREAM,
-            "The reply stream holds an event nested",
+            "The reply stream has an event nested",
         ),
     ],
     ids=[
@@ -566,7 +566,7 @@ async def test_a_request_whose_stream_is_not_true_false_or_null_is_refused(
         None,
     )
     # read after the log, since a reply that answers nothing is logged too
-    with pytest.raises(UnreadableError, match="never shown"):
+    with pytest.raises(UnreadableError, match="never saw"):
         await handler.reply(reply(message(weather("Tokyo"))))
     # its run goes on: the next request of the conversation is judged
     assert await handler.request(request("y")) == Pass()
@@ -672,7 +672,7 @@ async def test_a_stream_its_sdk_cant_parse_for_depth_is_unreadable(
     handler = Handler(weather_rule())
     await handler.request(request(stream=True))
 
-    with pytest.raises(UnreadableError, match="The reply stream holds an event nested"):
+    with pytest.raises(UnreadableError, match="The reply stream has an event nested"):
         await handler.reply(
             reply(anthropic_recorded("single-tool-call"), content_type=STREAM)
         )
@@ -698,7 +698,7 @@ async def test_a_call_as_deep_as_is_read_is_judged_and_its_rejection_told() -> N
 
 @pytest.mark.anyio
 async def test_reply_to_an_unseen_request_cannot_be_judged() -> None:
-    with pytest.raises(UnreadableError, match="never shown"):
+    with pytest.raises(UnreadableError, match="never saw"):
         await Handler(weather_rule()).reply(reply(message(weather("Tokyo"))))
 
 
@@ -1557,7 +1557,7 @@ async def test_a_known_call_id_with_another_result_is_judged() -> None:
 async def test_a_result_without_its_call_cannot_be_judged() -> None:
     orphan = ran("Oslo", "rain", "toolu_1")[1:]
 
-    with pytest.raises(UnreadableError, match="doesn't hold: 'toolu_1'"):
+    with pytest.raises(UnreadableError, match="isn't in the request: 'toolu_1'"):
         await Handler(storm_rule()).request(request(then=orphan))
 
 
