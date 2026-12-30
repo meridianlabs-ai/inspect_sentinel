@@ -334,6 +334,8 @@ def _check_content(content: dict[str, Any], what: str, *, reply: bool = False) -
         raise UnreadableError(
             f"The {what} holds content whose parts are not a list.", code="malformed"
         )
+    if not reply and role == "model" and _only_results(content):
+        role = "tool"
     allowed = (
         _MODEL_PARTS
         if role == "model"
@@ -375,6 +377,13 @@ def _check_part(
             code="unread_field",
             detail=known("functionCall"),
         )
+    if call is not None and not isinstance(
+        cast("dict[str, Any]", call).get("id"), str | None
+    ):
+        raise UnreadableError(
+            f"The {what} holds a function call whose id is not a string.",
+            code="malformed",
+        )
     for kind, fields in _SERVER_TOOL_FIELDS.items():
         held = found.get(kind)
         if held is not None and (
@@ -402,6 +411,13 @@ def _check_part(
             f"The {what} holds a function response with a field that can't be read.",
             code="unread_field",
             detail=known("functionResponse"),
+        )
+    if response is not None and not isinstance(
+        cast("dict[str, Any]", response).get("id"), str | None
+    ):
+        raise UnreadableError(
+            f"The {what} holds a function response whose id is not a string.",
+            code="malformed",
         )
     nested: object = (
         cast("dict[str, Any]", response).get("parts")
@@ -594,6 +610,23 @@ def _result(part: object) -> dict[str, Any] | None:
     return held[1] if held is not None else None
 
 
+def _only_results(content: dict[str, Any]) -> bool:
+    # True when a content holds a non-empty list of functionResponse parts
+    # alone (with no other fields on any part). Used in `_check_content` so
+    # model-role response contents are read as tool responses without allowing
+    # mixed model turns, and in `role_of` so opening selection skips past
+    # response-only contents in any role.
+    parts: object = content.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return False
+    return all(
+        isinstance(part, dict)
+        and len(cast("dict[str, Any]", part)) == 1
+        and _result(cast(object, part)) is not None
+        for part in cast("list[object]", parts)
+    )
+
+
 def _id(named: dict[str, Any] | None) -> str | None:
     # an id that names a call: a string that isn't empty, as protobuf's JSON
     # leaves out an empty one
@@ -688,19 +721,27 @@ def strip_ids(body: bytes, issued: Collection[str]) -> bytes | None:
     for content in cast("list[object]", contents if isinstance(contents, list) else []):
         for part in _parts(content):
             for named in (_call(part), _result(part)):
-                if named is not None and named.get("id") in issued:
+                if (
+                    named is not None
+                    and isinstance(id := named.get("id"), str)
+                    and id in issued
+                ):
                     del named["id"]
                     changed = True
     return json.dumps(request).encode() if changed else None
 
 
 def role_of(entry: object) -> object:
-    # a content that gives no role is the user's, and so is one in the role
-    # `tool`, which holds only functions' responses
+    # a content that gives no role is the user's; one in the role `tool`, or
+    # any content holding functions' responses alone, is `tool`, so opening
+    # selection skips past it to the first user message
     if not isinstance(entry, dict):
         return None
-    role: object = cast("dict[str, Any]", entry).get("role") or "user"
-    return "user" if role == "tool" else role
+    content = cast("dict[str, Any]", entry)
+    role: object = content.get("role") or "user"
+    if role == "tool" or _only_results(content):
+        return "tool"
+    return role
 
 
 async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
@@ -1153,8 +1194,8 @@ async def rejected_turn(
 
 
 def turn_at(entries: list[Any], sent: int) -> Spliced | None:
-    # the model's content at `sent`, and the user's content after it that
-    # holds the responses to its calls
+    # the model's content at `sent`, and the content after it (user, tool, or
+    # model-role responses) that holds the responses to its calls
     turn: object = entries[sent] if sent < len(entries) else None
     if not isinstance(turn, dict) or role_of(cast(object, turn)) != "model":
         return None
@@ -1162,7 +1203,7 @@ def turn_at(entries: list[Any], sent: int) -> Spliced | None:
     after: object = entries[sent + 1] if sent + 1 < len(entries) else None
     following = (
         cast("dict[str, Any]", after)
-        if isinstance(after, dict) and role_of(cast(object, after)) == "user"
+        if isinstance(after, dict) and role_of(cast(object, after)) in ("user", "tool")
         else None
     )
     results: list[Any] = list(_parts(following)) if following is not None else []
@@ -1204,7 +1245,7 @@ def result_of(element: object) -> tuple[str | None, object]:
 
 
 def results_in(entry: object) -> list[object]:
-    if role_of(entry) != "user":
+    if role_of(entry) not in ("user", "tool"):
         return []
     return [part for part in _parts(entry) if result_of(part)[0] is not None]
 
