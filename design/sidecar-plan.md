@@ -506,15 +506,22 @@ Operators watch a sidecar in the tools they already run, such as Datadog, Grafan
 
 Repository: `inspect_sentinel`, with deployment configuration and Inspect lifecycle handling where needed. Deliver before running more than one sidecar worker or promising that a run's state survives a restart. The initial deployment remains one process, with no promise of restart continuity.
 
-The design is [sidecar.md, section 10, "Several sidecars behind one proxy"](sidecar.md#several-sidecars-behind-one-proxy), for [#388](https://github.com/meridianlabs-ai/inspect_sentinel/issues/388): each call takes its run from a shared store, judges, and saves it before the answer leaves. State that outlasts a restart of the store is not promised.
+The design is in sidecar.md, section 10, for [#388](https://github.com/meridianlabs-ai/inspect_sentinel/issues/388). ["State, redesigned"](sidecar.md#state-redesigned) comes first: each call takes its run, judges, and saves it before the answer leaves. ["Several sidecars sharing state"](sidecar.md#several-sidecars-sharing-state) then shares it, between instances that are each a proxy with a sidecar beside it. State that outlasts a restart of the store is not promised.
 
-One pull request each, in this order. With the default store, `memory`, each leaves a deployment of one sidecar as it was.
+One pull request each, in this order.
 
-1. **Saving a run.** `State` gains a way to take a run, save it and let it go, the handler's calls are written around it, and a run is written as JSON and read back. Tests: the handler's own tests of whole conversations also pass with a store that writes and reads the run between any two calls.
-2. **Valkey.** The lock, the refusals while the store can't be reached, and `state` in the configuration. With a shared store, a question for a person fails closed until 3, as it does where nobody can be asked. Tests, against a real Valkey in Docker, alone and in cluster mode: a run's calls alternate between two sidecars and are decided as by one, with parallel calls among them; a sidecar killed while it judges leaves the run as it was; one that stalls past its lock lets nothing through; a run that was ended stays ended after the sidecar that ended it is killed; the store is stopped.
-3. **Questions for a person.** Tests: the sidecar that asked is killed before the answer, and after it; a second judging that doesn't ask again keeps the person's `reject`.
-4. **Replacing sidecars.** `/ready`, stopping, several addresses in `sentinel envoy config`, and docs for Envoy and ElastiCache. Tests: two sidecars behind Envoy, in round robin, are replaced one at a time while an agent's calls go on, and none fails.
-5. **LiteLLM.** The cookie for a streamed reply, and docs. Tests: a streamed reply behind a load balancer with two sidecars.
+The state, redesigned, for one sidecar:
+
+1. **Asking `State`.** `held_count`, `held_counts`, `kept_tasks` and `run_standing` become asynchronous, and the health UI and the handler wait for them. Nothing else changes. Tests: those of the health UI and of `State`, expecting what they do now.
+2. **What is kept, as plain data.** The run as one tree, written as JSON and read back, with who ended a run as a field, tries found by number and messages compared by their JSON. The handler still changes it in place. Tests: a run read back from JSON equals the one written, and goes on as it would have, its message pool no larger.
+3. **Turns, notes and reads.** `State` over a `StateStore`, with `MemoryStore`, for runs, evals and registrations, and the handler written around them. Tests: every call of a conversation is given to a new `Handler` over one store, which is what several sidecars are; a change that isn't saved is gone; calls of a run that arrive together are each counted; a call that is judged, or waits, reads as `judging`; `end_sample`, `close_attempt`, a cancel and a later attempt return at once while a judging runs, and stop it. The tests that have two judgings of one run wait for each other are rewritten, since they no longer run together.
+4. **Questions for a person.** The question saved, and the call judged again. Until this is in, an open question keeps its run's turn, so no release is made between 3 and 4. Tests: the handler that asked is gone before the answer, and after it; a second judging that doesn't ask again keeps the person's `reject`; a monitor's count is the same as if nobody had been asked.
+
+Several sidecars:
+
+5. **Valkey.** `ValkeyStore`, the refusals while it can't be reached, and `state` in the configuration, with its name. Tests: those of `StateStore` run against both stores, Valkey's in Docker, alone and in cluster mode; a sidecar killed while it judges leaves the run as it was; one that stalls past its lock lets nothing through; a run stays ended, and a question open, after the sidecar that saved it is killed; two names in one store don't see each other's runs; the store is stopped.
+6. **Two instances.** An example and docs for a load balancer in front of two instances, each a proxy and a sidecar, for Envoy and for LiteLLM. Tests, for each proxy: an agent's calls alternate between the instances and are decided as by one, a run ended through one is refused through the other, and the instances are replaced one at a time while calls go on, and none fails.
+7. **The health UI for the whole deployment.** Each sidecar's counts and calls written to the store and added up, a list of the sidecars, and links that are the same on each. It changes the frontend too. Until it is in, each instance's UI shows its own counts. Tests: two handlers over one store give the same page, whichever is asked, and a stopped one's calls still count.
 
 Coordinate how long an ended run is kept, and credential expiry, with [step 15](#step-15-trusted-run-identity-and-termination-scopes).
 

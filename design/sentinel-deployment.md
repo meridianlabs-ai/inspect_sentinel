@@ -308,7 +308,7 @@ That machinery is therefore coupled to the transcript, and a proxy has no transc
 ### Operational consequences
 
 - **No end-of-conversation signal.** Entries expire on a TTL rather than at a lifecycle boundary. Too short and a slow agent loses state mid-trajectory; too long and the store grows with every abandoned conversation.
-- **Local means per-replica.** With multiple replicas a local store requires consistent hashing on the session key, or the state moves to shared storage. The sidecar takes the second way: each call loads its run from a shared store and saves it back ([sidecar.md, section 10](sidecar.md#several-sidecars-behind-one-proxy)).
+- **Local means per-replica.** With multiple replicas a local store requires consistent hashing on the session key, or the state moves to shared storage. The sidecar takes the second way: each call loads its run from a shared store and saves it back ([sidecar.md, section 10](sidecar.md#several-sidecars-sharing-state)).
 - **A store that can't be reached is not a store miss.** The sidecar refuses calls while its shared store can't be reached, since it can't tell whether a run was ended. A key the store answers for and doesn't hold is a run not seen before, or one that expired, and yields a monitor with no history. That monitor should degrade to the pure-function path rather than read absent state as "nothing suspicious has happened".
 
 ### Consequence for the protocol
