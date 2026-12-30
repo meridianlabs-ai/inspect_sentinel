@@ -709,11 +709,6 @@ class Handler:
         # Each is kept until its sample ends, or for the state's expiry after the call
         # ended.
         self._operations: dict[tuple[str, str], _Operation] = {}
-        # The same operations, keyed by the attempt that asked a person. An attempt
-        # isn't hashable by value, so the key is its `id()`. The operation holds the
-        # attempt until its entry here is removed, so Python can't reuse the id for
-        # another attempt meanwhile.
-        self._by_attempt: dict[int, _Operation] = {}
         # the model call each open question was asked for, by question id
         self._operation_by_question: dict[str, _Operation] = {}
         # Provider errors whose bodies are still arriving, by the proxy's id for the
@@ -1617,7 +1612,7 @@ class Handler:
         operation = self._operations.get((eval_id, id))
         if operation is None or operation.attempt.settled.is_set():
             return False
-        self._stop("cancelled", lambda _, attempt: attempt is operation.attempt)
+        self._stop("cancelled", lambda _, attempt: attempt.is_try(operation.attempt))
         return True
 
     async def _reattach(
@@ -1804,8 +1799,11 @@ class Handler:
 
     def _operation_of(self, attempt: Attempt) -> _Operation | None:
         # the operation the attempt belongs to, if a person was asked about its model
-        # call
-        return self._by_attempt.get(id(attempt))
+        # call: the one kept for its request, where this is the try that asked
+        operation = self._operations.get((attempt.eval_id, attempt.request))
+        if operation is None or not operation.attempt.is_try(attempt):
+            return None
+        return operation
 
     def _finish(self, attempt: Attempt) -> None:
         # A model call a person was asked about has ended, for whatever reason. The
@@ -1833,7 +1831,6 @@ class Handler:
     def _forget(self, key: tuple[str, str]) -> None:
         operation = self._operations.pop(key, None)
         if operation is not None:
-            self._by_attempt.pop(id(operation.attempt), None)
             for exchange, tried in list(self._operations_with_provider.items()):
                 if tried is operation:
                     del self._operations_with_provider[exchange]
@@ -1888,7 +1885,7 @@ class Handler:
         if attempt.stop_cause is None:
             attempt.stop_cause = "expired"
         for judging in list(self._judgings_in_progress):
-            if judging.attempt is attempt:
+            if judging.attempt.is_try(attempt):
                 judging.scope.cancel()
         _settle_stopped(attempt)
         self._finish(attempt)
@@ -2117,7 +2114,7 @@ class Handler:
             return False
         later = False
         for tried in tries:
-            if tried is judging.attempt:
+            if tried.is_try(judging.attempt):
                 later = True
             elif later and tried.state == "decided":
                 return True
@@ -2141,11 +2138,11 @@ class Handler:
                     (
                         tried
                         for tried in reversed(tries)
-                        if tried is not judging.attempt
+                        if not tried.is_try(judging.attempt)
                     ),
                     None,
                 )
-        if into is not None and into is not judging.attempt:
+        if into is not None and not into.is_try(judging.attempt):
             for used, billed in judging.attempt.judging_usage.items():
                 add_usage(into.judging_usage, used, billed)
             if operation is not None:
@@ -2359,7 +2356,7 @@ class Handler:
                 return "unknown"
             operation = self._operations.get((eval_id, id))
             if operation is not None and not any(
-                attempt is operation.attempt for attempt in attempts
+                attempt.is_try(operation.attempt) for attempt in attempts
             ):
                 operation = None
             latest = operation.attempt if operation is not None else attempts[-1]
@@ -2460,7 +2457,7 @@ class Handler:
         if (
             attempts is None
             or isinstance(attempts, Dropped)
-            or not any(attempt is operation.attempt for attempt in attempts)
+            or not any(attempt.is_try(operation.attempt) for attempt in attempts)
         ):
             return _NO_JUDGED_REPLY
 
@@ -2524,12 +2521,15 @@ class Handler:
             reported = (kept.final_tries or {}).get(request)
             if reported is None:
                 operation = self._operations.get((eval_id, request))
-                reported = operation.attempt.tried if operation is not None else None
+                reported = (
+                    operation.attempt.tried.number if operation is not None else None
+                )
             calls[request] = Call(
                 counted,
-                reported
-                if reported is not None and any(tried is reported for tried in counted)
-                else counted[-1],
+                next(
+                    (tried for tried in counted if tried.number == reported),
+                    counted[-1],
+                ),
             )
         if (
             kept.attempt_closed
@@ -2547,7 +2547,7 @@ class Handler:
         ):
             # kept from here, so that no later answer about the attempt differs
             kept.final_tries = {
-                request: call.reported for request, call in calls.items()
+                request: call.reported.number for request, call in calls.items()
             }
         return SampleResult(
             "terminate" if kept.ended_by == "sentinel" else "proceed",
@@ -3910,7 +3910,6 @@ class Handler:
                 )
                 operation.last_heard = time.monotonic()
                 self._operations[key] = operation
-                self._by_attempt[id(attempt)] = operation
                 attempt.paused = True
                 tries = await self._state.attempts(request_id, sample.eval_id)
                 if isinstance(tries, list):
@@ -3919,7 +3918,7 @@ class Handler:
                         (
                             number
                             for number, tried in enumerate(tries, 1)
-                            if tried is attempt
+                            if tried.is_try(attempt)
                         ),
                         operation.tries,
                     )
@@ -4350,7 +4349,7 @@ class Handler:
                 self._stop(
                     "terminated",
                     lambda other, attempt: (
-                        attempt is not held.attempt
+                        not (held.attempt is not None and attempt.is_try(held.attempt))
                         and (other.eval_id, other.sample_uuid)
                         == (ended.eval_id, ended.sample_uuid)
                     ),

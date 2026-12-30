@@ -184,7 +184,7 @@ def reached(
 
     Args:
         tries: The attempts at the request.
-        reported: The one that is reported.
+        reported: The one that is reported, found among `tries` by its number.
         watched: The stages the sentinel watches.
         issued: For each of `tries`, the id an eval holds a call of that attempt under, by the model's own id, where the sidecar issued one. A step is then named by the id the eval holds its call under.
     """
@@ -207,7 +207,11 @@ def reached(
         if stage.judged and stage.stage == "tool_result" and stage.call not in began
     }
     own = next(
-        (own for tried, own in zip(tries, names, strict=True) if tried is reported),
+        (
+            own
+            for tried, own in zip(tries, names, strict=True)
+            if tried.number == reported.number
+        ),
         none,
     )
     return [
@@ -376,6 +380,14 @@ class Attempt:
             ended = self.stop_cause in ("completed", "terminated")
             return self.stop_cause if ended else "terminated"
         return None
+
+    def is_try(self, other: Attempt) -> bool:
+        """Whether `other` is this attempt, told by what names it and not by which object it is, so that a copy of an attempt is that attempt: its eval, its request, and its number among the request's attempts."""
+        return (self.eval_id, self.request, self.tried.number) == (
+            other.eval_id,
+            other.request,
+            other.tried.number,
+        )
 
     def decide(self, outcome: Outcome, message: str | None = None) -> None:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
@@ -705,8 +717,8 @@ class Run:
     attempt_closed: bool = False
     """For a run an eval names, whether the eval closed the attempt as it scored it for the last time: no later request of the attempt is taken or counted. A later attempt at the sample begins open."""
 
-    final_tries: dict[str, Tried] | None = None
-    """For a closed attempt, once nothing of it was still in progress: the try each of its requests is reported by, which its totals stay counted from. None until then."""
+    final_tries: dict[str, int] | None = None
+    """For a closed attempt, once nothing of it was still in progress: the number of the try each of its requests is reported by, which its totals stay counted from. None until then."""
 
     conversations: dict[str, Conversation] = field(
         default_factory=dict[str, Conversation]
@@ -1356,8 +1368,10 @@ class MemoryState:
         attempts = self._attempts.peek(key)
         if attempts is None:
             return
-        # by identity, as two attempts may hold the same values
-        attempts[:] = [kept for kept in attempts if kept is not attempt]
+        # by its number, which no other attempt at the request has
+        attempts[:] = [
+            kept for kept in attempts if kept.tried.number != attempt.tried.number
+        ]
         if not attempts:
             self._attempts.pop(key)
         # an eval waiting on the attempt looks again, and finds it gone

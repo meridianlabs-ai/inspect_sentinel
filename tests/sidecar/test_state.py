@@ -1,6 +1,8 @@
+import copy
 import gc
 import weakref
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 import anyio
@@ -419,6 +421,36 @@ def test_a_request_s_steps_are_those_of_the_attempt_that_is_reported() -> None:
         ("tool_result", "c1", True, None),
         ("tool_result", "c2", False, "judging_timeout"),
     ]
+
+
+def test_a_request_s_steps_are_named_as_issued_when_the_attempt_reported_is_a_copy() -> (
+    None
+):
+    first = _attempt(1, _judged("tool_call", "c1"))
+    second = _attempt(2, _judged("tool_call", "c1"))
+    tries = [first.tried, second.tried]
+    issued = [{"c1": "issued-1"}, {"c1": "issued-2"}]
+
+    # as a state that keeps attempts outside this process hands one back
+    reported = replace(second.tried)
+
+    assert _steps(reached(tries, reported, _WATCHED, issued)) == [
+        ("tool_call", "issued-2", True, None)
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_attempt_is_forgotten_by_a_copy_of_it() -> None:
+    state = MemoryState()
+    await state.attempt("irid-1", "a", "eval_789")
+    refused = await state.attempt("irid-1", "b", "eval_789")
+
+    # as a state that keeps attempts outside this process hands one back
+    await state.forget_attempt("irid-1", "eval_789", copy.copy(refused))
+
+    kept = await state.attempts("irid-1", "eval_789")
+    assert isinstance(kept, list)
+    assert [attempt.exchange for attempt in kept] == ["a"]
 
 
 def test_a_sample_s_totals_count_the_attempt_reported_for_each_request() -> None:
