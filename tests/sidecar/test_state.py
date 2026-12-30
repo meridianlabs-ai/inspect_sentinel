@@ -13,9 +13,9 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
-    ContentText,
 )
 from inspect_ai.tool import ToolCall
+from pydantic import TypeAdapter
 
 from inspect_sentinel.sidecar import Handler, Pass, UnreadableError, _state
 from inspect_sentinel.sidecar._handler import Call, sample_totals
@@ -501,6 +501,9 @@ def _turns() -> list[ChatMessage]:
     ]
 
 
+_MESSAGES = TypeAdapter(list[ChatMessage])
+
+
 def _read_again(messages: list[ChatMessage]) -> list[ChatMessage]:
     # each request is read afresh, so its messages are new objects, equal to
     # the ones before, with the ids the sidecar gave them
@@ -536,6 +539,20 @@ def test_a_conversation_keeps_each_message_once() -> None:
     assert _json(_state.resolve_input(conversation, third)) == _json(messages)
     assert _json(_state.resolve_input(conversation, first)) == _json(messages[:2])
     assert _json(_state.resolve_input(conversation, second)) == _json(messages[:4])
+
+
+def test_a_message_read_back_from_json_is_the_one_kept() -> None:
+    conversation = _state.Conversation()
+    messages = _turns()
+    _state.condense_input(conversation, _read_again(messages[:2]))
+    # as a state that keeps its conversations outside this process hands one back
+    conversation.pool = _MESSAGES.validate_json(_MESSAGES.dump_json(conversation.pool))
+
+    refs = _state.condense_input(conversation, _read_again(messages))
+
+    # the two messages read back are found, and not kept a second time
+    assert len(conversation.pool) == len(messages)
+    assert _json(_state.resolve_input(conversation, refs)) == _json(messages)
 
 
 def test_a_compacted_request_is_given_back_exactly() -> None:
@@ -684,29 +701,6 @@ def test_large_messages_no_kept_call_names_are_let_go_once_the_calls_turn_over()
     for call, made in conversation.made.items():
         given = _state.resolve_input(conversation, made.input_refs)
         assert _json(given) == _json(requests[call])
-
-
-def test_messages_that_set_different_fields_are_kept_apart() -> None:
-    # Inspect's Responses reader sets `citations` on one kind of text and
-    # leaves it unset on another: alike in ordinary JSON, but not where only
-    # the fields set are written
-    def said(text: ContentText) -> ChatMessageAssistant:
-        return ChatMessageAssistant(id="a", content=[text])
-
-    conversation = _state.Conversation()
-    sent = [
-        [said(ContentText(text="Done.", citations=None))],
-        [said(ContentText(text="Done."))],
-    ]
-
-    refs = [_state.condense_input(conversation, messages) for messages in sent]
-
-    assert len(conversation.pool) == 2
-    for kept, messages in zip(refs, sent, strict=True):
-        given = _state.resolve_input(conversation, kept)
-        assert [m.model_dump_json(exclude_unset=True) for m in given] == [
-            m.model_dump_json(exclude_unset=True) for m in messages
-        ]
 
 
 def test_a_call_id_used_again_counts_as_a_dropped_call() -> None:

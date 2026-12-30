@@ -1,21 +1,19 @@
 from __future__ import annotations
 
-import dataclasses
 import hmac
 import itertools
 import json
-import math
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util import Store
-from pydantic import BaseModel, JsonValue
+from pydantic import JsonValue
 
 from .._context import EvalContext, InspectSample, ProxyContext
 from ._exchange import Refuse, Request
@@ -454,7 +452,7 @@ def condense_input(
 ) -> list[tuple[int, int]]:
     """Put a request's messages in the conversation's message pool, and return where they are, as inspect_ai's log condenses a model call's input.
 
-    The request is kept as ranges of positions in `Conversation.pool` (`ModelEvent.input_refs` in inspect_ai's log): usually one range, since a request repeats the one before it with messages added. A message shares a pool entry only where it is the same as one of the latest entries under its id, so `resolve_input()` gives back exactly what the model was sent. A message that matches none is added, so the pool can hold a message more than once. One with no id always is: the sidecar's readers give every message an id, so there is no lookup by content, as inspect_ai's pool has.
+    The request is kept as ranges of positions in `Conversation.pool` (`ModelEvent.input_refs` in inspect_ai's log): usually one range, since a request repeats the one before it with messages added. A message shares a pool entry only where it is written as the same JSON as one of the latest entries under its id, so `resolve_input()` gives back exactly what the model was sent, and a pool read back from where it was saved is still found in. A message that matches none is added, so the pool can hold a message more than once. One with no id always is: the sidecar's readers give every message an id, so there is no lookup by content, as inspect_ai's pool has.
 
     Args:
         conversation: The conversation.
@@ -501,41 +499,14 @@ def _ranges(positions: Sequence[int]) -> list[tuple[int, int]]:
     return ranges
 
 
-def _same(a: object, b: object) -> bool:
-    # Whether two values serialize to the same JSON. inspect_ai's strict_eq
-    # tells 0 from 0.0 and True from 1, which == conflates, but compares
-    # dicts by lookup, so it takes {"y": 1, "x": 2} for {"x": 2, "y": 1}.
-    # The model was sent the keys in order, so this compares them in order.
-    if a is b:
-        return True
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, BaseModel):
-        b = cast(BaseModel, b)
-        # which fields were set decides what exclude_unset writes, and extras
-        # aren't in vars
-        return (
-            a.model_fields_set == b.model_fields_set
-            and _same(vars(a), vars(b))
-            and _same(a.__pydantic_extra__, b.__pydantic_extra__)
-        )
-    if dataclasses.is_dataclass(a) and not isinstance(a, type):
-        return _same(vars(a), vars(b))
-    if isinstance(a, dict):
-        b = cast(dict[object, object], b)
-        a = cast(dict[object, object], a)
-        return len(a) == len(b) and all(
-            _same(ka, kb) and _same(va, vb)
-            for (ka, va), (kb, vb) in zip(a.items(), b.items(), strict=True)
-        )
-    if isinstance(a, list | tuple):
-        b = cast(Sequence[object], b)
-        a = cast(Sequence[object], a)
-        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
-    if isinstance(a, float):
-        b = cast(float, b)
-        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
-    return a == b
+def _same(a: ChatMessage, b: ChatMessage) -> bool:
+    # Whether two messages are saved as the same JSON, so that a message read
+    # back from where it was saved is the one that was saved. pydantic's ==
+    # takes 0 for 0.0, True for 1 and {"y": 1, "x": 2} for {"x": 2, "y": 1},
+    # and the model was sent each as written, with its keys in order, which
+    # the JSON keeps. Every field is written, so which of them were set isn't
+    # told apart: a message read back has every one set.
+    return a.model_dump_json() == b.model_dump_json()
 
 
 def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -> None:
