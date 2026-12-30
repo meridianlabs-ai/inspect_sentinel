@@ -2550,7 +2550,7 @@ class Handler:
                 request: call.reported for request, call in calls.items()
             }
         return SampleResult(
-            "terminate" if kept.refusal not in (None, SAMPLE_ENDED) else "proceed",
+            "terminate" if kept.ended_by == "sentinel" else "proceed",
             dict(kept.store.items()),
             sample_totals(list(calls.values()), self._watched_stages),
             kept.attempt,
@@ -2576,7 +2576,7 @@ class Handler:
         by_sentinel = run.refusal is not None
         run.attempt_closed = True
         if run.refusal is None:
-            run.refusal = SAMPLE_ENDED
+            run.refusal, run.ended_by = SAMPLE_ENDED, "eval"
         # Only this attempt's: a later attempt's first request may already be
         # on its way to beginning it, where this close was slow to arrive.
         closed = run.attempt
@@ -2614,7 +2614,7 @@ class Handler:
             # A sample a sentinel had ended stays ended by the sentinel, for the calls
             # still to be told.
             kept = await self._state.peek_run(run_key)
-            by_sentinel = kept is not None and kept.refusal not in (None, SAMPLE_ENDED)
+            by_sentinel = kept is not None and kept.ended_by == "sentinel"
             if self._seen is not None:
                 standing = self._standing(sample_uuid, eval_id)
                 if standing is not None:
@@ -3027,7 +3027,7 @@ class Handler:
         refusal = _ended(run, marks, sample_attempt, request)
         if refusal is not None:
             # the run has ended, and the sentinel is not asked again
-            _note_sample_ended(attempt, refusal)
+            _note_sample_ended(attempt, run, refusal)
             return self._judged(refusal, proxy, Exchange(), attempt)
         if stream is None:
             # which mode the client reads its reply in can't be told, so the
@@ -3441,7 +3441,7 @@ class Handler:
         if refusal is not None:
             # the run ended while the model was answering, or a later attempt
             # replaced this one
-            _note_sample_ended(held.attempt, refusal)
+            _note_sample_ended(held.attempt, run, refusal)
             held.exchange.ended = True
             held.exchange.replaced = refusal is _REPLACED
             return refusal
@@ -4329,7 +4329,7 @@ class Handler:
         if refusal is not None:
             held.exchange.ended = True
             held.exchange.replaced = refusal is _REPLACED
-            _note_sample_ended(held.attempt, refusal)
+            _note_sample_ended(held.attempt, run, refusal)
         return refusal
 
     def _end(self, held: Held, run: Run, where: str) -> Refuse:
@@ -4343,7 +4343,7 @@ class Handler:
             # which nobody waits for
             if held.sample_attempt != run.attempt:
                 return refusal
-            run.refusal = refusal
+            run.refusal, run.ended_by = refusal, "sentinel"
             self._end_run_judgings(held.run, refusal)
             ended = held.proxy.inspect
             if ended is not None:
@@ -4363,7 +4363,7 @@ class Handler:
         if held.by_header:
             # a run a header names ends whole too: every conversation of it,
             # such as a subagent's, or one compacted to a new opening
-            run.refusal = refusal
+            run.refusal, run.ended_by = refusal, "sentinel"
             self._end_run_judgings(held.run, refusal)
             for conversation in run.conversations.values():
                 conversation.rejected.clear()
@@ -4466,7 +4466,7 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
                 "replaced_attempt"
                 if held.sample_attempt != run.attempt
                 else "completed"
-                if run.closed or run.refusal is SAMPLE_ENDED
+                if run.closed or run.ended_by == "eval"
                 else "terminated"
             )
         if attempt.stop_cause is not None:
@@ -4555,11 +4555,17 @@ def _rejected_a_step(tried: Tried) -> bool:
     return any(stage.action == "reject" for stage in tried.stages)
 
 
-def _note_sample_ended(attempt: Attempt | None, refusal: Refuse) -> None:
+def _note_sample_ended(attempt: Attempt | None, run: Run, refusal: Refuse) -> None:
     # An exchange refused because the eval had ended its sample says so, where
     # nothing stopped its attempt before: otherwise a terminated attempt reads
-    # as ended by a sentinel.
-    if attempt is not None and refusal is SAMPLE_ENDED and attempt.stop_cause is None:
+    # as ended by a sentinel. The refusal is the run's own, and not that of an
+    # attempt a later one replaced.
+    if (
+        attempt is not None
+        and run.ended_by == "eval"
+        and refusal == run.refusal
+        and attempt.stop_cause is None
+    ):
         attempt.stop_cause = "completed"
 
 
@@ -4771,7 +4777,7 @@ def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
         run.attempt_number = sample.attempt_number
         run.store = Store()
         run.requests = {}
-        run.refusal = None
+        run.refusal = run.ended_by = None
         run.attempt_closed = False
         run.final_tries = None
     elif sample.attempt_number == run.attempt_number and sample.attempt != run.attempt:

@@ -1797,6 +1797,31 @@ async def test_a_sample_its_eval_ended_is_dropped_and_refused_from_then_on() -> 
     assert not isinstance(unseen, Refuse)
 
 
+class _CopiesRefusals(MemoryState):
+    # hands each run back with what it is refused with as an equal copy, as a
+    # state that keeps its runs outside this process would
+    async def run(self, key: str) -> Run:
+        run = await super().run(key)
+        if run.refusal is not None:
+            run.refusal = replace(run.refusal)
+        return run
+
+
+@pytest.mark.anyio
+async def test_a_sample_its_eval_ended_says_so_when_its_refusal_is_a_copy() -> None:
+    handler = await holding(Handler(watches_the_model(), state=_CopiesRefusals()))
+    await handler.request(_asked("x"))
+    await handler.end_sample("sample_123", "eval_789")
+
+    later = await handler.request(_asked("y", irid="irid-2"))
+
+    assert isinstance(later, Refuse) and later.message == "This sample has ended."
+    # the eval ended the sample, not a sentinel
+    assert (await _request_result(handler, "irid-2"))["stages"] == [
+        {"stage": "model_input", "judged": False, "reason": "completed"}
+    ]
+
+
 @pytest.mark.anyio
 async def test_results_can_be_withheld() -> None:
     async with _client(Handler(weather_rule()), results=False) as client:

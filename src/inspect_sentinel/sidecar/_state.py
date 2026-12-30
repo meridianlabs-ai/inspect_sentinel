@@ -719,6 +719,9 @@ class Run:
     refusal: Refuse | None = None
     """What every later request is refused with, once a sentinel has ended a run an eval names, or the eval has ended its sample. A sentinel's end is the attempt's, as the store is."""
 
+    ended_by: Literal["eval", "sentinel"] | None = None
+    """Who ended the run, where `refusal` is set: its eval, by ending the sample or closing the attempt, or a sentinel. Set with the refusal, and read in place of what the refusal says, so that a run kept outside this process, whose refusal is a copy, still says who ended it."""
+
     answered: set[str] = field(default_factory=set[str])
     """For a run no eval names: the marks of the requests whose replies were passed on."""
 
@@ -1291,7 +1294,7 @@ class MemoryState:
             eval_id=run.eval_id,
             attempt_number=run.attempt_number,
             closed=run.closed,
-            ended_by_sentinel=run.refusal not in (None, SAMPLE_ENDED),
+            ended_by_sentinel=run.ended_by == "sentinel",
         )
 
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:
@@ -1308,7 +1311,7 @@ class MemoryState:
         run.closed = True
         if run.refusal is None:
             # held by any request or reply of the run still being judged
-            run.refusal = SAMPLE_ENDED
+            run.refusal, run.ended_by = SAMPLE_ENDED, "eval"
         if self._ended.get(key) is None:
             # with the number of the attempt it ended at, which nothing reads
             # of an ended run but the health UI, through `run_standing`
@@ -1316,6 +1319,7 @@ class MemoryState:
                 key,
                 Run(
                     refusal=run.refusal,
+                    ended_by=run.ended_by,
                     closed=True,
                     eval_id=run.eval_id,
                     attempt_number=run.attempt_number,
@@ -1326,7 +1330,7 @@ class MemoryState:
     async def end_unseen_run(self, key: str, eval_id: str) -> bool:
         if await self.peek_run(key) is not None:
             return False
-        ended = Run(refusal=SAMPLE_ENDED, closed=True, eval_id=eval_id)
+        ended = Run(refusal=SAMPLE_ENDED, ended_by="eval", closed=True, eval_id=eval_id)
         self._ended.put(key, ended)
         return True
 
