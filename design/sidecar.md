@@ -2515,7 +2515,7 @@ Considered and not taken:
   | Eval | `eval_id` | the eval's token, kept as long as a run is and renewed by every call and model request that names the eval and passes the token or `mac` check (section 9) |
   | Request | Inspect's `x-irid`, and the proxy's exchange id | the eval its `x-inspect-context` named; where judging stands, the outcome, the judgment and the records, for `request_result` (section 9) |
 
-  Several sidecar processes need to share this state, because a run's requests and the calls to the endpoint for evals may each reach a different process. A run that outlasts a restart needs it kept. The state sits behind one interface, `State`. Its one implementation, `MemoryState`, keeps it in memory in one process and hands back the objects it keeps. Implementations that share and keep it, possibly on Valkey or S3, can follow. How such an implementation writes back what it hands out is not designed.
+  Several sidecar processes need to share this state, because a run's requests and the calls to the endpoint for evals may each reach a different process. A run that outlasts a restart needs it kept. The state sits behind one interface, `State`. Its one implementation, `MemoryState`, keeps it in memory in one process and hands back the objects it keeps. How several sidecars are to share it is in "Several sidecars behind one proxy" below.
 
   A run's state is dropped at `end_sample`, or once no request has named the run for a day (`--sample-expiry`). Records are kept for a limited window. A task Inspect registered is dropped a day after the last request that names it, or later if the registration asked; a task an admin registered is kept (section 9). Not designed: tallies kept at the task level, shared by every sample of a task (section 7).
 
@@ -2551,6 +2551,102 @@ Considered and not taken:
   - **Post-quantum key exchange is preferred, and can be required** (`post_quantum` in the `tls` stanza, `--tls-post-quantum`; `--post-quantum` for Envoy's generator). Under `preferred`, the default, a handshake uses the post-quantum/traditional (PQ/T) hybrid `X25519MLKEM768` where both sides have it, and traditional key exchange where one doesn't: the sidecar's ports take OpenSSL's own choice, which puts the hybrid first from OpenSSL 3.5, and Envoy, which offers none by default, is configured to offer it first. Under `required`, every TLS port and Envoy's links to the sidecar take TLS 1.3 alone, with `X25519MLKEM768` or `MLKEM1024`, and refuse traditional key exchange; `required` still uses hybrids, so it doesn't mean "no classical cryptography". It needs Python 3.15 for the sidecar, the first ssl that can restrict a server's key exchange groups, and OpenSSL 3.5. gRPC can't restrict the Envoy shim's TLS version or groups, so `required` with `--envoy-port` needs `--tls-client-ca`: only a client with a certificate from that CA reaches the shim, which is Envoy alone where only Envoy is given one, and Envoy offers post-quantum key exchange alone. On the shim, `required` therefore rests on who holds those certificates and on Envoy's configuration: another client with one, or an Envoy whose configuration was written without `--post-quantum required`, still reaches the shim with TLS 1.2 or traditional key exchange, and the sidecar says so in a warning at startup. `required` governs the connections that use TLS; one left plain, as between Envoy and a sidecar beside it, stays plain. A sidecar of an older Python could restrict its groups through an OpenSSL configuration file in `OPENSSL_CONF`, which would hold its outbound connections to providers to the same groups; that isn't supported. Envoy's connections to the providers take TLS 1.3 and the same key exchange as the rest, so under `required` a provider without ML-KEM is refused. The sidecar's own connections to providers, for monitors that call a model, are its Python's: from OpenSSL 3.5 they offer the hybrid first, and `required` doesn't restrict them. This follows [Executive Order 14412](https://www.federalregister.gov/documents/2026/06/25/2026-12909/securing-the-nation-against-advanced-cryptographic-attacks) and the NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (December 2026), which ask for TLS 1.3 with post-quantum key exchange. The certificate command makes P-384 keys with SHA-384 signatures, the advisory's interim profile (CNSA 1.0); post-quantum signatures (ML-DSA) in certificates wait on support in Envoy, gRPC and Python's ssl.
   - **An eval or an agent that reaches the endpoint for evals, or Envoy's listener, under a private CA** trusts it as its runtime does: `SSL_CERT_FILE` for Python's httpx, which Inspect and the provider SDKs use, and `NODE_EXTRA_CA_CERTS` for Node. `SSL_CERT_FILE` replaces the CAs httpx trusts rather than adding to them, so a process that also reaches public hosts names a file of the public CAs with the private one added.
 - **`MiddlemanHook` will add two round trips to the sidecar to a model call**, one for the request and one for the reply. Their cost has not been measured.
+
+### Several sidecars behind one proxy
+
+Planned, not built ([#388](https://github.com/meridianlabs-ai/inspect_sentinel/issues/388), [shared and durable state](sidecar-plan.md#follow-up-shared-and-durable-state)). Today a deployment is one sidecar.
+
+Several sidecars run behind a load balancer that gives each call to any of them, and decide as one sidecar would. A sidecar can stop, or fail, and the others carry on with its runs. A run that a sentinel ended stays ended.
+
+**One sidecar owns each run at a time (decided by the maintainer, 2026-12-30).** Everything of a run is judged by its owner, whichever sidecar the call reached. The owner keeps the run in memory, as a sidecar does today, so parallel calls of one run, such as its subagents', share one store, one tally and one set of judged results, exactly as they do now. The handler goes on changing what it keeps in place. What is shared is a copy, written as each answer leaves.
+
+```mermaid
+sequenceDiagram
+    participant P as Proxy
+    participant A as Sidecar A
+    participant S as Store
+    participant B as Sidecar B, the run's owner
+    P->>A: judge_request
+    A->>S: Who owns the run?
+    S-->>A: B
+    A->>B: The request
+    Note over B: Judge it
+    B->>S: Save the run, if B still owns it
+    S-->>B: Saved
+    B-->>A: pass
+    A-->>P: pass
+```
+
+**Finding the owner.**
+
+- **The first sidecar that a run's call reaches owns it.** It claims the run in the store in one step, so of two sidecars that a new run's first calls reach together, one claims it, and the other sends its call there.
+- **The sidecar a call reaches works out the run, and sends the call to the owner if that isn't itself.** It reads as much of the request as naming the run takes (section 7), which for a run no header names is how the conversation opens. For an eval's request it checks the `mac` first, so that a caller who can't prove a run never claims it.
+- **A call that doesn't name its run is found by an index in the store.** A reply names only its exchange, `request_result` and `cancel_paused_request` the request's `x-irid`, and `answer_question` the question. The owner writes each into the index before its id leaves the sidecar. `list_pending_questions` without a sample asks the owner of each of the eval's runs that has a question open.
+- **So any load balancer works, and no proxy hook changes.** Envoy sends a request and its reply on one stream, to one sidecar. LiteLLM's guardrail sends the request, each chunk of the reply and each `next_release` as calls of their own, which may each reach another sidecar, and each finds its way to the owner.
+- **A sidecar remembers the owners it has found.** One that is sent a call for a run it doesn't own answers `not_owner`, and never sends it on again. The sender looks the owner up afresh.
+
+**Saving a run.**
+
+- **No answer that lets a call go on leaves before the run is saved.** That is a `pass` or a `replace`, of a request or of a reply, and an eval's result. It is enforced where answers leave the sidecar, at the gate `record_log_fallback: fail_closed` has there. So the run's next call finds what the last one decided, whichever sidecar owns the run by then.
+- **A save is refused unless the sidecar still owns the run.** Each claim has a fresh random id, and the store checks that the run is still held under it and writes, in one step. So a sidecar that lost a run without knowing it, as one cut off from the others, can let nothing more of it through. No clock is trusted, and no lease has to run out. An id and not a count, because a store that failed over and forgot a claim would give the next one the same count.
+- **A save writes what changed.** A conversation's messages only grow, so they are added to and not written again.
+- **A refusal is given whether or not the save succeeds.** The owner still holds the run as ended, and saves it with the run's next answer, or as soon as the store answers again.
+- **Under early release, text goes out before the save.** Text released before a turn's first tool call was never held for a decision (section 5). The turn's calls, and its end, wait for the save.
+- **A run is kept in the store for `--sample-expiry`,** as in memory now, and an ended run too.
+
+**When a sidecar stops or fails.**
+
+- **A sidecar that is told to stop gives its runs up.** It answers 503 at `GET /ready` (below), so that it is given no new calls, finishes those it has, saves, and lets go of its runs. The next call of each run claims it where it lands. This is what a rolling deployment does.
+- **A sidecar that can't reach a run's owner takes the run over.** It does so at once, as the new claim already keeps the old owner from letting anything through. Unreachable means that the connection is refused or breaks, or that the owner stops answering a ping sent beside a waiting call. A judging that takes long is not a failure.
+- **A call whose own sidecar fails, the one the proxy sent it to, fails with it.** The proxy refuses it, and the client sends it again.
+- **A request the owner was judging is judged again** by the sidecar that took over, which still holds it. The client notices only the delay.
+- **A reply the owner was to judge is refused with a 503**, which a client sends the request again after. The request as it was judged was only in the owner's memory. It is a refusal, and not a reply that couldn't be read, so no proxy's fallback lets it through. `request_result` reads such a try as `not_judged`, with the reason `cut_off` where the provider had been called, or `error`.
+- **A monitor may count part of a step twice.** The owner saves the run's store as it is, which, with other calls of the run in progress, can hold what a judging had written before its sidecar failed. The judging runs again and writes it again. A count of rejections or suspicions is then too high, which ends a run sooner and not later. A monitor whose state must not be written twice has no way to tell.
+
+**When the store can't be reached, calls are refused (decided by the maintainer, 2026-12-30).** Without it, a sidecar can't tell whether a run was ended or whose it is.
+
+- **The refusal is a 503 with a `Retry-After`**, for a run the sidecar owns too, as its answer couldn't be saved. It is a refusal, so `unreachable_fallback: fail_open` doesn't let the call through, as it does a call that wasn't judged.
+- **The sidecar says so at `GET /ready`,** a new path for a load balancer, which answers 503 while the store can't be reached or the sidecar is stopping. `GET /health` stays 200: whatever restarts a sidecar on a failing health check would gain nothing by it.
+- **A sidecar that can't reach the store at startup doesn't start.**
+
+**What a person is asked outlasts the sidecar that asked.** The paused judging is a task in the owner's memory, which can't be moved. What it was judging can.
+
+- **With the question, the owner saves the request, the provider's reply if there is one, and the question.** They are saved only for a call a person is asked about.
+- **After a takeover, the new owner judges the saved request or reply again.** Where the sentinel asks a question it had already asked, matched by the stage, the call, the protocol's path and the text, the person isn't asked again: the question keeps its id, and an answer already given is used.
+- **A saved question the sentinel doesn't ask again is closed.** A judge model may decide otherwise the second time, and then nothing waits for the answer.
+- **A `human(channel=)` review is asked again.** The channel is the team's own code, and nothing says whether it was answered.
+
+**What belongs to an eval, and not to a run, has no owner.** The eval's token and its tasks' registrations are read and changed in the store directly, each change in one step. A registration and the token it brings are kept together or not at all, as `State.register` requires. `--max-task-registrations` is counted across the sidecars, and registrations that arrive together may pass it by a few.
+
+**The store.**
+
+- **`memory` is the default**: one sidecar, which owns every run, looks nothing up and saves nothing. It needs no new dependency.
+- **Valkey is the first shared store**, by a `valkey://` URL, or `valkeys://` over TLS, for a local container and for ElastiCache, cluster mode included. All of a run's keys hash to one slot, and so do all of an eval's, because each save is one step on one slot. `valkey-glide` is the client to try first: it covers cluster mode, and runs on asyncio and trio, as the sidecar's tests do.
+- **Nothing may be evicted.** A run the store dropped to make room reads as a run never seen, and an ended agent would start again. The store's policy must be `noeviction`, and the sidecar checks it at startup where the store lets it. A full store fails the save, and the call is refused.
+- **A failover of the store itself can lose its last writes**, since Valkey copies to its replicas after it answers. The sidecar waits for a replica to have a save that ends a run, where there is one, which narrows this and doesn't close it.
+- **What is saved is JSON, with the number of its format.** A sidecar reads every format up to its own, so that a deployment can be upgraded one sidecar at a time, and refuses the calls of a run saved in a later one. What a monitor keeps with `store_as()` must therefore be JSON ([#171](https://github.com/meridianlabs-ai/inspect_sentinel/issues/171)).
+- **The store holds the agents' conversations and the evals' tokens.** Whoever can write to it can end a run or start one afresh. It is the operator's to protect, as the sidecar's own memory is.
+
+``` yaml
+server:
+  state:
+    store: valkeys://sentinel.example.cache.amazonaws.com:6379
+    # where the other sidecars reach this one
+    peer_port: 8904
+    peer_url: http://10.0.3.17:8904
+```
+
+**Between sidecars.** Calls are sent to the owner on a port of its own, which serves nothing else, over the sidecar's TLS where that is on. The operator makes it reachable by the other sidecars alone, as the port for proxies is made reachable by the proxy. Every sidecar must run the same sentinel, settings and tasks folder. Nothing checks this, since a deployment that is being changed runs two for a while.
+
+**What each sidecar keeps to itself.** `--max-agent-calls` counts the calls a sidecar judges, so a run whose owner is full is refused as busy, though another sidecar has room. Connections to judge models are limited for each sidecar. Each has its own record log, and a run that was taken over has entries in two, as one that outlived a restart has now. The health UI shows its own sidecar's runs.
+
+**Considered and not taken.**
+
+- **Every sidecar judging any run, and merging what they save.** Two calls of a run judged at once would each start from the same tally, and one count would be lost. A lock held while a judge model answers would make subagents wait for one another.
+- **Routing each run to one sidecar at the load balancer.** For a run no header names, the key is in the body, and calls to the endpoint for evals name a run in theirs, or don't name it. And it does nothing for a run whose sidecar fails. Where a header does name the run, routing by it saves the hop between sidecars, and stays an option.
+- **A lease that the owner renews.** A takeover would wait for it to run out, and a sidecar whose clock or event loop stalled could still answer after it had. The claim checked at each save needs neither.
+
+**To measure:** the hop between sidecars and the save, which each add a round trip to a request and to a reply, and the size of a save in a long conversation.
 
 ## 11. Testing
 
@@ -2706,7 +2802,6 @@ What this design hasn't settled, checked or built yet, in one place. Each item n
 - an identity for an agent that outlasts a run, so that its measures can be followed from run to run (section 12)
 - a name for one generate that each of its model calls carries, so that the sidecar can count a generate Inspect retried as one (section 12)
 - whether replacing a whole request or a whole reply keeps a provider's prompt cache, and whether a changed stream may keep the provider's token counts (section 4)
-- how a shared implementation of the sidecar's state writes back what it hands out (section 10)
 - tallies kept at the task level, shared by every sample of a task, and how a sentinel asks for them (sections 7 and 10)
 
 ### To do

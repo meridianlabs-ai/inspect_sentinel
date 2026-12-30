@@ -506,9 +506,17 @@ Operators watch a sidecar in the tools they already run, such as Datadog, Grafan
 
 Repository: `inspect_sentinel`, with deployment configuration and Inspect lifecycle handling where needed. Deliver before running more than one sidecar worker or promising that a run's state survives a restart. The initial deployment remains one process, with no promise of restart continuity.
 
-- Define and implement shared state and the coordination it needs: run termination, the sentinel's store and tallies, conversation amendments and judged results, registered facts, held exchanges, and request results must remain consistent when successive calls reach different workers.
-- Define persistence, recovery and unavailable-state behavior before allowing a run to continue after restart. Losing state must not silently turn a previously ended run into a fresh one. Coordinate terminal-state retention and credential expiry with [step 15](#step-15-trusted-run-identity-and-termination-scopes).
-- Tests: alternate a run's requests and replies between workers; check that termination, tallies and amendments survive the handoff and that overlapping duplicate results are judged once. Restart between exchanges and verify the chosen recovery or refusal behavior, including a run that was already terminated.
+The design is [sidecar.md, section 10, "Several sidecars behind one proxy"](sidecar.md#several-sidecars-behind-one-proxy), for [#388](https://github.com/meridianlabs-ai/inspect_sentinel/issues/388): one sidecar owns each run at a time, a call is sent to its run's owner, and the owner saves the run to a shared store before an answer lets the call go on. State that outlasts a restart of every sidecar is not promised.
+
+One pull request each, in this order. With the default store, `memory`, each leaves a deployment of one sidecar as it was.
+
+1. **Saving a run.** A run is written as JSON and read back, and is saved at the gate where answers leave. Tests: a run saved and read back between any two calls of a conversation decides as one kept in memory.
+2. **Owners.** Claiming a run, the index, and the port between sidecars, against a store that sidecars in one test process share. Tests: a run's requests, chunks, polls and eval calls alternate between two sidecars and are decided as by one, with parallel calls among them; a terminated run stays ended; a sidecar that lost a run lets nothing of it through; an owner that stops or fails is taken over from.
+3. **Valkey**, alone and in cluster mode, with `/ready` and the refusals while the store can't be reached. Tests: those of 2 against a real Valkey in Docker, and one that stops it.
+4. **Questions for a person.** Tests: the owner fails while a question is open, and after it was answered; the person is asked once.
+5. **Deployment.** Several addresses in `sentinel envoy config`, with health checks, an example with two sidecars, and docs for Envoy, LiteLLM and ElastiCache.
+
+Coordinate how long an ended run is kept, and credential expiry, with [step 15](#step-15-trusted-run-identity-and-termination-scopes).
 
 ## Not planned yet
 
