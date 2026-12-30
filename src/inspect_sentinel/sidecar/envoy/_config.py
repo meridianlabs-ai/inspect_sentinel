@@ -64,8 +64,11 @@ _JUDGED: tuple[tuple[dict[str, Any], str, str, str], ...] = (
         "openai",
         "openai-responses-compact",
     ),
-    # OpenAI's ChatGPT Codex backend: Responses requests and native compaction
-    # for clients signed in with a ChatGPT account
+    # OpenAI's ChatGPT Codex backend for clients signed in with a ChatGPT
+    # account: Responses requests, plus the separate compaction endpoint used
+    # by older Codex releases (current Codex compacts locally on a custom
+    # provider, and remote compaction via `compaction_trigger` on `/responses`
+    # is refused as unreadable)
     (
         {"path": "/backend-api/codex/responses"},
         "chatgpt",
@@ -138,7 +141,7 @@ def envoy_config(
 ) -> dict[str, Any]:
     """Envoy's configuration for a model proxy with the sidecar behind it.
 
-    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`, ChatGPT Codex's `/backend-api/codex/responses` and `/backend-api/codex/responses/compact`, and Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API at `/v1beta/models/<model>:` or `/v1/models/<model>:`, and, where `vertex` names its endpoint, on Vertex AI at `/v1beta1/` or `/v1/`, then `projects/<project>/locations/<location>/` where the client names them, and `publishers/google/models/<model>:`. Each is as the provider's SDK writes it, with a client's base URL of Envoy (with `/v1` for OpenAI's, or `/backend-api/codex` for Codex with a ChatGPT login). Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens`, Gemini's `countTokens` and `GET /backend-api/codex/models` go to the provider unjudged, as they don't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
+    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`, ChatGPT Codex's `/backend-api/codex/responses` and (for older Codex releases) `/backend-api/codex/responses/compact`, and Gemini's `generateContent` and `streamGenerateContent`, on the Gemini API at `/v1beta/models/<model>:` or `/v1/models/<model>:`, and, where `vertex` names its endpoint, on Vertex AI at `/v1beta1/` or `/v1/`, then `projects/<project>/locations/<location>/` where the client names them, and `publishers/google/models/<model>:`. Each is as the provider's SDK or Codex writes it, with a client's base URL of Envoy (with `/v1` for OpenAI's, or `/backend-api/codex` for Codex with a ChatGPT login; current Codex compacts locally on a custom provider, and remote compaction via `compaction_trigger` on `/responses` is refused as unreadable). Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens`, Gemini's `countTokens` and `GET /backend-api/codex/models` (unless `chatgpt=None`) go to the provider unjudged, as they don't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
 
     Each setting that is wrong for holding a reply by default is set:
 
