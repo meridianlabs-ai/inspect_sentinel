@@ -237,7 +237,8 @@ _READ_BY_THE_UI = frozenset(
         "count_monitors",
         "keep_runs",
         "keep_ended",
-        "held_tasks",
+        "file_tasks",
+        "kept_tasks",
         "calls_awaiting_reply",
         "watched_stages",
     }

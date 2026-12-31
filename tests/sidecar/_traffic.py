@@ -2,10 +2,10 @@ import hashlib
 import hmac
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ParamSpec, TypeVar, cast
 
 import anyio
 from inspect_ai.model import (
@@ -37,6 +37,18 @@ OPENAI_RECORDED = {
     "responses": "openai-responses.json",
     "responses stream": "openai-responses.sse",
 }
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def at_once(read: Callable[_P, _T]) -> Callable[_P, Awaitable[_T]]:
+    """A reader that answers at once, as one that is waited for: what a test gives the health UI where the server's own reader asks its state."""
+
+    async def waited(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        return read(*args, **kwargs)
+
+    return waited
 
 
 def google_recorded() -> list[dict[str, Any]]:

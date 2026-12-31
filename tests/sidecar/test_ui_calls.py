@@ -698,7 +698,7 @@ async def test_a_call_whose_client_goes_while_it_is_judged_counts_once(
                 await traffic.asks()
             async with anyio.create_task_group() as group:
                 group.start_soon(judged)
-                while handler.in_flight().judging == 0:
+                while (await handler.in_flight()).judging == 0:
                     await anyio.sleep(0.01)
                 await anyio.wait_all_tasks_blocked()
                 # not counted while it is judged
@@ -871,7 +871,7 @@ async def _unwound(handler: Handler) -> None:
     # A call let go while it waits for a person unwinds after the step that
     # let it go returns; the handler has no hook for that moment, so this
     # looks again until nothing is in flight. The test's time limit fails it.
-    while astuple(handler.in_flight())[:3] != (0, 0, 0):
+    while astuple(await handler.in_flight())[:3] != (0, 0, 0):
         await anyio.sleep(0.01)
 
 
@@ -1041,7 +1041,7 @@ async def _dropped_then_answered(run: _Run, late: Reply, from_eval: bool) -> Non
         async with handler.serving():
             await _Traffic(handler, from_eval).asks()
             now[0] += 11
-            assert handler.in_flight().awaiting_reply == 0
+            assert (await handler.in_flight()).awaiting_reply == 0
             run.note()
             answer = replace(late, id="a")
             if late.status == 200:

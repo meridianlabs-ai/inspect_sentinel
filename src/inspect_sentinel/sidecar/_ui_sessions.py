@@ -1,6 +1,6 @@
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal, TypeAlias
 
@@ -21,7 +21,9 @@ MAX_HELD_ID: Final = 1024
 NONE_HELD: Final = HeldCounts(runs={}, tasks={})
 """No call awaiting its reply."""
 
-Live: TypeAlias = tuple[Callable[[], Sequence[KeptTask]], Callable[[], HeldCounts]]
+Live: TypeAlias = tuple[
+    Callable[[], Awaitable[Sequence[KeptTask]]], Callable[[], Awaitable[HeldCounts]]
+]
 """Two reads of what the server holds now, each made only where it is needed: the tasks evals registered that it still keeps, and how many calls await their reply, by whose they are."""
 
 SessionKind = Literal["eval", "agent"]
@@ -170,7 +172,7 @@ class Sessions:
         """How many sessions have been kept since keeping began, those no longer held among them. One that made way and then had another call is counted again."""
         return self._total
 
-    def registered(self, eval_id: str, task: str) -> None:
+    async def registered(self, eval_id: str, task: str) -> None:
         """Keep the session of an eval that registered a task, if it isn't kept already.
 
         Args:
@@ -179,9 +181,9 @@ class Sessions:
         """
         key = name_digest(eval_id, task)
         if key not in self._kept["eval"]:
-            self._keep("eval", key, self._eval(eval_id, task))
+            await self._keep("eval", key, self._eval(eval_id, task))
 
-    def ended(
+    async def ended(
         self,
         run: str | None,
         sample: InspectSample | None,
@@ -206,7 +208,7 @@ class Sessions:
         kind, key = found
         kept = self._kept[kind].get(key)
         if kept is None:
-            made = self._make(kind, key, sample)
+            made = await self._make(kind, key, sample)
             if made is None:
                 return None
             kept = made
@@ -221,7 +223,7 @@ class Sessions:
         )
         # so that the newest is the one just counted
         self._kept[kind].move_to_end(key)
-        self._make_way(kind)
+        await self._make_way(kind)
         return kept.number
 
     def sample_made_way(self, number: int) -> None:
@@ -330,15 +332,15 @@ class Sessions:
             return None
         return "agent", run
 
-    def _make(
+    async def _make(
         self, kind: SessionKind, key: str, sample: InspectSample | None
     ) -> SeenSession | None:
         if sample is not None:
-            return self._keep(kind, key, self._eval(sample.eval_id, sample.task))
+            return await self._keep(kind, key, self._eval(sample.eval_id, sample.task))
         name = run_name(key, None)
         if name is None:
             return None
-        return self._keep(
+        return await self._keep(
             kind,
             key,
             self._new(
@@ -393,12 +395,14 @@ class Sessions:
             epochs=None,
         )
 
-    def _keep(self, kind: SessionKind, key: str, seen: SeenSession) -> SeenSession:
+    async def _keep(
+        self, kind: SessionKind, key: str, seen: SeenSession
+    ) -> SeenSession:
         self._kept[kind][key] = seen
-        self._make_way(kind)
+        await self._make_way(kind)
         return seen
 
-    def _make_way(self, kind: SessionKind) -> None:
+    async def _make_way(self, kind: SessionKind) -> None:
         kept = self._kept[kind]
         if len(kept) <= self._capacity:
             return
@@ -410,8 +414,8 @@ class Sessions:
         if self._live is not None:
             kept_tasks, held_counts = self._live
             if kind == "eval":
-                held = kept_tasks()
-            awaiting_reply = held_counts()
+                held = await kept_tasks()
+            awaiting_reply = await held_counts()
         registered = self._digests.read(held) if kind == "eval" else {}
         while len(kept) > self._capacity:
             # the newest is the one just kept or counted, and stays

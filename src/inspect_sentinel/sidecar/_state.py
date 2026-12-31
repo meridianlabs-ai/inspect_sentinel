@@ -1010,15 +1010,15 @@ class State(Protocol):
         """The request a reply will answer, still kept, or None if it isn't. Asking doesn't count as the request being named."""
         ...
 
-    def held_count(self) -> int:
+    async def held_count(self) -> int:
         """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them. Synchronous, so that it can be read in one step with the handler's own counts."""
         ...
 
-    def kept_tasks(self) -> list[KeptTask]:
+    async def kept_tasks(self) -> list[KeptTask]:
         """Each task an eval registered that is kept now, in no order. Asking renews none of them and drops none: what the state keeps is the same after as before, so that a reader never decides what a later request finds. Synchronous, so that they are read in one step."""
         ...
 
-    def held_counts(self) -> HeldCounts:
+    async def held_counts(self) -> HeldCounts:
         """How many requests are kept until their reply is handed over, by the run of each that no eval names and by the eval and task of each that one does. Asking renews none of them and takes no longer however many are kept. Synchronous, so that they are read in one step."""
         ...
 
@@ -1400,10 +1400,10 @@ class MemoryState:
     async def peek_held(self, id: str) -> Held | None:
         return self._held.peek(id)
 
-    def held_count(self) -> int:
+    async def held_count(self) -> int:
         return self._held.count()
 
-    def held_counts(self) -> HeldCounts:
+    async def held_counts(self) -> HeldCounts:
         # Dropping the requests past their expiry here changes nothing a
         # later request finds: a request awaiting its reply is never pinned,
         # so one past its expiry is gone to whatever asks for it next,
@@ -1411,7 +1411,7 @@ class MemoryState:
         self._held.sweep()
         return HeldCounts(runs=self._held_runs, tasks=self._held_tasks)
 
-    def kept_tasks(self) -> list[KeptTask]:
+    async def kept_tasks(self) -> list[KeptTask]:
         # Read and nothing more: a registration past its expiry is left for
         # the next request that names a task to drop. One a paused call pins
         # before then is kept, and a reader must not decide that it isn't.

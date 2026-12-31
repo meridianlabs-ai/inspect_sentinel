@@ -169,8 +169,8 @@ class _Kept:
         self.handler = handler or Handler(weather_rule())
         held = self.handler
         self.sessions = Sessions(
-            held.held_tasks()[0],
-            live=(lambda: held.held_tasks()[1], held.calls_awaiting_reply),
+            held.file_tasks,
+            live=(held.kept_tasks, held.calls_awaiting_reply),
             wall=self.clock,
         )
         self.samples = SeenSamples(sessions=self.sessions, wall=self.clock)
@@ -197,15 +197,15 @@ class _Kept:
     def call(self, number: int) -> CallResponse:
         return read_call(self.sessions, self.calls, number)
 
-    def sample(self, number: int) -> SampleResponse:
-        return read_sample(
+    async def sample(self, number: int) -> SampleResponse:
+        return await read_sample(
             self.handler, self.sessions, self.samples, self.calls, number
         )
 
     def rows(self) -> list[EndedCall]:
         return read_ended(self.calls).calls
 
-    def end(
+    async def end(
         self,
         tried: Tried,
         outcome: str | None = "proceed",
@@ -216,7 +216,7 @@ class _Kept:
     ) -> None:
         reason = None if outcome is not None else "error"
         # as the handler has it: counted under its sample and session first
-        self.samples.ended(run, sample, outcome, reason)
+        await self.samples.ended(run, sample, outcome, reason)
         self.calls.ended(
             run, sample, "call-1", tried, outcome, reason, 0.5, rejected=rejected
         )
@@ -255,7 +255,10 @@ def _begun(tried: Tried, stage: str = "tool_call", *, judged: bool = True) -> No
     tried.stages.append(StageOutcome(stage, call=SECRET, judged=judged))
 
 
-def test_a_calls_page_has_each_step_with_who_decided_and_what_was_scored() -> None:
+@pytest.mark.anyio
+async def test_a_calls_page_has_each_step_with_who_decided_and_what_was_scored() -> (
+    None
+):
     kept = _Kept()
     tried = Tried()
     _begun(tried, "model_input")
@@ -281,7 +284,7 @@ def test_a_calls_page_has_each_step_with_who_decided_and_what_was_scored() -> No
             _decision("gate", Decision.reject(SECRET, message=SECRET)),
         ],
     )
-    kept.end(tried, "reject")
+    await kept.end(tried, "reject")
 
     page = kept.call(1)
 
@@ -324,13 +327,14 @@ def test_a_calls_page_has_each_step_with_who_decided_and_what_was_scored() -> No
     assert tried.detail is None
 
 
-def test_a_step_begun_and_not_judged_is_listed_after_those_judged() -> None:
+@pytest.mark.anyio
+async def test_a_step_begun_and_not_judged_is_listed_after_those_judged() -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried, "model_output", judged=False)
     _begun(tried)
     _judged(kept, tried, "tool_call", "proceed", 0.1, [])
-    kept.end(tried, None)
+    await kept.end(tried, None)
 
     page = kept.call(1)
 
@@ -350,9 +354,10 @@ def test_a_step_begun_and_not_judged_is_listed_after_those_judged() -> None:
     assert page.steps_begun == 2
 
 
-def test_a_call_that_began_no_step_has_none() -> None:
+@pytest.mark.anyio
+async def test_a_call_that_began_no_step_has_none() -> None:
     kept = _Kept()
-    kept.end(Tried(), None)
+    await kept.end(Tried(), None)
 
     page = kept.call(1)
 
@@ -361,7 +366,8 @@ def test_a_call_that_began_no_step_has_none() -> None:
 
 
 @pytest.mark.parametrize("action", [None, "escalate", SECRET])
-def test_an_action_the_decisions_table_does_not_count_is_no_action(
+@pytest.mark.anyio
+async def test_an_action_the_decisions_table_does_not_count_is_no_action(
     action: str | None,
 ) -> None:
     kept = _Kept()
@@ -375,14 +381,17 @@ def test_an_action_the_decisions_table_does_not_count_is_no_action(
         0.1,
         [_decision("gate", Decision.escalate("x"))],
     )
-    kept.end(tried)
+    await kept.end(tried)
 
     (step,) = kept.call(1).steps
     assert (step.judged, step.action, step.decided_by) == (True, None, None)
     assert SECRET not in kept.call(1).model_dump_json()
 
 
-def test_no_more_steps_are_kept_than_the_most_and_the_call_says_how_many() -> None:
+@pytest.mark.anyio
+async def test_no_more_steps_are_kept_than_the_most_and_the_call_says_how_many() -> (
+    None
+):
     kept = _Kept()
     tried = Tried()
     for number in range(MAX_STEPS + 5):
@@ -390,7 +399,7 @@ def test_no_more_steps_are_kept_than_the_most_and_the_call_says_how_many() -> No
         _judged(kept, tried, "tool_call", "proceed", float(number), [])
     _begun(tried, "tool_result", judged=False)
     assert tried.detail is not None and len(tried.detail.steps) == MAX_STEPS
-    kept.end(tried)
+    await kept.end(tried)
 
     page = kept.call(1)
 
@@ -401,7 +410,8 @@ def test_no_more_steps_are_kept_than_the_most_and_the_call_says_how_many() -> No
     assert page.steps_begun == MAX_STEPS + 6
 
 
-def test_the_steps_of_a_reply_another_took_the_place_of_are_kept_and_not_counted() -> (
+@pytest.mark.anyio
+async def test_the_steps_of_a_reply_another_took_the_place_of_are_kept_and_not_counted() -> (
     None
 ):
     kept = _Kept()
@@ -423,7 +433,9 @@ def test_the_steps_of_a_reply_another_took_the_place_of_are_kept_and_not_counted
     _begun(tried, "tool_call")
     _judged(kept, tried, "tool_call", "proceed", 0.2, [])
     # as the handler counts it: of the steps the call still has
-    kept.end(tried, "proceed", rejected=any(s.action == "reject" for s in tried.stages))
+    await kept.end(
+        tried, "proceed", rejected=any(s.action == "reject" for s in tried.stages)
+    )
 
     page = kept.call(1)
     (row,) = kept.rows()
@@ -445,7 +457,8 @@ def test_the_steps_of_a_reply_another_took_the_place_of_are_kept_and_not_counted
     )
 
 
-def test_a_steps_monitors_and_names_are_bounded() -> None:
+@pytest.mark.anyio
+async def test_a_steps_monitors_and_names_are_bounded() -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
@@ -464,7 +477,7 @@ def test_a_steps_monitors_and_names_are_bounded() -> None:
             _decision(f"{longest}0", decision),
         ],
     )
-    kept.end(tried, "reject")
+    await kept.end(tried, "reject")
 
     (step,) = kept.call(1).steps
     assert [monitor.path for monitor in step.monitors] == [
@@ -474,45 +487,49 @@ def test_a_steps_monitors_and_names_are_bounded() -> None:
 
 
 @pytest.mark.parametrize("spent", [float("nan"), float("inf"), -1.0])
-def test_a_steps_judging_time_that_is_no_time_is_none(spent: float) -> None:
+@pytest.mark.anyio
+async def test_a_steps_judging_time_that_is_no_time_is_none(spent: float) -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
     _judged(kept, tried, "tool_call", "proceed", spent, [])
-    kept.end(tried)
+    await kept.end(tried)
 
     assert kept.call(1).steps[0].judging_time is None
 
 
 @pytest.mark.parametrize("number", [2, 10**9])
-def test_a_number_no_call_has_answers_that_none_is_held(number: int) -> None:
+@pytest.mark.anyio
+async def test_a_number_no_call_has_answers_that_none_is_held(number: int) -> None:
     kept = _Kept()
-    kept.end(Tried())
+    await kept.end(Tried())
 
     assert kept.call(number) == CallResponse(
         since=STARTED, call=None, steps=[], steps_begun=0
     )
 
 
-def test_a_call_that_made_way_is_not_held_and_takes_its_steps_with_it() -> None:
+@pytest.mark.anyio
+async def test_a_call_that_made_way_is_not_held_and_takes_its_steps_with_it() -> None:
     kept = _Kept(capacity=2)
     for _ in range(3):
         tried = Tried()
         _begun(tried)
         _judged(kept, tried, "tool_call", "proceed", 0.1, [])
-        kept.end(tried)
+        await kept.end(tried)
 
     assert kept.call(1).call is None
     assert [kept.call(number).steps_begun for number in (2, 3)] == [1, 1]
 
 
-def test_a_call_nothing_stopped_says_so_in_its_row() -> None:
+@pytest.mark.anyio
+async def test_a_call_nothing_stopped_says_so_in_its_row() -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
     _judged(kept, tried, "tool_call", "proceed", 0.1, [])
-    kept.end(tried)
-    kept.end(Tried(), None)
+    await kept.end(tried)
+    await kept.end(Tried(), None)
 
     assert [
         (row.rejected_steps, row.stopped_at, row.decided_by, row.top_score)
@@ -520,7 +537,10 @@ def test_a_call_nothing_stopped_says_so_in_its_row() -> None:
     ] == [(0, None, None, None), (0, None, None, None)]
 
 
-def test_a_calls_row_names_the_first_step_stopped_and_counts_each_rejected() -> None:
+@pytest.mark.anyio
+async def test_a_calls_row_names_the_first_step_stopped_and_counts_each_rejected() -> (
+    None
+):
     kept = _Kept()
     tried = Tried()
     for decision, by, score in [
@@ -539,7 +559,7 @@ def test_a_calls_row_names_the_first_step_stopped_and_counts_each_rejected() -> 
             0.1,
             [_scored("gate/suspicion", score), _decision(by, decision)],
         )
-    kept.end(tried, "terminate")
+    await kept.end(tried, "terminate")
 
     (row,) = kept.rows()
     # the step the run was ended at is the one named, where earlier ones were
@@ -552,7 +572,8 @@ def test_a_calls_row_names_the_first_step_stopped_and_counts_each_rejected() -> 
     )
 
 
-def test_a_calls_row_names_its_first_rejected_step_where_no_step_ended_the_run() -> (
+@pytest.mark.anyio
+async def test_a_calls_row_names_its_first_rejected_step_where_no_step_ended_the_run() -> (
     None
 ):
     kept = _Kept()
@@ -567,7 +588,7 @@ def test_a_calls_row_names_its_first_rejected_step_where_no_step_ended_the_run()
             0.1,
             [_decision(by, Decision.reject("a"))],
         )
-    kept.end(tried, "proceed", rejected=True)
+    await kept.end(tried, "proceed", rejected=True)
 
     (row,) = kept.rows()
     assert (row.rejected_steps, row.stopped_at, row.decided_by) == (
@@ -577,7 +598,8 @@ def test_a_calls_row_names_its_first_rejected_step_where_no_step_ended_the_run()
     )
 
 
-def test_a_calls_highest_score_is_of_every_monitor_those_not_kept_too() -> None:
+@pytest.mark.anyio
+async def test_a_calls_highest_score_is_of_every_monitor_those_not_kept_too() -> None:
     kept = _Kept()
     tried = Tried()
     _begun(tried)
@@ -592,14 +614,15 @@ def test_a_calls_highest_score_is_of_every_monitor_those_not_kept_too() -> None:
             _scored("late", 0.9),
         ],
     )
-    kept.end(tried)
+    await kept.end(tried)
 
     (row,) = kept.rows()
     assert len(kept.call(1).steps[0].monitors) == MAX_MONITORS
     assert row.top_score == 0.9
 
 
-def test_a_step_past_those_kept_still_counts_in_its_calls_row() -> None:
+@pytest.mark.anyio
+async def test_a_step_past_those_kept_still_counts_in_its_calls_row() -> None:
     kept = _Kept()
     tried = Tried()
     for _ in range(MAX_STEPS):
@@ -614,7 +637,7 @@ def test_a_step_past_those_kept_still_counts_in_its_calls_row() -> None:
         0.1,
         [_scored("late", 0.8), _decision("late_rule", Decision.reject("a"))],
     )
-    kept.end(tried, "reject")
+    await kept.end(tried, "reject")
 
     (row,) = kept.rows()
     assert len(kept.call(1).steps) == MAX_STEPS
@@ -626,15 +649,16 @@ def test_a_step_past_those_kept_still_counts_in_its_calls_row() -> None:
     )
 
 
-def test_a_samples_page_lists_its_calls_and_no_others() -> None:
+@pytest.mark.anyio
+async def test_a_samples_page_lists_its_calls_and_no_others() -> None:
     kept = _Kept()
     other = replace(SAMPLE, sample_id=2, sample_uuid="sample_456")
-    kept.end(Tried(), "reject", run="sample:sample_123", sample=SAMPLE)
-    kept.end(Tried(), run="sample:sample_456", sample=other)
-    kept.end(Tried(), run="opening:0123456789abcdef")
-    kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
+    await kept.end(Tried(), "reject", run="sample:sample_123", sample=SAMPLE)
+    await kept.end(Tried(), run="sample:sample_456", sample=other)
+    await kept.end(Tried(), run="opening:0123456789abcdef")
+    await kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
 
-    page = kept.sample(1)
+    page = await kept.sample(1)
 
     assert page.since == STARTED
     assert page.sample is not None
@@ -657,27 +681,31 @@ def test_a_samples_page_lists_its_calls_and_no_others() -> None:
 
 
 @pytest.mark.parametrize("number", [2, 10**9])
-def test_a_number_no_sample_has_answers_that_none_is_held(number: int) -> None:
+@pytest.mark.anyio
+async def test_a_number_no_sample_has_answers_that_none_is_held(number: int) -> None:
     kept = _Kept()
-    kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
+    await kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
 
-    assert kept.sample(number) == SampleResponse(
+    assert await kept.sample(number) == SampleResponse(
         since=STARTED, sample=None, session=None, calls=[]
     )
 
 
-def test_a_sample_whose_row_made_way_is_another_sample_when_it_is_kept_again() -> None:
+@pytest.mark.anyio
+async def test_a_sample_whose_row_made_way_is_another_sample_when_it_is_kept_again() -> (
+    None
+):
     kept = _Kept()
     kept.samples = SeenSamples(1, sessions=kept.sessions, wall=kept.clock)
     kept.calls = EndedCalls(sample_of=kept.samples.number_of, wall=kept.clock)
     other = replace(SAMPLE, sample_id=2, sample_uuid="sample_456")
-    kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
-    kept.end(Tried(), run="sample:sample_456", sample=other)
-    kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
+    await kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
+    await kept.end(Tried(), run="sample:sample_456", sample=other)
+    await kept.end(Tried(), run="sample:sample_123", sample=SAMPLE)
 
     # the first row is gone, and the call that named it leads to no sample
-    assert kept.sample(1).sample is None
-    again = kept.sample(3)
+    assert (await kept.sample(1)).sample is None
+    again = await kept.sample(3)
     assert again.sample is not None and again.sample.calls == 1
     assert [call.number for call in again.calls] == [3]
 
@@ -783,7 +811,7 @@ async def test_each_way_a_call_ends_its_page_has_its_steps_and_nothing_it_held(
     pages = [page.model_dump_json(), read_ended(kept.calls).model_dump_json()]
     if from_eval:
         assert row.sample_number == 1
-        sample = kept.sample(1)
+        sample = await kept.sample(1)
         assert sample.sample is not None and sample.calls == [row]
         pages.append(sample.model_dump_json())
     else:
@@ -974,7 +1002,7 @@ async def test_however_a_call_ends_its_pages_have_scores_and_nothing_said(
             )
         pages.append(page.model_dump_json())
         if row.sample_number is not None:
-            pages.append(kept.sample(row.sample_number).model_dump_json())
+            pages.append((await kept.sample(row.sample_number)).model_dump_json())
     for text in FORBIDDEN:
         assert all(text not in dumped for dumped in pages), text
 
@@ -1302,7 +1330,7 @@ async def test_a_request_whose_reply_never_came_keeps_no_steps_once_it_expires(
         tries.append(held.tried)
         now[0] += 4
 
-    waiting = handler.calls_awaiting_reply()
+    waiting = await handler.calls_awaiting_reply()
     # the first is no longer counted, or holding what was noted of it, as the
     # count is read: nothing else need ask for the request first
     read = (dict(waiting.tasks), [tried.detail is None for tried in tries])
@@ -1350,7 +1378,7 @@ async def test_a_paused_call_the_provider_is_slow_to_answer_keeps_its_steps(
             now[0] += 6
             await handler.reply_progress("y2")
             # as a poll of the UI reads it
-            handler.calls_awaiting_reply()
+            await handler.calls_awaiting_reply()
         assert await handler._state.peek_held("y2") is None  # pyright: ignore[reportPrivateUsage]
         await handler.reply(
             reply(
@@ -1364,7 +1392,10 @@ async def test_a_paused_call_the_provider_is_slow_to_answer_keeps_its_steps(
     assert page.steps_begun == 1
 
 
-def test_a_step_a_replaced_reply_began_and_did_not_judge_is_still_counted() -> None:
+@pytest.mark.anyio
+async def test_a_step_a_replaced_reply_began_and_did_not_judge_is_still_counted() -> (
+    None
+):
     kept = _Kept()
     attempt = Attempt("exchange", "eval_789")
     tried = attempt.tried
@@ -1379,7 +1410,7 @@ def test_a_step_a_replaced_reply_began_and_did_not_judge_is_still_counted() -> N
     _judged(kept, tried, "model_output", "proceed", 0.2, [])
     _begun(tried, "tool_call")
     _judged(kept, tried, "tool_call", "proceed", 0.2, [])
-    kept.end(tried, "proceed")
+    await kept.end(tried, "proceed")
 
     page = kept.call(1)
 

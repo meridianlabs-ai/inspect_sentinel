@@ -77,6 +77,7 @@ from inspect_sentinel.sidecar._ui_monitors import MonitorCounts
 from inspect_sentinel.sidecar._ui_tasks import FileTasks
 from tests.sidecar._traffic import (
     Gate,
+    at_once,
     holding,
     inspect_headers,
     message,
@@ -494,12 +495,12 @@ def _api_routes() -> list[Route]:
     return api_routes(
         lambda: STATUS,
         CONFIGURATION,
-        lambda: IN_FLIGHT,
+        at_once(lambda: IN_FLIGHT),
         lambda window: CALLS.model_copy(update={"window": window}),
         lambda: DECISIONS,
-        lambda: SESSIONS,
-        lambda number: ONE_SESSION,
-        lambda number: ONE_SAMPLE,
+        at_once(lambda: SESSIONS),
+        at_once(lambda number: ONE_SESSION),
+        at_once(lambda number: ONE_SAMPLE),
         lambda number: ONE_CALL,
         lambda: ENDED,
         lambda: MONITORS,
@@ -598,8 +599,8 @@ def test_read_status_carries_the_notice() -> None:
 _NONE = {"judging": 0, "running": 0, "human_review": 0}
 
 
-def _counts(handler: Handler) -> dict[str, int]:
-    return read_in_flight(handler).model_dump(exclude={"max_agent_calls"})
+async def _counts(handler: Handler) -> dict[str, int]:
+    return (await read_in_flight(handler)).model_dump(exclude={"max_agent_calls"})
 
 
 @protocol
@@ -650,7 +651,7 @@ async def _none_in_flight(handler: Handler) -> None:
     # after the step that let it go returns, and counts as judged until then,
     # as the limit counts it. The handler has no hook for that moment, so this
     # looks again until it has passed; the test's own time limit fails it.
-    while _counts(handler) != _NONE:
+    while await _counts(handler) != _NONE:
         await anyio.sleep(0.01)
 
 
@@ -674,7 +675,7 @@ async def test_in_flight_is_none_at_first_against_the_limit_in_force(
         else Handler(weather_rule(), max_agent_calls=limit)
     )
 
-    assert read_in_flight(handler) == InFlightResponse(
+    assert await read_in_flight(handler) == InFlightResponse(
         **_NONE, max_agent_calls=MAX_AGENT_CALLS if limit is None else limit
     )
 
@@ -689,15 +690,15 @@ async def test_in_flight_counts_calls_as_they_are_judged_and_then_sent_on() -> N
             group.start_soon(handler.request, _asking("a"))
             group.start_soon(handler.request, _asking("b"))
             await gate.holds(2)
-            assert read_in_flight(handler) == InFlightResponse(
+            assert await read_in_flight(handler) == InFlightResponse(
                 **_NONE | {"judging": 2}, max_agent_calls=5
             )
             gate.open.set()
-    sent_on = _counts(handler)
+    sent_on = await _counts(handler)
     assert await handler.reply(reply(message(weather("Oslo")), id="a")) == Pass()
-    one_replied = _counts(handler)
+    one_replied = await _counts(handler)
     await handler.reply_not_judged("b", "cut_off")
-    cut_off = _counts(handler)
+    cut_off = await _counts(handler)
 
     assert sent_on == _NONE | {"running": 2}
     assert one_replied == _NONE | {"running": 1}
@@ -721,10 +722,10 @@ async def test_in_flight_counts_places_while_judged_and_each_try_while_sent_on()
                     handler.request, replace(_asking("a"), id=f"a-{number}")
                 )
             await gate.holds(tries)
-            assert _counts(handler) == _NONE | {"judging": 2}
+            assert await _counts(handler) == _NONE | {"judging": 2}
             gate.open.set()
 
-    assert _counts(handler) == _NONE | {"running": tries}
+    assert await _counts(handler) == _NONE | {"running": tries}
 
 
 @pytest.mark.anyio
@@ -739,12 +740,12 @@ async def test_in_flight_counts_replies_judged_past_the_limit() -> None:
             for id in ("a", "b"):
                 group.start_soon(handler.reply, reply(message(weather("Oslo")), id=id))
             await gate.holds(2)
-            assert read_in_flight(handler) == InFlightResponse(
+            assert await read_in_flight(handler) == InFlightResponse(
                 **_NONE | {"judging": 2}, max_agent_calls=1
             )
             gate.open.set()
 
-    assert _counts(handler) == _NONE
+    assert await _counts(handler) == _NONE
 
 
 @pytest.mark.anyio
@@ -758,9 +759,9 @@ async def test_in_flight_counts_a_call_held_for_a_person_apart() -> None:
     with anyio.fail_after(10):
         async with handler.serving():
             assert await handler.request(_from_eval("x", "irid-1")) == Pass()
-            awaiting = _counts(handler)
+            awaiting = await _counts(handler)
             assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
-            asked = _counts(handler)
+            asked = await _counts(handler)
             assert await handler.cancel_paused_request("irid-1", "eval_789")
             await _none_in_flight(handler)
 
@@ -780,7 +781,7 @@ async def test_a_call_approved_and_awaiting_its_resend_is_not_in_flight() -> Non
             assert await handler.reply(reply(message(weather("Oslo")))) == Pass()
             result = _from_eval("y", "irid-2", *ran("Oslo", "Rain."))
             assert await handler.request(result) is PENDING
-            asked = _counts(handler)
+            asked = await _counts(handler)
             (question,) = await handler.reviews.list_pending("eval_789")
             await handler.answer_question("eval_789", question.id, "approve", None)
             judged = await handler.request_result("irid-2", "eval_789", wait=5)
@@ -805,10 +806,10 @@ async def test_a_call_held_at_a_channel_of_its_own_is_in_human_review() -> None:
         async with anyio.create_task_group() as group:
             group.start_soon(handler.reply, reply(message(weather("Oslo"))))
             await asked.wait()
-            assert _counts(handler) == _NONE | {"human_review": 1}
+            assert await _counts(handler) == _NONE | {"human_review": 1}
             answer.set()
 
-    assert _counts(handler) == _NONE
+    assert await _counts(handler) == _NONE
 
 
 @pytest.mark.anyio
@@ -827,10 +828,10 @@ async def test_a_call_whose_judging_ends_unfinished_is_no_longer_in_flight(
             async with anyio.create_task_group() as group:
                 group.start_soon(handler.request, _asking("a"))
                 await anyio.wait_all_tasks_blocked()
-                assert _counts(handler) == _NONE | {"judging": 1}
+                assert await _counts(handler) == _NONE | {"judging": 1}
                 group.cancel_scope.cancel()
 
-    assert _counts(handler) == _NONE
+    assert await _counts(handler) == _NONE
 
 
 @pytest.mark.anyio
@@ -844,9 +845,9 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
             lambda: read_in_flight(handler),
             lambda window: CALLS,
             lambda: DECISIONS,
-            lambda: SESSIONS,
-            lambda number: ONE_SESSION,
-            lambda number: ONE_SAMPLE,
+            at_once(lambda: SESSIONS),
+            at_once(lambda number: ONE_SESSION),
+            at_once(lambda number: ONE_SAMPLE),
             lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
@@ -905,12 +906,12 @@ async def test_the_calls_route_answers_for_the_window_asked(
         routes=api_routes(
             lambda: STATUS,
             CONFIGURATION,
-            lambda: IN_FLIGHT,
+            at_once(lambda: IN_FLIGHT),
             calls,
             lambda: DECISIONS,
-            lambda: SESSIONS,
-            lambda number: ONE_SESSION,
-            lambda number: ONE_SAMPLE,
+            at_once(lambda: SESSIONS),
+            at_once(lambda number: ONE_SESSION),
+            at_once(lambda number: ONE_SAMPLE),
             lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
@@ -953,12 +954,12 @@ async def test_the_calls_route_refuses_another_window(query: str) -> None:
         routes=api_routes(
             lambda: STATUS,
             CONFIGURATION,
-            lambda: IN_FLIGHT,
+            at_once(lambda: IN_FLIGHT),
             calls,
             lambda: DECISIONS,
-            lambda: SESSIONS,
-            lambda number: ONE_SESSION,
-            lambda number: ONE_SAMPLE,
+            at_once(lambda: SESSIONS),
+            at_once(lambda number: ONE_SESSION),
+            at_once(lambda number: ONE_SAMPLE),
             lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
@@ -990,12 +991,12 @@ async def test_the_calls_route_answers_counts_and_nothing_else() -> None:
         routes=api_routes(
             lambda: STATUS,
             CONFIGURATION,
-            lambda: IN_FLIGHT,
+            at_once(lambda: IN_FLIGHT),
             lambda window: read_calls(counts, window),
             lambda: DECISIONS,
-            lambda: SESSIONS,
-            lambda number: ONE_SESSION,
-            lambda number: ONE_SAMPLE,
+            at_once(lambda: SESSIONS),
+            at_once(lambda number: ONE_SESSION),
+            at_once(lambda number: ONE_SAMPLE),
             lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
@@ -1090,12 +1091,12 @@ async def test_the_decisions_route_answers_counts_and_nothing_else() -> None:
         routes=api_routes(
             lambda: STATUS,
             CONFIGURATION,
-            lambda: IN_FLIGHT,
+            at_once(lambda: IN_FLIGHT),
             lambda window: CALLS,
             lambda: read_decisions(counts),
-            lambda: SESSIONS,
-            lambda number: ONE_SESSION,
-            lambda number: ONE_SAMPLE,
+            at_once(lambda: SESSIONS),
+            at_once(lambda number: ONE_SESSION),
+            at_once(lambda number: ONE_SAMPLE),
             lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,
@@ -1152,12 +1153,12 @@ async def test_the_monitors_route_answers_counts_and_nothing_else() -> None:
         routes=api_routes(
             lambda: STATUS,
             CONFIGURATION,
-            lambda: IN_FLIGHT,
+            at_once(lambda: IN_FLIGHT),
             lambda window: CALLS,
             lambda: DECISIONS,
-            lambda: SESSIONS,
-            lambda number: ONE_SESSION,
-            lambda number: ONE_SAMPLE,
+            at_once(lambda: SESSIONS),
+            at_once(lambda number: ONE_SESSION),
+            at_once(lambda number: ONE_SAMPLE),
             lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: read_monitors(counts),
@@ -1232,11 +1233,11 @@ async def test_a_numbered_route_answers_for_one_whole_number_and_refuses_the_res
 ) -> None:
     asked: list[int] = []
 
-    def session(number: int) -> SessionResponse:
+    async def session(number: int) -> SessionResponse:
         asked.append(number)
         return ONE_SESSION
 
-    def sample(number: int) -> SampleResponse:
+    async def sample(number: int) -> SampleResponse:
         asked.append(number)
         return ONE_SAMPLE
 
@@ -1248,12 +1249,12 @@ async def test_a_numbered_route_answers_for_one_whole_number_and_refuses_the_res
         routes=api_routes(
             lambda: STATUS,
             CONFIGURATION,
-            lambda: IN_FLIGHT,
+            at_once(lambda: IN_FLIGHT),
             lambda window: CALLS,
             lambda: DECISIONS,
-            lambda: SESSIONS,
-            session if route == "session" else lambda number: ONE_SESSION,
-            sample if route == "sample" else lambda number: ONE_SAMPLE,
+            at_once(lambda: SESSIONS),
+            session if route == "session" else at_once(lambda number: ONE_SESSION),
+            sample if route == "sample" else at_once(lambda number: ONE_SAMPLE),
             call if route == "call" else lambda number: ONE_CALL,
             lambda: ENDED,
             lambda: MONITORS,

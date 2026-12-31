@@ -788,10 +788,10 @@ async def test_reading_the_kept_tasks_decides_nothing_a_later_request_finds(
 
     # past its expiry, and no request has named a task since
     if read:
-        assert state.kept_tasks() == []
+        assert await state.kept_tasks() == []
 
     # a model call that pauses for a person now keeps the registration, as it
     # does where nothing was read
     await state.pin(_state.Pinned("eval_789", "philadelphia", "run", "irid-1", ()))
     assert await state.registration("eval_789", "philadelphia") is facts
-    assert [kept.registered for kept in state.kept_tasks()] == [facts]
+    assert [kept.registered for kept in await state.kept_tasks()] == [facts]

@@ -84,11 +84,12 @@ def test_a_server_whose_calls_have_not_ended_holds_no_sample() -> None:
     )
 
 
-def test_a_samples_calls_are_added_up_as_they_end() -> None:
+@pytest.mark.anyio
+async def test_a_samples_calls_are_added_up_as_they_end() -> None:
     totals, clock = _totals()
-    totals.ended(None, _sample(), "proceed", None, 0.5)
+    await totals.ended(None, _sample(), "proceed", None, 0.5)
     clock.now += 60
-    totals.ended(None, _sample(), "proceed", None, 0.25)
+    await totals.ended(None, _sample(), "proceed", None, 0.25)
 
     assert _rows(totals) == [
         SeenSample(
@@ -130,14 +131,15 @@ def test_a_samples_calls_are_added_up_as_they_end() -> None:
         (None, "judging_timeout", True, (0, 0, 1)),
     ],
 )
-def test_a_call_is_counted_by_how_it_ended(
+@pytest.mark.anyio
+async def test_a_call_is_counted_by_how_it_ended(
     outcome: str | None,
     reason: str | None,
     rejected: bool,
     counted: tuple[int, int, int],
 ) -> None:
     totals, _ = _totals()
-    totals.ended(None, _sample(), outcome, reason, rejected=rejected)
+    await totals.ended(None, _sample(), outcome, reason, rejected=rejected)
 
     (row,) = _rows(totals)
     # and however it ended, the sample's state is its run's to say
@@ -146,17 +148,19 @@ def test_a_call_is_counted_by_how_it_ended(
 
 
 @pytest.mark.parametrize("spent", [None, float("nan"), float("inf"), -1.0])
-def test_a_judging_time_that_is_no_time_adds_nothing(spent: float | None) -> None:
+@pytest.mark.anyio
+async def test_a_judging_time_that_is_no_time_adds_nothing(spent: float | None) -> None:
     totals, _ = _totals()
-    totals.ended(None, _sample(), "proceed", None, 0.5)
-    totals.ended(None, _sample(), "proceed", None, spent)
+    await totals.ended(None, _sample(), "proceed", None, 0.5)
+    await totals.ended(None, _sample(), "proceed", None, spent)
 
     assert _rows(totals)[0].judging_time == 0.5
 
 
-def test_an_evals_sample_is_listed_by_what_names_it_and_never_its_uuid() -> None:
+@pytest.mark.anyio
+async def test_an_evals_sample_is_listed_by_what_names_it_and_never_its_uuid() -> None:
     totals, _ = _totals()
-    totals.ended("sample:sample_123", _sample(), "proceed", None, 0.5)
+    await totals.ended("sample:sample_123", _sample(), "proceed", None, 0.5)
 
     (row,) = _rows(totals)
     assert (row.eval_id, row.task, row.sample_id, row.epoch, row.attempt) == (
@@ -191,25 +195,31 @@ def test_an_evals_sample_is_listed_by_what_names_it_and_never_its_uuid() -> None
         ({"eval_id": NAME}, (None, "philadelphia", "1")),
     ],
 )
-def test_what_names_a_sample_is_listed_only_where_it_looks_like_what_it_is(
+@pytest.mark.anyio
+async def test_what_names_a_sample_is_listed_only_where_it_looks_like_what_it_is(
     changes: dict[str, object], listed: tuple[str | None, str | None, str | None]
 ) -> None:
     totals, _ = _totals()
-    totals.ended(None, _sample(**changes), "proceed", None)
+    await totals.ended(None, _sample(**changes), "proceed", None)
 
     (row,) = _rows(totals)
     assert (row.eval_id, row.task, row.sample_id) == listed
     assert NAME not in repr(row)
 
 
-def test_the_one_longest_without_a_call_makes_way_and_the_latest_is_first() -> None:
+@pytest.mark.anyio
+async def test_the_one_longest_without_a_call_makes_way_and_the_latest_is_first() -> (
+    None
+):
     totals, clock = _totals(capacity=2)
     for uuid in ["a", "b"]:
-        totals.ended(None, _sample(sample_uuid=uuid, sample_id=uuid), "proceed", None)
+        await totals.ended(
+            None, _sample(sample_uuid=uuid, sample_id=uuid), "proceed", None
+        )
         clock.now += 1
     # a call of the first, which is then the latest
-    totals.ended(None, _sample(sample_uuid="a", sample_id="a"), "proceed", None)
-    totals.ended(None, _sample(sample_uuid="c", sample_id="c"), "proceed", None)
+    await totals.ended(None, _sample(sample_uuid="a", sample_id="a"), "proceed", None)
+    await totals.ended(None, _sample(sample_uuid="c", sample_id="c"), "proceed", None)
 
     assert [(row.sample_id, row.calls, row.number) for row in totals.read()] == [
         ("c", 1, 3),
@@ -219,12 +229,13 @@ def test_the_one_longest_without_a_call_makes_way_and_the_latest_is_first() -> N
 
 
 @pytest.mark.parametrize("run", [None, OPENING, "sample:sample_123", "something else"])
-def test_a_call_no_eval_names_is_in_no_samples_row(run: str | None) -> None:
+@pytest.mark.anyio
+async def test_a_call_no_eval_names_is_in_no_samples_row(run: str | None) -> None:
     # an agent's call, one refused before the server knew whose it was, and a
     # sample's own key from a call whose header didn't pass its check
     totals, _ = _totals()
-    totals.ended(None, _sample(), "proceed", None)
-    totals.ended(run, None, "terminate", None)
+    await totals.ended(None, _sample(), "proceed", None)
+    await totals.ended(run, None, "terminate", None)
 
     assert [(row.calls, row.state) for row in _rows(totals)] == [(1, "open")]
     assert totals.total == 1
@@ -265,11 +276,12 @@ def test_a_handler_keeps_its_samples_and_sessions_in_one_place() -> None:
         handler.keep_runs(SeenSamples())
 
 
-def test_a_uuid_another_eval_uses_again_is_another_sample() -> None:
+@pytest.mark.anyio
+async def test_a_uuid_another_eval_uses_again_is_another_sample() -> None:
     totals, _ = _totals()
-    totals.ended(None, _sample(), "proceed", None)
+    await totals.ended(None, _sample(), "proceed", None)
     other = _sample(eval_id="eval_other", sample_id=2)
-    totals.ended(None, other, "reject", None)
+    await totals.ended(None, other, "reject", None)
 
     assert [(row.eval_id, row.sample_id, row.calls) for row in _rows(totals)] == [
         ("eval_other", "2", 1),
@@ -314,12 +326,13 @@ async def test_a_call_ended_by_its_eval_closing_the_attempt_is_not_the_sentinels
     assert [row.state for row in _rows(totals)] == ["finished" if ends else "open"]
 
 
-def test_a_name_utf8_cannot_write_is_still_counted() -> None:
+@pytest.mark.anyio
+async def test_a_name_utf8_cannot_write_is_still_counted() -> None:
     totals, _ = _totals()
     odd = _sample(eval_id="e\ud800", task="t\udfff", sample_uuid="s\ud800")
 
-    totals.ended("header:\ud800", None, "proceed", None)
-    totals.ended(None, odd, "proceed", None)
+    await totals.ended("header:\ud800", None, "proceed", None)
+    await totals.ended(None, odd, "proceed", None)
     totals.finished("s\ud800", "e\ud800", _stands(closed=True))
 
     assert [(row.eval_id, row.task, row.state) for row in _rows(totals)] == [
@@ -327,14 +340,15 @@ def test_a_name_utf8_cannot_write_is_still_counted() -> None:
     ]
 
 
-def test_an_id_or_epoch_too_long_to_print_is_counted_like_any_other() -> None:
+@pytest.mark.anyio
+async def test_an_id_or_epoch_too_long_to_print_is_counted_like_any_other() -> None:
     totals, _ = _totals()
     huge = 10**5000
     odd = _sample(sample_id=huge, epoch=huge)
 
     totals.began(odd, _stands())
-    totals.ended(None, odd, "proceed", None)
-    totals.ended(None, odd, "proceed", None)
+    await totals.ended(None, odd, "proceed", None)
+    await totals.ended(None, odd, "proceed", None)
     totals.finished("sample_123", "eval_789", _stands(closed=True))
 
     assert [(row.sample_id, row.calls, row.state) for row in _rows(totals)] == [
@@ -354,11 +368,14 @@ def test_an_id_or_epoch_too_long_to_print_is_counted_like_any_other() -> None:
     ],
     ids=["same last bits", "text like a number", "negative", "past any header"],
 )
-def test_two_ids_too_long_to_print_are_two_samples(one: int, other: int | str) -> None:
+@pytest.mark.anyio
+async def test_two_ids_too_long_to_print_are_two_samples(
+    one: int, other: int | str
+) -> None:
     totals, _ = _totals()
 
     for id in (one, other, one):
-        totals.ended(None, _sample(sample_id=id), "proceed", None)
+        await totals.ended(None, _sample(sample_id=id), "proceed", None)
 
     assert sorted(row.calls for row in _rows(totals)) == [1, 2]
 
@@ -400,33 +417,40 @@ async def test_a_call_counted_is_not_held_by_where_it_was_once_it_ended() -> Non
         (_stands(0, closed=True), ("finished", 1)),
     ],
 )
-def test_a_samples_row_reads_as_its_run_stands_and_not_as_its_call_ended(
+@pytest.mark.anyio
+async def test_a_samples_row_reads_as_its_run_stands_and_not_as_its_call_ended(
     standing: RunStanding | None, expected: tuple[str, int]
 ) -> None:
     totals, _ = _totals()
     # however the call ended: the sentinel ended the run at it, or not
     for outcome in ["terminate", "proceed"]:
-        totals.ended(None, _sample(), outcome, None, standing=standing)
+        await totals.ended(None, _sample(), outcome, None, standing=standing)
 
     assert [(row.state, row.attempt, row.calls) for row in _rows(totals)] == [
         (*expected, 2)
     ]
 
 
-def test_a_row_keeps_what_it_read_once_the_handler_holds_its_run_no_longer() -> None:
+@pytest.mark.anyio
+async def test_a_row_keeps_what_it_read_once_the_handler_holds_its_run_no_longer() -> (
+    None
+):
     totals, _ = _totals()
-    totals.ended(
+    await totals.ended(
         None, _sample(), "terminate", None, standing=_stands(2, by_sentinel=True)
     )
 
-    totals.ended(None, _sample(), "proceed", None, standing=None)
+    await totals.ended(None, _sample(), "proceed", None, standing=None)
 
     assert [(row.state, row.attempt) for row in _rows(totals)] == [("terminated", 2)]
 
 
-def test_a_later_attempt_and_an_evals_end_show_on_a_row_and_make_none() -> None:
+@pytest.mark.anyio
+async def test_a_later_attempt_and_an_evals_end_show_on_a_row_and_make_none() -> None:
     totals, _ = _totals()
-    totals.ended(None, _sample(), "terminate", None, standing=_stands(by_sentinel=True))
+    await totals.ended(
+        None, _sample(), "terminate", None, standing=_stands(by_sentinel=True)
+    )
     other = _sample(sample_uuid="sample_456", sample_id=2)
 
     # no call of the later attempt has ended

@@ -77,7 +77,7 @@ from inspect_sentinel.sidecar._ui_tasks import (
     metadata_entries,
     wire_json,
 )
-from tests.sidecar._traffic import weather_rule
+from tests.sidecar._traffic import at_once, weather_rule
 
 
 def _sample(id: str | int, **changes: object) -> SampleFacts:
@@ -636,7 +636,9 @@ async def test_a_task_page_asked_for_again_is_answered_without_being_made_again(
     registered = kept.registered
     for id in ["oslo", "rome"]:
         registered.complete(_sample(id), f"run-{id}")
-    app = Starlette(routes=task_routes(_tasks(_task("audit", 2)), lambda: [kept]))
+    app = Starlette(
+        routes=task_routes(_tasks(_task("audit", 2)), at_once(lambda: [kept]))
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
     ) as client:
@@ -692,7 +694,7 @@ async def test_a_task_page_is_made_again_only_for_a_sample_it_lists(
     # one sample more than the page lists
     kept = _kept("eval-one", "weather", list(range(MAX_SAMPLES + 1)))
     registered = kept.registered
-    app = Starlette(routes=task_routes(_tasks(), lambda: [kept]))
+    app = Starlette(routes=task_routes(_tasks(), at_once(lambda: [kept])))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
     ) as client:
@@ -969,7 +971,9 @@ def test_an_evals_tasks_page_lists_no_more_samples_than_the_most() -> None:
 @pytest.mark.anyio
 async def test_the_eval_task_routes_answer_what_the_server_holds_when_asked() -> None:
     held: list[KeptTask] = []
-    app = Starlette(routes=task_routes(_tasks(_task("audit")), lambda: held, 30.0))
+    app = Starlette(
+        routes=task_routes(_tasks(_task("audit")), at_once(lambda: held), 30.0)
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
     ) as client:
@@ -1013,7 +1017,7 @@ async def test_a_registered_evals_task_is_shown_without_its_token_or_its_runs() 
         "eval_789", "philadelphia", _sample("sample-one"), "run_uuid_1"
     )
     evals = EvalTasks()
-    kept = handler.held_tasks()[1]
+    kept = await handler.kept_tasks()
 
     page = read_eval_task(evals, kept, 1).task
     sample = read_eval_task_sample(evals, kept, 1, 1).sample
@@ -1170,7 +1174,7 @@ async def test_a_registration_made_again_after_it_expired_has_a_new_number(
     async def register() -> list[int]:
         facts = _kept("eval-one", "weather", []).registered
         assert await state.register("eval-one", "weather", facts, 10.0, 5) == "kept"
-        return [number for number, _ in evals.read(state.kept_tasks())]
+        return [number for number, _ in evals.read(await state.kept_tasks())]
 
     first = await register()
     # the eval registers the task again: the same keeping, so the same number
@@ -1178,11 +1182,11 @@ async def test_a_registration_made_again_after_it_expired_has_a_new_number(
     # the registration expired and was made again
     now[0] += 11.0
     if read_between:
-        assert evals.read(state.kept_tasks()) == []
+        assert evals.read(await state.kept_tasks()) == []
     later = await register()
 
     assert (first, again, later) == ([1], [1], [2])
-    assert evals.find(1, state.kept_tasks()) is None
+    assert evals.find(1, await state.kept_tasks()) is None
 
 
 def test_a_sample_an_eval_adds_keeps_the_place_it_was_listed_at() -> None:

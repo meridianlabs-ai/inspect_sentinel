@@ -245,8 +245,8 @@ def ui_app(
     began = time.time()
     # and each session's totals and each sample's, as its calls end
     sessions = Sessions(
-        handler.held_tasks()[0],
-        live=(lambda: handler.held_tasks()[1], handler.calls_awaiting_reply),
+        handler.file_tasks,
+        live=(handler.kept_tasks, handler.calls_awaiting_reply),
         since=began,
     )
     seen = SeenSamples(sessions=sessions)
@@ -309,8 +309,8 @@ def ui_app(
             # the tasks registered beforehand, which whoever runs the server
             # wrote, and those evals registered, as they are when asked
             *task_routes(
-                FileTasks(handler.held_tasks()[0]),
-                lambda: handler.held_tasks()[1],
+                FileTasks(handler.file_tasks),
+                handler.kept_tasks,
                 began,
             ),
             Mount("/", app=files),

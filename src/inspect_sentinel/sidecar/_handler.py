@@ -883,23 +883,29 @@ class Handler:
         """The questions a sentinel asked a person, held for Inspect evals to answer."""
         return self._reviews
 
-    def in_flight(self) -> InFlight:
+    async def in_flight(self) -> InFlight:
         """How many agent model calls are in flight now, whether or not an eval names them, counted from what the handler keeps to judge them. Cheap enough to ask often: nothing is waited for, and no call is held up meanwhile."""
-        # read in one step, with nothing awaited, so the counts are of one moment
+        # read in one step, with nothing but the state awaited, which answers at
+        # once from memory, so the counts are of one moment
         return InFlight(
             judging=self._judged_now.taken(),
-            awaiting_reply=self._state.held_count(),
+            awaiting_reply=await self._state.held_count(),
             awaiting_review=self._judged_now.waiting_for_person(),
             max_agent_calls=self._judged_now.limit,
         )
 
-    def held_tasks(self) -> tuple[Mapping[str, FileTask], list[KeptTask]]:
-        """The tasks the handler holds now, for the health UI: those registered beforehand, by name, and those evals registered that are still kept. Reading them renews no registration, waits for nothing, and holds up no call."""
-        return self._tasks, self._state.kept_tasks()
+    @property
+    def file_tasks(self) -> Mapping[str, FileTask]:
+        """The tasks registered beforehand, by name, for the health UI. They are the same for as long as the handler lasts."""
+        return self._tasks
 
-    def calls_awaiting_reply(self) -> HeldCounts:
+    async def kept_tasks(self) -> list[KeptTask]:
+        """The tasks evals registered that the state still keeps, for the health UI. Reading them renews no registration and holds up no call."""
+        return await self._state.kept_tasks()
+
+    async def calls_awaiting_reply(self) -> HeldCounts:
         """How many calls await their reply from the provider now, for the health UI: by the run of each that no eval names, and by the eval and task of each that one does. Reading them renews nothing, waits for nothing and holds up no call. It takes no longer however many await a reply, but for dropping those past their expiry, which is work once for each such call, done here or by whatever next asks for it."""
-        return self._state.held_counts()
+        return await self._state.held_counts()
 
     def count_calls(self, counts: CallCounts) -> None:
         """Count each agent model call in `counts` as it ends, from now on, for the health UI. Called once, as the UI is built; a handler with no UI counts nothing.
@@ -1022,7 +1028,7 @@ class Handler:
         except UnreadableError as ex:
             # refused rather than raised, but never judged, so not a terminate
             tried.standing.unread = ex.unread
-            self._close_unnamed(where, tried, unjudged="unreadable")
+            await self._close_unnamed(where, tried, unjudged="unreadable")
             return Refuse(400, str(ex))
         sample = signed.sample if signed is not None else None
 
@@ -1037,14 +1043,14 @@ class Handler:
             if refused is not None:
                 # not the eval's, whatever it says: logged as a request no
                 # eval names
-                self._close_unnamed(where, tried, unjudged="unregistered")
+                await self._close_unnamed(where, tried, unjudged="unregistered")
                 return Refuse(400, refused)
             if await self._attempt_closed(signed.sample):
                 # Refused before its body is read, a place is taken for it, or
                 # anything is kept under its id: `request_result` goes on
                 # reporting the tries that came before the close, and the
                 # record log has it as a request no eval names.
-                self._close_unnamed(where, tried, unjudged="completed")
+                await self._close_unnamed(where, tried, unjudged="completed")
                 return _ATTEMPT_CLOSED
             operation = await self._state.paused_call(
                 signed.sample.eval_id, signed.request_id
@@ -1097,7 +1103,7 @@ class Handler:
                 await self._log_settled(attempt)
                 await self._count_refused(signed.sample, attempt)
             else:
-                self._close_unnamed(where, tried, unjudged="busy")
+                await self._close_unnamed(where, tried, unjudged="busy")
             return busy()
         self._judged_now.begin(call, budget)
         if signed is not None:
@@ -1133,7 +1139,7 @@ class Handler:
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    self._close_unnamed(where, tried, unjudged=_noted(tried, ex))
+                    await self._close_unnamed(where, tried, unjudged=_noted(tried, ex))
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its request was judged (see below). It
@@ -1152,11 +1158,11 @@ class Handler:
                 if answer is _STREAM_INVALID:
                     # never judged, so not a terminate
                     tried.standing.unread = _STREAM_UNREAD
-                    self._close_unnamed(where, tried, unjudged="unreadable")
+                    await self._close_unnamed(where, tried, unjudged="unreadable")
                 elif isinstance(answer, Refuse):
                     # otherwise a request no eval names is refused only when
                     # its run ended
-                    self._close_unnamed(
+                    await self._close_unnamed(
                         where, tried, outcome="terminate", unjudged="terminated"
                     )
                 else:
@@ -1181,7 +1187,7 @@ class Handler:
                 )
                 # its end is the one written here, as no eval's
                 attempt.end_logged = True
-                self._close_unnamed(
+                await self._close_unnamed(
                     Where(request.id, request.proxy_call_id),
                     Tried(),
                     unjudged=(
@@ -1223,10 +1229,10 @@ class Handler:
             except anyio.get_cancelled_exc_class():
                 if not ended:
                     # its caller went away
-                    self._close_unnamed(where, tried, unjudged="cut_off")
+                    await self._close_unnamed(where, tried, unjudged="cut_off")
                 raise
             if not ended:
-                self._close_unnamed(
+                await self._close_unnamed(
                     where, tried, outcome="terminate", unjudged="terminated"
                 )
             return answer
@@ -1317,7 +1323,7 @@ class Handler:
             except Exception as ex:
                 if attempt is None:
                     ended = True
-                    close(unjudged=_noted(tried, ex))
+                    await close(unjudged=_noted(tried, ex))
                     raise
                 if attempt.settled.is_set():
                     # The call was closed while its reply was judged (see below). It
@@ -1348,16 +1354,16 @@ class Handler:
             if attempt is None or held is None:
                 ended = True
                 if not succeeded(reply.status):
-                    close(unjudged="provider_error")
+                    await close(unjudged="provider_error")
                 elif not isinstance(answer, Refuse):
-                    close(outcome="proceed")
+                    await close(outcome="proceed")
                 elif held is None or held.exchange.ended:
-                    close(
+                    await close(
                         outcome="terminate",
                         unjudged="terminated",
                     )
                 else:
-                    close(outcome="reject")
+                    await close(outcome="reject")
                 return answer
             if attempt.settled.is_set():
                 # The model call was closed while its reply was judged, for example
@@ -1403,10 +1409,10 @@ class Handler:
             except anyio.get_cancelled_exc_class():
                 if not ended:
                     # its caller went away
-                    close(unjudged="cut_off")
+                    await close(unjudged="cut_off")
                 raise
             if not ended:
-                close(
+                await close(
                     outcome="terminate",
                     unjudged="terminated",
                 )
@@ -1480,7 +1486,7 @@ class Handler:
                 held.attempt.tried if held.attempt is not None else held.tried
             ).standing.unread = unread
         if held is not None and held.attempt is None:
-            self._close_unnamed(held.where, held.tried, unjudged=reason)
+            await self._close_unnamed(held.where, held.tried, unjudged=reason)
         if held is None or held.attempt is None or held.attempt.settled.is_set():
             return
         operation = await self._operation_of(held.attempt)
@@ -2750,7 +2756,7 @@ class Handler:
             ),
         )
         if self._seen is not None:
-            self._seen.registered(eval_id, registration.task)
+            await self._seen.registered(eval_id, registration.task)
         return granted
 
     async def complete_registration(
@@ -4078,7 +4084,7 @@ class Handler:
         if self._entries is not None and attempt.where is not None:
             self._log_unjudged_steps(attempt.where, attempt.tried)
 
-    def _close_unnamed(
+    async def _close_unnamed(
         self,
         where: Where,
         tried: Tried,
@@ -4104,7 +4110,7 @@ class Handler:
         if call and self._seen is not None:
             # no eval names it, whatever its header said: a sample is only
             # ever counted from an attempt, whose header passed its check
-            self._seen.ended(
+            await self._seen.ended(
                 where.run,
                 None,
                 outcome,
@@ -4177,7 +4183,7 @@ class Handler:
             )
         where = attempt.where
         if self._seen is not None and where is not None:
-            self._seen.ended(
+            await self._seen.ended(
                 where.run,
                 where.sample,
                 attempt.outcome,

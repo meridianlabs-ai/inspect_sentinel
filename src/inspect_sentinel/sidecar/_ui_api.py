@@ -117,8 +117,8 @@ def read_status(
     )
 
 
-def read_in_flight(handler: Handler) -> InFlightResponse:
-    counted = handler.in_flight()
+async def read_in_flight(handler: Handler) -> InFlightResponse:
+    counted = await handler.in_flight()
     return InFlightResponse(
         judging=counted.judging,
         running=counted.awaiting_reply,
@@ -237,27 +237,26 @@ def _sample_runs(seen: SeenSession) -> int | None:
     return browser_int(seen.samples * seen.epochs)
 
 
-def read_sessions(handler: Handler, sessions: Sessions) -> SessionsResponse:
-    _, kept = handler.held_tasks()
+async def read_sessions(handler: Handler, sessions: Sessions) -> SessionsResponse:
+    kept = await handler.kept_tasks()
+    awaiting_reply = await handler.calls_awaiting_reply()
     return SessionsResponse(
         since=datetime.fromtimestamp(sessions.since, timezone.utc),
         capacity=sessions.capacity,
         total=sessions.total,
-        sessions=[
-            _session(row) for row in sessions.read(kept, handler.calls_awaiting_reply())
-        ],
+        sessions=[_session(row) for row in sessions.read(kept, awaiting_reply)],
     )
 
 
-def read_session(
+async def read_session(
     handler: Handler,
     sessions: Sessions,
     samples: SeenSamples,
     calls: EndedCalls,
     number: int,
 ) -> SessionResponse:
-    _, kept = handler.held_tasks()
-    row = sessions.find(number, kept, handler.calls_awaiting_reply())
+    kept = await handler.kept_tasks()
+    row = sessions.find(number, kept, await handler.calls_awaiting_reply())
     since = datetime.fromtimestamp(sessions.since, timezone.utc)
     if row is None:
         return SessionResponse(since=since, session=None, samples=[], calls=[])
@@ -290,7 +289,7 @@ def _sample(sample: KeptSample) -> SeenSample:
     )
 
 
-def read_sample(
+async def read_sample(
     handler: Handler,
     sessions: Sessions,
     samples: SeenSamples,
@@ -303,8 +302,8 @@ def read_sample(
         return SampleResponse(since=since, sample=None, session=None, calls=[])
     row: SessionRow | None = None
     if sample.session is not None:
-        _, kept = handler.held_tasks()
-        row = sessions.find(sample.session, kept, handler.calls_awaiting_reply())
+        kept = await handler.kept_tasks()
+        row = sessions.find(sample.session, kept, await handler.calls_awaiting_reply())
     return SampleResponse(
         since=since,
         sample=_sample(sample),
@@ -777,8 +776,18 @@ def _written(answer: BaseModel) -> bytes:
     return wire_json(answer.model_dump(mode="json")).encode("utf-8")
 
 
+def _at_once(
+    read: Callable[[int], BaseModel | bytes],
+) -> Callable[[int], Awaitable[BaseModel | bytes]]:
+    # what is read with nothing waited for, as a route reads what is
+    async def waited(number: int) -> BaseModel | bytes:
+        return read(number)
+
+    return waited
+
+
 def _numbered(
-    read: Callable[[int], BaseModel | bytes], what: str, given_by: str
+    read: Callable[[int], Awaitable[BaseModel | bytes]], what: str, given_by: str
 ) -> Callable[[Request], Awaitable[Response]]:
     # a route that answers what is held under one number: an answer, or one
     # kept as it is sent (`_written`)
@@ -794,7 +803,7 @@ def _numbered(
                 status_code=400,
                 headers={"cache-control": "no-store"},
             )
-        answer = read(number)
+        answer = await read(number)
         if isinstance(answer, bytes):
             return Response(
                 answer,
@@ -812,12 +821,12 @@ def _numbered(
 def api_routes(
     status: Callable[[], StatusResponse],
     configuration: ConfigurationResponse,
-    in_flight: Callable[[], InFlightResponse],
+    in_flight: Callable[[], Awaitable[InFlightResponse]],
     calls: Callable[[Window], CallsResponse],
     decisions: Callable[[], DecisionsResponse],
-    sessions: Callable[[], SessionsResponse],
-    session: Callable[[int], SessionResponse],
-    sample: Callable[[int], SampleResponse],
+    sessions: Callable[[], Awaitable[SessionsResponse]],
+    session: Callable[[int], Awaitable[SessionResponse]],
+    sample: Callable[[int], Awaitable[SampleResponse]],
     call: Callable[[int], CallResponse],
     ended: Callable[[], EndedCallsResponse],
     monitors: Callable[[], MonitorsResponse],
@@ -837,7 +846,7 @@ def api_routes(
 
     async def get_in_flight(request: Request) -> JSONResponse:
         return UiJson(
-            in_flight().model_dump(mode="json"),
+            (await in_flight()).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
@@ -864,7 +873,7 @@ def api_routes(
 
     async def get_sessions(request: Request) -> JSONResponse:
         return UiJson(
-            sessions().model_dump(mode="json"),
+            (await sessions()).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
@@ -911,7 +920,7 @@ def api_routes(
         ),
         Route(
             f"{API_PREFIX}/call",
-            _numbered(call, "call", "/calls/recent"),
+            _numbered(_at_once(call), "call", "/calls/recent"),
             methods=["GET"],
         ),
         Route(f"{API_PREFIX}/calls/recent", get_ended, methods=["GET"]),
@@ -932,7 +941,7 @@ _KEPT_SAMPLES = 1024
 
 def task_routes(
     tasks: FileTasks,
-    live: Callable[[], Sequence[KeptTask]] = lambda: (),
+    live: Callable[[], Awaitable[Sequence[KeptTask]]] | None = None,
     since: float = 0.0,
 ) -> list[Route]:
     """The routes for the tasks the server holds: those registered beforehand, which don't change while the server runs, and those evals registered, as they are when asked.
@@ -941,7 +950,7 @@ def task_routes(
 
     Args:
         tasks: The tasks registered beforehand.
-        live: Reads the tasks evals registered that the server holds now, in one step.
+        live: Reads the tasks evals registered that the server holds now, in one step. None where it holds none.
         since: When the server began keeping sessions, in seconds since the epoch.
     """
     evals = EvalTasks()
@@ -961,14 +970,17 @@ def task_routes(
 
     eval_pages = KeptPages()
 
-    def held() -> list[tuple[int, KeptTask]]:
+    async def kept_now() -> Sequence[KeptTask]:
+        return await live() if live is not None else ()
+
+    async def held() -> list[tuple[int, KeptTask]]:
         # the tasks evals registered, and no page kept of one that is gone
-        numbered = evals.read(live())
+        numbered = evals.read(await kept_now())
         eval_pages.keep_only({number for number, _ in numbered})
         return numbered
 
-    def eval_page(number: int) -> bytes:
-        numbered = held()
+    async def eval_page(number: int) -> bytes:
+        numbered = await held()
         found = next((task for given, task in numbered if given == number), None)
         if found is None:
             return no_task
@@ -984,7 +996,7 @@ def task_routes(
     def sample_page(number: int, place: int) -> TaskSampleDetail | None:
         return file_task_sample(tasks, number, place)
 
-    def file_sample(number: int, place: int) -> TaskSampleResponse:
+    async def file_sample(number: int, place: int) -> TaskSampleResponse:
         task = tasks.find(number)
         return TaskSampleResponse(
             since=_at(since),
@@ -999,14 +1011,17 @@ def task_routes(
         )
 
     async def get_tasks(request: Request) -> JSONResponse:
-        kept = [task for _, task in held()]
+        kept = [task for _, task in await held()]
         return UiJson(
             read_tasks(tasks, evals, kept, since, files=rows).model_dump(mode="json"),
             headers={"cache-control": "no-store"},
         )
 
+    async def eval_sample(number: int, place: int) -> TaskSampleResponse:
+        return read_eval_task_sample(evals, await kept_now(), number, place, since)
+
     def sample_route(
-        read: Callable[[int, int], TaskSampleResponse],
+        read: Callable[[int, int], Awaitable[TaskSampleResponse]],
     ) -> Callable[[Request], Awaitable[JSONResponse]]:
         async def get(request: Request) -> JSONResponse:
             params = request.query_params
@@ -1021,7 +1036,7 @@ def task_routes(
                     headers={"cache-control": "no-store"},
                 )
             return UiJson(
-                read(task, sample).model_dump(mode="json"),
+                (await read(task, sample)).model_dump(mode="json"),
                 headers={"cache-control": "no-store"},
             )
 
@@ -1031,7 +1046,7 @@ def task_routes(
         Route(f"{API_PREFIX}/tasks", get_tasks, methods=["GET"]),
         Route(
             f"{API_PREFIX}/task",
-            _numbered(page, "task", "/tasks"),
+            _numbered(_at_once(page), "task", "/tasks"),
             methods=["GET"],
         ),
         Route(f"{API_PREFIX}/task/sample", sample_route(file_sample), methods=["GET"]),
@@ -1042,11 +1057,7 @@ def task_routes(
         ),
         Route(
             f"{API_PREFIX}/eval-task/sample",
-            sample_route(
-                lambda number, place: read_eval_task_sample(
-                    evals, live(), number, place, since
-                )
-            ),
+            sample_route(eval_sample),
             methods=["GET"],
         ),
     ]

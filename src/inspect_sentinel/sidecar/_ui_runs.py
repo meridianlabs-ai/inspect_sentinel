@@ -88,11 +88,11 @@ class SeenSample:
 class SessionTotals(Protocol):
     """Where each call is counted under its session, as `SeenSamples` is told of it."""
 
-    def registered(self, eval_id: str, task: str) -> None:
+    async def registered(self, eval_id: str, task: str) -> None:
         """Keep the session of an eval that registered a task."""
         ...
 
-    def ended(
+    async def ended(
         self,
         run: str | None,
         sample: InspectSample | None,
@@ -158,7 +158,7 @@ class SeenSamples:
         """How many rows have been made since keeping began, those no longer held among them. A sample that made way and then had another call is counted again."""
         return self._total
 
-    def registered(self, eval_id: str, task: str) -> None:
+    async def registered(self, eval_id: str, task: str) -> None:
         """Keep the session of an eval that registered a task, where sessions are kept.
 
         Args:
@@ -166,10 +166,10 @@ class SeenSamples:
             task: The task's name.
         """
         if self._sessions is not None:
-            self._sessions.registered(eval_id, task)
+            await self._sessions.registered(eval_id, task)
             self._drop_taken(self._sessions)
 
-    def ended(
+    async def ended(
         self,
         run: str | None,
         sample: InspectSample | None,
@@ -196,7 +196,7 @@ class SeenSamples:
         kept = self._kept.get(key) if key is not None else None
         session: int | None = None
         if self._sessions is not None:
-            session = self._sessions.ended(
+            session = await self._sessions.ended(
                 run, sample, mark, new_sample=key is not None and kept is None
             )
             # the call's own session is the newest, and never the one taken
