@@ -340,7 +340,7 @@ def read_tasks_folder(folder: str | Path) -> dict[str, FileTask]:
         for name, task in read_tasks_file(file).items():
             if name in tasks:
                 raise ValueError(
-                    f"{file}: the task {name!r} is named in {found[name].name} too. A request names only a task's name, so two tasks can't share one."
+                    f"{file}: the task {name!r} is also defined in {found[name].name}. A request identifies a task only by its name, so two tasks can't share one."
                 )
             tasks[name] = task
             found[name] = file
@@ -481,7 +481,7 @@ def read_tasks_file(path: str | Path) -> dict[str, FileTask]:
     for task in given.tasks:
         if task.task in tasks:
             raise ValueError(
-                f"{path}: the task {task.task!r} is named twice. A request names only a task's name, so two tasks can't share one."
+                f"{path}: the task {task.task!r} is defined twice. A request identifies a task only by its name, so two tasks can't share one."
             )
         task.read_from(path)
         tasks[task.task] = task

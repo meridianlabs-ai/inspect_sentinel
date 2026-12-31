@@ -863,7 +863,7 @@ async def test_a_request_that_holds_no_issued_id_passes_as_it_came() -> None:
 
 @pytest.mark.anyio
 async def test_a_gemini_request_without_its_format_is_not_judged() -> None:
-    with pytest.raises(UnreadableError, match="names its format"):
+    with pytest.raises(UnreadableError, match="gives its `format`"):
         await Handler(noting_calls([])).request(replace(_request(), format=None))
 
 
@@ -1106,7 +1106,7 @@ async def test_a_response_that_names_no_call_the_request_holds_is_left_unmatched
     # log says so, whatever the results judged decide
     assert (answer == Pass()) != matched
     assert any(
-        "2 Gemini function response(s) that name no call before them"
+        "2 Gemini function response(s) that match no earlier call"
         in record.getMessage()
         for record in caplog.records
     )
@@ -1889,7 +1889,7 @@ async def test_a_clipped_video_is_unreadable(level: str) -> None:
 
 @pytest.mark.anyio
 async def test_a_request_that_names_content_the_provider_keeps_is_unreadable() -> None:
-    with pytest.raises(UnreadableError, match="provider keeps"):
+    with pytest.raises(UnreadableError, match="stored by the provider"):
         await read_request(
             "google",
             json.dumps({"contents": [_ASKED], "cachedContent": "c/1"}).encode(),
@@ -1984,7 +1984,7 @@ def _chunks(*chunks: dict[str, Any]) -> bytes:
             ),
             "streamed arguments",
         ),
-        (_streamed({"text": "Hello"}) + _streamed({"text": "again"}), "goes on"),
+        (_streamed({"text": "Hello"}) + _streamed({"text": "again"}), "continues"),
     ],
     ids=["comment", "error", "unfinished", "partial arguments", "after its end"],
 )

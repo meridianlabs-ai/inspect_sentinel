@@ -117,7 +117,7 @@ class MonitorFailedError(RuntimeError):
             for f in failed
         )
         super().__init__(
-            f"Cannot read the observations, since {len(failed)} monitor(s) failed: {listed}. A protocol that decides without failed monitors checks `observations.failed` and reads `observations.succeeded`."
+            f"Cannot read the observations, since {len(failed)} monitor(s) failed: {listed}. To decide without the failed monitors, check `observations.failed` and read `observations.succeeded`."
         )
         self.failed = tuple(failed)
         self.__cause__ = failed[0].error

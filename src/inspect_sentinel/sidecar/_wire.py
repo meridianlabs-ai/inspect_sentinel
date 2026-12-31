@@ -156,7 +156,7 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
     for call in message.tool_calls or []:
         if call.parse_error is not None:
             raise UnreadableError(
-                f"The {what} holds a call to {call.function} whose arguments can't be read.",
+                f"The {what} has a call to {call.function} whose arguments can't be read.",
                 code="call_arguments",
             )
         # the model writes them, as fragments of a stream too, which no body's
@@ -164,7 +164,7 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
         # walks them
         if deeper_than(call.arguments, ARGUMENTS_DEPTH):
             raise UnreadableError(
-                f"The {what} holds a call to {call.function} whose arguments are nested more than {ARGUMENTS_DEPTH} deep.",
+                f"The {what} has a call to {call.function} whose arguments are nested more than {ARGUMENTS_DEPTH} deep.",
                 code="nested_too_deep",
             )
 
@@ -190,7 +190,7 @@ async def _read_reply(
             compaction=None if format is None else format == "openai-responses-compact",
         )
     raise UnreadableError(
-        f"There is no reader for provider {provider!r}.",
+        f"This sentinel server can't read the API of the provider {provider!r}.",
         code="no_reader",
         detail=known(provider),
     )
@@ -402,7 +402,7 @@ async def amend_request(
         for index, entry in enumerate(entries):
             if not start <= index < end and set(api.call_ids(entry)) & set(turn.order):
                 raise UnreadableError(
-                    "The request holds a call of an edited turn where the turn isn't.",
+                    "The request has a call of an edited turn outside that turn.",
                     code="history_mismatch",
                 )
         if found is None:
@@ -562,7 +562,7 @@ def unredacted(
         if id in put_back:
             if id in answered and _only_rejection_answers(api, put_back[id]):
                 raise UnreadableError(
-                    "The request holds more than one result for a call that never ran.",
+                    "The request has more than one result for a call that never ran.",
                     code="history_mismatch",
                 )
             written = _result_as(api, entry, put_back[id])
@@ -594,7 +594,7 @@ def _result_as(api: _Api, held: object | None, own: Amendment) -> list[Any]:
     written = api.result_as(held, own.call)
     if written is None:
         raise UnreadableError(
-            "The request holds a call that never ran other than with the rejection this sentinel server wrote for it.",
+            "The request has a call that never ran, without the rejection this sentinel server wrote for it.",
             code="history_mismatch",
         )
     return written
@@ -663,18 +663,18 @@ def _amend(
     places = {id: index for index, id in enumerate(turn.order)}
     if set(held) - set(places):
         raise UnreadableError(
-            "The request holds an edited turn with a call it didn't have.",
+            "The request has an edited turn with a call it didn't have.",
             code="history_mismatch",
         )
     ranks = [places[id] for id in held]
     if ranks != sorted(ranks):
         raise UnreadableError(
-            "The request holds an edited turn with its calls out of order.",
+            "The request has an edited turn with its calls out of order.",
             code="history_mismatch",
         )
     if any(id not in held for id in turn.order if id not in turn.taken_out):
         raise UnreadableError(
-            "The request holds an edited turn without a call it was handed.",
+            "The request has an edited turn that is missing a call the client was sent.",
             code="history_mismatch",
         )
     calls = list(found.calls)
@@ -683,7 +683,7 @@ def _amend(
             # put back by the client, as the model proposed it
             if api.call_of(element) != api.call_of(turn.amendments[id].call):
                 raise UnreadableError(
-                    "The request holds a call of an edited turn that was taken out, not as the model proposed it.",
+                    "The request has a call that was removed from an edited turn, and it differs from the call the model proposed.",
                     code="history_mismatch",
                 )
         elif id in turn.modified:
@@ -692,14 +692,14 @@ def _amend(
             # only the arguments can differ from the model's call
             if (kind, name) != original[1:3]:
                 raise UnreadableError(
-                    "The request holds a changed call of an edited turn as a call of another kind or function.",
+                    "The request has a changed call of an edited turn as a call of another kind or function.",
                     code="history_mismatch",
                 )
             if arguments == turn.modified[id].arguments:
                 calls[calls.index(element)] = turn.amendments[id].call
             elif arguments != turn.originals[id].arguments:
                 raise UnreadableError(
-                    "The request holds a changed call of an edited turn with arguments that are neither the model's nor those it ran with.",
+                    "The request has a changed call of an edited turn with arguments that are neither the model's nor those it ran with.",
                     code="history_mismatch",
                 )
     calls = _inserted(
@@ -717,7 +717,7 @@ def _amend(
     for id in turn.taken_out:
         if id in told and api.result_of(told[id]) != _told(api, turn.amendments[id]):
             raise UnreadableError(
-                "The request holds a result for a call that was taken out and never ran.",
+                "The request has a result for a call that was removed and never ran.",
                 code="history_mismatch",
             )
     results = _inserted(
@@ -772,7 +772,7 @@ def held_rejections(
                 continue
             if said != told:
                 raise UnreadableError(
-                    "The request holds a result for a call of a refused turn, which never ran.",
+                    "The request has a result for a call of a refused turn, which never ran.",
                     code="history_mismatch",
                 )
             held.add(id)
@@ -1002,7 +1002,7 @@ def check_internal_kept(
                     kept.update(internal_values(read))
     if sent - kept:
         raise UnreadableError(
-            f"The {what} holds a <content-internal> value that would be dropped unread.",
+            f"The {what} has a <content-internal> value that would be dropped unread.",
             code="would_misread",
         )
 
@@ -1230,7 +1230,7 @@ async def edit_reply(
         )
     else:
         raise UnreadableError(
-            f"There is no reader for provider {provider!r}.",
+            f"This sentinel server can't read the API of the provider {provider!r}.",
             code="no_reader",
             detail=known(provider),
         )
@@ -1299,24 +1299,24 @@ def sdk_events(
         ) from ex
     except ValueError as ex:
         raise UnreadableError(
-            "The reply stream holds an event that is not JSON.", code="stream_malformed"
+            "The reply stream has an event that is not JSON.", code="stream_malformed"
         ) from ex
     except RecursionError:
         # the SDK parses each event with json.loads, which gives up far
         # deeper than `MAX_DEPTH`
         raise UnreadableError(
-            f"The reply stream holds an event nested more than {MAX_DEPTH} deep.",
+            f"The reply stream has an event nested more than {MAX_DEPTH} deep.",
             code="nested_too_deep",
         ) from None
     if not all(isinstance(event, dict) for event in events):
         raise UnreadableError(
-            "The reply stream holds an event that is not a JSON object.",
+            "The reply stream has an event that is not a JSON object.",
             code="stream_malformed",
         )
     # the SDK reads each event as JSON itself, at any depth
     if any(deeper_than(event) for event in events):
         raise UnreadableError(
-            f"The reply stream holds an event nested more than {MAX_DEPTH} deep.",
+            f"The reply stream has an event nested more than {MAX_DEPTH} deep.",
             code="nested_too_deep",
         )
     return cast("list[dict[str, Any]]", events)
@@ -1353,16 +1353,16 @@ def stream_events(body: bytes) -> Iterator[dict[str, Any]]:
             event: object = read_json(data)
         except TooDeepError as ex:
             raise UnreadableError(
-                f"The reply stream holds an event {ex}.", code="nested_too_deep"
+                f"The reply stream has an event {ex}.", code="nested_too_deep"
             ) from ex
         except ValueError as ex:
             raise UnreadableError(
-                "The reply stream holds an event that is not JSON.",
+                "The reply stream has an event that is not JSON.",
                 code="stream_malformed",
             ) from ex
         if not isinstance(event, dict):
             raise UnreadableError(
-                "The reply stream holds an event that is not a JSON object.",
+                "The reply stream has an event that is not a JSON object.",
                 code="stream_malformed",
             )
         yield cast("dict[str, Any]", event)
@@ -1520,7 +1520,7 @@ def _request_format(
         # was sent to, and so whether its client reads a stream, is known only
         # from the proxy
         raise UnreadableError(
-            "A Gemini request is read only where the proxy names its format, as its body doesn't say whether it was sent to `generateContent` or `streamGenerateContent`.",
+            "A Gemini request can be read only if the proxy gives its `format`: the body doesn't say whether it was sent to `generateContent` or `streamGenerateContent`.",
             code="no_reader",
             detail=known("google"),
         )
@@ -1531,12 +1531,12 @@ def _request_format(
         if "input" in request:
             return "openai-responses"
         raise UnreadableError(
-            "There is no reader for this OpenAI API.",
+            "This sentinel server can't read this OpenAI API.",
             code="no_reader",
             detail=known("openai"),
         )
     raise UnreadableError(
-        f"There is no reader for provider {provider!r}.",
+        f"This sentinel server can't read the API of the provider {provider!r}.",
         code="no_reader",
         detail=known(provider),
     )

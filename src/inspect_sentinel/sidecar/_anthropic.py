@@ -103,7 +103,7 @@ async def read_reply(content_type: str, body: bytes) -> ModelOutput:
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
         raise UnreadableError(
-            "The reply holds content that can't be read.", code="unparseable"
+            "The reply has content that can't be read.", code="unparseable"
         ) from ex
     check_internal_kept(texts, [output.message] if output.choices else [], "reply")
     return output
@@ -141,7 +141,7 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
         raise UnreadableError(
-            "The request holds a message that can't be read.", code="unparseable"
+            "The request has a message that can't be read.", code="unparseable"
         ) from ex
     check_internal_kept(texts, read, "request")
     _check_only_references(read, references)
@@ -228,7 +228,7 @@ def _changed(block: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
         or of not in _CHANGES[kind]
     ):
         raise UnreadableError(
-            f"The request holds a {kind} of a kind that would not be read: {of!r}.",
+            f"The request has a {kind} of a kind this sentinel server doesn't read: {of!r}.",
             code="content_kind",
             detail=known(of),
         )
@@ -237,14 +237,14 @@ def _changed(block: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
         definition: object = tool.get("definition")
         if not isinstance(definition, dict):
             raise UnreadableError(
-                f"The request holds a {kind} whose definition is not an object.",
+                f"The request has a {kind} whose definition is not an object.",
                 code="malformed",
             )
         return None, cast("dict[str, Any]", definition)
     name: object = tool.get("name")
     if not isinstance(name, str):
         raise UnreadableError(
-            f"The request holds a {kind} that names no tool.", code="malformed"
+            f"The request has a {kind} that names no tool.", code="malformed"
         )
     return name, None
 
@@ -318,7 +318,7 @@ def _result_block(block: object) -> object:
         reference = _unmarked(found)
         if not isinstance(reference.get("tool_name"), str):
             raise UnreadableError(
-                "The request holds a tool reference that names no tool.",
+                "The request has a tool reference that names no tool.",
                 code="malformed",
             )
         # A `<` is written as JSON's escape for it, so that the converter
@@ -330,13 +330,13 @@ def _result_block(block: object) -> object:
         except UnicodeEncodeError:
             # half of a surrogate pair, which no later step could write
             raise UnreadableError(
-                "The request holds a tool reference with text that is not Unicode.",
+                "The request has a tool reference with text that is not Unicode.",
                 code="malformed",
             ) from None
         return {"type": "text", "text": text}
     if not isinstance(kind, str) or kind not in _RESULT_BLOCKS:
         raise UnreadableError(
-            f"The request holds a tool result with content of a kind that can't be read: {kind!r}.",
+            f"The request has a tool result with content of a kind that can't be read: {kind!r}.",
             code="content_kind",
             detail=known(kind),
         )
@@ -384,7 +384,7 @@ def _check_only_references(read: Sequence[ChatMessage], references: int) -> None
         )
     if found != references:
         raise UnreadableError(
-            "The request holds tool result text that would be read as a tool reference.",
+            "The request has tool result text that would be mistaken for a tool reference.",
             code="would_misread",
         )
 
@@ -486,7 +486,7 @@ def _edit_stream(events: list[StreamEvent], edits: Edits) -> bytes:
             cast("dict[str, Any]", data.get("message") or {}).get("content")
         ):
             raise UnreadableError(
-                "The reply stream holds content in its message_start, which this sentinel server can't change.",
+                "The reply stream has content in its message_start, which this sentinel server can't change.",
                 code="edit_failed",
             )
         if data.get("type") != "content_block_start":
@@ -709,7 +709,7 @@ def _check_blocks(content: object, what: str) -> None:
         kind = _kind(block)
         if kind not in _BLOCKS:
             raise UnreadableError(
-                f"The {what} holds content of a kind that can't be read: {kind!r}.",
+                f"The {what} has content of a kind that can't be read: {kind!r}.",
                 code="content_kind",
                 detail=known(kind),
             )
@@ -724,7 +724,7 @@ def _check_blocks(content: object, what: str) -> None:
         )
         if deeper_than(given, ARGUMENTS_DEPTH):
             raise UnreadableError(
-                f"The {what} holds a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep.",
+                f"The {what} has a {kind} whose input is nested more than {ARGUMENTS_DEPTH} deep.",
                 code="nested_too_deep",
             )
         # A compaction block's tool changes stand in for the system messages
@@ -738,7 +738,7 @@ def _check_blocks(content: object, what: str) -> None:
         )
         if kind == "compaction" and changes:
             raise UnreadableError(
-                f"The {what} holds a compaction with tool changes, which would not be read.",
+                f"The {what} has a compaction with tool changes, which this sentinel server doesn't read.",
                 code="would_misread",
                 detail=known("compaction"),
             )
@@ -792,7 +792,7 @@ def _check_system(system: object, *, changes: bool = False) -> None:
         return
     if not isinstance(system, list):
         raise UnreadableError(
-            "The request holds system content that is neither a string nor a list of blocks, which would not be read.",
+            "The request has system content that is neither a string nor a list of blocks, which this sentinel server doesn't read.",
             code="malformed",
         )
     for block in cast("list[object]", system):
@@ -802,7 +802,7 @@ def _check_system(system: object, *, changes: bool = False) -> None:
             continue
         if kind != "text":
             raise UnreadableError(
-                f"The request holds system content of a kind that would not be read: {kind!r}.",
+                f"The request has system content of a kind this sentinel server doesn't read: {kind!r}.",
                 code="system_content_kind",
                 detail=known(kind),
             )
@@ -813,7 +813,7 @@ def _check_system(system: object, *, changes: bool = False) -> None:
         )
         if not isinstance(text, str):
             raise UnreadableError(
-                "The request holds a system text block whose text is not a string.",
+                "The request has a system text block whose text is not a string.",
                 code="malformed",
             )
         if changes:
@@ -841,7 +841,7 @@ def _check_not_a_change(text: str) -> None:
         # not a change this server reads, so no change is read as this text
         return
     raise UnreadableError(
-        "The request holds system text that would be read as a tool change.",
+        "The request has system text that would be mistaken for a tool change.",
         code="would_misread",
     )
 
@@ -864,7 +864,7 @@ def _check_documents(content: object) -> None:
             continue
         if block.get("title") or block.get("context"):
             raise UnreadableError(
-                "The request holds a document with a title or context, which would not be read.",
+                "The request has a document with a title or context, which this sentinel server doesn't read.",
                 code="would_misread",
                 detail=known("document"),
             )
@@ -874,7 +874,7 @@ def _check_documents(content: object) -> None:
         parts = cast("dict[str, Any]", source).get("content")
         if isinstance(parts, list) and len(cast("list[object]", parts)) > 1:
             raise UnreadableError(
-                "The request holds a document of more than one block, of which only the first would be read.",
+                "The request has a document of more than one block, of which only the first would be read.",
                 code="would_misread",
                 detail=known("document"),
             )
@@ -939,14 +939,14 @@ def _stream(body: bytes) -> object:
             )
         if stopped:
             raise UnreadableError(
-                "The reply stream goes on after its message stopped.",
+                "The reply stream continues after its message ended.",
                 code="stream_malformed",
             )
         if str(kind).startswith("content_block_"):
             index = event.get("index")
             if index in done:
                 raise UnreadableError(
-                    "The reply stream changes a block after it stopped.",
+                    "The reply stream changes a block after the block ended.",
                     code="stream_malformed",
                 )
             # blocks are numbered in order from 0, and the SDK finds a block by
@@ -980,13 +980,13 @@ def _stream(body: bytes) -> object:
                 # changes given here would reach the client unread
                 if summary.get("tool_changes"):
                     raise UnreadableError(
-                        "The reply stream holds a compaction with tool changes, which would not be read.",
+                        "The reply stream has a compaction with tool changes, which this sentinel server doesn't read.",
                         code="would_misread",
                         detail=known("compaction"),
                     )
             elif delta_kind not in _DELTAS:
                 raise UnreadableError(
-                    f"The reply stream holds content of a kind that can't be read: {delta_kind!r}.",
+                    f"The reply stream has content of a kind that can't be read: {delta_kind!r}.",
                     code="content_kind",
                     detail=known(delta_kind),
                 )

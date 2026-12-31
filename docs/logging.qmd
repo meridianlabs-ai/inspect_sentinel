@@ -254,7 +254,7 @@ The error the server answers the call with has the same code and detail in its m
 | `unsupported_feature` | The request uses a feature of the API the server doesn't read, as a legacy field. | The feature |
 | `tool_unreadable` | The request offers a tool the server can't read. | The kind of tool |
 | `provider_kept_content` | The request names content the provider keeps, which the server is not shown. |  |
-| `multiple_choices` | The reply holds more than one choice or candidate. |  |
+| `multiple_choices` | The reply has more than one choice or candidate. |  |
 | `call_arguments` | A tool call's arguments can't be read. |  |
 | `inspect_header` | The request's Inspect header can't be read, or came without its request id. |  |
 | `history_mismatch` | The request's conversation doesn't hold together, or doesn't match what the server did to an earlier turn of it. |  |

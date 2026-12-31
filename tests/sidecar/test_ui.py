@@ -1165,7 +1165,7 @@ def test_ui_port_equal_to_another_port_is_refused(
     ports = {"port": 8900, "eval_port": 8901, "health_port": 8902}
     ports[other] = 8910
 
-    with pytest.raises(ValueError, match=f"--ui-port and {option} are both 8910"):
+    with pytest.raises(ValueError, match=f"--ui-port and {option} can't both be 8910"):
         apps(
             Handler(weather_rule()),
             port=ports["port"],

@@ -173,21 +173,21 @@ def judge_model_settings(
         accepted = ", ".join(JUDGE_MODEL_SETTINGS)
         if name not in GenerateConfig.model_fields:
             raise ValueError(
-                f"{where}: {name!r} is not a setting of a model's calls. The sentinel server takes {accepted}."
+                f"{where}: {name!r} is not a setting of a model's calls. The sentinel server accepts {accepted}."
             )
         why = _NOT_AN_OPERATORS.get(
             name,
             "a setting that changes what a judge model generates changes what a monitor decides, so it belongs in the monitor's code, where it is versioned and logged",
         )
         raise ValueError(
-            f"{where}: the sentinel server doesn't take {name!r} for a judge model: {why}. It takes {accepted}."
+            f"{where}: the sentinel server doesn't accept {name!r} for a judge model: {why}. It accepts {accepted}."
         )
     if isinstance(settings, GenerateConfig):
         return settings
     try:
         return GenerateConfig(**given)
     except ValidationError as ex:
-        raise ValueError(f"{where} doesn't fit: {ex}") from None
+        raise ValueError(f"{where} is not valid: {ex}") from None
 
 
 def model_role_option(role: str) -> tuple[str, str, bool] | None:
@@ -321,7 +321,7 @@ class SidecarHost:
             pool = self._pools.setdefault(key, (connections, name))
             if pool[0] != connections:
                 raise ValueError(
-                    f"The model roles {pool[1]!r} and {name!r} share a connection pool, as their provider has it, and set its connections differently. A pool has one setting: give both roles the same adaptive_connections or max_connections, or set it once in generate_config."
+                    f"The model roles {pool[1]!r} and {name!r} share their provider's connection pool, but set its connections differently. A pool has one setting: give both roles the same adaptive_connections or max_connections, or set it once in generate_config."
                 )
             number = self._pool_numbers.setdefault(key, len(self._pool_numbers) + 1)
             self._roles[name] = _Role(

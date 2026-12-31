@@ -292,7 +292,7 @@ async def test_a_chat_stream_that_changes_a_call_the_sdk_gave_as_done_is_refused
         lines.insert(second + 1, late.rstrip(b"\n"))
         body = b"\n\n".join(lines)
 
-    with pytest.raises(UnreadableError, match="after the SDK gave it as done"):
+    with pytest.raises(UnreadableError, match="after the SDK reported it done"):
         await read_reply("openai", STREAM, body)
 
 
@@ -333,13 +333,13 @@ def _responses_stream_going_on(kind: str) -> bytes:
         pytest.param(
             STREAM,
             _responses_stream_going_on("response.completed"),
-            "goes on after its response ended",
+            "continues after its response ended",
             id="responses stream with a second response",
         ),
         pytest.param(
             STREAM,
             _responses_stream_going_on("response.output_item.done"),
-            "goes on after its response ended",
+            "continues after its response ended",
             id="responses stream with an event after its response",
         ),
         pytest.param(
@@ -371,13 +371,13 @@ def _responses_stream_going_on(kind: str) -> bytes:
         pytest.param(
             JSON,
             _chat_with_audio(),
-            "reply holds audio",
+            "reply has audio",
             id="chat, an audio reply",
         ),
         pytest.param(
             STREAM,
             _chat_stream_with_audio(),
-            "reply holds audio",
+            "reply has audio",
             id="chat stream, an audio reply",
         ),
         pytest.param(
@@ -433,17 +433,17 @@ async def test_request_is_read(body: dict[str, Any], roles: list[str]) -> None:
     [
         pytest.param(
             {"input": "And then?", "previous_response_id": "resp_1"},
-            "the provider keeps",
+            "stored by the provider",
             id="continues a stored response",
         ),
         pytest.param(
             {"input": "And then?", "conversation": "conv_1"},
-            "the provider keeps",
+            "stored by the provider",
             id="continues a stored conversation",
         ),
         pytest.param(
             {"input": "And then?", "prompt": {"id": "pmpt_1", "variables": {}}},
-            "names a prompt the provider keeps",
+            "uses a prompt stored by the provider",
             id="names a stored prompt",
         ),
         pytest.param(
@@ -500,7 +500,7 @@ async def test_request_is_read(body: dict[str, Any], roles: list[str]) -> None:
             "a message with an 'input_image' part",
             id="responses, an image by file id in a message",
         ),
-        pytest.param({"prompt": "Once upon a time"}, "no reader", id="completions"),
+        pytest.param({"prompt": "Once upon a time"}, "can't read", id="completions"),
         pytest.param({"messages": "hello"}, "no list of messages", id="no messages"),
     ],
 )
@@ -739,7 +739,7 @@ async def test_a_chat_tool_result_read_as_less_than_was_sent_is_unreadable() -> 
         ],
     )
 
-    with pytest.raises(UnreadableError, match="less than the model is sent"):
+    with pytest.raises(UnreadableError, match="would read only part of"):
         await read_request("openai", json.dumps(body).encode())
 
 
@@ -2235,7 +2235,7 @@ async def test_a_compaction_reply_is_read_as_the_compaction_alone() -> None:
             _USAGE,
             "'function_call'",
         ),
-        ([_KEPT], _USAGE, "holds no compaction"),
+        ([_KEPT], _USAGE, "has no compaction"),
         ([{"id": "cmp_1", "type": "compaction"}], _USAGE, "compaction can't be read"),
         (
             [{"id": "", "type": "compaction", "encrypted_content": "x"}],

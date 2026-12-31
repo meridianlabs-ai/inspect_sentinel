@@ -371,7 +371,7 @@ def serve_command(
     ):
         # as the handler would refuse, said before anything is loaded
         raise click.UsageError(
-            "--record-log-fallback fail_closed needs --stream-release whole: text released early has gone out before its entries are written.",
+            "--record-log-fallback fail_closed needs --stream-release whole: text released early is sent before its entries are written.",
             ctx,
         )
     if run_header is not None:
@@ -591,7 +591,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     content = cast("dict[str, Any]", content)
     if "sentinel" not in content or not set(content) <= _KEYS:
         raise ValueError(
-            f"{config}: a configuration file holds `sentinel`, and may hold `server` and `tasks`, and nothing else."
+            f"{config}: a configuration file must have `sentinel`, may have `server` and `tasks`, and can have nothing else."
         )
     try:
         settings = ServerSettings.model_validate(content.get("server") or {})
@@ -603,7 +603,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
             for error in ex.errors(include_input=False, include_url=False)
         )
         raise ValueError(
-            f"{config}: the server stanza doesn't fit: {problems}"
+            f"{config}: the server stanza is not valid: {problems}"
         ) from None
     if {"run_header", "agent_session_header"} <= settings.model_fields_set:
         raise ValueError(
@@ -619,7 +619,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
         )
     if {"eval_results", "withhold_results"} <= settings.model_fields_set:
         raise ValueError(
-            f"{config}: `eval_results` is the deprecated name of `withhold_results`, the other way round: give only `withhold_results`."
+            f"{config}: `eval_results` is the deprecated name of `withhold_results`, with the opposite meaning: give only `withhold_results`."
         )
     key = "tasks"
     if "tasks_folder" in content:
@@ -638,7 +638,7 @@ def read_configuration(config: str) -> tuple[Any, ServerSettings | None, str | N
     # old name reads it as no folder, as it did before it was deprecated
     empty_old_key = key == "tasks_folder" and folder is None
     if key in content and not isinstance(folder, str) and not empty_old_key:
-        raise ValueError(f"{config}: `{key}` is a folder's path.")
+        raise ValueError(f"{config}: `{key}` must be a folder's path.")
     return content["sentinel"], settings, folder
 
 
@@ -710,16 +710,16 @@ def handler_from_options(
         read = parse_config_file(generate_config)
         if not isinstance(read, dict):
             raise ValueError(
-                f"{generate_config}: a generate config file holds a mapping of settings."
+                f"{generate_config}: a generate config file must be a mapping of settings."
             )
         generate_config = cast("dict[str, Any]", read)
     built = sentinel_from_config(sentinel)
     eval_only = sorted(eval_only_names(built))
     if eval_only:
         raise ValueError(
-            f"The sentinel holds {', '.join(eval_only)}, declared `portable=False`, which runs only in an eval's process. "
-            "No sample runs in a sentinel server, so what it reaches for there, such as `sandbox()`, `store()` or `transcript()`, isn't the eval's. "
-            "Take it out of this server's sentinel, or make it portable."
+            f"The sentinel includes {', '.join(eval_only)}, declared `portable=False`, which can run only in an eval's process. "
+            "A sentinel server runs no samples, so calls such as `sandbox()`, `store()` or `transcript()` wouldn't reach the eval's. "
+            "Remove it from this server's sentinel, or make it portable."
         )
     return Handler(
         built,
@@ -774,7 +774,7 @@ def _model_role(role: str) -> tuple[str, str | ModelConfig]:
     named = settings.pop("model", None)
     if not isinstance(named, str) or not named:
         raise ValueError(
-            f"--model-role {name}: a mapping names the role's model, as in {{model: MODEL}}."
+            f"--model-role {name}: a mapping must name the role's model, as in {{model: MODEL}}."
         )
     return name, ModelConfig(
         model=named,
@@ -895,7 +895,7 @@ def apps(
     token = os.environ.get(TOKEN_VARIABLE, "")
     if not token:
         raise ValueError(
-            f"The endpoint for evals has a port of its own, and needs a token of its own in {TOKEN_VARIABLE}."
+            f"The endpoint for evals is on its own port, so it needs its own token in {TOKEN_VARIABLE}."
         )
     evals = eval_routes(
         handler,
@@ -936,7 +936,7 @@ def _ui_listener(
     for option, other in others.items():
         # port 0 is the system's choice of a free port, so no two clash
         if other == ui_port and ui_port != 0:
-            raise ValueError(f"--ui-port and {option} are both {ui_port}.")
+            raise ValueError(f"--ui-port and {option} can't both be {ui_port}.")
     if not ui_host:
         raise ValueError(
             "--ui-host is empty: give the address the health UI listens on."
@@ -1030,7 +1030,7 @@ def serve(
         # entries it made, its record log's start among them
         tls = read_tls(tls_cert, tls_key, tls_client_ca, tls_post_quantum)
         if ui_port is not None and ui_port != 0 and ui_port == envoy_port:
-            raise ValueError(f"--ui-port and --envoy-port are both {ui_port}.")
+            raise ValueError(f"--ui-port and --envoy-port can't both be {ui_port}.")
         given = started_with if started_with is not None else StartedWith()
         # known here, and not to the listeners
         known = {
@@ -1249,7 +1249,7 @@ def _envoy_shim(
         if tls is not None and tls.post_quantum == "required":
             log.warning(
                 "The Envoy shim can't refuse traditional key exchange itself, as gRPC can't restrict it: "
-                "it takes what a client with a certificate from --tls-client-ca offers, so give one only to Envoy, "
+                "it accepts whatever key exchange a client with a certificate from --tls-client-ca offers, so give such a certificate only to Envoy, "
                 "and write Envoy's configuration with --post-quantum required."
             )
         return shim.server

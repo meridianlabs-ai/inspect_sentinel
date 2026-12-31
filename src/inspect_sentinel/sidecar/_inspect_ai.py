@@ -517,7 +517,7 @@ def google_offered(
         # set, `responseSchema` must be left out. So nothing says which of
         # them a request that sets both is answered by.
         raise UnreadableError(
-            "The request gives both `responseSchema` and `responseJsonSchema`, of which Gemini takes one.",
+            "The request gives both `responseSchema` and `responseJsonSchema`, and Gemini accepts only one.",
             code="duplicate_field",
             detail=known("responseSchema"),
         )

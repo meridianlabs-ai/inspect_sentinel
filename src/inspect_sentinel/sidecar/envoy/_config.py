@@ -193,23 +193,27 @@ def envoy_config(
     """
     if not 0 < message_timeout <= MESSAGE_TIMEOUT:
         raise ValueError(
-            f"Envoy waits at most {MESSAGE_TIMEOUT:g} seconds for a message, not {message_timeout:g}."
+            f"message_timeout must be above 0 and at most {MESSAGE_TIMEOUT:g} seconds, not {message_timeout:g}."
         )
     if (sidecar_client_cert is None) != (sidecar_client_key is None):
-        raise ValueError("Envoy's client certificate is given with its key.")
+        raise ValueError(
+            "Envoy's client certificate and its key must be given together."
+        )
     if sidecar_ca is None and (sidecar_client_cert is not None or sidecar_name):
         raise ValueError(
             "A client certificate, or the name that the sentinel server's certificate carries, needs the CA that the sentinel server's certificate is checked against."
         )
     if (listener_cert is None) != (listener_key is None):
-        raise ValueError("The listener's certificate is given with its key.")
+        raise ValueError(
+            "The listener's certificate and its key must be given together."
+        )
     if listener_client_ca is not None and listener_cert is None:
         raise ValueError(
             "Requiring a client certificate of an agent needs the listener's own certificate."
         )
     if post_quantum not in ("preferred", "required"):
         raise ValueError(
-            f"post_quantum is preferred or required, not {post_quantum!r}."
+            f"post_quantum must be 'preferred' or 'required', not {post_quantum!r}."
         )
     providers = {
         name: _Provider(name, url)
@@ -423,7 +427,7 @@ class _Provider:
             raise ValueError(f"{name}: {url!r} is not an http or https URL.")
         if parts.path not in ("", "/"):
             raise ValueError(
-                f"{name}: {url!r} has a path, and a provider is reached at its root."
+                f"{name}: {url!r} has a path. Give the provider's root URL, without a path."
             )
         self.name = name
         self.host = parts.hostname

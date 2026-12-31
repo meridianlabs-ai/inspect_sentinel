@@ -195,11 +195,11 @@ def _entries(
                 kept = read.setdefault(key, entry)
                 if kept != entry:
                     unreadable.append(
-                        f"entry {key[1]} of the record log {key[0]} differs from one read before"
+                        f"entry {key[1]} of the record log {key[0]} differs from an earlier copy of the same entry"
                     )
         if unreadable:
             logger.warning(
-                "%d lines of %s name a record log and weren't read, as %s.",
+                "%d lines of %s look like record log entries but were skipped: %s.",
                 len(unreadable),
                 path,
                 unreadable[0],
@@ -218,7 +218,7 @@ def _entry_shaped(line: str) -> dict[str, Any] | str | None:
         parsed: Any = json.loads(line)
     except (ValueError, RecursionError):
         # RecursionError: a line nested deeper than the decoder goes
-        return "a line isn't whole JSON" if begun.startswith(_BEGINS) else None
+        return "a line isn't complete JSON" if begun.startswith(_BEGINS) else None
     if not isinstance(parsed, dict) or "record_log" not in parsed:
         return None
     return cast("dict[str, Any]", parsed)
@@ -312,13 +312,13 @@ def _optional(
 def _problem(entry: dict[str, Any]) -> str | None:
     # why an entry can't be read, or None if it can
     if not _is_text(entry.get("record_log")) or not entry["record_log"]:
-        return "one has no log id"
+        return "an entry has no log id"
     version = entry.get("version")
     if not _is_whole(version) or version not in _VERSIONS:
-        return f"one is of version {version!r}, which this reader doesn't read"
+        return f"an entry is version {version!r}, which this reader doesn't support"
     sequence = entry.get("sequence")
     if not _is_whole(sequence) or cast("int", sequence) < 1:
-        return "one has no number"
+        return "an entry has no number"
     kind = entry.get("type")
     if kind == "start":
         # what the sidecar ran and how, which no frame holds: kept only for its
@@ -327,7 +327,7 @@ def _problem(entry: dict[str, Any]) -> str | None:
             return "a start entry has no sentinel or time"
         return None
     if kind not in ("record", "stage", "review", "end"):
-        return f"one is of type {kind!r}"
+        return f"an entry has the unknown type {kind!r}"
     for name in ("exchange", "sentinel"):
         if not _is_text(entry.get(name)):
             return f"a {kind} entry has no {name}"
@@ -343,7 +343,7 @@ def _problem(entry: dict[str, Any]) -> str | None:
         entry.get("eval_id") is not None or entry.get("sample_key") is not None
     )
     if about_sample != (number is not None or began is not None):
-        return f"a {kind} entry has a number in a sample only where it names none"
+        return f"a {kind} entry has a sample number without naming a sample, or names a sample without a number"
     if about_sample and not (
         _is_whole(number)
         and _is_whole(began)
@@ -367,7 +367,7 @@ def _problem(entry: dict[str, Any]) -> str | None:
         if _optional(_is_bool, entry, "operation") is not None:
             return "an end entry's operation isn't true or false"
         if _optional(_is_ids, entry, "issued_call_ids") is not None:
-            return "an end entry's issued call ids aren't ids by id"
+            return "an end entry's issued call ids aren't a mapping of ids to ids"
         return None
     if entry.get("stage") not in _STAGES or not _is_text(entry.get("step_id")):
         return f"a {kind} entry has no step"
@@ -403,7 +403,7 @@ def _problem(entry: dict[str, Any]) -> str | None:
             isinstance(number, bool) or not isinstance(number, int) or number < 1
         ):
             # which says a person was asked about the try, so it is read
-            return "a review entry's try_number isn't a try's number"
+            return "a review entry's try_number isn't a whole number from 1"
     return None
 
 
@@ -433,7 +433,7 @@ def _unplaced(
         unplaced[log] = last - first + 1 - count - placed[log]
         if unplaced[log]:
             logger.warning(
-                "%d entries of the record log %s were lost that no sample's own numbers place, so a sample's last calls, or a whole sample, may be missing though it reads as complete.",
+                "%d entries of the record log %s are missing and can't be tied to a sample, so a sample's last calls, or a whole sample, may be missing even though it looks complete.",
                 unplaced[log],
                 log,
             )

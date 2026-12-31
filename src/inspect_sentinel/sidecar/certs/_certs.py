@@ -56,7 +56,7 @@ def envoy_certs_command(
 ) -> None:
     refuse_swallowed_options(ctx)
     if not 1 <= days <= _MAX_DAYS:
-        raise click.UsageError(f"--days is from 1 to {_MAX_DAYS}.", ctx)
+        raise click.UsageError(f"--days must be from 1 to {_MAX_DAYS}.", ctx)
     try:
         written = write_certificates(
             Path(folder), names=list(name) or list(_NAMES), days=days
@@ -86,7 +86,7 @@ def write_certificates(folder: Path, *, names: Sequence[str], days: int) -> list
     there = [name for name in files if (folder / name).exists()]
     if there:
         raise ValueError(
-            f"{folder} already holds {', '.join(there)}, which are not replaced."
+            f"{folder} already has {', '.join(there)}, which this command won't overwrite."
         )
     # a minute's slack for a clock that runs a little behind
     start = datetime.now(timezone.utc) - timedelta(minutes=1)

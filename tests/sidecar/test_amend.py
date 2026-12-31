@@ -221,9 +221,12 @@ def _unreadable_cases(
     [
         ("calls out of order", "out of order"),
         ("a call the turn didn't have", "a call it didn't have"),
-        ("a handed call missing", "without a call it was handed"),
+        ("a handed call missing", "missing a call the client was sent"),
         ("a changed call with other arguments", "neither the model's nor"),
-        ("a taken-out call with other arguments", "not as the model proposed it"),
+        (
+            "a taken-out call with other arguments",
+            "differs from the call the model proposed",
+        ),
         ("a taken-out call that ran", "never ran"),
     ],
 )
@@ -251,7 +254,7 @@ async def test_a_call_of_the_turn_elsewhere_is_unreadable(format: Format) -> Non
     # the turn moved one entry later than where it was handed
     body[key].insert(1, {"role": "user", "content": "And one more thing."})
 
-    with pytest.raises(UnreadableError, match="where the turn isn't"):
+    with pytest.raises(UnreadableError, match="outside that turn"):
         await _amended(turn, json.dumps(body).encode())
 
 

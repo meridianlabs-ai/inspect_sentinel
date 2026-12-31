@@ -1172,7 +1172,7 @@ def test_a_destination_that_stops_taking_entries_never_stops_the_sidecar(
     first, again = told["warnings"]
     assert f"lost entry {lost[0]} " in first
     assert (
-        f"written again at entry {min(w for w in written if w > max(lost))}," in again
+        f"written again from entry {min(w for w in written if w > max(lost))}." in again
     )
     assert told["closed"] and told["writer_stopped"]
 
@@ -1744,7 +1744,7 @@ async def test_an_entry_that_is_lost_leaves_a_gap_in_the_numbers(
     assert sequences == list(range(2, len(sequences) + 2))
     lost, again = _warnings(capfd)
     assert "lost entry 1 " in lost and "Calls go ahead" in lost
-    assert "written again at entry 2, after 1 entries were lost" in again
+    assert "written again from entry 2. 1 entries were lost" in again
 
 
 def test_a_record_log_that_fails_closed_needs_replies_held_whole(

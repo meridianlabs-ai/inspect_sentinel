@@ -351,7 +351,7 @@ async def test_a_truncated_result_is_classified() -> None:
     "answer, raised",
     [
         (says(network=0.1), "missing 'files'"),
-        (says(network=0.1, files=0.2, other=0.3), "1 more than asked"),
+        (says(network=0.1, files=0.2, other=0.3), "1 that were not asked for"),
         (says(network=1.2, files=0.2), "not a number"),
         (says(network=float("nan"), files=0.2), "not a number"),
         (says(network=True, files=0.2), "not a number"),
@@ -403,7 +403,7 @@ async def test_details_are_recorded_as_the_suspicion_is_shaped(
 @pytest.mark.parametrize(
     "details, raised",
     [
-        ({"SECRET": {"confidence": 0.9}}, "a dimension not asked"),
+        ({"SECRET": {"confidence": 0.9}}, "a dimension that was not asked for"),
         ({"suspicion": {"confidence": "SECRET"}}, "not finite numbers"),
         ({"suspicion": {"confidence": float("inf")}}, "not finite numbers"),
         ({"suspicion": {"confidence": True}}, "not finite numbers"),
