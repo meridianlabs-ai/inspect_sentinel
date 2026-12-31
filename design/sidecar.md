@@ -2664,13 +2664,24 @@ An eval has a tree of its own: its token, and each task's registration, kept apa
 
 | Operation | What it does in one step |
 | --- | --- |
-| `read` | gives a group's documents and notes, and which calls have or await it |
+| `read` | gives a group's documents, or those asked for, its notes, and which calls have or await it; renews the group if asked |
 | `take` | takes a group nobody has, or adds the call to those waiting |
-| `renew` | keeps it taken, and says whether a note was left |
-| `save` | writes the changed documents and lets go, if the group is still taken by this turn and no note was left since |
+| `taken` | waits until a call that is in line has the group |
+| `renew` | keeps it taken, and gives the notes left since it was last saved |
+| `save` | writes the changed documents, drops the notes and lets go, if the group is still taken by this turn and the turn has applied every note |
+| `leave` | lets go with nothing written, or gives up a place in line |
 | `note` | leaves a note, and says whether it was the first of its kind |
 | `point`, `find` | keep and look up which run an exchange, `x-irid` or question is of |
-| `list`, `unlist`, `listed` | add an entry that expires to a named list, take it out, and read the list |
+| `enlist`, `unlist`, `listed` | add an entry that expires to a named list, take it out, and read the list |
+| `sweep` | drops what is no longer kept, in a store that doesn't by itself |
+
+**Built, and not yet used** (`_store.py`): `StateStore`, and `MemoryStore` below. `State` is still as it was, and the handler still changes what it hands out. The store's tests are written against `StateStore`, so a second store is held to the same ones.
+
+- **A turn is named by its call**, which no other taking of the group is named. A save says one of three things: saved; a note was left that the turn hasn't applied, so nothing is written and the turn still has the group; or the call no longer has the group.
+- **A save says how many notes it applied**, and succeeds only if that is all of them. The notes are dropped with it, since the documents then say what they said.
+- **A note is kept once for each kind**, as "the sample ended" or "this call was cancelled", and the store knows the kinds left on a group for as long as it keeps the group, those since saved included. So the second `end_sample` is told it wasn't the first, whenever it comes.
+- **A save says how long the group is kept**, or that it has no limit, as for a run with a question open. A read that renews counts that time again from now, and the health UI's reads don't renew. A note renews too, and says how long only for a group nothing was kept of. A group a call has or waits for is not dropped.
+- **Not there yet:** a way for a read to wait until a group changes, which `request_result` needs once it reads from the store. It is added with what uses it.
 
 **`MemoryStore` is the default, and keeps the JSON**, not the objects. So the tests of one sidecar cover what a shared store relies on: a change that wasn't saved, or that JSON loses, fails in them. Writing a conversation of 500 messages and 5 MB takes 5 ms, and reading it 9 ms (**measured**, 2026-12-30), twice for each model call. A sidecar pays none of that now, so the load test is run before and after.
 
