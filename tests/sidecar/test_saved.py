@@ -1,11 +1,15 @@
 import dataclasses
 import json
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
 from inspect_ai.model import ModelUsage
+from inspect_ai.util import Store, StoreModel
+from pydantic import BaseModel, Field
 
 from inspect_sentinel import human, sequential
 from inspect_sentinel._context import Context
@@ -18,10 +22,13 @@ from inspect_sentinel.sidecar._host import ModelUsed
 from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
 from inspect_sentinel.sidecar._review import Review
 from inspect_sentinel.sidecar._saved import (
+    UnsavableError,
     read_conversation,
     read_run,
+    read_store,
     write_conversation,
     write_run,
+    write_store,
 )
 from inspect_sentinel.sidecar._state import (
     Conversation,
@@ -326,3 +333,50 @@ async def test_a_conversation_is_written_with_each_message_once() -> None:
     written = write_conversation(conversation)
 
     assert written.count(b"Sunny, day 0.") == 1
+
+
+class _Flagged(BaseModel):
+    call: str
+    at: datetime
+    score: float
+
+
+class _Tally(StoreModel):
+    # what a monitor might keep between steps
+    seen: int = 0
+    flagged: list[_Flagged] = Field(default_factory=list[_Flagged])
+    tools: set[str] = Field(default_factory=set[str])
+    last: _Flagged | None = None
+
+
+def test_a_store_read_back_from_json_gives_a_monitor_the_state_it_kept() -> None:
+    store = Store()
+    # as `context.store_as()` gives a monitor its state, under its path
+    kept = _Tally(store=store, instance="suspicion/tally")
+    flagged = _Flagged(
+        call="c1", at=datetime(2026, 12, 30, tzinfo=timezone.utc), score=0.9
+    )
+    kept.seen, kept.flagged, kept.tools, kept.last = 3, [flagged], {"bash"}, flagged
+
+    written = write_store(store)
+    read = read_store(written)
+
+    assert write_store(read) == written
+    again = _Tally(store=read, instance="suspicion/tally")
+    assert (again.seen, again.flagged, again.tools, again.last) == (
+        3,
+        [flagged],
+        {"bash"},
+        flagged,
+    )
+
+
+def test_a_store_that_holds_what_json_cannot_is_not_written_and_names_the_key() -> None:
+    store = Store()
+    store.set("suspicion/tally:_Tally:seen", 3)
+    store.set("suspicion/tally:_Tally:lock", threading.Lock())
+
+    with pytest.raises(UnsavableError, match="suspicion/tally:_Tally:lock") as raised:
+        write_store(store)
+
+    assert raised.value.key == "suspicion/tally:_Tally:lock"

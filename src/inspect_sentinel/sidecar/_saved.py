@@ -4,8 +4,14 @@ from typing import Any, get_type_hints
 
 from inspect_ai.model import ModelUsage
 from inspect_ai.scorer import Target
+from inspect_ai.util import Store
 from pydantic import TypeAdapter
-from pydantic_core import from_json, to_json
+from pydantic_core import (
+    PydanticSerializationError,
+    from_json,
+    to_json,
+    to_jsonable_python,
+)
 
 from .._context import EvalContext
 from ._host import ModelUsed
@@ -51,6 +57,39 @@ def read_run(written: bytes) -> Run:
         },
         eval=None if kept["eval"] is None else _read_eval(kept["eval"]),
     )
+
+
+class UnsavableError(TypeError):
+    """Raised when something a monitor or protocol kept in the sentinel's store can't be written as JSON, so the store can't be saved."""
+
+    def __init__(self, key: str, why: str) -> None:
+        super().__init__(
+            f"What the sentinel's store keeps under {key!r} can't be written as JSON, so it can't be saved: {why}"
+        )
+        self.key = key
+        """The key the value is kept under, which names the monitor or protocol and its field."""
+
+
+def write_store(store: Store) -> bytes:
+    """A sentinel's store as the JSON it is saved as, which `read_store` reads back: what its monitors and protocols keep with `store_as()`.
+
+    A model, a dataclass, a date or a set is written as the JSON pydantic writes for it, so it is read back as a dict, a string or a list. A monitor that reads its state through `store_as()` is given it as the type its model declares.
+
+    Raises:
+        UnsavableError: If a value can't be written as JSON. It names the key the value is kept under.
+    """
+    written: dict[str, Any] = {}
+    for key, value in store.items():
+        try:
+            written[key] = to_jsonable_python(value)
+        except PydanticSerializationError as error:
+            raise UnsavableError(key, str(error)) from error
+    return to_json(written)
+
+
+def read_store(written: bytes) -> Store:
+    """The store that `write_store` wrote, each value as JSON holds it. It is written again as the same JSON."""
+    return Store(from_json(written))
 
 
 def _adapters(kind: type, *apart: str) -> dict[str, TypeAdapter[Any]]:
