@@ -318,10 +318,8 @@ class Attempt:
     where: Where | None = field(default=None, repr=False, compare=False)
     """The call, as the record log's entries name it, where the handler writes a record log."""
 
-    on_settled: Callable[[Attempt], None] | None = field(
-        default=None, repr=False, compare=False
-    )
-    """Called once, when the attempt is first decided or not judged, as the handler writes the record log's entries for the steps it didn't judge and for how the attempt ended, and counts the call for the health UI. It and `where` belong to this process, and a state that keeps attempts elsewhere doesn't keep them."""
+    end_wanted: bool = field(default=False, repr=False, compare=False)
+    """Whether the handler tells the attempt's end, once it is decided or not judged and no judging of it still runs: it writes the record log's entries for the steps the attempt didn't judge and for how it ended, and counts the call for the health UI. False where the handler has neither a record log nor a health UI. It and `where` belong to this process."""
 
     end_logged: bool = field(default=False, repr=False, compare=False)
     """Whether the record log has the attempt's `end` entry, which it has once."""
@@ -409,18 +407,12 @@ class Attempt:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
-        self._settle()
+        self.settled.set()
 
     def not_judged(self, reason: NotJudged) -> None:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
-        self._settle()
-
-    def _settle(self) -> None:
-        first = not self.settled.is_set()
         self.settled.set()
-        if first and self.on_settled is not None:
-            self.on_settled(self)
 
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
