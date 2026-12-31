@@ -1206,7 +1206,7 @@ class Handler:
                     operation.answer_on_resend = answer
                     attempt.state = "awaiting_resend"
                     # the wait for a resend starts now, however long the person took
-                    operation.last_heard = time.monotonic()
+                    operation.last_heard = time.time()
             elif answer is _UNDER_REVIEW:
                 attempt.not_judged("result_under_review")
                 await self._log_settled(attempt)
@@ -1592,7 +1592,7 @@ class Handler:
         if binding != operation.binding:
             return _OTHER_REQUEST
         operation.tries += 1
-        operation.last_heard = time.monotonic()
+        operation.last_heard = time.time()
         attempt = operation.attempt
         if attempt.settled.is_set():
             return _OVER
@@ -1740,7 +1740,7 @@ class Handler:
         # own try received.
         operation.held = held
         # the wait starts now, for a resend or for the rest of an error's body
-        operation.last_heard = time.monotonic()
+        operation.last_heard = time.time()
         if reply is not None and len(reply.body) > ERROR_BODY_BYTES:
             # An error body larger than `ERROR_BODY_BYTES` is not kept. This matches an
             # error whose body the proxy passed on as it arrived, which is also kept
@@ -1750,7 +1750,7 @@ class Handler:
         failure = Failure(
             operation.current_try,
             _judged_reply(reply, held.format, Pass()) if reply is not None else None,
-            time.monotonic(),
+            time.time(),
         )
         if reply is not None and reply.body_follows:
             # The proxy is still passing the error's body on to the client. The call
@@ -1786,7 +1786,7 @@ class Handler:
             or not attempt.settled.is_set()
         ):
             return
-        operation.ended = time.monotonic()
+        operation.ended = time.time()
         operation.held = operation.answer_on_resend = operation.with_provider = None
         for exchange, (with_error, _) in list(self._errors_arriving.items()):
             if with_error == (operation.eval_id, operation.request_id):
@@ -1814,7 +1814,7 @@ class Handler:
         Returns:
             How many calls were closed, and how many were forgotten.
         """
-        now, expiry = time.monotonic(), self._state.expiry
+        now, expiry = time.time(), self._state.expiry
         closed = forgotten = 0
         await self._state.sweep()
         for operation in await self._state.paused_calls():
@@ -1860,7 +1860,7 @@ class Handler:
         """Record that a proxy handed over part of the reply to a request, by the proxy's id for the exchange. If that exchange is the try of a model call a person was asked about that is with the provider, the call's `last_heard` is updated, so the call isn't closed as expired while its reply is still arriving."""
         operation = await self._state.passed_on(id)
         if operation is not None:
-            operation.last_heard = time.monotonic()
+            operation.last_heard = time.time()
 
     async def reply_released(self, id: str) -> None:
         """Record that the client has been sent part of the reply to a request as it arrives, a keepalive included, by the proxy's id for the exchange.
@@ -2338,7 +2338,7 @@ class Handler:
             latest = operation.attempt if operation is not None else attempts[-1]
             if operation is not None:
                 # the eval asked about the call, which counts as contact
-                operation.last_heard = time.monotonic()
+                operation.last_heard = time.time()
             left = deadline - time.monotonic()
             if question is not None:
                 # The eval is showing a person this question, and asks in order
@@ -2438,7 +2438,7 @@ class Handler:
             return _NO_JUDGED_REPLY
 
         # a fetch counts as contact about the call, as a try does
-        operation.last_heard = time.monotonic()
+        operation.last_heard = time.time()
         attempt = operation.attempt
         failure = operation.failure
         if (
@@ -3893,7 +3893,7 @@ class Handler:
                         (attempt.exchange,),
                     ),
                 )
-                operation.last_heard = time.monotonic()
+                operation.last_heard = time.time()
                 await self._state.keep_paused(operation)
                 attempt.paused = True
                 tries = await self._state.attempts(request_id, sample.eval_id)
@@ -4682,7 +4682,7 @@ def _served_error(failure: Failure) -> JudgedReply:
     # is for the eval's own retry rules to decide. A wait the provider asked for is
     # counted from when the error arrived, not from when it is fetched.
     assert failure.reply is not None
-    waited = time.monotonic() - failure.received
+    waited = max(time.time() - failure.received, 0.0)
     headers = {
         name: _time_left(name, value, waited)
         for name, value in failure.reply.headers.items()

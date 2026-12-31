@@ -3961,8 +3961,11 @@ async def test_the_time_a_question_is_open_isnt_counted_against_the_calls_budget
 
 def _clocks(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     # One clock the test controls, in place of both the state's and the
-    # handler's. The event loop keeps the real clock.
+    # handler's. The wall clock moves with it, from the time it is now, since
+    # what is kept of a paused call is timed by that. The event loop keeps the
+    # real clock.
     now = [0.0]
+    began = time.time()
 
     class Clock:
         @staticmethod
@@ -3971,7 +3974,7 @@ def _clocks(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
         @staticmethod
         def time() -> float:
-            return time.time()
+            return began + now[0]
 
     monkeypatch.setattr(_state, "time", Clock)
     monkeypatch.setattr(_handler, "time", Clock)
@@ -5359,9 +5362,10 @@ async def test_a_reply_cut_off_has_no_error_to_serve() -> None:
 
 
 @pytest.mark.anyio
-async def test_a_wait_the_provider_asked_for_is_counted_from_when_the_error_arrived() -> (
-    None
-):
+async def test_a_wait_the_provider_asked_for_is_counted_from_when_the_error_arrived(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clocks(monkeypatch)
     handler = _at_results()
     async with _serving(handler) as client:
         await _failed_at_the_provider(
@@ -5372,12 +5376,13 @@ async def test_a_wait_the_provider_asked_for_is_counted_from_when_the_error_arri
                 headers={"content-type": JSON, "retry-after": "30"},
             ),
         )
+        now[0] += 12
 
         got = await _judged_reply(client, "irid-2")
 
     # the wait is what the provider asked for, less the time since the error
     # arrived
-    assert 0 <= int(got.headers["retry-after"]) <= 30
+    assert got.headers["retry-after"] == "18"
 
 
 def test_what_is_left_of_a_wait_is_what_the_provider_asked_less_the_time_since() -> (

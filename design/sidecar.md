@@ -2629,7 +2629,7 @@ An eval has a tree of its own: its token, and each task's registration, kept apa
 
 - **Who ended a run is a field** (built). It was told by whether the refusal was the object `SAMPLE_ENDED`, which a copy never is.
 - **Messages are compared by the JSON they are saved as** (built). Two were the same only if the same fields were set on both, which a message read back from JSON fails, so each request would have kept its whole conversation again (**measured** in review: 246 KB and not 15 KB after 30 turns).
-- **Times are of the wall clock.** The time a client has left is saved as when it runs out.
+- **Times are of the wall clock.** Those of a call paused for a person are (built): when it ended, when the sidecar last heard of it, and when its provider's error arrived. The time a client has left is saved as when it runs out, once the request awaiting a reply is plain data. What only the process uses stays on its own clock: how long a judging took, how long a read waits, and the expiry of what `MemoryState` keeps.
 - **What monitors keep must be written by pydantic as JSON** ([#171](https://github.com/meridianlabs-ai/inspect_sentinel/issues/171)). A call whose monitor kept something else fails, and names the field.
 - **Everything expires after `--sample-expiry`** from the last call that named it, refused calls and an eval's reads included, but not a call refused for naming another eval's run, nor the health UI's reads. **A run with a question open doesn't expire**, nor do its eval's token and its task's registration, which takes the place of pinning.
 

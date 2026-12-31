@@ -889,7 +889,7 @@ class Failure:
     reply: JudgedReply | None
     """The provider's error, or None for a reply that was cut off."""
     received: float = 0.0
-    """When the error arrived, on the monotonic clock. A wait the provider asked for, such as `retry-after`, is counted from this time."""
+    """When the error arrived, by the wall clock. A wait the provider asked for, such as `retry-after`, is counted from this time."""
 
 
 @dataclass(eq=False)
@@ -923,9 +923,9 @@ class PausedCall:
     failure: Failure | None = None
     """The provider's latest failed exchange, set while the call waits for a resend because of that failure."""
     ended: float | None = None
-    """When the operation ended, on the monotonic clock. It is kept for the state's expiry after that, so that the eval can still read it. Reading it doesn't extend that time."""
+    """When the operation ended, by the wall clock. It is kept for the state's expiry after that, so that the eval can still read it. Reading it doesn't extend that time."""
     last_heard: float = 0.0
-    """When the sidecar last had contact about the call, on the monotonic clock. It is set when the operation is created, and when the call begins to wait for a resend or for a reply. After that it is updated by each try of the call, by each `request_result` from its eval, and by each part of its reply that a proxy hands over. A waiting call with no contact for the state's expiry is closed."""
+    """When the sidecar last had contact about the call, by the wall clock. It is set when the operation is created, and when the call begins to wait for a resend or for a reply. After that it is updated by each try of the call, by each `request_result` from its eval, and by each part of its reply that a proxy hands over. A waiting call with no contact for the state's expiry is closed."""
     sent: bool = False
     """Whether the request went to the provider, and so is in its conversation's history."""
 
