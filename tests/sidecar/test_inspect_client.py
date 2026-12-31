@@ -815,17 +815,21 @@ async def test_a_judgment_that_outlives_its_attempt_leaves_the_next_alone() -> N
     answers: dict[str, object] = {}
 
     async def judged_slowly() -> None:
-        # Paris is judged once the next attempt has begun
+        # Paris is judged once the next attempt's request has arrived
         turn = message(weather("Oslo", "toolu_1"), weather("Paris", "toolu_3"))
         answers["a"] = await handler.reply(reply(turn, id="a"))
 
-    # the retry begins while the first attempt's reply is still being judged
+    # The retry's request arrives while the first attempt's reply is still
+    # being judged, and waits its run's turn: the attempt it names begins
+    # once that judging is over.
     async with anyio.create_task_group() as group:
         group.start_soon(judged_slowly)
         await _GATE["started"].wait()
-        await handler.request(
-            _from_inspect(request("b"), attempt="attempt_2", attempt_number=2)
+        group.start_soon(
+            handler.request,
+            _from_inspect(request("b"), attempt="attempt_2", attempt_number=2),
         )
+        await anyio.wait_all_tasks_blocked()
         _GATE["release"].set()
     counted = await handler.reply(reply(message(weather("Lima", "toolu_2")), id="b"))
     result = await handler.sample_result("sample_123", "eval_789")
@@ -872,13 +876,17 @@ async def test_a_request_held_up_while_a_retry_begins_keeps_its_attempts_store()
     _GATE.update(started=anyio.Event(), release=anyio.Event())
     handler = await holding(Handler(counts_requests(), state=_SlowRecorders()))
 
-    # the retry begins while the first attempt's request waits on the state
+    # The retry's request arrives while the first attempt's request waits on
+    # the state, and waits its run's turn: the attempt it names begins once
+    # that request has been judged.
     async with anyio.create_task_group() as group:
         group.start_soon(handler.request, _from_inspect(request("a")))
         await _GATE["started"].wait()
-        await handler.request(
-            _from_inspect(request("b"), attempt="attempt_2", attempt_number=2)
+        group.start_soon(
+            handler.request,
+            _from_inspect(request("b"), attempt="attempt_2", attempt_number=2),
         )
+        await anyio.wait_all_tasks_blocked()
         _GATE["release"].set()
     result = await handler.sample_result("sample_123", "eval_789")
 

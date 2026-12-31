@@ -2554,7 +2554,7 @@ Considered and not taken:
 
 ### State, redesigned
 
-Partly built. What a run keeps is plain data, and what a later call needs is in `State`. The handler still changes it in place, and the turns, the notes and the store below are not built. It comes before anything is shared ("Several sidecars sharing state" below), and is worth having with one sidecar.
+Partly built. What a run keeps is plain data, what a later call needs is in `State`, and the calls of a run are judged one at a time. The handler still changes the state in place: a turn doesn't yet work on a copy or save, and the notes and the store below are not built. It comes before anything is shared ("Several sidecars sharing state" below), and is worth having with one sidecar.
 
 **What was wrong.** `State` looked like a store that could be swapped for another, and only one process could implement it. What is put right so far, with one sidecar behaving as it did:
 
@@ -2562,11 +2562,13 @@ Partly built. What a run keeps is plain data, and what a later call needs is in 
 - **What the handler kept on its own is in `State`:** the model calls paused for a person, the open questions and the receipts of answers, and the attempts refused as busy. A question and a receipt are written as JSON and read back.
 - **Every method of `State` is asynchronous**, so an implementation can ask a store over a network. The handler, the questions and the health UI await each one. Only `expiry`, which is configuration, is read without waiting. That a try has ended is told by an awaited call where the try settles, and no longer by a callback that `Attempt` held.
 
+One thing built so far does change how one sidecar behaves: **a run has one turn at a time**, so its calls are judged one after another ("A turn" below, which says how much of the turn is built).
+
 **What is still wrong:**
 
 - `State` hands out the objects it keeps, and the handler changes them in place. Nothing says when a change is complete, or that there was one.
 - Some of what it keeps can't leave the process: a request awaiting a reply and a paused call hold the objects of their run. `Attempt` no longer holds an event: whether it is settled is read from its state, and a `request_result` that waits for it is woken by the process that settles it, and otherwise looks again every 50 ms, as it did.
-- The handler has places that are right only while the state answers from memory without yielding: it checks and then changes with nothing but the state awaited between, and it tells a try's end in `finally` blocks that can run while a call is being cancelled. A turn replaces both.
+- The handler has places that are right only while the state answers from memory without yielding: it checks and then changes with nothing but the state awaited between, and it tells a try's end in `finally` blocks that can run while a call is being cancelled. A turn replaces both. The turn as built so far covers the first for the calls that take one. The calls that take none, which are to leave notes, and a judging that has let go of its turn, still rely on it.
 - A question is waited for in the process that asked, so it is lost with that process.
 - A tool's result under review is known only to the judging that runs (`Handler._judging`). Nothing of it needs keeping until a judging stops at its question ("A question for a person" below).
 
@@ -2589,7 +2591,11 @@ return answer
 - **A change that isn't saved is gone.** Leaving the turn without `save()` leaves the run as it was.
 - **No answer leaves before its turn is saved**, a refusal included, so whatever a client was told, the next call knows.
 - **A judging that reaches no decision leaves a report and nothing else.** That is one that failed, ran out of time, was stopped, or asked a person. Its steps, records, usage and questions are saved, for `request_result`. What it changed in the monitors' state and in the conversation is dropped, so judging again doesn't count anything twice.
-- **Waiting for a turn** uses the client's time, and at most `--judging-timeout`, on a clock of its own. A call that waits longer is refused as busy. A waiting call takes no place under `--max-agent-calls`. An operator sets the proxy's own timeout to cover the wait and the judging.
+- **Waiting for a turn** uses the client's time, and at most `--judging-timeout`, on a clock of its own. A request that waits longer is refused as busy. A reply can't be sent again, so one that waits longer is left not judged, as one whose judging ran out of time is, and the proxy does with it what its operator chose. A waiting call takes no place under `--max-agent-calls`, so a request whose turn comes when every place is taken is refused as busy then. An operator sets the proxy's own timeout to cover the wait and the judging.
+- **How much of this is built.** The turn itself (`take_turn`, `await_turn` and `end_turn` of `State`): a run's calls are judged one after another in the order they came, a request from where its run is known and a reply from where the whole of it has arrived, and the wait is as above. Nothing limits how many calls wait for one run's turn; each waits no longer than `--judging-timeout`. Not built: the copy and `save()`, so the handler still changes the run in place, and what it does before a judging begins and once it has ended, as telling a try's end, is outside the turn. Three things stand in until they are:
+  - A judging can't yet stop at a question ("A question for a person" below). So it lets go of the turn while it waits for a person, for a team's own tool, or for another call's judging of a tool result both hold, and it doesn't take the turn again: what is left of it runs beside the run's other calls, as every judging once did.
+  - The calls that are to leave notes ("A note" below) wait for no turn and change the run directly, as before. A later attempt at a sample is the exception: it begins in the turn of its first request, so it waits for a judging of the attempt before it.
+  - A reply that is a provider's error takes no turn, since nothing of it is judged.
 
 #### A note
 
@@ -2672,7 +2678,18 @@ An eval has a tree of its own: its token, and each task's registration, kept apa
 | One run of eight agents | 8 | 1.31 | 6.05 | 6.23 | 0 | 0 | 14.9 |
 | Six runs of eight agents | 48 | 7.07 | 6.23 | 9.12 | 0 | 0 | 15.2 |
 
-The first two rows are what writing and reading JSON can slow, and the last two what a turn does (`--clients-per-run 8`): a reply takes 6 s to judge, so a run with a turn is expected to complete one call every 6 s however many agents it has, 0.17 a second where eight now complete 1.31. That is expected and not measured, until the load test is run again with the turns built.
+The first two rows are what writing and reading JSON can slow, and the last two what a turn does (`--clients-per-run 8`): a reply takes 6 s to judge, so a run with a turn is expected to complete one call every 6 s however many agents it has, 0.17 a second where eight now complete 1.31.
+
+**With the turn, measured** (2026-12-31, the same workloads once a run has one turn at a time, and before anything is written as JSON):
+
+| Workload | Clients | Completed agent calls/s | Median agent-call time (s) | 95th percentile (s) | Refused as busy | Given up as busy | Sidecar CPU (%) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Each call a run of its own | 50 | 6.93 | 6.18 | 11.65 | 0 | 0 | 25.7 |
+| Each call a run of its own | 200 | 8.89 | 6.74 | 18.05 | 2216 | 634 | 30.6 |
+| One run of eight agents | 8 | 0.17 | 48.32 | 48.33 | 0 | 0 | 7.1 |
+| Six runs of eight agents | 48 | 0.99 | 48.31 | 48.46 | 0 | 0 | 4.0 |
+
+A run of eight agents completes 0.17 calls a second, as expected, and each agent waits 48 s for a call that took 6: seven other calls are judged before its own. Runs don't hold each other up, since six runs complete six times what one does. Calls that are each a run of their own are judged as before. No call was refused, since each waited well under `--judging-timeout`; with a judge model that slow, a run of more than a hundred agents would have its calls refused as busy after waiting the ten minutes.
 
 **A turn in `MemoryStore` never runs out**, since a process that stops takes its turns with it. Only a shared store needs one that does.
 

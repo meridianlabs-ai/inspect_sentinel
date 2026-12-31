@@ -79,6 +79,9 @@ class Budget:
     persons: int = 0
     """How many waits for a person the try's judging is in now."""
 
+    in_line: bool = False
+    """Whether the try is waiting for its run's turn now, which another call of the run has."""
+
     released: bool = False
     """Whether the client has been sent part of the reply, as it arrives, or has had its exchange answered."""
 
@@ -104,7 +107,7 @@ class Budget:
     @property
     def judging_left(self) -> float:
         """How much judging the operator's clock has left, in seconds. Less than nothing once it has run out."""
-        running = self._unread() if self.judgings > 0 else 0.0
+        running = self._unread() if self._judging_now else 0.0
         return self.judging - self.judged - running
 
     @property
@@ -128,6 +131,19 @@ class Budget:
     def waiting_for_person(self) -> bool:
         """Whether the try's judging is waiting for a person now."""
         return self.persons > 0
+
+    @contextmanager
+    def waiting_its_turn(self) -> Generator[None]:
+        """Stop the operator's clock while the block waits for the run's turn, which isn't judging. The client's clock runs on, since its client waits meanwhile, and the try takes no place among the calls being judged."""
+        self._read()
+        self.in_line = True
+        self._move_deadline()
+        try:
+            yield
+        finally:
+            self._read()
+            self.in_line = False
+            self._move_deadline()
 
     @contextmanager
     def person_waited_for(self) -> Generator[None]:
@@ -177,6 +193,11 @@ class Budget:
         if scope.cancelled_caught and self.clients_is_nearer:
             self.cut_by_clients = True
 
+    @property
+    def _judging_now(self) -> bool:
+        # whether the operator's clock runs, but for a stop of both clocks
+        return self.judgings > 0 and not self.in_line
+
     def _unread(self) -> float:
         # the time the running clocks have counted since they were last read
         return 0.0 if self.stops > 0 else anyio.current_time() - self.read
@@ -187,7 +208,7 @@ class Budget:
         now = anyio.current_time()
         if self.stops == 0:
             self.tried += now - self.read
-            if self.judgings > 0:
+            if self._judging_now:
                 self.judged += now - self.read
         self.read = now
 
@@ -201,7 +222,7 @@ class Budget:
         if self.stops > 0:
             self.scope.deadline = math.inf
             return
-        judging = self.judging - self.judged
+        judging = math.inf if self.in_line else self.judging - self.judged
         clients = (
             math.inf
             if self.client is None or self.released
@@ -288,10 +309,10 @@ class JudgedNow:
 
     def _tries(self) -> dict[CallKey, int]:
         # how many judgings of each call are under way, without those
-        # waiting for a person
+        # waiting for a person or for their run's turn
         tries: dict[CallKey, int] = {}
         for budget, call in self._judgings.items():
-            if not budget.waiting_for_person:
+            if not budget.waiting_for_person and not budget.in_line:
                 tries[call] = tries.get(call, 0) + 1
         return tries
 

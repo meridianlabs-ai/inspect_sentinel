@@ -19,7 +19,7 @@ from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Monitor, Protocol
 from inspect_sentinel.sidecar import Handler, JudgingTimeoutError, Pass, Request
 from inspect_sentinel.sidecar._handler import PENDING
-from inspect_sentinel.sidecar._load import MAX_AGENT_CALLS, TRIES_SHARING_A_PLACE
+from inspect_sentinel.sidecar._load import MAX_AGENT_CALLS
 from inspect_sentinel.sidecar._record_log import RecordLogError
 from inspect_sentinel.sidecar._ui_api import (
     api_routes,
@@ -706,14 +706,13 @@ async def test_in_flight_counts_calls_as_they_are_judged_and_then_sent_on() -> N
 
 
 @pytest.mark.anyio
-async def test_in_flight_counts_places_while_judged_and_each_try_while_sent_on() -> (
-    None
-):
-    # tries of one call sent at once share its place, up to as many as an SDK
-    # sends, as the limit counts them; each try sent on awaits its own reply
+async def test_in_flight_counts_the_try_judged_and_each_try_while_sent_on() -> None:
+    # tries of one call sent at once are of one run, so one is judged, which
+    # the limit counts, while the rest wait their turn and take no place;
+    # each try sent on awaits its own reply
     gate = Gate()
     handler = Handler(waits_at_requests(gate))
-    tries = TRIES_SHARING_A_PLACE + 1
+    tries = 4
 
     with anyio.fail_after(10):
         async with anyio.create_task_group() as group:
@@ -721,8 +720,9 @@ async def test_in_flight_counts_places_while_judged_and_each_try_while_sent_on()
                 group.start_soon(
                     handler.request, replace(_asking("a"), id=f"a-{number}")
                 )
-            await gate.holds(tries)
-            assert await _counts(handler) == _NONE | {"judging": 2}
+            await gate.holds(1)
+            await anyio.wait_all_tasks_blocked()
+            assert await _counts(handler) == _NONE | {"judging": 1}
             gate.open.set()
 
     assert await _counts(handler) == _NONE | {"running": tries}

@@ -52,6 +52,7 @@ from tests.sidecar._traffic import (
     message,
     reply,
     request,
+    waits_at_a_tool,
     waits_at_requests,
     weather,
     weather_rule,
@@ -877,15 +878,17 @@ async def _unwound(handler: Handler) -> None:
 
 @protocol
 def _holds_the_first(asked: anyio.Event, release: anyio.Event) -> Protocol:
-    # holds the first try's request until `release` is set, setting `asked`
-    # once it holds it, then has a person asked; any later try goes ahead
+    # holds the first try's request at a team's own tool until `release` is
+    # set, so that the call's later tries are judged meanwhile, setting
+    # `asked` once it holds it, then has a person asked; any later try goes
+    # ahead
     async def decide(
         context: Context, step: BeforeGenerate, escalations: Escalations
     ) -> Decision | None:
         if asked.is_set():
             return Decision.proceed()
         asked.set()
-        await release.wait()
+        await waits_at_a_tool(release)
         return Decision.escalate("the first request is checked by a person")
 
     return decide
@@ -918,10 +921,10 @@ async def _joins_then_rejected(run: _Run) -> None:
 
 
 async def _left_behind(run: _Run) -> None:
-    # The first try is judged on while a second try of the call is judged
-    # and sent on, and its lookup of Paris rejected. A minute later the
-    # first asks nobody, as its call has ended, and adds nothing: the call is
-    # the second, rejected.
+    # The first try waits at a team's tool while a second try of the call is
+    # judged and sent on, and its lookup of Paris rejected. A minute later
+    # the tool answers and the first asks nobody, as its call has ended, and
+    # adds nothing: the call is the second, rejected.
     asked, release = anyio.Event(), anyio.Event()
     handler = await run.handler(
         sequential(
@@ -1455,7 +1458,7 @@ def _holds_the_second(
             return None
         await anyio.sleep(0.1)
         held.set()
-        await release.wait()
+        await waits_at_a_tool(release)
         return None
 
     return decide
@@ -1505,9 +1508,9 @@ async def test_a_try_that_joins_a_call_after_its_end_isnt_counted() -> None:
 
 
 @protocol
-def _holds_a(held: anyio.Event, release: anyio.Event, escalate: bool) -> Protocol:
-    # judges the request of call `a` slowly, and holds it until `release` is
-    # set, then has a person asked or not; any other request goes ahead
+def _holds_a(held: anyio.Event, release: anyio.Event) -> Protocol:
+    # judges the request of call `a` slowly, and holds it at a team's own
+    # tool until `release` is set; any other request goes ahead
     async def decide(
         context: Context, step: BeforeGenerate, escalations: Escalations
     ) -> Decision | None:
@@ -1515,38 +1518,26 @@ def _holds_a(held: anyio.Event, release: anyio.Event, escalate: bool) -> Protoco
             return None
         await anyio.sleep(0.05)
         held.set()
-        await release.wait()
-        return Decision.escalate("checked by a person") if escalate else None
+        await waits_at_a_tool(release)
+        return None
 
     return decide
 
 
-async def _approves(question: HumanQuestion) -> HumanAnswer:
-    return HumanAnswer("approve")
-
-
 @pytest.mark.anyio
-@pytest.mark.parametrize("asks", [False, True], ids=["judged", "asks a person"])
+@pytest.mark.parametrize("waits", [False, True], ids=["judged", "at a tool"])
 async def test_a_call_ended_by_its_run_counts_if_a_step_of_it_was_judged(
-    asks: bool,
+    waits: bool,
 ) -> None:
     # Call `b` of the same sample is decided `terminate`, which ends the run
     # and so call `a`. Where `a`'s request was judged first, `a` counts, with
-    # that time. Where `b` ends the run while `a`'s request is judged, and
-    # `a`'s judging then reaches a person's channel, which the ended run
-    # never asks, no step of `a` is judged and it doesn't count, though its
-    # `end` has the time it took.
+    # that time. Where `b` ends the run while the judging of `a`'s request
+    # waits at a team's own tool, which the ended run waits on no longer, no
+    # step of `a` is judged and it doesn't count, though its `end` has the
+    # time it took.
     run = _Run(_Lines(), counting=True)
     held, release = anyio.Event(), anyio.Event()
-    handler = await run.handler(
-        sequential(
-            [
-                _holds_a(held, release, escalate=asks),
-                human(stages=["model_input"], channel=_approves),
-                _rules(),
-            ]
-        )
-    )
+    handler = await run.handler(sequential([_holds_a(held, release), _rules()]))
     answered: list[object] = []
 
     async def first() -> None:
@@ -1557,13 +1548,13 @@ async def test_a_call_ended_by_its_run_counts_if_a_step_of_it_was_judged(
         await handler.reply(reply(message(weather("Tokyo")), id="b"))
 
     with anyio.fail_after(10):
-        if asks:
-            # `b` ends the run while `a`'s judging is held, before it asks
+        if waits:
+            # `b` ends the run while `a`'s judging waits at the tool, which
+            # never answers
             async with anyio.create_task_group() as group:
                 group.start_soon(first)
                 await held.wait()
                 await terminated()
-                release.set()
             assert [type(answer) for answer in answered] == [Refuse]
         else:
             # `a`'s request is judged and sent on, and `b` then ends the run
@@ -1580,7 +1571,7 @@ async def test_a_call_ended_by_its_run_counts_if_a_step_of_it_was_judged(
     ] * 2
     assert ends["a"]["judging_time"] >= 0.05
     times = _counts_the_logs_times(run)
-    if asks:
+    if waits:
         assert times == [ends["b"]["judging_time"]]
     else:
         assert sorted(times) == sorted(e["judging_time"] for e in ends.values())

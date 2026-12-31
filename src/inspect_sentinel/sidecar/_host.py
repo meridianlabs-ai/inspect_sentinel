@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, TypeAlias
@@ -671,7 +671,7 @@ class RunHost:
         eval: EvalContext | None,
         ask: AskHuman | None = None,
         *,
-        waiting: Callable[[], AbstractContextManager[None]] | None = None,
+        waiting: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
         """Wrap the sidecar's host for a run.
 
@@ -743,7 +743,7 @@ class RunHost:
             return await self._ask(step, escalations, choices)
         if self._waiting is None:
             return await self._host.ask_human(step, escalations, choices)
-        with self._waiting():
+        async with self._waiting():
             return await self._host.ask_human(step, escalations, choices)
 
     async def fetch(

@@ -795,3 +795,56 @@ async def test_reading_the_kept_tasks_decides_nothing_a_later_request_finds(
     await state.pin(_state.Pinned("eval_789", "philadelphia", "run", "irid-1", ()))
     assert await state.registration("eval_789", "philadelphia") is facts
     assert [kept.registered for kept in await state.kept_tasks()] == [facts]
+
+
+# --- a run's turn ---
+
+
+@pytest.mark.anyio
+async def test_a_runs_turn_goes_to_its_calls_in_the_order_they_asked() -> None:
+    state = MemoryState()
+    had: list[str] = []
+
+    async def waits(call: str) -> None:
+        await state.await_turn("run", call)
+        had.append(call)
+
+    assert await state.take_turn("run", "a")
+    assert not await state.take_turn("run", "b")
+    assert not await state.take_turn("run", "c")
+    # another run's turn is its own
+    assert await state.take_turn("other", "d")
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as group:
+            group.start_soon(waits, "c")
+            group.start_soon(waits, "b")
+            await anyio.wait_all_tasks_blocked()
+            assert had == []
+            await state.end_turn("run", "a")
+            await anyio.wait_all_tasks_blocked()
+            assert had == ["b"]
+            await state.end_turn("run", "b")
+
+    assert had == ["b", "c"]
+
+
+@pytest.mark.anyio
+async def test_a_call_that_gives_up_its_place_in_line_is_passed_over() -> None:
+    state = MemoryState()
+    assert await state.take_turn("run", "a")
+    assert not await state.take_turn("run", "b")
+    assert not await state.take_turn("run", "c")
+
+    await state.end_turn("run", "b")
+    # ending a turn the call doesn't have changes nothing
+    await state.end_turn("run", "b")
+    await state.end_turn("run", "a")
+
+    with anyio.fail_after(5):
+        await state.await_turn("run", "c")
+    # a call that isn't in line can't wait for the turn
+    with pytest.raises(LookupError, match="not in line"):
+        await state.await_turn("run", "b")
+    await state.end_turn("run", "c")
+    # the turn is free once every call has let go
+    assert await state.take_turn("run", "e")

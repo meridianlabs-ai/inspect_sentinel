@@ -6,6 +6,7 @@ import anyio
 import pytest
 from inspect_ai.util import StoreModel
 
+from inspect_sentinel import sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
@@ -49,11 +50,13 @@ def waits_at_calls(gate: Gate) -> Protocol:
     return decide
 
 
+def _question(id: str) -> str:
+    return f"What is the weather in city {id}?"
+
+
 def _asking(id: str, **changes: Any) -> Request:
     # an agent's model call that no other makes: what it asks is its own
-    return replace(
-        request(id, user_text=f"What is the weather in city {id}?"), **changes
-    )
+    return replace(request(id, user_text=_question(id)), **changes)
 
 
 def _from_eval(id: str, irid: str) -> Request:
@@ -104,7 +107,11 @@ async def test_a_reply_is_judged_however_many_calls_are_being_judged() -> None:
     await handler.request(_asking("a"))
     await handler.request(_asking("b"))
     refused: Answer | None = None
-    retried: Answer | None = None
+    retried: list[Answer] = []
+
+    async def retry() -> None:
+        retried.append(await handler.request(replace(_asking("a"), id="a-again")))
+
     with anyio.fail_after(10):
         async with anyio.create_task_group() as group:
             group.start_soon(judge, "a")
@@ -114,25 +121,29 @@ async def test_a_reply_is_judged_however_many_calls_are_being_judged() -> None:
             await gate.holds(2)
 
             refused = await handler.request(_asking("c"))
-            # another try of a call whose reply is being judged still shares
-            # that call's place, though more places are taken than there are
-            retried = await handler.request(replace(_asking("a"), id="a-again"))
+            # another try of a call whose reply is being judged isn't refused,
+            # though more places are taken than there are: it waits for its
+            # run's turn, which the reply has
+            group.start_soon(retry)
+            await anyio.wait_all_tasks_blocked()
+            assert retried == []
 
             gate.open.set()
 
     assert isinstance(refused, Refuse) and refused.status == 429
-    assert retried == Pass()
+    assert retried == [Pass()]
     assert answers == [Pass(), Pass()]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("from_eval", [False, True], ids=["a client", "an eval"])
-async def test_another_try_of_a_call_being_judged_shares_its_place(
+async def test_another_try_of_a_call_being_judged_waits_and_takes_no_place(
     from_eval: bool,
 ) -> None:
     # A client that stopped waiting sends its call again while the sidecar is
     # still judging the first try: an SDK exactly as it sent it before, and an
-    # eval under the same `x-irid`.
+    # eval under the same `x-irid`. The tries are of one run, so the second
+    # waits for the first's turn.
     gate = Gate()
     handler = await holding(Handler(waits_at_requests(gate), max_agent_calls=2))
 
@@ -150,10 +161,11 @@ async def test_another_try_of_a_call_being_judged_shares_its_place(
             group.start_soon(handler.request, a_try("a"))
             await gate.holds(1)
             group.start_soon(handler.request, a_try("a-again"))
-            await gate.holds(2)
+            await anyio.wait_all_tasks_blocked()
+            assert gate.reached == 1
             # the two tries took one place of the two, so another call has one
             group.start_soon(handler.request, _asking("b"))
-            await gate.holds(3)
+            await gate.holds(2)
 
             another = await handler.request(_asking("c"))
 
@@ -164,27 +176,31 @@ async def test_another_try_of_a_call_being_judged_shares_its_place(
 
 
 @pytest.mark.anyio
-async def test_a_place_is_shared_by_no_more_tries_than_an_sdk_sends() -> None:
-    # an SDK sends a call three times at most, so sending one request more
-    # often than that at once is no way past the limit
+async def test_a_request_sent_many_times_at_once_is_judged_one_try_at_a_time() -> None:
+    # sending one request many times at once is no way past the limit: its
+    # tries are of one run, so one is judged while the rest wait their turn
     gate = Gate()
     handler = Handler(waits_at_requests(gate), max_agent_calls=1)
-    fourth: Answer | None = None
+    another: Answer | None = None
 
     with anyio.fail_after(10):
         async with anyio.create_task_group() as group:
-            for number in range(3):
+            for number in range(4):
                 group.start_soon(
                     handler.request, replace(_asking("a"), id=f"a-{number}")
                 )
-            await gate.holds(3)
+            await gate.holds(1)
+            await anyio.wait_all_tasks_blocked()
+            assert gate.reached == 1
 
-            fourth = await handler.request(replace(_asking("a"), id="a-3"))
+            # the one place is taken, by the try being judged
+            another = await handler.request(_asking("b"))
 
             gate.open.set()
 
-    assert isinstance(fourth, Refuse) and fourth.status == 429
-    assert gate.reached == 3
+    assert isinstance(another, Refuse) and another.status == 429
+    # each try was judged, in its turn
+    assert gate.reached == 4
 
 
 @pytest.mark.anyio
@@ -707,3 +723,232 @@ async def test_a_try_waiting_on_a_judging_under_way_doesnt_extend_its_deadline()
     assert isinstance(timed_out, Refuse) and timed_out.status == 504
     assert answer == Pass()
     assert looks == ["toolu_1", "toolu_1"]
+
+
+# --- one call of a run at a time ---
+
+_SESSION = "x-agent-session"
+
+
+def _of_the_run(id: str, by_eval: bool = False) -> Request:
+    # a model call of the one run: an eval's sample, or the session an agent
+    # names in a header
+    if by_eval:
+        return _from_eval(id, f"irid-{id}")
+    return _asking(id, headers={_SESSION: "session-1"})
+
+
+@protocol
+def notes_what_is_asked_and_waits(asked: list[str], gate: Gate) -> Protocol:
+    """Note what each request asks, in the order the requests are judged, then wait at the gate."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        asked.append(step.input[-1].text)
+        await gate.wait()
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("by_eval", [False, True], ids=["a header's", "an eval's"])
+async def test_a_runs_calls_are_judged_one_at_a_time_in_the_order_they_came(
+    by_eval: bool,
+) -> None:
+    asked: list[str] = []
+    gate = Gate()
+    handler = await holding(
+        Handler(notes_what_is_asked_and_waits(asked, gate), run_header=_SESSION)
+    )
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            for id in "abc":
+                group.start_soon(handler.request, _of_the_run(id, by_eval))
+                await anyio.wait_all_tasks_blocked()
+            # another run's call doesn't wait for them
+            group.start_soon(handler.request, _asking("d"))
+            await anyio.wait_all_tasks_blocked()
+            assert asked == [_question("a"), _question("d")]
+            gate.open.set()
+
+    assert asked == [_question(id) for id in "adbc"]
+
+
+@pytest.mark.anyio
+async def test_a_runs_replies_are_judged_one_at_a_time() -> None:
+    gate = Gate()
+    handler = Handler(waits_at_calls(gate), run_header=_SESSION)
+    answers: list[Answer] = []
+
+    async def judge(id: str) -> None:
+        answers.append(await handler.reply(reply(message(weather("Oslo")), id=id)))
+
+    for id in "ab":
+        assert await handler.request(_of_the_run(id)) == Pass()
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(judge, "a")
+            await gate.holds(1)
+            group.start_soon(judge, "b")
+            await anyio.wait_all_tasks_blocked()
+            # the second waits for the first, which has their run's turn
+            assert gate.reached == 1
+            gate.open.set()
+
+    assert gate.reached == 2
+    assert answers == [Pass(), Pass()]
+
+
+async def _a_call_judged_before() -> None:
+    # The first request and the first reply a process judges take longer, for
+    # what they load. A test that times judgings against a short limit has
+    # one of each judged first, by a handler with no such limit.
+    handler = Handler(weather_rule())
+    assert await handler.request(request()) == Pass()
+    assert await handler.reply(reply(message(weather("Oslo")))) == Pass()
+
+
+@pytest.mark.anyio
+async def test_a_request_whose_turn_doesnt_come_in_the_time_judging_is_given_is_refused_as_busy() -> (
+    None
+):
+    # Three calls of an eval's sample arrive together, and judging each
+    # request takes 0.3 seconds of the 0.5 a call is given. The second waits
+    # 0.3 seconds for its turn, which isn't judging, so it is judged in full.
+    # The third's turn wouldn't come for 0.6 seconds, so after 0.5 it is
+    # refused as busy, to be sent again.
+    handler = await holding(Handler(takes_over_requests(0.3), judging_timeout=0.5))
+    answers: dict[str, Answer] = {}
+
+    async def ask(id: str) -> None:
+        answers[id] = await handler.request(_of_the_run(id, by_eval=True))
+
+    await _a_call_judged_before()
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            for id in "abc":
+                group.start_soon(ask, id)
+                await anyio.wait_all_tasks_blocked()
+
+    assert (answers["a"], answers["b"]) == (Pass(), Pass())
+    refused = answers["c"]
+    assert isinstance(refused, Refuse) and refused.status == 429
+    told = await handler.request_result("irid-c", "eval_789")
+    assert not isinstance(told, str)
+    assert (told.latest.state, told.latest.reason) == ("not_judged", "busy")
+    # the sentinel was shown nothing of it
+    assert told.stages == []
+
+
+@pytest.mark.anyio
+async def test_a_reply_whose_turn_doesnt_come_in_the_time_judging_is_given_isnt_judged() -> (
+    None
+):
+    # The same for three replies, each judged for 0.3 seconds. A reply can't
+    # be sent again, so the third is left as one whose judging ran out of
+    # time is: not judged, for its proxy to do with what its operator chose.
+    handler = Handler(takes(0.3), judging_timeout=0.5, run_header=_SESSION)
+    answers: dict[str, Answer] = {}
+
+    async def judge(id: str) -> None:
+        answers[id] = await handler.reply(reply(message(weather("Oslo")), id=id))
+
+    await _a_call_judged_before()
+    for id in "abc":
+        assert await handler.request(_of_the_run(id)) == Pass()
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            for id in "ab":
+                group.start_soon(judge, id)
+                await anyio.wait_all_tasks_blocked()
+            with pytest.raises(JudgingTimeoutError, match="its run's turn"):
+                await judge("c")
+
+    assert (answers["a"], answers["b"]) == (Pass(), Pass())
+
+
+@pytest.mark.anyio
+async def test_a_request_whose_client_stops_waiting_before_its_turn_comes_is_refused() -> (
+    None
+):
+    # the wait for the turn is part of the try, which the client's own
+    # timeout limits
+    gate = Gate()
+    handler = Handler(waits_at_requests(gate), run_header=_SESSION)
+    waits_briefly = {"x-stainless-timeout": "0.05"}
+
+    refused: Answer | None = None
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(handler.request, _of_the_run("a"))
+            await gate.holds(1)
+
+            refused = await handler.request(
+                replace(_of_the_run("b"), sdk_headers=waits_briefly)
+            )
+
+            # the sentinel was never shown it
+            assert gate.reached == 1
+            gate.open.set()
+
+    assert isinstance(refused, Refuse) and refused.status == 504
+    assert "within the 0.05 seconds its client said it waits" in refused.message
+    # it gave up its place in the line, so the run's next call is judged
+    assert await handler.request(_of_the_run("c")) == Pass()
+
+
+@pytest.mark.anyio
+async def test_a_request_whose_turn_comes_when_no_place_is_left_is_refused_as_busy() -> (
+    None
+):
+    # A request that waits its turn takes no place meanwhile, and a reply is
+    # judged however many calls are being judged. So every place may be taken
+    # when the turn comes, and the request is then refused as one that
+    # arrives then would be.
+    held, lookups = Gate(), Gate()
+    handler = Handler(
+        sequential([waits_at_requests_that_say_hold(held), waits_at_calls(lookups)]),
+        max_agent_calls=2,
+        run_header=_SESSION,
+    )
+    answers: dict[str, Answer] = {}
+    answered = anyio.Event()
+
+    async def ask(id: str, text: str) -> None:
+        asked = request(id, user_text=text)
+        answers[id] = await handler.request(
+            replace(asked, headers={_SESSION: "session-1"})
+        )
+        if id == "b":
+            answered.set()
+
+    async def judge(id: str) -> None:
+        answers[id] = await handler.reply(reply(message(weather("Oslo")), id=id))
+
+    # two calls of other runs are with their providers
+    for id in "xy":
+        assert await handler.request(_asking(id)) == Pass()
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask, "a", "hold this one")
+            await held.holds(1)
+            group.start_soon(ask, "b", "and then this one")
+            await anyio.wait_all_tasks_blocked()
+            # their replies take both places while `b` waits for `a`
+            group.start_soon(judge, "x")
+            group.start_soon(judge, "y")
+            await lookups.holds(2)
+
+            held.open.set()
+            await answered.wait()
+
+            # refused while both replies are still being judged
+            assert lookups.reached == 2 and not lookups.open.is_set()
+            lookups.open.set()
+
+    refused = answers["b"]
+    assert isinstance(refused, Refuse) and refused.status == 429
+    assert (answers["a"], answers["x"], answers["y"]) == (Pass(), Pass(), Pass())

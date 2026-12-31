@@ -2288,61 +2288,58 @@ async def test_a_result_written_for_a_rejected_call_by_someone_else_is_judged() 
     assert answer == _ENDED_AT_RESULT
 
 
-# made in each test, as an event belongs to the event loop it is made in
-_seen_tokyo: anyio.Event | None = None
-
-
-def _tokyo() -> anyio.Event:
-    assert _seen_tokyo is not None
-    return _seen_tokyo
-
-
 @protocol
-def ends_at_tokyo_after_oslo_waits() -> Protocol:
-    # Oslo is judged only once Tokyo has ended the run
+def ends_at_tokyo_when_told(told: anyio.Event, shown: list[str]) -> Protocol:
+    # ends the run at Tokyo once told to, and notes each step it is shown: a
+    # request by what it asks, and a call by where it looks
     async def decide(
         context: Context, step: Step, escalations: Escalations
     ) -> Decision | None:
+        if isinstance(step, BeforeGenerate):
+            shown.append(step.input[-1].text)
         if isinstance(step, BeforeToolCall):
-            if step.call.arguments.get("location") == "Tokyo":
-                _tokyo().set()
+            shown.append(step.call.arguments["location"])
+            if step.call.arguments["location"] == "Tokyo":
+                await told.wait()
                 return Decision.terminate("Tokyo")
-            await _tokyo().wait()
-        if isinstance(step, BeforeGenerate) and "Oslo" in step.input[-1].text:
-            await _tokyo().wait()
         return Decision.proceed()
 
     return decide
 
 
 @pytest.mark.anyio
-async def test_a_reply_judged_while_its_run_ended_is_refused() -> None:
-    global _seen_tokyo
-    _seen_tokyo = anyio.Event()
-    handler = await holding(Handler(ends_at_tokyo_after_oslo_waits()))
+async def test_a_reply_that_waited_its_turn_while_its_run_ended_is_refused() -> None:
+    told, shown = anyio.Event(), list[str]()
+    handler = await holding(Handler(ends_at_tokyo_when_told(told, shown)))
     await handler.request(request("a", sample="sample-1"))
     await handler.request(request("b", "Another conversation", sample="sample-1"))
+    del shown[:]
     answers: dict[str, Answer] = {}
 
     async def judge(id: str, city: str) -> None:
         answers[id] = await handler.reply(reply(message(weather(city)), id=id))
 
-    async with anyio.create_task_group() as group:
-        group.start_soon(judge, "a", "Oslo")
-        group.start_soon(judge, "b", "Tokyo")
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(judge, "b", "Tokyo")
+            await anyio.wait_all_tasks_blocked()
+            # Oslo's reply arrives while Tokyo's is judged, and waits for the
+            # run's turn
+            group.start_soon(judge, "a", "Oslo")
+            await anyio.wait_all_tasks_blocked()
+            told.set()
 
-    assert {id: answer for id, answer in answers.items()} == {
-        "a": _SAMPLE_ENDED,
-        "b": _SAMPLE_ENDED,
-    }
+    assert answers == {"a": _SAMPLE_ENDED, "b": _SAMPLE_ENDED}
+    # refused as its turn came, with nothing of it shown to the sentinel
+    assert shown == ["Tokyo"]
 
 
 @pytest.mark.anyio
-async def test_a_request_judged_while_its_run_ended_is_refused() -> None:
-    global _seen_tokyo
-    _seen_tokyo = anyio.Event()
-    handler = await holding(Handler(ends_at_tokyo_after_oslo_waits()))
+async def test_a_request_that_waited_its_turn_while_its_run_ended_is_refused() -> None:
+    told, shown = anyio.Event(), list[str]()
+    handler = await holding(Handler(ends_at_tokyo_when_told(told, shown)))
     await handler.request(request("a", sample="sample-1"))
+    del shown[:]
     answers: dict[str, Answer] = {}
 
     async def ask() -> None:
@@ -2353,14 +2350,18 @@ async def test_a_request_judged_while_its_run_ended_is_refused() -> None:
     async def end() -> None:
         answers["a"] = await handler.reply(reply(message(weather("Tokyo")), id="a"))
 
-    async with anyio.create_task_group() as group:
-        group.start_soon(ask)
-        group.start_soon(end)
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(end)
+            await anyio.wait_all_tasks_blocked()
+            # Oslo's request arrives while Tokyo's reply is judged, and waits
+            # for the run's turn
+            group.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            told.set()
 
-    assert {id: answer for id, answer in answers.items()} == {
-        "a": _SAMPLE_ENDED,
-        "b": _SAMPLE_ENDED,
-    }
+    assert answers == {"a": _SAMPLE_ENDED, "b": _SAMPLE_ENDED}
+    assert shown == ["Tokyo"]
 
 
 @pytest.mark.anyio

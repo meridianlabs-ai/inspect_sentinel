@@ -22,7 +22,6 @@ from inspect_ai.tool._tool_call import substitute_tool_call_content
 from starlette.applications import Starlette
 
 from inspect_sentinel import (
-    Sentinel,
     _times,
     human,
     preprocess_step,
@@ -92,6 +91,7 @@ from tests.sidecar._traffic import (
     reply,
     request,
     signed,
+    waits_at_a_tool,
     weather,
     weather_rule,
 )
@@ -818,9 +818,10 @@ async def test_a_try_that_joins_a_paused_call_has_its_judging_in_the_calls_end()
 @protocol
 def bills_then_holds_the_first(asked: anyio.Event, release: anyio.Event) -> Protocol:
     # calls its judge model on every request, and holds the first after its
-    # call until `release` is set, setting `asked` once it holds it, then
-    # escalates it to a person; each try has a protocol of its own, so the
-    # first is the one that finds `asked` not set
+    # call, at a team's own tool so that the call's later tries are judged
+    # meanwhile, until `release` is set, setting `asked` once it holds it,
+    # then escalates it to a person; each try has a protocol of its own, so
+    # the first is the one that finds `asked` not set
     async def decide(
         context: Context, step: BeforeGenerate, escalations: Escalations
     ) -> Decision | None:
@@ -828,7 +829,7 @@ def bills_then_holds_the_first(asked: anyio.Event, release: anyio.Event) -> Prot
         if asked.is_set():
             return Decision.proceed()
         asked.set()
-        await release.wait()
+        await waits_at_a_tool(release)
         return Decision.escalate("the first request is checked by a person")
 
     return decide
@@ -865,15 +866,15 @@ async def test_a_try_left_behind_by_one_decided_after_it_keeps_its_judging_in_it
 
     async with _serving(handler) as client:
         async with anyio.create_task_group() as group:
-            # the first try is judged on, while a second try of the call is
-            # judged, sent on and decided, and its end written
+            # the first try waits at a team's tool, while a second try of the
+            # call is judged, sent on and decided, and its end written
             group.start_soon(first)
             await asked.wait()
             assert isinstance(await handler.request(_from_eval("x2")), Pass)
             await handler.reply(reply(message(weather("Oslo")), id="x2"))
             await _result(client, until="decided")
-            # the first try would ask a person, and asks nobody, since the
-            # call it is a try of was decided
+            # the tool answers, and the first try would ask a person, and
+            # asks nobody, since the call it is a try of was decided
             release.set()
         result = await _result(client)
 
@@ -896,9 +897,10 @@ def bills_then_holds_the_second(
     seen: anyio.Event, asked: anyio.Event, release: anyio.Event
 ) -> Protocol:
     # calls its judge model on every request, and holds the second after its
-    # call until `release` is set, setting `asked` once it holds it; each try
-    # has a protocol of its own, so the first is the one that finds `seen`
-    # not set
+    # call, at a team's own tool so that the first's reply is judged
+    # meanwhile, until `release` is set, setting `asked` once it holds it;
+    # each try has a protocol of its own, so the first is the one that finds
+    # `seen` not set
     async def decide(
         context: Context, step: BeforeGenerate, escalations: Escalations
     ) -> Decision | None:
@@ -907,7 +909,7 @@ def bills_then_holds_the_second(
             seen.set()
             return None
         asked.set()
-        await release.wait()
+        await waits_at_a_tool(release)
         return None
 
     return decide
@@ -941,7 +943,7 @@ async def test_a_try_that_joins_a_paused_call_after_its_end_keeps_its_judging_in
     async with _serving(handler) as client:
         async with anyio.create_task_group() as group:
             # the first try's reply asks a person, while a second try of the
-            # call is judged on
+            # call waits at a team's tool
             assert isinstance(await handler.request(_from_eval("x")), Pass)
             group.start_soon(second)
             await asked.wait()
@@ -950,7 +952,8 @@ async def test_a_try_that_joins_a_paused_call_after_its_end_keeps_its_judging_in
             (question,) = await _list_pending(client)
             await _answer(client, question["id"], "approve")
             await _result(client, until="decided")
-            # the second try is then judged to its end, and joins the call
+            # the tool answers, and the second try is then judged to its
+            # end, and joins the call
             release.set()
         result = await _result(client)
 
@@ -1474,7 +1477,7 @@ async def test_a_try_overtaken_by_a_later_one_that_was_answered_asks_nobody() ->
             context: Context, step: BeforeToolCall, escalations: Escalations
         ) -> Decision | None:
             reached.set()
-            await release.wait()
+            await waits_at_a_tool(release)
             return Decision.escalate("every weather lookup is checked by a person")
 
         return decide
@@ -1493,7 +1496,8 @@ async def test_a_try_overtaken_by_a_later_one_that_was_answered_asks_nobody() ->
         assert isinstance(await handler.request(_from_eval("x2")), Pass)
         async with anyio.create_task_group() as group:
             # judge the first try's reply up to the point where the sentinel would
-            # ask a person
+            # ask a person, and hold it there at a team's own tool, so that the
+            # second try's reply is judged meanwhile
             group.start_soon(first)
             await reached.wait()
             # the second try's reply has no tool call, so the handler passes it on,
@@ -4675,20 +4679,15 @@ def _in_session(asked: Request, session: str) -> Request:
     return replace(asked, headers={**asked.headers, _SESSION: session})
 
 
-@pytest.mark.parametrize("late", [False, True], ids=["waiting", "not_yet_asked"])
 @pytest.mark.anyio
-async def test_ending_a_proxy_session_withdraws_its_channels_question(
-    late: bool,
-) -> None:
+async def test_ending_a_proxy_session_withdraws_its_channels_question() -> None:
     # An ordinary proxy client, whose run a header names: the session ends at
-    # its Bergen lookup while its Oslo lookup waits for a person, or before the
-    # Oslo lookup's judging reaches the channel. Another session goes on.
-    reached, go = anyio.Event(), anyio.Event()
-    links: list[Sentinel] = [ends_at_bergen()]
-    if late:
-        links.append(waits_at("toolu_1", reached, go))
-    links.append(human(stages=["tool_call"], channel=desk_waits))
-    handler = Handler(sequential(links), run_header=_SESSION)
+    # its Bergen lookup while its Oslo lookup waits for a person. Another
+    # session goes on.
+    handler = Handler(
+        sequential([ends_at_bergen(), human(stages=["tool_call"], channel=desk_waits)]),
+        run_header=_SESSION,
+    )
     first, other = _Desk(), _Desk()
     answers: dict[str, Answer] = {}
     ended: Answer | None = None
@@ -4703,26 +4702,20 @@ async def test_ending_a_proxy_session_withdraws_its_channels_question(
         async with anyio.create_task_group() as group:
             group.start_soon(judge, "a", first)
             group.start_soon(judge, "o", other)
-            if late:
-                # both lookups wait in the link before the channel
-                await reached.wait()
-            else:
-                await first.asked.wait()
-                await other.asked.wait()
+            await first.asked.wait()
+            await other.asked.wait()
 
             await handler.request(_in_session(request("b"), "session-1"))
             ended = await handler.reply(
                 reply(message(weather("Bergen", "toolu_9")), id="b")
             )
-            go.set()
             # the other session's question is still open, and answered
             await anyio.wait_all_tasks_blocked()
             assert not other.withdrawn
             other.release.set()
 
     assert isinstance(ended, Refuse)
-    assert first.asked.is_set() is not late
-    assert first.withdrawn is not late
+    assert first.withdrawn
     assert answers["a"] == ended
     assert isinstance(answers["o"], Pass)
     assert other.withdrawn
@@ -4774,34 +4767,41 @@ def _asks_before_each_request(state: MemoryState, **options: Any) -> Handler:
 
 
 @pytest.mark.anyio
-async def test_a_proxy_session_ended_while_a_request_is_prepared_asks_no_channel() -> (
+async def test_a_request_that_ends_a_proxy_session_waits_for_one_being_prepared() -> (
     None
 ):
     # The request passes the check that its session hasn't ended, then waits
-    # on the state while it is prepared; meanwhile another request ends the
-    # session. Its judging then reaches the channel, which isn't asked.
+    # on the state while it is prepared. Another request of the session, one
+    # that will end it, waits its turn meanwhile, so the session can't end
+    # between the check and the judging. The first reaches the channel,
+    # which is asked; the second is then judged and ends the session, and
+    # the question is withdrawn.
     state = _PausingState("a", pause_at=1)
     handler = _asks_before_each_request(state, run_header=_SESSION)
     desk = _Desk()
-    answers: list[Answer] = []
-    ended: Answer | None = None
+    answers: dict[str, Answer] = {}
 
     async def first() -> None:
         _desk.set(desk)
-        answers.append(await handler.request(_in_session(request("a"), "session-1")))
+        answers["a"] = await handler.request(_in_session(request("a"), "session-1"))
+
+    async def stops() -> None:
+        answers["b"] = await handler.request(
+            _in_session(request("b", user_text="stop"), "session-1")
+        )
 
     with anyio.fail_after(10):
         async with anyio.create_task_group() as group:
             group.start_soon(first)
             await state.paused.wait()
-            ended = await handler.request(
-                _in_session(request("b", user_text="stop"), "session-1")
-            )
+            group.start_soon(stops)
+            await anyio.wait_all_tasks_blocked()
+            assert not answers and not desk.asked.is_set()
             state.resume.set()
 
-    assert isinstance(ended, Refuse)
-    assert answers == [ended]
-    assert not desk.asked.is_set()
+    assert desk.asked.is_set() and desk.withdrawn
+    assert isinstance(answers["b"], Refuse)
+    assert answers["a"] == answers["b"]
 
 
 @pytest.mark.parametrize("eval_results", [True, False])

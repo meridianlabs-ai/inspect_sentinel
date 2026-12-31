@@ -66,6 +66,7 @@ from tests.sidecar._traffic import (
     notes_headers_slowly,
     reply,
     request,
+    waits_at_a_tool,
     weather,
     weather_rule,
 )
@@ -1261,15 +1262,16 @@ async def test_a_score_outside_the_range_is_shown_as_it_was_reported() -> None:
 
 @protocol
 def _first_waits(asked: anyio.Event, release: anyio.Event) -> Protocol:
-    # holds the first try's request until `release` is set, and has a person
-    # asked about any later try
+    # holds the first try's request at a team's own tool until `release` is
+    # set, so that the call's later tries are judged meanwhile, and has a
+    # person asked about any later try
     async def decide(
         context: Context, step: BeforeGenerate, escalations: Escalations
     ) -> Decision | None:
         if asked.is_set():
             return Decision.escalate("a later try is checked by a person")
         asked.set()
-        await release.wait()
+        await waits_at_a_tool(release)
         return Decision.proceed()
 
     return decide
@@ -1277,8 +1279,9 @@ def _first_waits(asked: anyio.Event, release: anyio.Event) -> Protocol:
 
 @pytest.mark.anyio
 async def test_a_try_set_aside_for_another_of_its_call_keeps_no_steps() -> None:
-    # The first try is still judged while a second try of the call pauses
-    # for a person: the first is set aside, and its step ends after that.
+    # The first try still waits at a team's tool while a second try of the
+    # call pauses for a person: the first is set aside, and its step ends
+    # after that.
     asked, release = anyio.Event(), anyio.Event()
     handler = await holding(
         Handler(

@@ -19,6 +19,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._host import channel_wait
 from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._step import AfterToolCall, BeforeGenerate, BeforeToolCall
 from inspect_sentinel._types import Monitor, Protocol
@@ -352,6 +353,12 @@ class Gate:
         while self.reached < count:
             self._arrived = anyio.Event()
             await self._arrived.wait()
+
+
+async def waits_at_a_tool(told: anyio.Event) -> None:
+    """Wait until `told` as `human()` waits on a team's own review tool: the call lets go of its run's turn, so the run's other calls are judged meanwhile, and neither of its clocks runs."""
+    async with channel_wait():
+        await told.wait()
 
 
 @protocol

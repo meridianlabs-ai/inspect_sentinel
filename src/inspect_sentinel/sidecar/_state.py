@@ -4,7 +4,7 @@ import hmac
 import itertools
 import json
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import (
@@ -17,6 +17,7 @@ from typing import (
     TypeVar,
 )
 
+import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util import Store
@@ -1174,6 +1175,32 @@ class State(Protocol):
         """Drop what has expired and that no later call would drop: the refused attempts of samples whose requests have stopped coming. The handler calls it every minute while it serves."""
         ...
 
+    async def take_turn(self, run: str, call: str) -> bool:
+        """Take a run's turn for a call if no call has it, and otherwise join the line for it.
+
+        A run has one turn, so its calls are judged one after another, in the order they asked. The calls of different runs don't wait for each other. A call keeps the turn, or its place in the line, until `end_turn`.
+
+        Args:
+            run: The run's key.
+            call: What names the call among those of the run that have the turn or wait for it: the proxy's id for its exchange.
+
+        Returns:
+            Whether the call has the turn. If not, `await_turn` waits for it.
+        """
+        ...
+
+    async def await_turn(self, run: str, call: str) -> None:
+        """Wait until a call that joined the line for a run's turn has it: every call that asked before has let go. A caller that stops waiting gives up its place with `end_turn`.
+
+        Raises:
+            LookupError: If the call neither has the turn nor is in line for it.
+        """
+        ...
+
+    async def end_turn(self, run: str, call: str) -> None:
+        """Let go of a run's turn, for the call that asked next, or give up a place in the line for it. Nothing changes if the call has neither."""
+        ...
+
     async def keep_question(self, question: Question) -> None:
         """Keep a question a sentinel asked a person, as open. It is kept until `close_question`, however long the person takes: an open question doesn't expire."""
         ...
@@ -1272,6 +1299,9 @@ class MemoryState:
         self._tasks_kept = itertools.count(1)
         self._tokens = _Expiring[str](expiry)
         self._refused = RefusedSampleAttempts(expiry)
+        # the calls that have each run's turn or wait for it, in the order
+        # they asked: the first has it
+        self._turns: dict[str, deque[_InLine]] = {}
         self._questions: dict[str, Question] = {}
         self._receipts: OrderedDict[str, Receipt] = OrderedDict()
         self._paused: dict[tuple[str, str], PausedCall] = {}
@@ -1291,6 +1321,33 @@ class MemoryState:
 
     async def sweep(self) -> None:
         self._refused.sweep()
+
+    async def take_turn(self, run: str, call: str) -> bool:
+        line = self._turns.setdefault(run, deque())
+        line.append(_InLine(call))
+        return len(line) == 1
+
+    async def await_turn(self, run: str, call: str) -> None:
+        line = self._turns.get(run)
+        mine = next((each for each in line or () if each.call == call), None)
+        if line is None or mine is None:
+            raise LookupError(
+                f"The call {call!r} is not in line for the turn of the run {run!r}."
+            )
+        if line[0] is not mine:
+            await mine.first.wait()
+
+    async def end_turn(self, run: str, call: str) -> None:
+        line = self._turns.get(run)
+        leaving = next((each for each in line or () if each.call == call), None)
+        if line is None or leaving is None:
+            return
+        had_it = line[0] is leaving
+        line.remove(leaving)
+        if not line:
+            del self._turns[run]
+        elif had_it:
+            line[0].first.set()
 
     async def keep_question(self, question: Question) -> None:
         self._questions[question.id] = question
@@ -1632,6 +1689,13 @@ class MemoryState:
 def _eval_key(id: str, eval_id: str) -> str:
     # An ID is scoped to its eval, even if either string contains a separator.
     return json.dumps([eval_id, id])
+
+
+@dataclass(eq=False)
+class _InLine:
+    call: str
+    # set once the call is first in its run's line, and so has the turn
+    first: anyio.Event = field(default_factory=anyio.Event)
 
 
 class RefusedSampleAttempts:

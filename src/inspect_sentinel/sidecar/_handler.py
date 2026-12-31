@@ -14,11 +14,10 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
-    Generator,
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -334,6 +333,12 @@ _ANOTHER_EVALS = Refuse(
     f"The request's {INSPECT_CONTEXT} header names a sample of another eval. The request was not judged.",
 )
 
+_NO_TURN = Refuse(
+    429,
+    "The sentinel server did not judge this request: it waited too long for the other model calls of its run.",
+)
+"""What judging a request gives where the request is refused as busy, having waited for its run's turn: the turn didn't come within the handler's `judging_timeout`, or no place among the calls being judged was left once it came. No client is sent it."""
+
 _ATTEMPT_CLOSED = Refuse(
     400,
     "The eval has scored this attempt at the sample for the last time. The request was not judged.",
@@ -415,6 +420,35 @@ class _Judging:
 
 # the judging that the current task belongs to, if the request is an eval's
 _JUDGING: ContextVar[_Judging | None] = ContextVar("sidecar_judging", default=None)
+
+
+@dataclass(eq=False)
+class _Turn:
+    """A run's turn, as the judging of one request or of one reply has it. A run has one turn, so its calls are judged one after another."""
+
+    state: State
+    call: str
+    """What names the call among those that have the run's turn or wait for it: the proxy's id for its exchange."""
+    budget: Budget
+    """The clocks of the try, of which the client's counts a wait for the turn."""
+    key: CallKey
+    """What tells the call from others, for its place among the calls being judged."""
+    past_the_limit: bool = False
+    """Whether it is judged however many calls are being judged, as a reply is."""
+    run: str = ""
+    """The run's key, once the turn is asked for."""
+    held: bool = False
+    """Whether the judging has the turn now."""
+
+    async def let_go(self) -> None:
+        """Let go of the turn, if the judging has it, for the run's next call."""
+        if self.held:
+            self.held = False
+            await self.state.end_turn(self.run, self.call)
+
+
+# the turn of the judging that the current task belongs to
+_TURN: ContextVar[_Turn | None] = ContextVar("sidecar_turn", default=None)
 
 
 @dataclass(eq=False)
@@ -1005,7 +1039,9 @@ class Handler:
 
         A conversation belongs to one attempt at the sample. A new attempt starts afresh, as Inspect starts the sample store afresh for it: its conversations, its count of rejected turns in a row, the sentinel's store, and the run's end if a sentinel ended the attempt before. A sample the eval has ended stays ended. Attempts are ordered by the number the header gives each. Once a later attempt has begun, a request of an earlier one is refused unjudged, as nobody waits for it, and so is one of another attempt with the same number: `request_result` says it was not judged, with the reason `replaced_attempt`, so an eval never takes it for a sentinel's terminate. A client that retries a request within the attempt keeps the attempt's conversation.
 
-        A request that arrives while the handler is judging as many agent model calls as it takes at once (`max_agent_calls`) is refused unjudged, with a 429 and a `retry_after`, unless it is another try of a call being judged. An eval is told so by `request_result`, as not judged for the reason `busy`.
+        A run's model calls are judged one at a time, in the order they arrived: a request waits for its run's turn while another request or reply of the run is being judged. The calls of different runs don't wait for each other. The wait is part of the try, so the client's timeout counts it, and it isn't judging: it takes none of the `judging_timeout`, and no place among the calls being judged.
+
+        A request that arrives while the handler is judging as many agent model calls as it takes at once (`max_agent_calls`) is refused unjudged, with a 429 and a `retry_after`, unless it is another try of a call being judged. So is one whose turn hasn't come within the handler's `judging_timeout`, or comes when every place is taken. An eval is told so by `request_result`, as not judged for the reason `busy`.
 
         A request of a run that a sentinel has ended is refused, and the sentinel is not asked again. For a run no eval names, that is a request which continues the conversation the run was ended in.
 
@@ -1098,27 +1134,36 @@ class Handler:
         # for anything but telling its call from others. Nothing is awaited between
         # finding a place and taking it, so requests that arrive together can't take
         # more places than there are.
-        call = _call_key(request, signed)
-        if self._judged_now.full_for(call):
+        async def refused_busy() -> Refuse:
+            nonlocal ended
             if attempt is not None and signed is not None:
                 # for the eval, which asks with `request_result`, and sends it again
                 attempt.not_judged("busy")
                 await self._tell_settled(attempt)
                 await self._count_refused(signed.sample, attempt)
             else:
+                ended = True
                 await self._close_unnamed(where, tried, unjudged="busy")
             return busy()
+
+        call = _call_key(request, signed)
+        if self._judged_now.full_for(call):
+            return await refused_busy()
         self._judged_now.begin(call, budget)
         if signed is not None:
             binding = _binding(request, signed.sample)
+        turn = _Turn(self._state, request.id, budget, call)
 
         async def judge() -> Answer:
+            current = _TURN.set(turn)
             try:
                 return await judge_request()
             except ClientTimeoutError as ex:
                 return _clients_time_ran_out(ex)
             finally:
                 self._judged_now.end(budget)
+                await turn.let_go()
+                _TURN.reset(current)
 
         async def judge_request() -> Answer:
             nonlocal ended
@@ -1156,6 +1201,12 @@ class Handler:
                 attempt.not_judged(_noted(attempt.tried, ex))
                 await self._tell_settled(attempt)
                 raise
+            if answer is _NO_TURN:
+                if attempt is not None and attempt.settled:
+                    # closed while it waited for its run's turn, and it stays
+                    # closed
+                    return _stopped_answer(attempt)
+                return await refused_busy()
             if attempt is None or signed is None:
                 ended = True
                 if answer is _STREAM_INVALID:
@@ -1252,6 +1303,8 @@ class Handler:
 
         For an Inspect eval, what was decided is kept for `request_result`: every step judged during the exchange, the request's first. A turn handed over with calls taken out or changed, or refused, is kept with the calls a decision acted on redacted, as the eval is handed them.
 
+        A reply waits for its run's turn as a request does (`request`), and is judged however many calls are being judged. A provider's error waits for none.
+
         Args:
             reply: The reply, as the proxy handed it over.
             released: The start of the reply, as the client has already been sent it, for a reply released early. A reply edited in a way that changes it can't be sent, and is not judged.
@@ -1259,7 +1312,7 @@ class Handler:
         Raises:
             UnreadableError: If the reply can't be read, or answers a request this handler was never shown or no longer keeps. A reply in another mode than its request asked for, a stream answering a request for a whole reply or the reverse, can't be read.
             ModifyError: If the sentinel decides `modify` of a call the sidecar can't change, and rejects none of the turn's calls.
-            JudgingTimeoutError: If the sentinel didn't finish within what judging the request left of the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, which the provider's time counts against too, the reply is refused with a 504 instead.
+            JudgingTimeoutError: If the sentinel didn't finish within what judging the request left of the handler's `judging_timeout`, or the reply's turn hadn't come within the `judging_timeout`: a reply can't be sent again as a request can, so it is left not judged. Where the time that ran out was the client's own timeout, which the provider's time counts against too, the reply is refused with a 504 instead.
         """
         received = time.time()
         held = await self._released(reply.id)
@@ -1302,7 +1355,10 @@ class Handler:
             attempt.reply_received = None if reply.body_follows else received
             attempt.judging_reply()
 
+        turn = _Turn(self._state, reply.id, budget, call, past_the_limit=True)
+
         async def judge() -> Answer:
+            current = _TURN.set(turn)
             try:
                 return await judge_reply()
             except ClientTimeoutError as ex:
@@ -1311,6 +1367,8 @@ class Handler:
                 self._judged_now.end(budget)
                 if self._replies_judged.get(reply.id) is budget:
                     del self._replies_judged[reply.id]
+                await turn.let_go()
+                _TURN.reset(current)
 
         async def judge_reply() -> Answer:
             nonlocal ended
@@ -2652,6 +2710,39 @@ class Handler:
             f"The sentinel didn't finish judging the {what} {id!r} within the {budget.judging:g} seconds of judging its model call is given."
         )
 
+    async def _take_turn(self, run: str) -> bool:
+        # Take the run's turn for the request or reply being judged, waiting
+        # for it if another call of the run has it. False if it is not to be
+        # judged: the turn didn't come in time, or no place was left once it
+        # came.
+        turn = _TURN.get()
+        if turn is None or turn.held:
+            return True
+        turn.run = run
+        if await self._state.take_turn(run, turn.call):
+            turn.held = True
+            return True
+        # One that waits takes no place among the calls being judged. The
+        # wait is the client's time, whose clock cancels it as it does a
+        # judging, and at most the handler's `judging_timeout`, on a clock of
+        # its own: it isn't judging, so the operator's clock doesn't count it.
+        try:
+            with turn.budget.waiting_its_turn():
+                with anyio.move_on_after(self._judging_timeout) as waiting:
+                    await self._state.await_turn(run, turn.call)
+                # Nothing is awaited between having the turn, finding a place
+                # and taking it. A reply is judged however many calls are.
+                if waiting.cancelled_caught or (
+                    not turn.past_the_limit and self._judged_now.full_for(turn.key)
+                ):
+                    await self._state.end_turn(run, turn.call)
+                    return False
+        except BaseException:
+            await self._state.end_turn(run, turn.call)
+            raise
+        turn.held = True
+        return True
+
     async def _stop(
         self, cause: Stopped, stops: Callable[[InspectSample, Attempt], bool]
     ) -> None:
@@ -2939,6 +3030,9 @@ class Handler:
         )
         run_key = by_header if by_header is not None else _run_key(named, key)
         where.run, where.conversation = run_key, conversation_key
+        # judged in its run's turn, from here to the end of its judging
+        if not await self._take_turn(run_key):
+            return _NO_TURN
         if sample is not None:
             # Whose run it is was checked before the request was read, and
             # another eval may have begun the run while it was. So it is
@@ -3264,6 +3358,12 @@ class Handler:
             if key in self._judging:
                 while (under_way := self._judging.get(key)) is not None:
                     if not under_way.asked:
+                        # The judging waited for has let go of the run's
+                        # turn, as this request has it: it waits on a team's
+                        # own tool, or another of its steps waits for a
+                        # person. This request lets go too, so that it holds
+                        # up none of the run's other calls meanwhile.
+                        await _let_go_of_turn()
                         await under_way.finished_or_asked.wait()
                         continue
                     # The judging this request was waiting on asked a person, who may
@@ -3361,6 +3461,13 @@ class Handler:
             raise UnreadableError(
                 f"The reply {reply.id!r} answers a request this sentinel server was never shown, or no longer keeps.",
                 code="unknown_request",
+            )
+        # Judged in its run's turn. A reply can't be sent again as a request
+        # can, so one that waited too long for the turn is not judged, as one
+        # whose judging ran out of time isn't.
+        if not await self._take_turn(held.run):
+            raise JudgingTimeoutError(
+                f"The reply {reply.id!r} wasn't judged: it waited the {self._judging_timeout:g} seconds judging is given for its run's turn, which the run's other model calls had."
             )
         # The client reads its reply in the mode its own request asked for,
         # whatever the content type says or a proxy sends the provider in the
@@ -4037,7 +4144,7 @@ class Handler:
             try:
                 # the time a question is open doesn't count against the call's
                 # budget, nor does the call count as one being judged
-                with _person_waited_for(held):
+                async with _person_waited_for(held):
                     answer = await self._reviews.ask(question)
             finally:
                 judging.questions_waiting -= 1
@@ -4486,13 +4593,13 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
             await anyio.lowlevel.checkpoint()
         judging.channels_waiting += 1
         try:
-            with _person_waited_for(held):
+            async with _person_waited_for(held):
                 yield
         finally:
             judging.channels_waiting -= 1
         return
     if in_run is None:
-        with _person_waited_for(held):
+        async with _person_waited_for(held):
             yield
         return
     in_run.run = held.run
@@ -4502,7 +4609,7 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
         await anyio.lowlevel.checkpoint()
     in_run.channels_waiting += 1
     try:
-        with _person_waited_for(held):
+        async with _person_waited_for(held):
             yield
     finally:
         in_run.channels_waiting -= 1
@@ -4527,17 +4634,27 @@ def _cause_of_end() -> Cause:
     return "stopped"
 
 
-@contextmanager
-def _person_waited_for(held: Held) -> Generator[None]:
+@asynccontextmanager
+async def _person_waited_for(held: Held) -> AsyncGenerator[None]:
     # The judging of the request, or of its reply, waits for a person in the block: at
     # a question put through the eval, or at a `human()` channel. A person's review is
     # never cut short, so both clocks of the call's budget are stopped meanwhile, and
-    # the call isn't counted among those being judged.
+    # the call isn't counted among those being judged. Nor does it keep its run's
+    # turn: a person may take days, and the run's other calls go on meanwhile. It
+    # doesn't take the turn again, so what is left of its judging once the person has
+    # answered runs beside the run's other calls, as every judging once did.
+    await _let_go_of_turn()
     if held.budget is None:
         yield
         return
     with held.budget.person_waited_for():
         yield
+
+
+async def _let_go_of_turn() -> None:
+    turn = _TURN.get()
+    if turn is not None:
+        await turn.let_go()
 
 
 def _run_over(held: Held, run: Run) -> bool:
