@@ -1652,26 +1652,26 @@ class Handler:
         # leave the run as the attempt before it left it, and `sample_result` would
         # give the eval that attempt's store and end for this one.
         clash = await self._begin_sample_attempt(run, sample)
-        self._show_standing(sample)
+        await self._show_standing(sample)
         if clash is None and run.attempt == sample.attempt and not run.attempt_closed:
             run.requests.setdefault(attempt.request, []).append(attempt.tried)
 
-    def _standing(self, sample_uuid: str, eval_id: str) -> RunStanding | None:
+    async def _standing(self, sample_uuid: str, eval_id: str) -> RunStanding | None:
         # where an eval's run stands, for the health UI, and nothing of a run
         # of the same uuid that is another eval's
-        standing = self._state.run_standing(_run_key(True, sample_uuid))
+        standing = await self._state.run_standing(_run_key(True, sample_uuid))
         if standing is None or standing.eval_id != eval_id:
             return None
         return standing
 
-    def _show_standing(self, sample: InspectSample) -> None:
+    async def _show_standing(self, sample: InspectSample) -> None:
         # The sample's row in the health UI shows where its run stands from
         # here, before any call of the attempt ends. Told at each request of
         # the sample that reaches its run, and not only where the request
         # began an attempt: a run made from the attempts remembered of busy
         # refusals is at its attempt already.
         if self._seen is not None:
-            standing = self._standing(sample.sample_uuid, sample.eval_id)
+            standing = await self._standing(sample.sample_uuid, sample.eval_id)
             if standing is not None:
                 self._seen.began(sample, standing)
 
@@ -2586,7 +2586,7 @@ class Handler:
             kept = await self._state.peek_run(run_key)
             by_sentinel = kept is not None and kept.ended_by == "sentinel"
             if self._seen is not None:
-                standing = self._standing(sample_uuid, eval_id)
+                standing = await self._standing(sample_uuid, eval_id)
                 if standing is not None:
                     self._seen.finished(sample_uuid, eval_id, standing)
             # No one is left to answer the sample's questions, or to resend an answer to
@@ -2941,7 +2941,7 @@ class Handler:
                 if previous is not None:
                     run.attempt_number, run.attempt = previous
             clash = await self._begin_sample_attempt(run, sample)
-            self._show_standing(sample)
+            await self._show_standing(sample)
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)
             if run.attempt_closed and sample_attempt == run.attempt:
@@ -4186,7 +4186,7 @@ class Handler:
                 rejected=_rejected_a_step(attempt.tried),
                 # the sample's attempt and state are its run's, as it stands
                 standing=(
-                    self._standing(where.sample.sample_uuid, where.sample.eval_id)
+                    await self._standing(where.sample.sample_uuid, where.sample.eval_id)
                     if where.sample is not None
                     else None
                 ),

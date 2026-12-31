@@ -1080,7 +1080,7 @@ class State(Protocol):
         """
         ...
 
-    def run_standing(self, key: str) -> RunStanding | None:
+    async def run_standing(self, key: str) -> RunStanding | None:
         """Where a run stands, kept or ended, or None if neither is kept. Asking renews nothing and drops nothing: what the state keeps is the same after as before, of this run and of every other, so that a reader never decides what a later request finds. Synchronous, so that it is read in one step, as a call ends."""
         ...
 
@@ -1505,7 +1505,7 @@ class MemoryState:
         kept = self._runs.peek(key)
         return kept if kept is not None else self._ended.peek(key)
 
-    def run_standing(self, key: str) -> RunStanding | None:
+    async def run_standing(self, key: str) -> RunStanding | None:
         # Looked at and nothing more. `peek` drops every run past its expiry,
         # and one of them may be a run that a judgment still under way is
         # about to pin for a person: a reader must not decide that it isn't
