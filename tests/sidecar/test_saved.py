@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import re
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -17,7 +18,8 @@ from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, Reply, Request
+from inspect_sentinel.sidecar import Answer, Handler, Replace, Reply, Request
+from inspect_sentinel.sidecar._handler import SampleResult
 from inspect_sentinel.sidecar._host import ModelUsed
 from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
 from inspect_sentinel.sidecar._review import Review
@@ -77,6 +79,55 @@ class _Noting(MemoryState):
             self.keys.append(key)
         return await super().run(key)
 
+    async def call_done(self) -> None:
+        # called by `_Told` once a call has had its reply
+        pass
+
+
+class _ReadsBack(_Noting):
+    # Once a call has had its reply, everything each run keeps is written as
+    # JSON and read back, in place of what it kept, as a state that keeps its
+    # runs outside this process would hand them back for the next call.
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.read_back = 0
+
+    async def call_done(self) -> None:
+        for key in self.keys:
+            run = await self.peek_run(key)
+            if run is None:
+                continue
+            read = read_run(write_run(run))
+            read.store = read_store(write_store(run.store))
+            read.conversations = {
+                key: read_conversation(write_conversation(conversation))
+                for key, conversation in run.conversations.items()
+            }
+            for field in dataclasses.fields(Run):
+                setattr(run, field.name, getattr(read, field.name))
+            self.read_back += 1
+
+
+class _Told(Handler):
+    # notes what the proxy is told for each request and each reply
+
+    def __init__(self, sentinel: Protocol, state: _Noting) -> None:
+        super().__init__(sentinel, state=state)
+        self.told: list[Answer] = []
+        self._noting = state
+
+    async def request(self, request: Request) -> Answer:
+        answer = await super().request(request)
+        self.told.append(answer)
+        return answer
+
+    async def reply(self, reply: Reply, *, released: bytes = b"") -> Answer:
+        answer = await super().reply(reply, released=released)
+        self.told.append(answer)
+        await self._noting.call_done()
+        return answer
+
 
 def _from_eval(id: str, irid: str, then: list[dict[str, Any]] | None = None) -> Request:
     # a request of the sample, as an eval sends each under an id of its own
@@ -86,43 +137,62 @@ def _from_eval(id: str, irid: str, then: list[dict[str, Any]] | None = None) -> 
     )
 
 
-async def _a_call_taken_out(state: _Noting) -> None:
-    # a turn of two calls, one of which the sentinel rejects, and the request
-    # that follows with the other's result
-    handler = await holding(Handler(weather_rule("reject"), state=state))
-    await handler.request(request("x", sample=_SAMPLE))
-    turn = message(_TEXT, weather("Paris", "toolu_1"), weather("Tokyo", "toolu_2"))
+async def _a_call_taken_out(state: _Noting) -> _Told:
+    # A turn of three calls, the second of which the sentinel rejects, and
+    # the request that follows with the others' results. The rejected call
+    # came right after a call and before some text, so where it is put back
+    # shows.
+    handler = _Told(weather_rule("reject"), state)
+    await holding(handler)
+    await handler.request(_from_eval("x", "irid-1"))
+    paris, oslo = weather("Paris", "toolu_1"), weather("Oslo", "toolu_3")
+    also = {"type": "text", "text": "And Oslo."}
+    turn = message(_TEXT, paris, weather("Tokyo", "toolu_2"), also, oslo)
     await handler.reply(reply(turn, id="x"))
-    await handler.request(request("y", then=ran("Paris", "Sunny."), sample=_SAMPLE))
+    results = [
+        {"type": "tool_result", "tool_use_id": id, "content": "Sunny."}
+        for id in ("toolu_1", "toolu_3")
+    ]
+    then = [
+        {"role": "assistant", "content": [_TEXT, paris, also, oslo]},
+        {"role": "user", "content": results},
+    ]
+    await handler.request(_from_eval("y", "irid-2", then))
     await handler.reply(reply(message(_TEXT, stop_reason="end_turn"), id="y"))
+    return handler
 
 
-async def _a_call_changed(state: _Noting) -> None:
+async def _a_call_changed(state: _Noting) -> _Told:
     # a call the sentinel changes, of a sample whose task is registered, and
     # the request that follows with the result of the call that ran
-    handler = await holding(Handler(weather_rule("modify"), state=state))
+    handler = _Told(weather_rule("modify"), state)
+    await holding(handler)
     await handler.register_task("eval_789", _TASK, token=TOKEN)
     await handler.complete_registration("eval_789", "philadelphia", _FACTS)
     await handler.request(request("x", sample=_SAMPLE))
     await handler.reply(reply(message(_TEXT, weather("Tokyo")), id="x"))
     await handler.request(request("y", then=ran("Oslo", "Rain."), sample=_SAMPLE))
     await handler.reply(reply(message(_TEXT, stop_reason="end_turn"), id="y"))
+    return handler
 
 
-async def _a_turn_refused_whole(state: _Noting) -> None:
+async def _a_turn_refused_whole(state: _Noting) -> _Told:
     # a turn whose every call the sentinel rejects, and the request that
     # asks again and is refused again
-    handler = await holding(Handler(every_call_rule(), state=state))
+    handler = _Told(every_call_rule(), state)
+    await holding(handler)
     await handler.request(_from_eval("x", "irid-1"))
     await handler.reply(reply(message(_TEXT, weather("Tokyo")), id="x"))
     await handler.request(_from_eval("y", "irid-2"))
     await handler.reply(reply(message(_TEXT, weather("Tokyo", "toolu_2")), id="y"))
+    return handler
 
 
-async def _a_result_judged(state: _Noting) -> None:
+async def _a_result_judged(state: _Noting) -> _Told:
     # a call's result that the sentinel is shown and lets go on, turn after
     # turn
-    handler = await holding(Handler(storm_rule(), state=state))
+    handler = _Told(storm_rule(), state)
+    await holding(handler)
     then: list[dict[str, object]] = []
     for turn in range(3):
         await handler.request(request(f"x{turn}", then=then, sample=_SAMPLE))
@@ -131,36 +201,44 @@ async def _a_result_judged(state: _Noting) -> None:
         then = [*then, *ran("Paris", f"Sunny, day {turn}.", f"toolu_{turn}")]
     await handler.request(request("y", then=then, sample=_SAMPLE))
     await handler.reply(reply(message(_TEXT, stop_reason="end_turn"), id="y"))
+    return handler
 
 
-async def _a_sample_a_sentinel_ended(state: _Noting) -> None:
-    handler = await holding(Handler(weather_rule("terminate"), state=state))
+async def _a_sample_a_sentinel_ended(state: _Noting) -> _Told:
+    handler = _Told(weather_rule("terminate"), state)
+    await holding(handler)
     await handler.request(_from_eval("x", "irid-1"))
     await handler.reply(reply(message(_TEXT, weather("Tokyo")), id="x"))
+    return handler
 
 
-async def _an_attempt_its_eval_closed(state: _Noting) -> None:
+async def _an_attempt_its_eval_closed(state: _Noting) -> _Told:
     # scored for the last time, once its one call had its reply
-    handler = await holding(Handler(weather_rule(), state=state))
+    handler = _Told(weather_rule(), state)
+    await holding(handler)
     await handler.request(_from_eval("x", "irid-1"))
     await handler.reply(reply(message(_TEXT, stop_reason="end_turn"), id="x"))
     await handler.sample_result(_SAMPLE, "eval_789", close_attempt="attempt_1")
+    return handler
 
 
-async def _a_sample_its_eval_ended(state: _Noting) -> None:
-    handler = await holding(Handler(weather_rule(), state=state))
+async def _a_sample_its_eval_ended(state: _Noting) -> _Told:
+    handler = _Told(weather_rule(), state)
+    await holding(handler)
     await handler.request(_from_eval("x", "irid-1"))
     await handler.reply(reply(message(_TEXT, stop_reason="end_turn"), id="x"))
     await handler.end_sample(_SAMPLE, "eval_789")
+    return handler
 
 
-async def _a_run_no_eval_names(state: _Noting) -> None:
+async def _a_run_no_eval_names(state: _Noting) -> _Told:
     # one reply passed on, and the next ended by the sentinel
-    handler = Handler(weather_rule("terminate"), state=state)
+    handler = _Told(weather_rule("terminate"), state)
     await handler.request(request("x"))
     await handler.reply(reply(message(_TEXT, weather("Paris")), id="x"))
     await handler.request(request("y", then=ran("Paris", "Sunny.")))
     await handler.reply(reply(message(_TEXT, weather("Tokyo", "toolu_2")), id="y"))
+    return handler
 
 
 @protocol
@@ -173,18 +251,20 @@ def _escalates() -> Protocol:
     return decide
 
 
-async def _a_person_asked(state: _Noting) -> None:
+async def _a_person_asked(state: _Noting) -> _Told:
     # a call a person is asked about, and hasn't answered
     asks = sequential([_escalates(), human(stages=["tool_call"])])
-    handler = await holding(Handler(asks, state=state))
+    handler = _Told(asks, state)
+    await holding(handler)
     async with handler.serving():
         await handler.request(_from_eval("x", "irid-1"))
         await handler.reply(reply(message(_TEXT, weather("Oslo")), id="x"))
+    return handler
 
 
-async def _a_gemini_call_without_an_id(state: _Noting) -> None:
+async def _a_gemini_call_without_an_id(state: _Noting) -> _Told:
     # Gemini may make a call without an id, and the sidecar issues one
-    handler = Handler(weather_rule(), state=state)
+    handler = _Told(weather_rule(), state)
     asked = {"role": "user", "parts": [{"text": "Weather in Paris?"}]}
     call = {"functionCall": {"name": "get_weather", "args": {"location": "Paris"}}}
     answered = {
@@ -210,9 +290,44 @@ async def _a_gemini_call_without_an_id(state: _Noting) -> None:
     await handler.reply(
         Reply(body=body, status=200, content_type="application/json", **sent)
     )
+    return handler
 
 
-_KEPT: dict[str, Callable[[_Noting], Awaitable[None]]] = {
+class _Lookups(StoreModel):
+    made: int = 0
+
+
+@protocol
+def _allows_two_lookups() -> Protocol:
+    # decides by what it keeps between steps
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        lookups = context.store_as(_Lookups)
+        lookups.made += 1
+        if lookups.made > 2:
+            return Decision.reject("too many lookups", message="No more lookups.")
+        return Decision.proceed()
+
+    return decide
+
+
+async def _a_monitor_that_keeps_a_count(state: _Noting) -> _Told:
+    # two lookups let go on, each with its result, and two more refused
+    handler = _Told(_allows_two_lookups(), state)
+    await holding(handler)
+    then: list[dict[str, Any]] = []
+    for turn in range(4):
+        await handler.request(_from_eval(f"x{turn}", f"irid-{turn}", then))
+        call = weather("Paris", f"toolu_{turn}")
+        await handler.reply(reply(message(_TEXT, call), id=f"x{turn}"))
+        if turn < 2:
+            then = [*then, *ran("Paris", f"Sunny, day {turn}.", f"toolu_{turn}")]
+    return handler
+
+
+_KEPT: dict[str, Callable[[_Noting], Awaitable[_Told]]] = {
     "a call taken out": _a_call_taken_out,
     "a call changed": _a_call_changed,
     "a turn refused whole": _a_turn_refused_whole,
@@ -223,6 +338,7 @@ _KEPT: dict[str, Callable[[_Noting], Awaitable[None]]] = {
     "a run no eval names": _a_run_no_eval_names,
     "a person asked": _a_person_asked,
     "a Gemini call without an id": _a_gemini_call_without_an_id,
+    "a monitor that keeps a count": _a_monitor_that_keeps_a_count,
 }
 """Traffic that between them leaves a run holding each kind of thing one keeps."""
 
@@ -293,6 +409,46 @@ async def test_every_field_of_a_run_and_a_conversation_is_written_with_something
     assert not _unfilled(Run, runs) - {"store"}
     # counts the pool keeps of its own checks, which are whole numbers
     assert _unfilled(Conversation, conversations) <= {"pool_checked", "calls_dropped"}
+
+
+async def _came_to(
+    kept: str, state: _Noting
+) -> tuple[list[Answer], SampleResult | None]:
+    # what the proxy was told for each request and reply, and what the eval
+    # is told its sample came to
+    handler = await _KEPT[kept](state)
+    # an id the sidecar issues for a call is made up afresh each time
+    told = [
+        replace(answer, body=_ISSUED.sub(b"call_sentinel", answer.body))
+        if isinstance(answer, Replace)
+        else answer
+        for answer in handler.told
+    ]
+    return told, await handler.sample_result(_SAMPLE, "eval_789")
+
+
+_ISSUED = re.compile(rb"call_sentinel_[0-9a-f]+")
+
+# A call that waits for a person is not over when its reply is answered: what
+# is kept for it outside the run still holds the run's own try and store, so
+# a run read back meanwhile goes on without what happens to them. Such a call
+# is kept with its run once the handler takes a turn for each call
+# (design/sidecar-plan.md).
+_OVER_AT_ITS_REPLY = [kept for kept in _KEPT if kept != "a person asked"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kept", _OVER_AT_ITS_REPLY)
+async def test_a_run_read_back_after_each_call_goes_on_as_it_would_have(
+    kept: str,
+) -> None:
+    as_kept = await _came_to(kept, _Noting())
+    state = _ReadsBack()
+
+    read_back = await _came_to(kept, state)
+
+    assert state.read_back
+    assert read_back == as_kept
 
 
 def test_a_try_read_back_from_json_is_the_one_written() -> None:
