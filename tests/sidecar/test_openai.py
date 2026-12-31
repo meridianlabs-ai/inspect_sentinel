@@ -743,6 +743,64 @@ async def test_a_chat_tool_result_read_as_less_than_was_sent_is_unreadable() -> 
         await read_request("openai", json.dumps(body).encode())
 
 
+@pytest.mark.parametrize(
+    "part",
+    [
+        # read for its `text`, where a provider would send the `refusal`
+        {"type": "refusal", "refusal": "real", "text": "decoy"},
+        {"type": "refusal"},
+        {"type": "refusal", "refusal": None},
+        # read for its `refusal`, or as the word "None"
+        {"type": "output_text", "refusal": "decoy"},
+        {"type": "output_text", "text": None},
+    ],
+)
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.anyio
+async def test_a_responses_part_read_for_another_field_is_unreadable(
+    part: dict[str, Any], typed: bool
+) -> None:
+    message = {"role": "assistant", "content": [part]}
+    body = openai_request(
+        "responses",
+        [
+            {"role": "user", "content": "hi"},
+            {"type": "message"} | message if typed else message,
+        ],
+    )
+
+    with pytest.raises(UnreadableError, match="read differently from the model") as e:
+        await read_request("openai", json.dumps(body).encode())
+    assert e.value.code == "would_misread"
+    assert "decoy" not in str(e.value) and "real" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("part", "read"),
+    [
+        ({"type": "refusal", "refusal": "no"}, "no"),
+        ({"type": "output_text", "text": "yes"}, "yes"),
+        # the API takes the extra key and sends the model the text
+        ({"type": "output_text", "text": "yes", "refusal": "decoy"}, "yes"),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_responses_part_read_for_its_own_field_is_read(
+    part: dict[str, Any], read: str
+) -> None:
+    body = openai_request(
+        "responses",
+        [
+            {"role": "user", "content": "hi"},
+            {"type": "message", "role": "assistant", "content": [part]},
+        ],
+    )
+
+    messages = await read_request("openai", json.dumps(body).encode())
+
+    assert messages[-1].text == read
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("item", [{}, {"type": "message"}], ids=["no type", "typed"])
 @pytest.mark.parametrize(
