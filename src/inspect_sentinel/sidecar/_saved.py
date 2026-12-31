@@ -16,13 +16,22 @@ from pydantic_core import (
 
 from .._context import EvalContext
 from .._report import Decision
-from ._exchange import Request
+from ._exchange import Pass, Replace, Request
 from ._host import ListRecorder, ModelUsed
 from ._inspect_client import Exchange, Judged, Withheld, report_json
 from ._load import Budget, TimeLeft
 from ._record_log import Where
 from ._review import Question, Receipt, Review
-from ._state import Attempt, Conversation, Held, Run, Tried
+from ._state import (
+    Attempt,
+    Conversation,
+    Failure,
+    Held,
+    JudgedReply,
+    PausedCall,
+    Run,
+    Tried,
+)
 from ._ui_ended import CallDetail
 
 _CONVERSATION = TypeAdapter(Conversation)
@@ -146,32 +155,7 @@ def write_held(held: Held) -> bytes:
 
     Its messages are written whole, as the model was sent them. Its try is named by the try's exchange, and what the try keeps is written with the try and not again here: what it reached, and what it decided where the try already holds that. Its clocks are written as `write_budget` writes them. Two things are not written, which whoever reads it back gives it: the recorder, which is the judging process's own, and the sentinel's store, which is kept apart.
     """
-    attempt = held.attempt
-    return to_json(
-        {
-            **_written(held, _HELD),
-            "attempt": None if attempt is None else attempt.exchange,
-            "exchange": None
-            if attempt is not None and attempt.judged is held.exchange
-            else _written_exchange(held.exchange),
-            "tried": None
-            if attempt is not None and attempt.tried is held.tried
-            else _written_try(held.tried),
-            "budget": None
-            if held.budget is None
-            else _TIME_LEFT.dump_python(held.budget.left(), mode="json"),
-            "request": None
-            if held.request is None
-            else {
-                **_written(held.request, _REQUEST),
-                "body": base64.b64encode(held.request.body).decode("ascii"),
-            },
-            "where": {
-                **_written(held.where, _WHERE),
-                "unjudged": sorted(held.where.unjudged),
-            },
-        }
-    )
+    return to_json(_written_held(held))
 
 
 def read_held(
@@ -193,50 +177,73 @@ def read_held(
         KeyError: If the request's try is not among `tries`.
         ValueError: If the request was written as sharing what its try keeps, and the try doesn't hold it.
     """
-    kept: dict[str, Any] = from_json(written)
-    attempt = None if kept["attempt"] is None else tries[kept["attempt"]]
-    # what was written with its try is the try's own, as it was when written
-    exchange = (
-        _read_exchange(kept["exchange"])
-        if kept["exchange"] is not None
-        else attempt.judged
-        if attempt is not None
-        else None
-    )
-    tried = (
-        _read_try(kept["tried"])
-        if kept["tried"] is not None
-        else attempt.tried
-        if attempt is not None
-        else None
-    )
-    if exchange is None or tried is None:
-        raise ValueError(
-            f"The request of exchange {kept['where']['exchange']!r} was saved as sharing what its try keeps, and its try doesn't hold it."
-        )
-    request = kept["request"]
-    where = kept["where"]
-    return Held(
-        **_read(kept, _HELD),
-        recorder=recorder,
-        store=store,
-        attempt=attempt,
-        exchange=exchange,
-        tried=tried,
-        budget=None
-        if kept["budget"] is None
-        else Budget.resume(_TIME_LEFT.validate_python(kept["budget"])),
-        request=None
-        if request is None
-        else Request(
-            **_read(request, _REQUEST), body=base64.b64decode(request["body"])
-        ),
-        where=Where(
-            **_read(where, _WHERE),
-            unjudged={
-                (exchange, stage, step) for exchange, stage, step in where["unjudged"]
+    return _read_held(from_json(written), recorder=recorder, store=store, tries=tries)
+
+
+def write_paused(call: PausedCall) -> bytes:
+    """A model call paused for a person as the JSON it is saved as, which `read_paused` reads back.
+
+    Its try is named by the try's exchange and is written apart, as a request's is. The request it keeps, for a resend or while its provider has it, is written as `write_held` writes one, and the provider's reply and latest failure with their bodies. As with a request, its recorder and its sentinel's store are not written.
+    """
+    passed_on = call.with_provider
+    return to_json(
+        {
+            **_written(call, _PAUSED),
+            "attempt": call.attempt.exchange,
+            "held": None if call.held is None else _written_held(call.held),
+            "answer_on_resend": _written_answer(call.answer_on_resend),
+            "with_provider": None
+            if passed_on is None
+            else {"exchange": passed_on[0], "held": _written_held(passed_on[1])},
+            "reply": _written_reply(call.reply),
+            "failure": None
+            if call.failure is None
+            else {
+                **_written(call.failure, _FAILURE),
+                "reply": _written_reply(call.failure.reply),
             },
-        ),
+        }
+    )
+
+
+def read_paused(
+    written: bytes,
+    *,
+    recorder: ListRecorder,
+    store: Store,
+    tries: Mapping[str, Attempt],
+) -> PausedCall:
+    """The paused call that `write_paused` wrote: each thing it holds equal to what was written, but for the clocks of a request it keeps, and written again as the same JSON while nothing judges it.
+
+    Args:
+        written: What `write_paused` wrote.
+        recorder: What records the call's judging in this process, which a request the call keeps is given.
+        store: The sentinel's store of the call's attempt at its sample, which a request the call keeps is given.
+        tries: The tries of the model call, by the proxy's id for the exchange of each. The call is given its own, the try that first asked a person.
+
+    Raises:
+        KeyError: If the call's try is not among `tries`.
+        ValueError: If a request the call keeps was written as sharing what its try keeps, and the try doesn't hold it.
+    """
+    kept: dict[str, Any] = from_json(written)
+
+    def held(request: Mapping[str, Any]) -> Held:
+        return _read_held(request, recorder=recorder, store=store, tries=tries)
+
+    passed_on: dict[str, Any] | None = kept["with_provider"]
+    failure: dict[str, Any] | None = kept["failure"]
+    return PausedCall(
+        **_read(kept, _PAUSED),
+        attempt=tries[kept["attempt"]],
+        held=None if kept["held"] is None else held(kept["held"]),
+        answer_on_resend=_read_answer(kept["answer_on_resend"]),
+        with_provider=None
+        if passed_on is None
+        else (str(passed_on["exchange"]), held(passed_on["held"])),
+        reply=_read_reply(kept["reply"]),
+        failure=None
+        if failure is None
+        else Failure(**_read(failure, _FAILURE), reply=_read_reply(failure["reply"])),
     )
 
 
@@ -338,6 +345,17 @@ _HELD = _adapters(
 )
 _REQUEST = _adapters(Request, "body")
 _WHERE = _adapters(Where, "unjudged")
+_PAUSED = _adapters(
+    PausedCall,
+    "attempt",
+    "held",
+    "answer_on_resend",
+    "with_provider",
+    "reply",
+    "failure",
+)
+_FAILURE = _adapters(Failure, "reply")
+_REPLY = _adapters(JudgedReply, "body")
 # JSON has no keys but strings, so what each model was billed is written as
 # pairs, in the order kept
 _BILLED = TypeAdapter(list[tuple[ModelUsed, ModelUsage]])
@@ -408,6 +426,123 @@ def _read_turn(written: Mapping[str, Any] | None) -> Withheld | None:
     return Withheld(
         **_read(written, _WITHHELD), redacted=frozenset(written["redacted"])
     )
+
+
+def _written_held(held: Held) -> dict[str, Any]:
+    attempt = held.attempt
+    return {
+        **_written(held, _HELD),
+        "attempt": None if attempt is None else attempt.exchange,
+        "exchange": None
+        if attempt is not None and attempt.judged is held.exchange
+        else _written_exchange(held.exchange),
+        "tried": None
+        if attempt is not None and attempt.tried is held.tried
+        else _written_try(held.tried),
+        "budget": None
+        if held.budget is None
+        else _TIME_LEFT.dump_python(held.budget.left(), mode="json"),
+        "request": None
+        if held.request is None
+        else {
+            **_written(held.request, _REQUEST),
+            "body": _written_bytes(held.request.body),
+        },
+        "where": {
+            **_written(held.where, _WHERE),
+            "unjudged": sorted(held.where.unjudged),
+        },
+    }
+
+
+def _read_held(
+    kept: Mapping[str, Any],
+    *,
+    recorder: ListRecorder,
+    store: Store,
+    tries: Mapping[str, Attempt],
+) -> Held:
+    attempt = None if kept["attempt"] is None else tries[kept["attempt"]]
+    # what was written with its try is the try's own, as it was when written
+    exchange = (
+        _read_exchange(kept["exchange"])
+        if kept["exchange"] is not None
+        else attempt.judged
+        if attempt is not None
+        else None
+    )
+    tried = (
+        _read_try(kept["tried"])
+        if kept["tried"] is not None
+        else attempt.tried
+        if attempt is not None
+        else None
+    )
+    if exchange is None or tried is None:
+        raise ValueError(
+            f"The request of exchange {kept['where']['exchange']!r} was saved as sharing what its try keeps, and its try doesn't hold it."
+        )
+    request = kept["request"]
+    where = kept["where"]
+    return Held(
+        **_read(kept, _HELD),
+        recorder=recorder,
+        store=store,
+        attempt=attempt,
+        exchange=exchange,
+        tried=tried,
+        budget=None
+        if kept["budget"] is None
+        else Budget.resume(_TIME_LEFT.validate_python(kept["budget"])),
+        request=None
+        if request is None
+        else Request(**_read(request, _REQUEST), body=_read_bytes(request["body"])),
+        where=Where(
+            **_read(where, _WHERE),
+            unjudged={
+                (exchange, stage, step) for exchange, stage, step in where["unjudged"]
+            },
+        ),
+    )
+
+
+def _written_answer(answer: Pass | Replace | None) -> dict[str, Any] | None:
+    # what a resend is answered with: passed on as it is, or with another
+    # body in its place
+    if answer is None:
+        return None
+    if isinstance(answer, Replace):
+        return {"answer": "replace", "body": _written_bytes(answer.body)}
+    return {"answer": "pass"}
+
+
+def _read_answer(written: Mapping[str, Any] | None) -> Pass | Replace | None:
+    if written is None:
+        return None
+    if written["answer"] == "replace":
+        return Replace(_read_bytes(written["body"]))
+    return Pass()
+
+
+def _written_reply(reply: JudgedReply | None) -> dict[str, Any] | None:
+    if reply is None:
+        return None
+    return {**_written(reply, _REPLY), "body": _written_bytes(reply.body)}
+
+
+def _read_reply(written: Mapping[str, Any] | None) -> JudgedReply | None:
+    if written is None:
+        return None
+    return JudgedReply(**_read(written, _REPLY), body=_read_bytes(written["body"]))
+
+
+def _written_bytes(body: bytes) -> str:
+    # a body is whatever its sender made it, which JSON's text may not hold
+    return base64.b64encode(body).decode("ascii")
+
+
+def _read_bytes(written: str) -> bytes:
+    return base64.b64decode(written)
 
 
 def _written_eval(eval: EvalContext) -> dict[str, Any]:

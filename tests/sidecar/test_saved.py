@@ -53,6 +53,7 @@ from inspect_sentinel.sidecar._saved import (
     read_conversation,
     read_exchange,
     read_held,
+    read_paused,
     read_question,
     read_receipt,
     read_run,
@@ -62,6 +63,7 @@ from inspect_sentinel.sidecar._saved import (
     write_conversation,
     write_exchange,
     write_held,
+    write_paused,
     write_question,
     write_receipt,
     write_run,
@@ -70,8 +72,10 @@ from inspect_sentinel.sidecar._saved import (
 from inspect_sentinel.sidecar._state import (
     Attempt,
     Conversation,
+    Failure,
     Held,
     MemoryState,
+    PausedCall,
     Run,
     StageOutcome,
     Standing,
@@ -855,6 +859,162 @@ async def test_a_request_isnt_read_back_without_what_its_try_keeps_for_it() -> N
     attempt.judged = None
     with pytest.raises(ValueError, match="sharing what its try keeps"):
         _read_held(written, held)
+
+
+_RAN = ran("Oslo", "Rain.")
+
+_AtAStage = Callable[[str, PausedCall], Awaitable[None]]
+
+
+async def _a_paused_call(state: _Noting, at: _AtAStage) -> tuple[Any, ...]:
+    # A model call a person is asked about at its request, through each
+    # stage of its life, with `at` called at each. Returns what its proxy and
+    # its eval were told of it.
+    handler = _Told(sequential([human(stages=["tool_result"])]), state)
+    await holding(handler)
+
+    async def stage(name: str) -> None:
+        (call,) = await state.paused_calls()
+        await at(name, call)
+
+    with anyio.fail_after(10):
+        async with handler.serving():
+            await handler.request(_from_eval("x", "irid-1"))
+            await handler.reply(reply(message(_TEXT, weather("Oslo")), id="x"))
+            await handler.request(_from_eval("y", "irid-2", _RAN))
+            (question,) = await handler.reviews.list_pending("eval_789")
+            await stage("a person is asked")
+            await handler.answer_question("eval_789", question.id, "approve", None)
+            await handler.request_result("irid-2", "eval_789", wait=5)
+            await stage("it waits for a resend")
+            await handler.request(_from_eval("y2", "irid-2", _RAN))
+            await stage("its provider has it")
+            await handler.reply(reply(b'{"error": {}}', id="y2", status=529))
+            await stage("its provider failed")
+            await handler.request(_from_eval("y3", "irid-2", _RAN))
+            await handler.reply(reply(message(_TEXT, stop_reason="end_turn"), id="y3"))
+            await stage("it is decided")
+            result = await handler.request_result("irid-2", "eval_789")
+            assert not isinstance(result, str)
+            fetched = await handler.judged_reply(
+                _from_eval("z", "irid-2", _RAN).headers
+            )
+            sample = await handler.sample_result(_SAMPLE, "eval_789")
+    latest = result.latest
+    return (
+        handler.told,
+        (latest.state, latest.outcome, len(result.attempts), len(result.records)),
+        result.failure is not None and result.failure.try_number,
+        fetched,
+        sample,
+    )
+
+
+async def _read_paused(state: _Noting, written: bytes, call: PausedCall) -> PausedCall:
+    # as whoever reads a paused call back gives it what is kept apart from
+    # it: its recorder, its sentinel's store, and its tries
+    run = await state.peek_run(call.pinned.run)
+    assert run is not None
+    return read_paused(
+        written,
+        recorder=await state.recorder(call.attempt.exchange),
+        store=run.store,
+        tries={call.attempt.exchange: call.attempt},
+    )
+
+
+def _as_compared(call: PausedCall) -> dict[str, Any]:
+    # each thing a paused call holds, a request it keeps without its clocks,
+    # which are compared by what they have left, in the JSON
+    kept = {
+        field.name: getattr(call, field.name)
+        for field in dataclasses.fields(PausedCall)
+    }
+    if call.held is not None:
+        kept["held"] = replace(call.held, budget=None)
+    if call.with_provider is not None:
+        exchange, held = call.with_provider
+        kept["with_provider"] = (exchange, replace(held, budget=None))
+    return kept
+
+
+@pytest.mark.anyio
+async def test_a_paused_call_read_back_from_json_is_the_one_written() -> None:
+    state = _Noting()
+    stages: list[str] = []
+    filled: set[str] = set()
+
+    async def read_back(stage: str, call: PausedCall) -> None:
+        written = write_paused(call)
+
+        read = await _read_paused(state, written, call)
+
+        assert _as_compared(read) == _as_compared(call), stage
+        assert write_paused(read) == written, stage
+        stages.append(stage)
+        filled.update(
+            field.name
+            for field in dataclasses.fields(PausedCall)
+            if getattr(call, field.name) not in (None, False)
+        )
+
+    await _a_paused_call(state, read_back)
+
+    assert len(stages) == 5
+    # between them, the stages leave something in every field
+    assert {field.name for field in dataclasses.fields(PausedCall)} == filled
+
+
+@pytest.mark.anyio
+async def test_a_paused_call_read_back_at_each_stage_goes_on_as_it_would_have() -> None:
+    async def nothing(stage: str, call: PausedCall) -> None:
+        pass
+
+    as_kept = await _a_paused_call(_Noting(), nothing)
+    state = _Noting()
+
+    async def read_back(stage: str, call: PausedCall) -> None:
+        # in place of what the state keeps, as a state that keeps paused
+        # calls outside this process would hand one back
+        read = await _read_paused(state, write_paused(call), call)
+        for field in dataclasses.fields(PausedCall):
+            setattr(call, field.name, getattr(read, field.name))
+
+    assert await _a_paused_call(state, read_back) == as_kept
+
+
+@pytest.mark.anyio
+async def test_a_paused_calls_bodies_are_read_back_whatever_bytes_they_hold() -> None:
+    state = _Noting()
+    seen: list[PausedCall] = []
+
+    async def note(stage: str, call: PausedCall) -> None:
+        if stage == "its provider failed":
+            seen.append(dataclasses.replace(call))
+
+    await _a_paused_call(state, note)
+    (failed,) = seen
+    assert failed.failure is not None and failed.failure.reply is not None
+    # Bodies no JSON text holds: a resend answered with another body in its
+    # place, a reply, and a provider's error. And a failure with no reply,
+    # as one cut off has.
+    not_text = b"\xff\x00{"
+    reply_kept = replace(failed.failure.reply, body=not_text)
+    for call in (
+        dataclasses.replace(
+            failed,
+            answer_on_resend=Replace(not_text),
+            reply=reply_kept,
+            failure=replace(failed.failure, reply=reply_kept),
+        ),
+        dataclasses.replace(failed, failure=Failure(2, None, received=30.5)),
+    ):
+        written = write_paused(call)
+
+        read = await _read_paused(state, written, call)
+
+        assert _as_compared(read) == _as_compared(call)
+        assert write_paused(read) == written
 
 
 class _Clocks:
