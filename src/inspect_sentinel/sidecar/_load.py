@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -42,6 +43,29 @@ def client_timeout(headers: Mapping[str, str]) -> float | None:
         if math.isfinite(seconds) and seconds > 0:
             timeouts.append(seconds)
     return min(timeouts) if timeouts else None
+
+
+@dataclass(frozen=True)
+class TimeLeft:
+    """What the clocks of one HTTP try of an agent's model call had left at one moment, as it is saved while the try's request awaits its reply, so that whichever sidecar is given the reply judges it in what the try has left."""
+
+    judging: float | None
+    """How long the operator lets the sidecar judge one try, in seconds, or None where the operator set no limit."""
+
+    judged: float
+    """How much judging the operator's clock had counted, in seconds. That clock runs only while the try is judged, so what it has left doesn't change while nothing judges the try."""
+
+    client: float | None
+    """How long the client said it waits, in seconds, or None where it didn't say."""
+
+    runs_out: float | None
+    """When the client's clock runs out, by the wall clock (`time.time()`), which every sidecar reads alike. None where that clock doesn't apply: the client declared no timeout, or it has been sent part of the reply or had its exchange answered."""
+
+    released: bool
+    """Whether the client has been sent part of the reply, as it arrives, or has had its exchange answered."""
+
+    cut_by_clients: bool
+    """Whether a judging of the try was cancelled at a deadline that was the client's clock's."""
 
 
 @dataclass(eq=False)
@@ -103,6 +127,42 @@ class Budget:
             headers: The SDK's headers the proxy passed on, by lowercase name. A timeout the client declares there is the deadline of the whole try. It never lengthens the judging the operator allows.
         """
         return cls(judging, client_timeout(headers), read=anyio.current_time())
+
+    @classmethod
+    def resume(cls, left: TimeLeft) -> Budget:
+        """The clocks of a try that `left` was saved of, as this process goes on with them. The operator's clock has what it had left. The client's runs out when it was going to, however long ago the clocks were saved and whichever process saved them. No judging of the try is in progress, and neither clock is stopped.
+
+        Args:
+            left: What the try's clocks had left, as `Budget.left` gave it.
+        """
+        tried = (
+            0.0
+            if left.client is None or left.runs_out is None
+            else left.client - (left.runs_out - time.time())
+        )
+        return cls(
+            math.inf if left.judging is None else left.judging,
+            left.client,
+            judged=left.judged,
+            tried=tried,
+            read=anyio.current_time(),
+            released=left.released,
+            cut_by_clients=left.cut_by_clients,
+        )
+
+    def left(self) -> TimeLeft:
+        """What the clocks have left now, as it is saved. The client's clock is saved as the moment it runs out, since it runs on while the provider answers. One that is stopped for a person is saved as running, with what it had left when it stopped."""
+        self._read()
+        return TimeLeft(
+            judging=None if math.isinf(self.judging) else self.judging,
+            judged=self.judged,
+            client=self.client,
+            runs_out=None
+            if self.client is None or self.released
+            else time.time() + self.client - self.tried,
+            released=self.released,
+            cut_by_clients=self.cut_by_clients,
+        )
 
     @property
     def judging_left(self) -> float:

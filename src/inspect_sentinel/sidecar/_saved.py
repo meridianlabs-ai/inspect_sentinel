@@ -17,6 +17,7 @@ from .._context import EvalContext
 from .._report import Decision
 from ._host import ModelUsed
 from ._inspect_client import Exchange, Judged, Withheld, report_json
+from ._load import Budget, TimeLeft
 from ._review import Question, Receipt, Review
 from ._state import Attempt, Conversation, Run, Tried
 from ._ui_ended import CallDetail
@@ -127,6 +128,16 @@ def read_attempt(written: bytes) -> Attempt:
     )
 
 
+def write_budget(budget: Budget) -> bytes:
+    """What the clocks of a try have left as the JSON it is saved as, which `read_budget` reads back: how much judging the operator's clock has counted, and the moment the client's runs out, by the wall clock."""
+    return _TIME_LEFT.dump_json(budget.left())
+
+
+def read_budget(written: bytes) -> Budget:
+    """The clocks of the try that `write_budget` wrote, as this process goes on with them: with as much judging left, and a client's clock that runs out at the same moment. Written again while nothing judges the try, they are the same JSON."""
+    return Budget.resume(_TIME_LEFT.validate_json(written))
+
+
 class UnsavableError(TypeError):
     """Raised when something a monitor or protocol kept in the sentinel's store can't be written as JSON, so the store can't be saved."""
 
@@ -209,6 +220,7 @@ _ATTEMPT = _adapters(
 _EXCHANGE = _adapters(Exchange, "judged", "withheld", "proposed")
 _JUDGED = _adapters(Judged, "decision")
 _WITHHELD = _adapters(Withheld, "redacted")
+_TIME_LEFT = TypeAdapter(TimeLeft)
 # JSON has no keys but strings, so what each model was billed is written as
 # pairs, in the order kept
 _BILLED = TypeAdapter(list[tuple[ModelUsed, ModelUsage]])

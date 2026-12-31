@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import math
 import re
 import threading
 from collections.abc import Awaitable, Callable
@@ -7,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+import anyio
 import pytest
 from inspect_ai.model import (
     ChatMessageAssistant,
@@ -25,7 +27,7 @@ from inspect_sentinel._host import HumanAnswer
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Answer, Handler, Replace, Reply, Request
+from inspect_sentinel.sidecar import Answer, Handler, Replace, Reply, Request, _load
 from inspect_sentinel.sidecar._handler import SampleResult
 from inspect_sentinel.sidecar._host import ModelUsed
 from inspect_sentinel.sidecar._inspect_client import (
@@ -34,6 +36,7 @@ from inspect_sentinel.sidecar._inspect_client import (
     Withheld,
     judgment,
 )
+from inspect_sentinel.sidecar._load import Budget
 from inspect_sentinel.sidecar._record_log import Where
 from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
 from inspect_sentinel.sidecar._review import (
@@ -46,6 +49,7 @@ from inspect_sentinel.sidecar._review import (
 from inspect_sentinel.sidecar._saved import (
     UnsavableError,
     read_attempt,
+    read_budget,
     read_conversation,
     read_exchange,
     read_question,
@@ -53,6 +57,7 @@ from inspect_sentinel.sidecar._saved import (
     read_run,
     read_store,
     write_attempt,
+    write_budget,
     write_conversation,
     write_exchange,
     write_question,
@@ -687,6 +692,179 @@ async def test_each_try_of_an_evals_request_read_back_from_json_is_the_one_writt
         assert read == tried
         assert read.unshown == tried.unshown
         assert write_attempt(read) == written
+
+
+class _Clocks:
+    # The two clocks a try's time is read by, moved by hand: the process's
+    # own, which begins wherever its process did, and the wall clock, which
+    # every process reads alike.
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.own = 100.0
+        self.wall = 1_800_000_000.0
+        monkeypatch.setattr(anyio, "current_time", lambda: self.own)
+        monkeypatch.setattr(_load, "time", self)
+
+    def time(self) -> float:
+        return self.wall
+
+    def go_on(self, seconds: float) -> None:
+        self.own += seconds
+        self.wall += seconds
+
+
+# A try a sidecar judges for 600 seconds at most, whose client waits 30. Two
+# seconds of each went to judging its request.
+_SENT_ON: dict[str, Any] = {
+    "judging": 600.0,
+    "client": 30.0,
+    "judged": 2.0,
+    "tried": 2.0,
+}
+
+
+@pytest.mark.parametrize(
+    ("had", "later", "judging_left", "clients_left", "clients_ran_out"),
+    [
+        pytest.param(_SENT_ON, 3, 598, 20, False, id="a client that waits"),
+        pytest.param(
+            {**_SENT_ON, "client": None},
+            3,
+            598,
+            math.inf,
+            False,
+            id="a client that didn't say how long it waits",
+        ),
+        pytest.param(
+            {**_SENT_ON, "judging": math.inf},
+            3,
+            math.inf,
+            20,
+            False,
+            id="no limit of the operator's",
+        ),
+        pytest.param(
+            {**_SENT_ON, "released": True},
+            40,
+            598,
+            math.inf,
+            False,
+            id="a client sent part of its reply",
+        ),
+        pytest.param(
+            _SENT_ON, 40, 598, -17, True, id="a provider slower than its client waits"
+        ),
+        pytest.param(
+            {**_SENT_ON, "cut_by_clients": True},
+            3,
+            598,
+            20,
+            True,
+            id="a judging its client's timeout cut short",
+        ),
+        pytest.param(
+            {**_SENT_ON, "judgings": 1},
+            3,
+            593,
+            20,
+            False,
+            id="written while it is judged",
+        ),
+        pytest.param(
+            {**_SENT_ON, "stops": 1, "persons": 1},
+            3,
+            598,
+            25,
+            False,
+            id="written while a person is waited for",
+        ),
+    ],
+)
+def test_a_trys_clocks_read_back_from_json_have_left_what_they_had(
+    had: dict[str, Any],
+    later: float,
+    judging_left: float,
+    clients_left: float,
+    clients_ran_out: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clocks = _Clocks(monkeypatch)
+    budget = Budget(**had, read=clocks.own)
+    # five seconds more, which its provider took, when it is written
+    clocks.go_on(5)
+    written = write_budget(budget)
+
+    # its reply reaches another process, whose own clock began elsewhere
+    clocks.go_on(later)
+    clocks.own = 7.0
+    read = read_budget(written)
+
+    # The operator's clock has what it had left, since nothing judged the try
+    # meanwhile. The client's ran on, as its client waited on.
+    assert (read.judging_left, read.clients_left) == (judging_left, clients_left)
+    assert read.clients_ran_out == clients_ran_out
+    # no judging of this process runs, and it waits for nobody
+    assert (read.judgings, read.waiting_for_person) == (0, False)
+    for _ in range(2):
+        # written again as the same JSON, whenever it is, while nothing judges it
+        assert write_budget(read) == written
+        clocks.go_on(1)
+    assert (read.judging_left, read.clients_left) == (judging_left, clients_left - 2)
+
+
+@pytest.mark.parametrize(
+    ("had", "written"),
+    [
+        pytest.param(
+            _SENT_ON,
+            {
+                "judging": 600.0,
+                "judged": 2.0,
+                "client": 30.0,
+                # 23 seconds after it was written: the client waits 30, and
+                # had waited 7
+                "runs_out": 1_800_000_028.0,
+                "released": False,
+                "cut_by_clients": False,
+            },
+            id="each with a limit",
+        ),
+        pytest.param(
+            {**_SENT_ON, "judging": math.inf, "client": None},
+            {
+                "judging": None,
+                "judged": 2.0,
+                "client": None,
+                "runs_out": None,
+                "released": False,
+                "cut_by_clients": False,
+            },
+            id="neither with a limit",
+        ),
+        pytest.param(
+            {**_SENT_ON, "released": True},
+            {
+                "judging": 600.0,
+                "judged": 2.0,
+                "client": 30.0,
+                # its client's timeout no longer applies
+                "runs_out": None,
+                "released": True,
+                "cut_by_clients": False,
+            },
+            id="a client sent part of its reply",
+        ),
+    ],
+)
+def test_a_trys_clocks_are_written_as_when_its_clients_runs_out(
+    had: dict[str, Any], written: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clocks = _Clocks(monkeypatch)
+    budget = Budget(**had, read=clocks.own)
+    clocks.go_on(5)
+
+    # what only the process uses is not written: when it last read its own
+    # clock, and what judges or stops the try now
+    assert json.loads(write_budget(budget)) == written
 
 
 def test_a_question_read_back_from_json_is_the_one_written() -> None:
