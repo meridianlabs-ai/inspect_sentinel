@@ -802,6 +802,57 @@ async def test_a_responses_part_read_for_its_own_field_is_read(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("item", [{}, {"type": "message"}], ids=["no type", "typed"])
+@pytest.mark.parametrize(
+    "parts",
+    [
+        pytest.param(
+            [
+                {"type": "output_text", "text": "A storm."},
+                {"type": "refusal", "refusal": "Hail."},
+            ],
+            id="written by the model",
+        ),
+        pytest.param(
+            [
+                {"type": "input_text", "text": "A storm."},
+                {"type": "input_text", "text": "Hail."},
+            ],
+            id="given by the client",
+        ),
+    ],
+)
+async def test_an_assistants_parts_are_read_with_and_without_the_messages_type(
+    item: dict[str, Any], parts: list[dict[str, Any]]
+) -> None:
+    entry = {**item, "role": "assistant", "content": parts}
+    body = openai_request("responses", [entry])
+
+    messages = await read_request("openai", json.dumps(body).encode())
+
+    assert messages[-1].role == "assistant"
+    assert "A storm." in messages[-1].text
+    assert "Hail." in messages[-1].text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("item", [{}, {"type": "message"}], ids=["no type", "typed"])
+@pytest.mark.parametrize("kind", ["input_text", "future_text", ["output_text"]])
+async def test_an_assistants_parts_that_would_not_all_be_read_are_unreadable(
+    item: dict[str, Any], kind: object
+) -> None:
+    parts: list[dict[str, Any]] = [
+        {"type": "output_text", "text": "Hello."},
+        {"type": kind, "text": "A storm."},
+    ]
+    entry = {**item, "role": "assistant", "content": parts}
+    body = openai_request("responses", [entry])
+
+    with pytest.raises(UnreadableError, match="would not all be read"):
+        await read_request("openai", json.dumps(body).encode())
+
+
+@pytest.mark.anyio
 async def test_a_chat_tool_result_with_tags_in_parts_is_read_whole() -> None:
     body = openai_request(
         "chat",
