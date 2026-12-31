@@ -7,13 +7,21 @@ import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Generic,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+)
 
 import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util import Store
-from pydantic import JsonValue
+from pydantic import JsonValue, PlainSerializer
 
 from .._context import EvalContext, InspectSample, ProxyContext
 from ._exchange import Refuse, Request
@@ -99,6 +107,16 @@ class StageOutcome:
 
 REPLY_STAGES = frozenset[Stage]({"model_output", "tool_call"})
 """The stages of a reply. The others are a request's."""
+
+
+def _in_order(strings: set[str]) -> list[str]:
+    return sorted(strings)
+
+
+StringSet: TypeAlias = Annotated[
+    set[str], PlainSerializer(_in_order, return_type=list[str], when_used="json")
+]
+"""A set of strings that is written as JSON in order, so that what is written depends only on what the set holds, and not on the order a process happens to keep it in."""
 
 
 @dataclass
@@ -639,10 +657,10 @@ class Conversation:
     noted: JsonValue | None = None
     """What inspect_ai's converters noted while reading the conversation's replies, which reading the next one needs."""
 
-    judged: set[str] = field(default_factory=set[str])
+    judged: StringSet = field(default_factory=set[str])
     """Digests of the tool results in the conversation the sentinel has been shown and let go on."""
 
-    calls: set[str] = field(default_factory=set[str])
+    calls: StringSet = field(default_factory=set[str])
     """The id of every tool call the model made in the conversation. A call is known by its id within its conversation, so these tell a call of its own from another conversation's with the same id."""
 
     made: dict[str, int] = field(default_factory=dict[str, int])
@@ -730,7 +748,7 @@ class Run:
     ended_by: Literal["eval", "sentinel"] | None = None
     """Who ended the run, where `refusal` is set: its eval, by ending the sample or closing the attempt, or a sentinel. Set with the refusal, and read in place of what the refusal says, so that a run kept outside this process, whose refusal is a copy, still says who ended it."""
 
-    answered: set[str] = field(default_factory=set[str])
+    answered: StringSet = field(default_factory=set[str])
     """For a run no eval names: the marks of the requests whose replies were passed on."""
 
     ended_at: dict[str, Refuse] = field(default_factory=dict[str, Refuse])

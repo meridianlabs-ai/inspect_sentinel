@@ -47,6 +47,9 @@ _LINE_END = re.compile(r"\r\n|\r|\n")
 Turn: TypeAlias = tuple[ChatMessageAssistant, Mapping[str, str], JsonValue | None]
 """A rejected turn: the model's message, what the model is told happened to each of its calls by call id, and what inspect_ai's converters noted when the reply was read."""
 
+BlockKey: TypeAlias = tuple[str, str] | str
+"""What a block of an assistant's turn is known by (`block_key`): what kind of thing names it with the name, or the block itself as JSON."""
+
 
 async def read_request(
     provider: str,
@@ -239,7 +242,7 @@ class Amendment:
     """The model's own call: a content block for Anthropic, an entry of `tool_calls` for Chat Completions, an input item for Responses."""
     result: tuple[Any, ...] = ()
     """For a call taken out, its rejection: a `tool_result` block, a tool message, or an output item, and for a Responses computer call the message that says why. Empty for a changed call."""
-    after: tuple[object, int] | None = None
+    after: tuple[BlockKey, int] | None = None
     """What came just before the call in the model's turn, as `block_key` names it, with how many blocks of that name came before it, or None if the call came first. A call taken out goes back right after it, so that it parts what it parted: Anthropic takes thinking blocks that were apart as they came, and not run together. A turn can say the same text twice, so the count tells which one."""
     plain: Any = None
     """The call as inspect_ai writes it from its own message alone, with no item of the provider's for it, as an eval does for a call of a turn it was refused. It is of another kind or name than the model's own for some calls: a Responses custom tool's call is written as a function call."""
@@ -328,7 +331,7 @@ async def amendments(
     return written
 
 
-def block_key(api: _Api, element: object) -> object:
+def block_key(api: _Api, element: object) -> BlockKey:
     """What a block of an assistant's turn is known by, so that it can be found again in a later request: a call by its id, a thinking block by its signature, any other block by what it holds."""
     call = api.call_of(element)[0]
     if call is not None:
