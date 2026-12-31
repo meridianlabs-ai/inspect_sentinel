@@ -745,10 +745,10 @@ class Run:
     eval_id: str | None = None
     """For a run an eval names, the eval, the only one the endpoint for evals answers for the run."""
 
-    redacted: dict[tuple[str, str], tuple[Format, Amendment]] = field(
-        default_factory=dict[tuple[str, str], tuple[Format, Amendment]]
+    redacted: dict[str, dict[str, tuple[Format, Amendment]]] = field(
+        default_factory=dict[str, dict[str, tuple[Format, Amendment]]]
     )
-    """For a run an eval names, the model's own calls that a decision acted on, by the conversation each was made in and its call id, each in the format its request was written in. The eval holds each with its id and function only, and each later request has the model's own call put back."""
+    """For a run an eval names, the model's own calls that a decision acted on, by the conversation each was made in and then by its call id, each in the format its request was written in. The eval holds each with its id and function only, and each later request has the model's own call put back."""
 
     issued: dict[str, Issued] = field(default_factory=dict[str, Issued])
     """For a run an eval names, the calls of the turns the eval was refused, by the id the sidecar issued for each. The eval holds each call under that id, and each later request that holds it has the model's own id put back."""

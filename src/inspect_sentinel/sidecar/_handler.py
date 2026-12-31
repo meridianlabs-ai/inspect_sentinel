@@ -3006,7 +3006,7 @@ class Handler:
             # conversation it was refused in, whatever call another
             # conversation of the run holds under the model's id.
             for back in put_back.values():
-                own = run.redacted.get((back.conversation, back.id))
+                own = run.redacted.get(back.conversation, {}).get(back.id)
                 if own is None:
                     redacted_here.pop(back.id, None)
                 else:
@@ -3593,7 +3593,10 @@ class Handler:
         written = await amendments(held.format, message, reasons, modified, noted)
         if held.named:
             for id in reasons:
-                run.redacted[(held.conversation, id)] = (held.format, written[id])
+                run.redacted.setdefault(held.conversation, {})[id] = (
+                    held.format,
+                    written[id],
+                )
         body = await edit_reply(
             reply.provider,
             reply.content_type,
@@ -3691,7 +3694,10 @@ class Handler:
         run.in_a_row[held.sample_attempt] = count
         if written is not None and held.named:
             for id in acted_on:
-                run.redacted[(held.conversation, id)] = (held.format, written[id])
+                run.redacted.setdefault(held.conversation, {})[id] = (
+                    held.format,
+                    written[id],
+                )
             for id, handed in issued.items():
                 run.issued[handed] = Issued(held.conversation, id, written[id])
         if written is None:
@@ -4879,16 +4885,12 @@ def _redacted_in(run: Run, conversation: str) -> dict[str, tuple[Format, Amendme
     made = kept.calls if kept is not None else set[str]()
     found = {
         id: call
-        for (owner, id), call in run.redacted.items()
-        if owner != conversation and id not in made
+        for owner, calls in run.redacted.items()
+        if owner != conversation
+        for id, call in calls.items()
+        if id not in made
     }
-    found.update(
-        {
-            id: call
-            for (owner, id), call in run.redacted.items()
-            if owner == conversation
-        }
-    )
+    found.update(run.redacted.get(conversation, {}))
     return found
 
 
