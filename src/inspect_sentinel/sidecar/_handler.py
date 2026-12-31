@@ -186,6 +186,7 @@ from ._state import (
     keep_made,
     reached,
     resolve_input,
+    resolve_sent,
 )
 from ._ui_calls import CallCounts
 from ._ui_decisions import DecisionCounts
@@ -3192,7 +3193,7 @@ class Handler:
                 # the agent's own message list is not known behind a proxy
                 agent_messages=None,
                 # what was sent before this request, which isn't sent yet
-                history=list(conversation.sent),
+                history=resolve_sent(conversation),
                 tools=sends.tools,
                 tool_choice=sends.tool_choice,
                 config=sends.config,
@@ -3325,7 +3326,7 @@ class Handler:
                 else None,
                 agent_messages=None,
                 # as before the next generate: without what this request sends
-                history=list(conversation.sent),
+                history=resolve_sent(conversation),
                 tools=sent.tools if sent is not None else None,
                 tool_choice=sent.tool_choice if sent is not None else None,
             )
@@ -3454,7 +3455,7 @@ class Handler:
                 agent_messages=None,
                 # as the core gives it: what the conversation has sent by
                 # now, another request sent meanwhile included
-                history=list(conversation.sent),
+                history=resolve_sent(conversation),
                 tools=held.offered.tools,
                 tool_choice=held.offered.tool_choice,
                 config=held.offered.config,
@@ -3485,7 +3486,7 @@ class Handler:
                 view=self._view(call, run),
                 input=held.input,
                 agent_messages=None,
-                history=list(conversation.sent),
+                history=resolve_sent(conversation),
                 tools=held.offered.tools,
                 tool_choice=held.offered.tool_choice,
             )

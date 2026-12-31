@@ -639,6 +639,35 @@ def test_messages_no_kept_call_names_are_let_go_once_the_pool_has_doubled(
     assert _json(given) == _json(request)
 
 
+def test_the_history_is_kept_whole_when_the_pool_lets_messages_go(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The history names its messages in the pool, which lets go of the
+    # messages read with a made-up id once no kept call names them.
+    monkeypatch.setattr(_state, "POOL_CHECK_MIN", 4)
+    conversation = _state.Conversation()
+    said: list[ChatMessage] = []
+    request: list[ChatMessage] = []
+    for turn in range(20):
+        said.append(ChatMessageUser(id=f"said-{turn}", content=f"Turn {turn}."))
+        _state.keep_sent(conversation, said[-1])
+        request = [
+            *_read_again(said),
+            *(
+                ChatMessageUser(id=f"search-{turn}-{n}", content="Searched.")
+                for n in range(50)
+            ),
+        ]
+        made = _made(_state.condense_input(conversation, request), turn)
+        _state.keep_made(conversation, {"call_0": made}, 1000)
+
+    # the searches of earlier requests were let go, and nothing of the history
+    assert len(conversation.pool) <= 3 * 50 + len(said)
+    assert _json(_state.resolve_sent(conversation)) == _json(said)
+    given = _state.resolve_input(conversation, conversation.made["call_0"].input_refs)
+    assert _json(given) == _json(request)
+
+
 def test_kept_calls_get_their_requests_back_when_the_pool_is_trimmed() -> None:
     # two calls a turn, from a request that repeats a message and, after the
     # first turn, names the pool's messages out of their order there

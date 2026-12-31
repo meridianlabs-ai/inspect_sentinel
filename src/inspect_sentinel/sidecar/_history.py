@@ -13,7 +13,7 @@ from typing import Any, cast
 from inspect_ai.model import ChatMessage
 
 from ._json import read_json
-from ._state import Conversation, Sent
+from ._state import Conversation, Sent, keep_sent
 
 # Not sent to the model: the id, source and metadata, and the model an
 # assistant message names, which a reader fills from the request it reads, so
@@ -40,7 +40,7 @@ def record_sent(
     matched = _matched(conversation.recent, keys)
     for position, message in enumerate(input):
         if position not in matched:
-            conversation.sent.append(message)
+            keep_sent(conversation, message)
     conversation.recent.append(Sent(list(keys), [message.id for message in input]))
     del conversation.recent[:-RECENT_REQUESTS]
 

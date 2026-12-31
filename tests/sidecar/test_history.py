@@ -17,7 +17,7 @@ from inspect_sentinel.sidecar._history import (
     sent_keys,
     with_sent_ids,
 )
-from inspect_sentinel.sidecar._state import Conversation
+from inspect_sentinel.sidecar._state import Conversation, resolve_sent
 
 
 def _read(*texts: str) -> list[ChatMessage]:
@@ -31,7 +31,9 @@ def _sent(*requests: list[ChatMessage], body: bytes = b"") -> list[str]:
     conversation = Conversation()
     for input in requests:
         record_sent(conversation, input, sent_keys(input, body))
-    return [f"{message.role[0]}:{message.text}" for message in conversation.sent]
+    return [
+        f"{message.role[0]}:{message.text}" for message in resolve_sent(conversation)
+    ]
 
 
 def _ids_kept(*requests: list[ChatMessage]) -> list[list[bool]]:
@@ -41,7 +43,7 @@ def _ids_kept(*requests: list[ChatMessage]) -> list[list[bool]]:
     kept: list[list[bool]] = []
     for input in requests:
         given = with_sent_ids(conversation, input, b"")
-        before = {message.text: message.id for message in conversation.sent}
+        before = {message.text: message.id for message in resolve_sent(conversation)}
         kept.append([before.get(message.text) == message.id for message in given])
         record_sent(conversation, given, sent_keys(given, b""))
     return kept
@@ -286,9 +288,9 @@ def test_many_messages_alike_are_matched_in_time_proportional_to_their_number() 
     elapsed = time.perf_counter() - started
 
     # each counted once, and the summary new
-    assert [message.text for message in conversation.sent] == ["ok"] * 4_000 + [
-        "Summary."
-    ]
+    assert [message.text for message in resolve_sent(conversation)] == [
+        "ok"
+    ] * 4_000 + ["Summary."]
     # an exact match took over ten seconds a request at this size
     assert elapsed < 5
 
@@ -393,4 +395,4 @@ def test_requests_alike_judged_before_either_is_sent_share_their_ids(
     seen = [message.id for message in judged[0]]
     assert [message.id for message in judged[1]] == seen
     assert [message.id for message in third] == seen
-    assert [message.id for message in conversation.sent] == seen
+    assert [message.id for message in resolve_sent(conversation)] == seen

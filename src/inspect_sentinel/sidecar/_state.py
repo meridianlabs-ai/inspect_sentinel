@@ -468,6 +468,16 @@ def resolve_input(
     return [message for start, end in refs for message in conversation.pool[start:end]]
 
 
+def keep_sent(conversation: Conversation, message: ChatMessage) -> None:
+    """Add a message that a request sent the model to the conversation's history. The message is kept in the conversation's pool, where every message it keeps is, and the history names it there."""
+    conversation.sent.append(_pooled(conversation, message))
+
+
+def resolve_sent(conversation: Conversation) -> list[ChatMessage]:
+    """Every message the conversation's requests sent the model, in the order first sent, each once: a step's `history`."""
+    return [conversation.pool[position] for position in conversation.sent]
+
+
 def _pooled(conversation: Conversation, message: ChatMessage) -> int:
     # as inspect_ai's MessagePoolIndex: look in the message's id bucket, by
     # identity, then by pydantic's cheap ==, confirmed by `_same`. Only the
@@ -510,7 +520,7 @@ def _same(a: ChatMessage, b: ChatMessage) -> bool:
 
 
 def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -> None:
-    """Keep what each of a turn's tool calls was made from, drop the oldest calls past `kept`, and let go of pool messages no kept call names.
+    """Keep what each of a turn's tool calls was made from, drop the oldest calls past `kept`, and let go of pool messages that neither a kept call nor the history names.
 
     A call whose id the conversation already holds replaces the earlier call's entry, as when a model uses the same call id every turn. That counts as a dropped call, as eviction does, so the pool is still checked, and the new entry takes its place as the latest, so it isn't the next to be dropped.
 
@@ -530,18 +540,19 @@ def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -
 
 
 def _trim_pool(conversation: Conversation, kept: int) -> None:
-    # Drop the pool's messages that no kept call names any more, once the pool
-    # has doubled since it was last checked, or an eighth of `kept` calls have
-    # been dropped or replaced since. A call's request stops being named when
-    # the call is dropped past `MADE_KEPT`. Most of a request's messages are
-    # named by later calls too, but a message read with a made-up id, such as a
+    # Drop the pool's messages that neither a kept call nor the history names
+    # any more, once the pool has doubled since it was last checked, or an
+    # eighth of `kept` calls have been dropped or replaced since. A call's
+    # request stops being named when the call is dropped past `MADE_KEPT`.
+    # Most of a request's messages are in the history, which is kept whole,
+    # or named by later calls too, but a message read with a made-up id, such as a
     # Responses `web_search_call` or `code_interpreter_call` without an item id,
     # is new at every read, so it would otherwise pile up a copy per request.
     # Counting dropped calls catches a pool that holds few such messages but
     # large ones, which its size in messages wouldn't, and an eighth keeps a
     # conversation whose messages never match to about an eighth more than its
-    # kept calls' requests. The kept calls' refs are renumbered to the trimmed
-    # pool.
+    # kept calls' requests. The kept calls' refs and the history's are
+    # renumbered to the trimmed pool.
     grown = len(conversation.pool) > 2 * max(conversation.pool_checked, POOL_CHECK_MIN)
     if not grown and conversation.calls_dropped < max(1, kept // 8):
         return
@@ -555,7 +566,7 @@ def _trim_pool(conversation: Conversation, kept: int) -> None:
             for refs in shared.values()
             for start, end in refs
             for position in range(start, end)
-        }
+        }.union(conversation.sent)
     )
     if len(used) < len(conversation.pool):
         moved = {old: new for new, old in enumerate(used)}
@@ -577,6 +588,7 @@ def _trim_pool(conversation: Conversation, kept: int) -> None:
                     ]
                 )
             conversation.made[call] = replace(made, input_refs=refs)
+        conversation.sent = [moved[position] for position in conversation.sent]
     conversation.pool_checked = len(conversation.pool)
     conversation.calls_dropped = 0
 
@@ -627,10 +639,10 @@ class Conversation:
     """The id of every tool call the model made in the conversation. A call is known by its id within its conversation, so these tell a call of its own from another conversation's with the same id."""
 
     made: dict[str, Made] = field(default_factory=dict[str, Made])
-    """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each, as refs into `pool`. The oldest are dropped past `MADE_KEPT`, and `keep_made` then lets go of messages no kept call names."""
+    """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each, as refs into `pool`. The oldest are dropped past `MADE_KEPT`, and `keep_made` then lets go of messages that neither a kept call nor the history names."""
 
     pool: list[ChatMessage] = field(default_factory=list[ChatMessage])
-    """The messages that the requests which made tool calls sent the model, in the order first kept: what `Made.input_refs` name. A message a later request sends again shares its entry, as in inspect_ai's message pool, and one no kept call names any more is dropped (`keep_made`)."""
+    """Each message the conversation keeps, once, in the order first kept: what `sent` and `Made.input_refs` name. It holds what the conversation's requests sent the model, and for a request that made tool calls, each message as that request sent it. A message a later request sends again shares its entry, as in inspect_ai's message pool, and one that neither a kept call nor the history names any more is dropped (`keep_made`)."""
 
     pool_ids: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
     """Positions in `pool`, by message id: where `condense_input` looks for a message already kept."""
@@ -641,8 +653,8 @@ class Conversation:
     calls_dropped: int = 0
     """How many calls have been dropped from `made`, or replaced in it, since the pool was last checked."""
 
-    sent: list[ChatMessage] = field(default_factory=list[ChatMessage])
-    """Every message the conversation's requests sent the model, in the order first sent, each once: a step's `history`. Messages a compaction dropped from later requests are kept."""
+    sent: list[int] = field(default_factory=list[int])
+    """Every message the conversation's requests sent the model, in the order first sent, each once, as its position in `pool` (`keep_sent`): a step's `history`, as `resolve_sent` gives it. Messages a compaction dropped from later requests are kept."""
 
     recent: list[Sent] = field(default_factory=list[Sent])
     """What each of the conversation's latest requests sent the model, latest last, which a later request is matched against."""
