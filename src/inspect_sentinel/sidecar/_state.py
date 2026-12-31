@@ -24,7 +24,7 @@ from inspect_ai.util import Store
 from pydantic import JsonValue, PlainSerializer
 
 from .._context import EvalContext, InspectSample, ProxyContext
-from ._exchange import Refuse, Request
+from ._exchange import Pass, Refuse, Replace, Request
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
 from ._load import Budget, CallKey
@@ -873,6 +873,72 @@ class Pinned:
 
 
 @dataclass(frozen=True)
+class JudgedReply:
+    """A provider's reply as the proxy passes it on, with the sentinel's edits applied. The sidecar holds it for the eval to fetch, because the eval's model call was paused for a person."""
+
+    status: int
+    """The provider's HTTP status."""
+    headers: Mapping[str, str]
+    """The provider's headers, by lowercase name, without the headers in `_NOT_KEPT`."""
+    body: bytes
+    """The body: a whole JSON reply, or every event of a streamed reply, from first to last."""
+    format: Format
+    """The API the request was written in."""
+    stream: bool
+    """Whether the body is a stream of events."""
+
+
+@dataclass(frozen=True)
+class Failure:
+    """A failed exchange with the provider, for a model call a person was asked about."""
+
+    try_number: int
+    """The number of the try that was passed on to the provider, counted from 1."""
+    reply: JudgedReply | None
+    """The provider's error, or None for a reply that was cut off."""
+    received: float = 0.0
+    """When the error arrived, on the monotonic clock. A wait the provider asked for, such as `retry-after`, is counted from this time."""
+
+
+@dataclass(eq=False)
+class PausedCall:
+    """A model call that a sentinel asked a person about. It is one operation, however many tries of it arrive.
+
+    The operation's state is the state of `attempt`, the try that first asked a person. A later try reattaches to the operation and adds no attempt. The state keeps it under its eval and its `x-irid` (`State.keep_paused`).
+    """
+
+    eval_id: str
+    request_id: str
+    """The eval's id for the model call, its `x-irid`."""
+    sample: InspectSample
+    binding: str
+    """A digest of the request that began the operation. A request with the same `x-irid` and a different digest is not a try of this call."""
+    attempt: Attempt
+    pinned: Pinned
+    """What the state keeps for the call past the usual expiry, for as long as the operation lasts."""
+    tries: int = 1
+    """How many tries of the call have arrived."""
+    current_try: int = 1
+    """The number of the try whose request or reply the operation holds. That is the try that asked a person, then each try that is passed on to the provider."""
+    held: Held | None = None
+    """The request as the sidecar judged it, kept while the call waits for a resend."""
+    answer_on_resend: Pass | Replace | None = None
+    """The answer the sidecar gives the proxy for the resend that is passed on to the provider: the `Pass` or `Replace` that judging the request produced."""
+    with_provider: tuple[str, Held] | None = None
+    """The request of the try that was passed on to the provider, with the proxy's id for that exchange. It is set from when the try is passed on until the proxy hands over its reply or its failure. The state keeps this request too, but drops it after the usual expiry, and a call a person was asked about can last longer than that. So the operation keeps its own copy, for a reply that arrives after the state has dropped the request."""
+    reply: JudgedReply | None = None
+    """The provider's reply, once the call is `decided` with the outcome `proceed`. The eval fetches it from the judged-reply path."""
+    failure: Failure | None = None
+    """The provider's latest failed exchange, set while the call waits for a resend because of that failure."""
+    ended: float | None = None
+    """When the operation ended, on the monotonic clock. It is kept for the state's expiry after that, so that the eval can still read it. Reading it doesn't extend that time."""
+    last_heard: float = 0.0
+    """When the sidecar last had contact about the call, on the monotonic clock. It is set when the operation is created, and when the call begins to wait for a resend or for a reply. After that it is updated by each try of the call, by each `request_result` from its eval, and by each part of its reply that a proxy hands over. A waiting call with no contact for the state's expiry is closed."""
+    sent: bool = False
+    """Whether the request went to the provider, and so is in its conversation's history."""
+
+
+@dataclass(frozen=True)
 class KeptTask:
     """A task an eval registered, as the state keeps it at one moment."""
 
@@ -1145,6 +1211,34 @@ class State(Protocol):
         """Drop the receipts of the answers to the questions of an eval's sample."""
         ...
 
+    def keep_paused(self, call: PausedCall) -> None:
+        """Keep a model call a sentinel asked a person about, under its eval and its `x-irid`. It is kept until `forget_paused`: the handler closes one that nothing has named for the expiry, and forgets it the expiry after it ended."""
+        ...
+
+    def paused_call(self, eval_id: str, request: str) -> PausedCall | None:
+        """The model call of an eval that a person was asked about, by its `x-irid`, or None if none is kept. Asking renews nothing."""
+        ...
+
+    def paused_calls(self) -> list[PausedCall]:
+        """Every model call a person was asked about that is kept, in the order they were kept."""
+        ...
+
+    def forget_paused(self, eval_id: str, request: str) -> None:
+        """Keep a model call a person was asked about no longer, nor which exchanges were tries of it."""
+        ...
+
+    def keep_passed_on(self, exchange: str, call: PausedCall) -> None:
+        """Keep that an exchange is a try of a paused call that was passed on to the provider, by the proxy's id for the exchange, until `forget_passed_on` or until the call is forgotten."""
+        ...
+
+    def passed_on(self, exchange: str) -> PausedCall | None:
+        """The paused call that an exchange was a try of, or None if it was a try of none that is kept."""
+        ...
+
+    def forget_passed_on(self, exchange: str) -> None:
+        """Keep an exchange as a try of a paused call no longer."""
+        ...
+
 
 class MemoryState:
     """State kept in this process, and lost when it stops."""
@@ -1189,6 +1283,10 @@ class MemoryState:
         self._refused = RefusedSampleAttempts(expiry)
         self._questions: dict[str, Question] = {}
         self._receipts: OrderedDict[str, Receipt] = OrderedDict()
+        self._paused: dict[tuple[str, str], PausedCall] = {}
+        # the paused call each try passed on to the provider is of, by the
+        # proxy's id for the try's exchange
+        self._passed_on: dict[str, tuple[str, str]] = {}
 
     @property
     def expiry(self) -> float:
@@ -1230,6 +1328,32 @@ class MemoryState:
             if (receipt.eval_id, receipt.sample_uuid) == (eval_id, sample_uuid)
         ]:
             del self._receipts[id]
+
+    def keep_paused(self, call: PausedCall) -> None:
+        self._paused[(call.eval_id, call.request_id)] = call
+
+    def paused_call(self, eval_id: str, request: str) -> PausedCall | None:
+        return self._paused.get((eval_id, request))
+
+    def paused_calls(self) -> list[PausedCall]:
+        return list(self._paused.values())
+
+    def forget_paused(self, eval_id: str, request: str) -> None:
+        key = (eval_id, request)
+        if self._paused.pop(key, None) is not None:
+            for exchange, of in list(self._passed_on.items()):
+                if of == key:
+                    del self._passed_on[exchange]
+
+    def keep_passed_on(self, exchange: str, call: PausedCall) -> None:
+        self._passed_on[exchange] = (call.eval_id, call.request_id)
+
+    def passed_on(self, exchange: str) -> PausedCall | None:
+        key = self._passed_on.get(exchange)
+        return self._paused.get(key) if key is not None else None
+
+    def forget_passed_on(self, exchange: str) -> None:
+        self._passed_on.pop(exchange, None)
 
     async def run(self, key: str) -> Run:
         run = self._runs.get(key)
