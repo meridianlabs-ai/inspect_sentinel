@@ -189,7 +189,7 @@ class ReplyStream:
             raise RuntimeError("The reply's input has already been ended.")
         # A reply that is still arriving keeps its paused model call from being
         # closed for waiting too long.
-        self._handler.reply_progress(self._start.id)
+        await self._handler.reply_progress(self._start.id)
         if (
             succeeded(self._start.status)
             and len(self._held) + len(data) > self._max_held_bytes

@@ -1073,7 +1073,9 @@ async def _answer_question(
             f"The sentinel server holds nothing for the eval {given.eval_id!r}, so it holds no question for it.",
         )
     try:
-        handler.answer_question(given.eval_id, given.id, given.decision, given.reason)
+        await handler.answer_question(
+            given.eval_id, given.id, given.decision, given.reason
+        )
     except UnknownQuestionError as ex:
         raise RpcError(UNKNOWN_QUESTION, str(ex)) from None
     except AnsweredError as ex:

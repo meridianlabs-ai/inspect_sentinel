@@ -910,7 +910,7 @@ async def _joins_then_rejected(run: _Run) -> None:
         assert await handler.reply(reply(text, id="x2")) is PENDING
         run.clock.now += 60.0
         (question,) = await handler.reviews.list_pending("eval_789")
-        handler.answer_question("eval_789", question.id, "reject", None)
+        await handler.answer_question("eval_789", question.id, "reject", None)
         judged = await handler.request_result("irid-1", "eval_789", wait=5)
         assert not isinstance(judged, str)
         assert judged.latest.state == "decided"
@@ -995,7 +995,7 @@ async def _expired_then_answered(run: _Run, late: Reply) -> None:
             assert isinstance(await handler.request(_result_request("y2")), Pass)
             run.note()
             now[0] += 10
-            assert handler.sweep() == (1, 0)
+            assert await handler.sweep() == (1, 0)
             run.note()
             if late.status == 200:
                 with pytest.raises(UnreadableError, match="no longer keeps"):
@@ -1394,7 +1394,7 @@ async def test_a_persons_time_is_not_judging_time() -> None:
             answered_pending = time.monotonic() - began
             (question,) = await handler.reviews.list_pending("eval_789")
             await anyio.sleep(0.3)
-            handler.answer_question("eval_789", question.id, "approve", None)
+            await handler.answer_question("eval_789", question.id, "approve", None)
             judged = await handler.request_result("irid-1", "eval_789", wait=5)
             assert not isinstance(judged, str)
             await _unwound(handler)
@@ -1488,7 +1488,7 @@ async def test_a_try_that_joins_a_call_after_its_end_isnt_counted() -> None:
             await held.wait()
             assert await handler.reply(reply(message(weather("Oslo")))) is PENDING
             (question,) = await handler.reviews.list_pending("eval_789")
-            handler.answer_question("eval_789", question.id, "approve", None)
+            await handler.answer_question("eval_789", question.id, "approve", None)
             judged = await handler.request_result("irid-1", "eval_789", wait=5)
             assert not isinstance(judged, str)
             assert judged.latest.state == "decided"

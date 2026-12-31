@@ -343,7 +343,7 @@ class Reviews:
         """
         review = question.review
         waiting = self._waiting[question.id] = _Waiting()
-        self._state.keep_question(question)
+        await self._state.keep_question(question)
         self._asked.set()
         self._asked = anyio.Event()
         logger.info(
@@ -365,7 +365,7 @@ class Reviews:
         finally:
             # Remove the question when its step stops waiting, so that the
             # sidecar accepts no later answer for a step that is gone.
-            self._state.close_question(question.id)
+            await self._state.close_question(question.id)
             del self._waiting[question.id]
             waiting.stopped.set()
         if question.answer is not None:
@@ -400,7 +400,7 @@ class Reviews:
             found = sorted(
                 (
                     question
-                    for question in self._state.open_questions(eval_id)
+                    for question in await self._state.open_questions(eval_id)
                     if question.answer is None
                     and sample_uuid in (None, question.sample_uuid)
                 ),
@@ -413,7 +413,7 @@ class Reviews:
             with anyio.move_on_after(left):
                 await asked.wait()
 
-    def find_waiting_question(
+    async def find_waiting_question(
         self, eval_id: str, request_id: str, id: str
     ) -> Question | None:
         """Find a question of a model request that still waits for an answer.
@@ -426,7 +426,7 @@ class Reviews:
         Returns:
             The question, or None if it has an answer, has expired, was closed, or was never the request's.
         """
-        question = self._state.open_question(id)
+        question = await self._state.open_question(id)
         if (
             question is None
             or question.answer is not None
@@ -435,7 +435,9 @@ class Reviews:
             return None
         return question
 
-    def answer(self, eval_id: str, id: str, decision: str, reason: str | None) -> None:
+    async def answer(
+        self, eval_id: str, id: str, decision: str, reason: str | None
+    ) -> None:
         """Accept an eval's answer to one of its questions. A question takes one answer. The same answer sent again, with the same choice and reason, is accepted and changes nothing.
 
         The answer goes on the question's record before this returns. So the record holds every answer the sidecar acknowledged, including one whose step was stopped before the answer had an effect.
@@ -451,14 +453,14 @@ class Reviews:
             AnsweredError: If the question was already answered with another choice or reason.
             ChoiceError: If the question didn't offer `decision`, or `decision` is not in `ANSWERABLE`.
         """
-        receipt = self._state.receipt(id)
+        receipt = await self._state.receipt(id)
         if receipt is not None and receipt.eval_id == eval_id:
             if (receipt.decision, receipt.reason) == (decision, reason):
                 return
             raise AnsweredError(
                 f"The question {id!r} was already answered {receipt.decision!r}."
             )
-        question = self._state.open_question(id)
+        question = await self._state.open_question(id)
         if receipt is not None or question is None or question.eval_id != eval_id:
             raise UnknownQuestionError(
                 f"The sentinel server holds no question {id!r} for the eval {eval_id!r}. It may have closed without an answer, or its sample may have ended."
@@ -483,23 +485,23 @@ class Reviews:
         review.decision, review.reason, review.answered = decision, reason, time.time()
         question.answer = HumanAnswer(decision=decision, reason=reason)
         self._wake(id, answered=True)
-        self._state.keep_receipt(
+        await self._state.keep_receipt(
             id, Receipt(eval_id, question.sample_uuid, decision, reason)
         )
         logger.info("The eval %s answered question %s: %s.", eval_id, id, decision)
 
-    def close(self, reviews: Sequence[Review], cause: Cause) -> None:
+    async def close(self, reviews: Sequence[Review], cause: Cause) -> None:
         """Close the questions of these reviews now, and record them as cancelled for `cause`. From then on `list_pending` lists none of them, and an answer to one raises `UnknownQuestionError`, even if the step that waits on it has not stopped waiting yet."""
         for review in reviews:
-            if self._state.close_question(review.id) is not None:
+            if await self._state.close_question(review.id) is not None:
                 self._wake(review.id)
             if review.resolution is None:
                 review.cause = cause
                 review.resolve("cancelled")
 
-    def forget_sample(self, eval_id: str, sample_uuid: str) -> None:
+    async def forget_sample(self, eval_id: str, sample_uuid: str) -> None:
         """Drop the receipts of a sample's answers. The handler calls this once the eval has ended the sample. After it, an answer to one of the sample's questions that is sent again raises `UnknownQuestionError`."""
-        self._state.forget_receipts(eval_id, sample_uuid)
+        await self._state.forget_receipts(eval_id, sample_uuid)
 
     async def wait_until_stopped(self, id: str) -> None:
         """Wait until a question no longer waits for an answer: it was answered, it expired, or it was closed. Returns at once for a question nothing waits on here."""

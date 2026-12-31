@@ -1348,7 +1348,7 @@ async def test_a_paused_call_the_provider_is_slow_to_answer_keeps_its_steps(
         assert isinstance(await handler.request(_result_request("y2")), Pass)
         for _ in range(3):
             now[0] += 6
-            handler.reply_progress("y2")
+            await handler.reply_progress("y2")
             # as a poll of the UI reads it
             handler.calls_awaiting_reply()
         assert await handler._state.peek_held("y2") is None  # pyright: ignore[reportPrivateUsage]

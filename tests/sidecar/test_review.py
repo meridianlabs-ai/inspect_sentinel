@@ -3275,7 +3275,7 @@ async def test_a_call_cancelled_as_its_answer_is_accepted_stays_cancelled() -> N
         # between, so the cancel lands before the judging task runs again. The
         # judging has nothing left to wait for, so the cancel can't stop it, and
         # it runs to the end of the request stage.
-        handler.answer_question("eval_789", question["id"], "approve", None)
+        await handler.answer_question("eval_789", question["id"], "approve", None)
         assert await handler.cancel_paused_request("irid-2", "eval_789") is True
         await anyio.wait_all_tasks_blocked()
 
@@ -3299,7 +3299,9 @@ async def test_a_call_cancelled_as_a_person_ends_the_run_leaves_the_run_going() 
         # The test answers `terminate` and cancels the call with no await in
         # between, so the cancel lands before the judging task runs again. The
         # judging has nothing left to wait for, so the cancel can't stop it.
-        handler.answer_question("eval_789", question["id"], "terminate", "Stop here.")
+        await handler.answer_question(
+            "eval_789", question["id"], "terminate", "Stop here."
+        )
         assert await handler.cancel_paused_request("irid-1", "eval_789") is True
         await anyio.wait_all_tasks_blocked()
 
@@ -3510,7 +3512,7 @@ async def test_a_closed_attempts_totals_outlast_its_paused_calls(
             await anyio.sleep(0.01)
             closed = await _sample_result(client)
         now[0] += 4
-        assert handler.sweep() == (0, 2)
+        assert await handler.sweep() == (0, 2)
         after = await _sample_result(client)
 
     # irid-1 is counted by the try a person was asked about, not the busy one
@@ -3747,7 +3749,7 @@ async def test_a_closed_question_takes_no_answer_from_the_moment_it_closes() -> 
         # the closed question refuses an answer at once, before the judging task
         # that waited on it has run again
         with pytest.raises(UnknownQuestionError):
-            handler.reviews.answer("eval_789", question["id"], "approve", None)
+            await handler.reviews.answer("eval_789", question["id"], "approve", None)
         assert await handler.reviews.list_pending("eval_789") == []
 
 
@@ -3759,7 +3761,7 @@ async def test_stopping_the_sidecar_stops_what_waits() -> None:
         await _paused_question(handler, client)
     # a restart loses a paused call: no question is left once the handler stops
     # serving
-    assert state.open_questions("eval_789") == []
+    assert await state.open_questions("eval_789") == []
     assert handler.eval_review is False
 
 
@@ -3998,9 +4000,9 @@ async def test_an_idle_call_at_awaiting_resend_is_closed_after_the_expiry(
         await _at_awaiting_resend(handler, client)
 
         now[0] += 9
-        assert handler.sweep() == (0, 0)
+        assert await handler.sweep() == (0, 0)
         now[0] += 1
-        closed = handler.sweep()
+        closed = await handler.sweep()
 
         # the sweep closes the call, with nothing decided, and a later try can't
         # restart it
@@ -4013,9 +4015,9 @@ async def test_an_idle_call_at_awaiting_resend_is_closed_after_the_expiry(
         # the sidecar keeps the ended call for the same time again, then forgets
         # it
         now[0] += 9
-        assert handler.sweep() == (0, 0)
+        assert await handler.sweep() == (0, 0)
         now[0] += 1
-        assert handler.sweep() == (0, 1)
+        assert await handler.sweep() == (0, 1)
 
 
 @pytest.mark.anyio
@@ -4029,7 +4031,7 @@ async def test_a_call_begins_to_wait_when_the_person_has_answered_however_long_t
         # the person takes three days; the sweep never closes a call whose
         # question is open
         now[0] += 3 * 24 * 60 * 60
-        assert handler.sweep() == (0, 0)
+        assert await handler.sweep() == (0, 0)
         (still_open,) = await _list_pending(client)
         assert still_open["id"] == question["id"]
 
@@ -4040,10 +4042,10 @@ async def test_a_call_begins_to_wait_when_the_person_has_answered_however_long_t
 
         # the time the call is kept runs from the answer, not from its last
         # request
-        assert handler.sweep() == (0, 0)
+        assert await handler.sweep() == (0, 0)
         assert (await _result(client, "irid-2"))["state"] == "awaiting_resend"
         now[0] += 9
-        assert handler.sweep() == (0, 0)
+        assert await handler.sweep() == (0, 0)
         assert isinstance(await handler.request(_result_request("y2")), Pass)
 
 
@@ -4061,7 +4063,7 @@ async def test_a_waiting_call_that_its_eval_looks_up_is_kept(
         for _ in range(3):
             now[0] += 6
             assert (await _result(client, "irid-2"))["state"] == "awaiting_resend"
-            assert handler.sweep() == (0, 0)
+            assert await handler.sweep() == (0, 0)
 
 
 @pytest.mark.anyio
@@ -4079,7 +4081,7 @@ async def test_a_reply_is_judged_when_its_call_was_kept_longer_than_the_state_ke
         for _ in range(3):
             now[0] += 6
             assert (await _result(client, "irid-2"))["state"] == "awaiting_reply"
-            assert handler.sweep() == (0, 0)
+            assert await handler.sweep() == (0, 0)
 
         # the handler still judges the reply, using the request that the call
         # kept
@@ -4106,7 +4108,7 @@ async def test_a_call_keeps_the_request_of_its_latest_try_only(
         for _ in range(3):
             now[0] += 6
             assert (await _result(client, "irid-2"))["state"] == "awaiting_reply"
-            assert handler.sweep() == (0, 0)
+            assert await handler.sweep() == (0, 0)
 
         # the handler no longer keeps the earlier try's request, so it can't read
         # a reply to that try, and nothing changes
@@ -4173,13 +4175,13 @@ async def test_a_call_whose_reply_is_still_coming_is_kept_and_one_with_no_reply_
         for part in (body[:10], body[10:20]):
             now[0] += 6
             await stream.feed(part)
-            assert handler.sweep() == (0, 0)
+            assert await handler.sweep() == (0, 0)
         assert (await _result(client, "irid-2"))["state"] == "awaiting_reply"
 
         # then no more of the reply arrives, and the eval doesn't ask about the
         # call
         now[0] += 10
-        assert handler.sweep() == (1, 0)
+        assert await handler.sweep() == (1, 0)
         result = await _result(client, "irid-2")
         assert (result["state"], result["reason"]) == ("not_judged", "expired")
         # When the reply does arrive, the handler can't read it, because it no
@@ -4207,10 +4209,10 @@ async def test_an_ended_call_is_kept_from_its_end_however_often_it_is_read(
             now[0] += 3
             assert (await _result(client))["state"] == "decided"
             assert (await _judged_reply(client)).status_code == 200
-            assert handler.sweep() == (0, 0)
+            assert await handler.sweep() == (0, 0)
         now[0] += 1
 
-        assert handler.sweep() == (0, 1)
+        assert await handler.sweep() == (0, 1)
         assert (await _judged_reply(client)).status_code != 200
 
 
@@ -4976,8 +4978,8 @@ async def test_only_a_receipt_is_kept_of_an_answered_question() -> None:
 
         # The sidecar drops a question once its step stops waiting. It keeps a
         # receipt of the answer, which holds nothing of the call.
-        assert state.open_questions("eval_789") == []
-        receipt = state.receipt(question["id"])
+        assert await state.open_questions("eval_789") == []
+        receipt = await state.receipt(question["id"])
     assert vars(receipt) == {
         "eval_id": "eval_789",
         "sample_uuid": "sample_123",
@@ -5019,7 +5021,7 @@ async def test_an_accepted_answer_isnt_replaced_once_its_question_closes() -> No
         await handler.end_sample("sample_123", "eval_789")
 
         with pytest.raises(UnknownQuestionError):
-            handler.reviews.answer("eval_789", question["id"], "reject", "No.")
+            await handler.reviews.answer("eval_789", question["id"], "reject", "No.")
         go.set()
         found = await handler.request_result("irid-1", "eval_789")
 

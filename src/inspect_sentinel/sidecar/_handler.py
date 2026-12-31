@@ -1046,7 +1046,7 @@ class Handler:
                 # record log has it as a request no eval names.
                 self._close_unnamed(where, tried, unjudged="completed")
                 return _ATTEMPT_CLOSED
-            operation = self._state.paused_call(
+            operation = await self._state.paused_call(
                 signed.sample.eval_id, signed.request_id
             )
             if operation is not None:
@@ -1187,7 +1187,7 @@ class Handler:
                     ),
                 )
             elif not isinstance(answer, Refuse):
-                operation = self._operation_of(attempt)
+                operation = await self._operation_of(attempt)
                 if operation is None:
                     attempt.state = "awaiting_reply"
                 else:
@@ -1262,7 +1262,7 @@ class Handler:
         # is a call of its own in the health UI's counts, as the request was
         # dropped unanswered, but for a try of a call a person was asked about,
         # which the call's own end counts, as it counts one closed as expired.
-        call = held is not None or self._state.passed_on(reply.id) is None
+        call = held is not None or await self._state.passed_on(reply.id) is None
         close = partial(self._close_unnamed, where, tried, reply=read, call=call)
         ended = False
         # The reply is judged in what its try has left. A reply to a request the
@@ -1322,7 +1322,7 @@ class Handler:
                         ex,
                     )
                     return _CLOSED
-                operation = self._operation_of(attempt)
+                operation = await self._operation_of(attempt)
                 if (
                     isinstance(ex, ClientTimeoutError)
                     and operation is not None
@@ -1333,7 +1333,7 @@ class Handler:
                     # is over: the call goes back to waiting for a resend, as when a
                     # reply is cut off, and the answers a person gave for it stay. A
                     # client's timeout never ends such a call.
-                    self._state.forget_passed_on(reply.id)
+                    await self._state.forget_passed_on(reply.id)
                     self._failed(operation, held, "cut_off", None)
                     raise
                 attempt.not_judged(_noted(attempt.tried, ex))
@@ -1359,7 +1359,7 @@ class Handler:
                 # its end. A closed call stays closed: the sidecar doesn't keep the
                 # reply or pass it on, and reports the call as its closing left it.
                 return _CLOSED
-            operation = self._operation_of(attempt)
+            operation = await self._operation_of(attempt)
             if not succeeded(reply.status):
                 if operation is None:
                     attempt.not_judged("provider_error")
@@ -1448,7 +1448,7 @@ class Handler:
             # the call can be retried. So the try fails as a reply that was cut off
             # does: with no reply, which the eval handles as a failed connection.
             paused, failure = arriving
-            operation = self._state.paused_call(*paused)
+            operation = await self._state.paused_call(*paused)
             if operation is None:
                 return
             attempt = operation.attempt
@@ -1471,13 +1471,13 @@ class Handler:
             self._close_unnamed(held.where, held.tried, unjudged=reason)
         if held is None or held.attempt is None or held.attempt.settled.is_set():
             return
-        operation = self._operation_of(held.attempt)
+        operation = await self._operation_of(held.attempt)
         if operation is not None and reason == "cut_off":
             # The exchange with the provider failed, so the call waits for a resend.
             self._failed(operation, held, "cut_off", None)
             return
         held.attempt.not_judged(reason)
-        self._finish(held.attempt)
+        await self._finish(held.attempt)
 
     async def error_body(self, id: str, body: bytes) -> None:
         """Store the body of a provider's error, once the proxy has received all of it from the provider.
@@ -1492,7 +1492,7 @@ class Handler:
         if arriving is None:
             return
         paused, failure = arriving
-        operation = self._state.paused_call(*paused)
+        operation = await self._state.paused_call(*paused)
         if operation is None:
             return
         attempt = operation.attempt
@@ -1509,7 +1509,7 @@ class Handler:
         attempt.state, attempt.reason = "awaiting_resend", "provider_error"
         self._log_failed_try(attempt)
 
-    def answer_question(
+    async def answer_question(
         self, eval_id: str, id: str, decision: str, reason: str | None
     ) -> None:
         """Record an eval's answer to a question a sentinel asked a person, as `Reviews.answer` does, and update the model call's state at once.
@@ -1521,11 +1521,11 @@ class Handler:
             AnsweredError: If the question was already answered with another choice or reason.
             ChoiceError: If `decision` wasn't offered, or is `modify`.
         """
-        self._reviews.answer(eval_id, id, decision, reason)
+        await self._reviews.answer(eval_id, id, decision, reason)
         # the call the question was asked for, while its step still waits
-        question = self._state.open_question(id)
+        question = await self._state.open_question(id)
         operation = (
-            self._state.paused_call(question.eval_id, question.request_id)
+            await self._state.paused_call(question.eval_id, question.request_id)
             if question is not None
             else None
         )
@@ -1552,10 +1552,12 @@ class Handler:
         Returns:
             Whether this cancellation closed the model call. It is False for a call that had already ended, a call no person was asked about, and a call the handler doesn't know. So False doesn't mean the call is still paused.
         """
-        operation = self._state.paused_call(eval_id, id)
+        operation = await self._state.paused_call(eval_id, id)
         if operation is None or operation.attempt.settled.is_set():
             return False
-        self._stop("cancelled", lambda _, attempt: attempt.is_try(operation.attempt))
+        await self._stop(
+            "cancelled", lambda _, attempt: attempt.is_try(operation.attempt)
+        )
         return True
 
     async def _reattach(
@@ -1564,9 +1566,10 @@ class Handler:
         # A request that arrives under the `x-irid` of a model call a person was asked
         # about. It is a try of that call only if it is the same request, and the
         # sidecar never judges it again. The sidecar passes it on to the provider only
-        # if the call is at `awaiting_resend`, and passes on one try only. Nothing is
-        # awaited between finding the call at `awaiting_resend` and marking the try as
-        # passed on, so two tries that arrive together can't both reach the provider.
+        # if the call is at `awaiting_resend`, and passes on one try only. Nothing but
+        # the state, which answers at once from memory, is awaited between finding the
+        # call at `awaiting_resend` and marking the try as passed on, so two tries that
+        # arrive together can't both reach the provider.
         if binding != operation.binding:
             return _OTHER_REQUEST
         operation.tries += 1
@@ -1601,7 +1604,7 @@ class Handler:
             for judged in held.exchange.judged
             if judged.stage not in REPLY_STAGES
         ]
-        self._state.keep_passed_on(request.id, operation)
+        await self._state.keep_passed_on(request.id, operation)
         operation.with_provider = (request.id, held)
         held.tried.paused_call = True
         await self._state.hold(request.id, held)
@@ -1635,7 +1638,7 @@ class Handler:
         # sidecar took. Otherwise an attempt whose every request was refused would
         # leave the run as the attempt before it left it, and `sample_result` would
         # give the eval that attempt's store and end for this one.
-        clash = self._begin_sample_attempt(run, sample)
+        clash = await self._begin_sample_attempt(run, sample)
         self._show_standing(sample)
         if clash is None and run.attempt == sample.attempt and not run.attempt_closed:
             run.requests.setdefault(attempt.request, []).append(attempt.tried)
@@ -1659,7 +1662,9 @@ class Handler:
             if standing is not None:
                 self._seen.began(sample, standing)
 
-    def _begin_sample_attempt(self, run: Run, sample: InspectSample) -> Refuse | None:
+    async def _begin_sample_attempt(
+        self, run: Run, sample: InspectSample
+    ) -> Refuse | None:
         # Begin the attempt at its sample that a request names, if the run isn't at
         # it yet, and stop what the attempt before it left waiting, for which nobody
         # waits any more. Returns the refusal for a request of another attempt with
@@ -1675,7 +1680,7 @@ class Handler:
             )
             # Never a later attempt's: its request may have arrived, and its
             # judging begun, before a delayed request of this one got here.
-            self._stop(
+            await self._stop(
                 "replaced_attempt",
                 lambda other, _: (
                     (other.eval_id, other.sample_uuid) == (eval_id, sample_uuid)
@@ -1693,7 +1698,7 @@ class Handler:
         # own copy is used if the state has dropped the request. An earlier try's
         # exchange finds nothing.
         held = await self._state.release(id)
-        operation = self._state.passed_on(id)
+        operation = await self._state.passed_on(id)
         if operation is None or operation.with_provider is None:
             return held
         exchange, kept = operation.with_provider
@@ -1743,19 +1748,19 @@ class Handler:
         operation.attempt.state, operation.attempt.reason = "awaiting_resend", reason
         self._log_failed_try(operation.attempt)
 
-    def _operation_of(self, attempt: Attempt) -> PausedCall | None:
+    async def _operation_of(self, attempt: Attempt) -> PausedCall | None:
         # the operation the attempt belongs to, if a person was asked about its model
         # call: the one kept for its request, where this is the try that asked
-        operation = self._state.paused_call(attempt.eval_id, attempt.request)
+        operation = await self._state.paused_call(attempt.eval_id, attempt.request)
         if operation is None or not operation.attempt.is_try(attempt):
             return None
         return operation
 
-    def _finish(self, attempt: Attempt) -> None:
+    async def _finish(self, attempt: Attempt) -> None:
         # A model call a person was asked about has ended, for whatever reason. The
         # sidecar drops what it kept in order to continue the call. It keeps the call's
         # record and its reply, for the eval to read.
-        operation = self._operation_of(attempt)
+        operation = await self._operation_of(attempt)
         if (
             operation is None
             or operation.ended is not None
@@ -1778,9 +1783,9 @@ class Handler:
         # runs for as long as the handler serves
         while True:
             await anyio.sleep(min(_SWEEP_EVERY, self._state.expiry))
-            self.sweep()
+            await self.sweep()
 
-    def sweep(self) -> tuple[int, int]:
+    async def sweep(self) -> tuple[int, int]:
         """Close or forget the model calls a person was asked about that have been kept for the state's expiry (`--sample-expiry`). A handler that is serving calls this itself, every minute.
 
         A call that is waiting for a resend or for the provider's reply, and that nothing has named for the expiry, is closed. `request_result` then reports it as not judged, with the reason `expired`, and it is never reopened. The expiry measures only how long the sidecar has had no contact about the call. It says nothing of whether the client has gone: a client that is still there asks about the call or sends a try of it, and either keeps the call. A call with an open question is never closed here, however long the person takes: a question closes when its own time is up (`--review-timeout`), or never.
@@ -1792,12 +1797,14 @@ class Handler:
         """
         now, expiry = time.monotonic(), self._state.expiry
         closed = forgotten = 0
-        self._state.sweep()
-        for operation in self._state.paused_calls():
+        await self._state.sweep()
+        for operation in await self._state.paused_calls():
             attempt = operation.attempt
             if operation.ended is not None:
                 if now - operation.ended >= expiry:
-                    self._state.forget_paused(operation.eval_id, operation.request_id)
+                    await self._state.forget_paused(
+                        operation.eval_id, operation.request_id
+                    )
                     forgotten += 1
             elif (
                 attempt.state in ("awaiting_resend", "awaiting_reply")
@@ -1810,11 +1817,11 @@ class Handler:
                     attempt.state,
                     expiry,
                 )
-                self._expire(operation)
+                await self._expire(operation)
                 closed += 1
         return closed, forgotten
 
-    def _expire(self, operation: PausedCall) -> None:
+    async def _expire(self, operation: PausedCall) -> None:
         # Close a model call that waited for the state's expiry while no try, lookup or
         # reply arrived for it.
         # It is closed as `cancel_paused_request` closes a call, with the reason
@@ -1827,11 +1834,11 @@ class Handler:
             if judging.attempt.is_try(attempt):
                 judging.scope.cancel()
         _settle_stopped(attempt)
-        self._finish(attempt)
+        await self._finish(attempt)
 
-    def reply_progress(self, id: str) -> None:
+    async def reply_progress(self, id: str) -> None:
         """Record that a proxy handed over part of the reply to a request, by the proxy's id for the exchange. If that exchange is the try of a model call a person was asked about that is with the provider, the call's `last_heard` is updated, so the call isn't closed as expired while its reply is still arriving."""
-        operation = self._state.passed_on(id)
+        operation = await self._state.passed_on(id)
         if operation is not None:
             operation.last_heard = time.monotonic()
 
@@ -1861,7 +1868,7 @@ class Handler:
         if held is None:
             # a model call a person was asked about keeps its own copy of the
             # request that is with the provider
-            operation = self._state.passed_on(id)
+            operation = await self._state.passed_on(id)
             with_provider = operation.with_provider if operation is not None else None
             if with_provider is not None and with_provider[0] == id:
                 held = with_provider[1]
@@ -1937,7 +1944,9 @@ class Handler:
                     # Another try of the call may have asked a person while this try was
                     # judged, though this try asked nobody. The call is still one
                     # operation, so the sidecar doesn't return this try's own result.
-                    judging.reattach_refusal = self._refusal_if_reattached(judging)
+                    judging.reattach_refusal = await self._refusal_if_reattached(
+                        judging
+                    )
                 if judging.reattach_refusal is not None:
                     # Another try of the call holds the operation, or a later try was
                     # decided after this one began. This try adds nothing to what
@@ -1959,11 +1968,11 @@ class Handler:
                 elif judging.answer is None and judging.error is None:
                     # stopped, with nothing decided
                     if attempt.stop_cause is None:
-                        self._abandoned(judging)
+                        await self._abandoned(judging)
                     else:
                         _settle_stopped(attempt)
                     judging.answer = _stopped_answer(attempt)
-                self._finish(attempt)
+                await self._finish(attempt)
             finally:
                 self._judgings_in_progress.discard(judging)
                 attempt.judgings -= 1
@@ -2023,7 +2032,7 @@ class Handler:
                 in_run.refusal = refusal
                 in_run.scope.cancel()
 
-    def _abandoned(self, judging: _Judging) -> None:
+    async def _abandoned(self, judging: _Judging) -> None:
         # The judging was cancelled because its exchange's caller went away before
         # anyone was asked, and nothing was decided. The try produced no result, so it
         # is recorded as cut off, not as still being judged.
@@ -2037,7 +2046,7 @@ class Handler:
         attempt = judging.attempt
         if attempt.settled.is_set():
             return
-        operation = self._operation_of(attempt)
+        operation = await self._operation_of(attempt)
         if operation is not None and judging.held is not None:
             self._failed(operation, judging.held, "cut_off", None)
         else:
@@ -2068,7 +2077,7 @@ class Handler:
         # this try's time is kept too. A call nobody was asked about counts only its
         # latest try's time.
         eval_id, request_id = judging.sample.eval_id, judging.request_id
-        operation = self._state.paused_call(eval_id, request_id)
+        operation = await self._state.paused_call(eval_id, request_id)
         into = operation.attempt if operation is not None else None
         if into is None:
             tries = await self._state.attempts(request_id, eval_id)
@@ -2128,12 +2137,14 @@ class Handler:
             lambda: end_fields("discarded", judging_time=spent, billed=billed),
         )
 
-    def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
+    async def _refusal_if_reattached(self, judging: _Judging) -> Refuse | None:
         # The answer for a try that is being judged when another try of the same model
         # call asked a person first and holds the operation. It is the answer a later
         # try gets: "pending review", or a refusal because the request differs or
         # because the call has ended. None if no other try holds the operation.
-        first = self._state.paused_call(judging.sample.eval_id, judging.request_id)
+        first = await self._state.paused_call(
+            judging.sample.eval_id, judging.request_id
+        )
         if first is None or first.attempt.is_try(judging.attempt):
             return None
         if first.binding != judging.binding:
@@ -2295,7 +2306,7 @@ class Handler:
                 return "dropped" if attempts.eval_id == eval_id else "unknown"
             if any(attempt.eval_id != eval_id for attempt in attempts):
                 return "unknown"
-            operation = self._state.paused_call(eval_id, id)
+            operation = await self._state.paused_call(eval_id, id)
             if operation is not None and not any(
                 attempt.is_try(operation.attempt) for attempt in attempts
             ):
@@ -2310,7 +2321,7 @@ class Handler:
                 # to stop once it has closed. So it is answered as soon as the
                 # question no longer waits, even while the judging goes on.
                 shown = (
-                    self._reviews.find_waiting_question(eval_id, id, question)
+                    await self._reviews.find_waiting_question(eval_id, id, question)
                     if latest.state == "awaiting_review"
                     else None
                 )
@@ -2391,7 +2402,7 @@ class Handler:
         # Find the call as `request_result` does: it must be the eval's own, by its
         # `x-irid`, and its records must still be kept.
         eval_id = signed.sample.eval_id
-        operation = self._state.paused_call(eval_id, signed.request_id)
+        operation = await self._state.paused_call(eval_id, signed.request_id)
         if operation is None:
             return _NO_JUDGED_REPLY
         attempts = await self._state.attempts(signed.request_id, eval_id)
@@ -2446,7 +2457,7 @@ class Handler:
             return None
         await self._state.existing_run(key)
         if close_attempt == kept.attempt and not kept.attempt_closed:
-            self._close_attempt(kept, eval_id, sample_uuid)
+            await self._close_attempt(kept, eval_id, sample_uuid)
         calls: dict[str, Call] = {}
         for request, tries in kept.requests.items():
             # in the order the attempts began, as `request_result` has them
@@ -2461,7 +2472,7 @@ class Handler:
             # which try of a paused call it was, once the call has expired.
             reported = (kept.final_tries or {}).get(request)
             if reported is None:
-                operation = self._state.paused_call(eval_id, request)
+                operation = await self._state.paused_call(eval_id, request)
                 reported = (
                     operation.attempt.tried.number if operation is not None else None
                 )
@@ -2511,7 +2522,7 @@ class Handler:
             and run.attempt == sample.attempt
         )
 
-    def _close_attempt(self, run: Run, eval_id: str, sample_uuid: str) -> None:
+    async def _close_attempt(self, run: Run, eval_id: str, sample_uuid: str) -> None:
         # The eval scores the attempt for the last time. It is refused from
         # here as a sample the eval ended is, until a later attempt begins.
         by_sentinel = run.refusal is not None
@@ -2521,7 +2532,7 @@ class Handler:
         # Only this attempt's: a later attempt's first request may already be
         # on its way to beginning it, where this close was slow to arrive.
         closed = run.attempt
-        self._stop(
+        await self._stop(
             "terminated" if by_sentinel else "completed",
             lambda sample, _: _same_attempt(sample, eval_id, sample_uuid, closed),
         )
@@ -2562,20 +2573,22 @@ class Handler:
                     self._seen.finished(sample_uuid, eval_id, standing)
             # No one is left to answer the sample's questions, or to resend an answer to
             # one.
-            self._stop(
+            await self._stop(
                 "terminated" if by_sentinel else "completed",
                 lambda sample, _: (
                     (sample.eval_id, sample.sample_uuid) == (eval_id, sample_uuid)
                 ),
             )
-            self._reviews.forget_sample(eval_id, sample_uuid)
+            await self._reviews.forget_sample(eval_id, sample_uuid)
             # the replies held for the sample's calls are dropped with the sample
-            for operation in self._state.paused_calls():
+            for operation in await self._state.paused_calls():
                 if (operation.eval_id, operation.sample.sample_uuid) == (
                     eval_id,
                     sample_uuid,
                 ):
-                    self._state.forget_paused(operation.eval_id, operation.request_id)
+                    await self._state.forget_paused(
+                        operation.eval_id, operation.request_id
+                    )
         return "ended" if ended else "unknown"
 
     async def _within_budget(
@@ -2602,7 +2615,7 @@ class Handler:
             f"The sentinel didn't finish judging the {what} {id!r} within the {budget.judging:g} seconds of judging its model call is given."
         )
 
-    def _stop(
+    async def _stop(
         self, cause: Stopped, stops: Callable[[InspectSample, Attempt], bool]
     ) -> None:
         # Nothing is waiting any more for the attempts that match. Each matching attempt
@@ -2623,9 +2636,12 @@ class Handler:
                 continue
             if attempt.stop_cause is None:
                 attempt.stop_cause = cause
-            if self._operation_of(attempt) is not None or judging.channels_waiting:
+            if (
+                await self._operation_of(attempt) is not None
+                or judging.channels_waiting
+            ):
                 judging.scope.cancel()
-        for operation in self._state.paused_calls():
+        for operation in await self._state.paused_calls():
             attempt = operation.attempt
             if attempt.settled.is_set() or not stops(operation.sample, attempt):
                 continue
@@ -2634,7 +2650,7 @@ class Handler:
             stop_cause = attempt.stop_cause
             if stop_cause != "expired":
                 # a call that expired had no open question to close
-                self._reviews.close(
+                await self._reviews.close(
                     [
                         r
                         for r in (*attempt.reviews, *attempt.unshown)
@@ -2643,7 +2659,7 @@ class Handler:
                     stop_cause,
                 )
             _settle_stopped(attempt)
-            self._finish(attempt)
+            await self._finish(attempt)
 
     async def records(self, id: str) -> list[Record] | None:
         """What was recorded while a request and its reply were judged.
@@ -2905,7 +2921,7 @@ class Handler:
                 previous = await self._state.take_refused(sample)
                 if previous is not None:
                     run.attempt_number, run.attempt = previous
-            clash = self._begin_sample_attempt(run, sample)
+            clash = await self._begin_sample_attempt(run, sample)
             self._show_standing(sample)
             if clash is not None:
                 return self._judged(clash, proxy, Exchange(replaced=True), attempt)
@@ -3140,7 +3156,7 @@ class Handler:
             )
             if _ends(await self._judge(held, run, before)):
                 return self._judged(
-                    self._end(held, run, "before the model was called"),
+                    await self._end(held, run, "before the model was called"),
                     proxy,
                     held.exchange,
                     attempt,
@@ -3159,7 +3175,7 @@ class Handler:
             if stripped is not None:
                 answer = Replace(stripped)
         judging = _JUDGING.get()
-        if judging is None or self._operation_of(judging.attempt) is None:
+        if judging is None or await self._operation_of(judging.attempt) is None:
             # it goes to the provider now; a request a person was asked about
             # goes when the eval resends it (`_reattach`)
             record_sent(conversation, messages, held.message_keys)
@@ -3218,7 +3234,7 @@ class Handler:
                     # that asked.
                     current = _JUDGING.get()
                     reattach_refusal = (
-                        self._refusal_if_reattached(current)
+                        await self._refusal_if_reattached(current)
                         if current is not None
                         else None
                     )
@@ -3277,7 +3293,7 @@ class Handler:
                 if _ends(await self._judge(held, run, step)):
                     # not marked as judged, so a client that sends it again
                     # is refused again
-                    return self._end(
+                    return await self._end(
                         held, run, f"at the result of the call to {call.function}"
                     )
                 conversation.judged.add(digest)
@@ -3404,7 +3420,7 @@ class Handler:
             if _ends(await self._judge(held, run, after)):
                 if output.choices:
                     _withhold_ended(held, output.message)
-                return self._end(held, run, "at the model's reply")
+                return await self._end(held, run, "at the model's reply")
 
         if not output.choices:
             return self._ended_meanwhile(held, run) or self._passed(
@@ -3435,7 +3451,7 @@ class Handler:
                 continue
             if decision.action == "terminate":
                 _withhold_ended(held, message, call.id, rejected, modified)
-                return self._end(held, run, f"at the call to {call.function}")
+                return await self._end(held, run, f"at the call to {call.function}")
             if decision.action == "modify" and decision.modified is not None:
                 modified[call.id] = decision.modified
             else:
@@ -3640,7 +3656,7 @@ class Handler:
             for id, handed in issued.items():
                 run.issued[handed] = Issued(held.conversation, id, written[id])
         if written is None:
-            return self._end(
+            return await self._end(
                 held,
                 run,
                 f"at the call to {call.function} after {_MAX_CONSECUTIVE_REJECTIONS} rejected turns in a row",
@@ -3816,7 +3832,7 @@ class Handler:
                 # cancelled here, with nothing decided.
                 judging.scope.cancel()
                 await anyio.lowlevel.checkpoint()
-            operation = self._operation_of(attempt)
+            operation = await self._operation_of(attempt)
             if operation is None and await self._superseded(judging):
                 # A later try of the call was decided, and the client was given its
                 # answer. So this try asks nobody, and is answered as a call that has
@@ -3825,8 +3841,9 @@ class Handler:
                 judging.scope.cancel()
                 await anyio.lowlevel.checkpoint()
             if operation is None:
-                # nothing is awaited from here until the operation is stored
-                reattach_refusal = self._refusal_if_reattached(judging)
+                # nothing but the state, which answers at once from memory, is
+                # awaited from here until the operation is stored
+                reattach_refusal = await self._refusal_if_reattached(judging)
                 if reattach_refusal is not None:
                     # Another try of the call asked a person while this try was judged.
                     # The call is one operation, and that other try holds it. So this
@@ -3835,8 +3852,8 @@ class Handler:
                     judging.scope.cancel()
                     await anyio.lowlevel.checkpoint()
                 # The call becomes one operation, bound to this request. It is stored
-                # before anything is awaited, so that no other try can create a second
-                # operation.
+                # before anything else is awaited, so that no other try can create a
+                # second operation.
                 operation = PausedCall(
                     sample.eval_id,
                     request_id,
@@ -3852,7 +3869,7 @@ class Handler:
                     ),
                 )
                 operation.last_heard = time.monotonic()
-                self._state.keep_paused(operation)
+                await self._state.keep_paused(operation)
                 attempt.paused = True
                 tries = await self._state.attempts(request_id, sample.eval_id)
                 if isinstance(tries, list):
@@ -4272,7 +4289,7 @@ class Handler:
             _note_sample_ended(held.attempt, run, refusal)
         return refusal
 
-    def _end(self, held: Held, run: Run, where: str) -> Refuse:
+    async def _end(self, held: Held, run: Run, where: str) -> Refuse:
         held.exchange.ended = True
         # an eval's run is one of its samples; any other is an agent's session
         ended = "sample" if held.named else "session"
@@ -4287,7 +4304,7 @@ class Handler:
             self._end_run_judgings(held.run, refusal)
             ended = held.proxy.inspect
             if ended is not None:
-                self._stop(
+                await self._stop(
                     "terminated",
                     lambda other, attempt: (
                         not (held.attempt is not None and attempt.is_try(held.attempt))

@@ -782,7 +782,7 @@ async def test_a_call_approved_and_awaiting_its_resend_is_not_in_flight() -> Non
             assert await handler.request(result) is PENDING
             asked = _counts(handler)
             (question,) = await handler.reviews.list_pending("eval_789")
-            handler.answer_question("eval_789", question.id, "approve", None)
+            await handler.answer_question("eval_789", question.id, "approve", None)
             judged = await handler.request_result("irid-2", "eval_789", wait=5)
             assert not isinstance(judged, str)
             assert judged.latest.state == "awaiting_resend"

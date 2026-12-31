@@ -1179,63 +1179,63 @@ class State(Protocol):
         """The attempt at an eval's sample that `remember_refused` kept, as its number and its id, and no longer kept. None if none is kept."""
         ...
 
-    def sweep(self) -> None:
+    async def sweep(self) -> None:
         """Drop what has expired and that no later call would drop: the refused attempts of samples whose requests have stopped coming. The handler calls it every minute while it serves."""
         ...
 
-    def keep_question(self, question: Question) -> None:
+    async def keep_question(self, question: Question) -> None:
         """Keep a question a sentinel asked a person, as open. It is kept until `close_question`, however long the person takes: an open question doesn't expire."""
         ...
 
-    def open_question(self, id: str) -> Question | None:
+    async def open_question(self, id: str) -> Question | None:
         """An open question, by its id, or None if none is kept. One that has its answer is open until its step stops waiting."""
         ...
 
-    def open_questions(self, eval_id: str) -> list[Question]:
+    async def open_questions(self, eval_id: str) -> list[Question]:
         """The open questions of an eval's runs, in no order, those that have an answer included."""
         ...
 
-    def close_question(self, id: str) -> Question | None:
+    async def close_question(self, id: str) -> Question | None:
         """An open question, no longer kept, or None if none is kept."""
         ...
 
-    def keep_receipt(self, id: str, receipt: Receipt) -> None:
+    async def keep_receipt(self, id: str, receipt: Receipt) -> None:
         """Keep the receipt of an answer, by its question's id. The latest `KEPT_RECEIPTS` are kept, and the oldest is dropped to make room."""
         ...
 
-    def receipt(self, id: str) -> Receipt | None:
+    async def receipt(self, id: str) -> Receipt | None:
         """The receipt of the answer to a question, or None if none is kept."""
         ...
 
-    def forget_receipts(self, eval_id: str, sample_uuid: str) -> None:
+    async def forget_receipts(self, eval_id: str, sample_uuid: str) -> None:
         """Drop the receipts of the answers to the questions of an eval's sample."""
         ...
 
-    def keep_paused(self, call: PausedCall) -> None:
+    async def keep_paused(self, call: PausedCall) -> None:
         """Keep a model call a sentinel asked a person about, under its eval and its `x-irid`. It is kept until `forget_paused`: the handler closes one that nothing has named for the expiry, and forgets it the expiry after it ended."""
         ...
 
-    def paused_call(self, eval_id: str, request: str) -> PausedCall | None:
+    async def paused_call(self, eval_id: str, request: str) -> PausedCall | None:
         """The model call of an eval that a person was asked about, by its `x-irid`, or None if none is kept. Asking renews nothing."""
         ...
 
-    def paused_calls(self) -> list[PausedCall]:
+    async def paused_calls(self) -> list[PausedCall]:
         """Every model call a person was asked about that is kept, in the order they were kept."""
         ...
 
-    def forget_paused(self, eval_id: str, request: str) -> None:
+    async def forget_paused(self, eval_id: str, request: str) -> None:
         """Keep a model call a person was asked about no longer, nor which exchanges were tries of it."""
         ...
 
-    def keep_passed_on(self, exchange: str, call: PausedCall) -> None:
+    async def keep_passed_on(self, exchange: str, call: PausedCall) -> None:
         """Keep that an exchange is a try of a paused call that was passed on to the provider, by the proxy's id for the exchange, until `forget_passed_on` or until the call is forgotten."""
         ...
 
-    def passed_on(self, exchange: str) -> PausedCall | None:
+    async def passed_on(self, exchange: str) -> PausedCall | None:
         """The paused call that an exchange was a try of, or None if it was a try of none that is kept."""
         ...
 
-    def forget_passed_on(self, exchange: str) -> None:
+    async def forget_passed_on(self, exchange: str) -> None:
         """Keep an exchange as a try of a paused call no longer."""
         ...
 
@@ -1298,30 +1298,30 @@ class MemoryState:
     async def take_refused(self, sample: InspectSample) -> tuple[int, str] | None:
         return self._refused.take(sample)
 
-    def sweep(self) -> None:
+    async def sweep(self) -> None:
         self._refused.sweep()
 
-    def keep_question(self, question: Question) -> None:
+    async def keep_question(self, question: Question) -> None:
         self._questions[question.id] = question
 
-    def open_question(self, id: str) -> Question | None:
+    async def open_question(self, id: str) -> Question | None:
         return self._questions.get(id)
 
-    def open_questions(self, eval_id: str) -> list[Question]:
+    async def open_questions(self, eval_id: str) -> list[Question]:
         return [q for q in self._questions.values() if q.eval_id == eval_id]
 
-    def close_question(self, id: str) -> Question | None:
+    async def close_question(self, id: str) -> Question | None:
         return self._questions.pop(id, None)
 
-    def keep_receipt(self, id: str, receipt: Receipt) -> None:
+    async def keep_receipt(self, id: str, receipt: Receipt) -> None:
         self._receipts[id] = receipt
         while len(self._receipts) > KEPT_RECEIPTS:
             self._receipts.popitem(last=False)
 
-    def receipt(self, id: str) -> Receipt | None:
+    async def receipt(self, id: str) -> Receipt | None:
         return self._receipts.get(id)
 
-    def forget_receipts(self, eval_id: str, sample_uuid: str) -> None:
+    async def forget_receipts(self, eval_id: str, sample_uuid: str) -> None:
         for id in [
             id
             for id, receipt in self._receipts.items()
@@ -1329,30 +1329,30 @@ class MemoryState:
         ]:
             del self._receipts[id]
 
-    def keep_paused(self, call: PausedCall) -> None:
+    async def keep_paused(self, call: PausedCall) -> None:
         self._paused[(call.eval_id, call.request_id)] = call
 
-    def paused_call(self, eval_id: str, request: str) -> PausedCall | None:
+    async def paused_call(self, eval_id: str, request: str) -> PausedCall | None:
         return self._paused.get((eval_id, request))
 
-    def paused_calls(self) -> list[PausedCall]:
+    async def paused_calls(self) -> list[PausedCall]:
         return list(self._paused.values())
 
-    def forget_paused(self, eval_id: str, request: str) -> None:
+    async def forget_paused(self, eval_id: str, request: str) -> None:
         key = (eval_id, request)
         if self._paused.pop(key, None) is not None:
             for exchange, of in list(self._passed_on.items()):
                 if of == key:
                     del self._passed_on[exchange]
 
-    def keep_passed_on(self, exchange: str, call: PausedCall) -> None:
+    async def keep_passed_on(self, exchange: str, call: PausedCall) -> None:
         self._passed_on[exchange] = (call.eval_id, call.request_id)
 
-    def passed_on(self, exchange: str) -> PausedCall | None:
+    async def passed_on(self, exchange: str) -> PausedCall | None:
         key = self._passed_on.get(exchange)
         return self._paused.get(key) if key is not None else None
 
-    def forget_passed_on(self, exchange: str) -> None:
+    async def forget_passed_on(self, exchange: str) -> None:
         self._passed_on.pop(exchange, None)
 
     async def run(self, key: str) -> Run:
