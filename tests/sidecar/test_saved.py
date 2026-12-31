@@ -52,6 +52,7 @@ from inspect_sentinel.sidecar._saved import (
     read_budget,
     read_conversation,
     read_exchange,
+    read_held,
     read_question,
     read_receipt,
     read_run,
@@ -60,6 +61,7 @@ from inspect_sentinel.sidecar._saved import (
     write_budget,
     write_conversation,
     write_exchange,
+    write_held,
     write_question,
     write_receipt,
     write_run,
@@ -68,6 +70,7 @@ from inspect_sentinel.sidecar._saved import (
 from inspect_sentinel.sidecar._state import (
     Attempt,
     Conversation,
+    Held,
     MemoryState,
     Run,
     StageOutcome,
@@ -692,6 +695,166 @@ async def test_each_try_of_an_evals_request_read_back_from_json_is_the_one_writt
         assert read == tried
         assert read.unshown == tried.unshown
         assert write_attempt(read) == written
+
+
+def _read_held(written: bytes, held: Held) -> Held:
+    # as whoever reads a request back gives it what is kept apart from it:
+    # its recorder, its sentinel's store, and its call's tries
+    return read_held(
+        written,
+        recorder=held.recorder,
+        store=held.store,
+        tries={} if held.attempt is None else {held.attempt.exchange: held.attempt},
+    )
+
+
+@dataclasses.dataclass
+class _HeldAsJson:
+    # a request as it was when it began to await its reply
+    written: bytes
+    read: Held
+    is_the_one_written: bool
+    written_again: bytes
+    filled: set[str]
+
+
+class _HoldsAsJson(_Noting):
+    # Keeps each request that awaits its reply as JSON, and gives the reply
+    # what it reads back, as a state that keeps requests outside this process
+    # would.
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.held: dict[str, _HeldAsJson] = {}
+        self.read_back = 0
+
+    async def hold(self, id: str, held: Held) -> None:
+        await super().hold(id, held)
+        written = write_held(held)
+        read = _read_held(written, held)
+        self.held[id] = _HeldAsJson(
+            written,
+            read,
+            # its clocks are compared by what they have left, in the JSON
+            # it is written as again
+            replace(read, budget=held.budget) == held
+            and (read.budget is None) == (held.budget is None)
+            and read.where.unjudged == held.where.unjudged,
+            write_held(read),
+            {
+                field.name
+                for field in dataclasses.fields(Held)
+                if getattr(held, field.name) not in (None, "", (), [], False)
+            },
+        )
+
+    async def release(self, id: str) -> Held | None:
+        held = await super().release(id)
+        if held is None or id not in self.held:
+            return held
+        self.read_back += 1
+        return _read_held(self.held[id].written, held)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kept", list(_KEPT))
+async def test_a_request_awaiting_its_reply_read_back_from_json_is_the_one_written(
+    kept: str,
+) -> None:
+    state = _HoldsAsJson()
+    await _KEPT[kept](state)
+
+    assert state.held
+    for held in state.held.values():
+        assert held.is_the_one_written
+        assert held.written_again == held.written
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kept", list(_KEPT))
+async def test_a_request_read_back_for_its_reply_has_it_judged_as_it_would_have_been(
+    kept: str,
+) -> None:
+    as_kept = await _came_to(kept, _Noting())
+    state = _HoldsAsJson()
+
+    read_back = await _came_to(kept, state)
+
+    assert state.read_back
+    assert read_back == as_kept
+
+
+@pytest.mark.anyio
+async def test_every_field_of_a_request_awaiting_its_reply_is_written_with_something_in_it() -> (
+    None
+):
+    filled: set[str] = set()
+    for kept in _KEPT:
+        state = _HoldsAsJson()
+        await _KEPT[kept](state)
+        for held in state.held.values():
+            filled |= held.filled
+
+    # but for two the traffic above never sets, which the next test does:
+    # whether a header named the run, and whether a stream was asked for
+    assert {field.name for field in dataclasses.fields(Held)} - filled == {
+        "by_header",
+        "stream",
+    }
+
+
+async def _held_with_a_try() -> Held:
+    # a request of an eval's, as it awaited its reply
+    state = _HoldsAsJson()
+    await _a_call_taken_out(state)
+    return next(iter(state.held.values())).read
+
+
+@pytest.mark.anyio
+async def test_a_request_that_shares_what_its_try_decided_reads_back_sharing_it() -> (
+    None
+):
+    held = await _held_with_a_try()
+    attempt = held.attempt
+    assert attempt is not None
+    # As once a person is asked: the try holds what the request's judging has
+    # decided so far, for `request_result`, and the judging goes on adding to
+    # it. A step of it was written to the record log as not judged.
+    attempt.judged = held.exchange
+    held.where.unjudged.add(("x", "request", "generate"))
+    held = replace(held, by_header=True, stream=True, budget=None)
+
+    written = write_held(held)
+    read = _read_held(written, held)
+
+    assert read == held
+    assert read.where.unjudged == held.where.unjudged
+    assert write_held(read) == written
+    # what the try keeps is written with the try, and the request read back
+    # holds the try's own
+    assert (json.loads(written)["exchange"], json.loads(written)["tried"]) == (
+        None,
+        None,
+    )
+    assert read.exchange is attempt.judged and read.tried is attempt.tried
+
+
+@pytest.mark.anyio
+async def test_a_request_isnt_read_back_without_what_its_try_keeps_for_it() -> None:
+    held = await _held_with_a_try()
+    attempt = held.attempt
+    assert attempt is not None
+    attempt.judged = held.exchange
+    written = write_held(held)
+
+    # without its try
+    with pytest.raises(KeyError):
+        read_held(written, recorder=held.recorder, store=held.store, tries={})
+    # with a try that holds nothing decided, which the request was written
+    # as sharing
+    attempt.judged = None
+    with pytest.raises(ValueError, match="sharing what its try keeps"):
+        _read_held(written, held)
 
 
 class _Clocks:
