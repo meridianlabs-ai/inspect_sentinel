@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.3](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.5.2...0.5.3) (2026-12-31)
+
+
+### Security
+
+* **release:** publish only releases the release workflow created and checked ([#404](https://github.com/meridianlabs-ai/inspect_sentinel/issues/404)) ([6bb13d9](https://github.com/meridianlabs-ai/inspect_sentinel/commit/6bb13d92f01b290fffc659cd3a963f24b934cbd5))
+
+
+### Features
+
+* **sidecar:** add ChatGPT Codex routes to Envoy and read headerless Responses streams ([#477](https://github.com/meridianlabs-ai/inspect_sentinel/issues/477)) ([ffcb112](https://github.com/meridianlabs-ai/inspect_sentinel/commit/ffcb1128f2e0c7d926428ff724170c00eaf5c548))
+
+
+### Bug Fixes
+
+* say errors and warnings directly ([#483](https://github.com/meridianlabs-ai/inspect_sentinel/issues/483)) ([5557852](https://github.com/meridianlabs-ai/inspect_sentinel/commit/5557852c6fd4f730d885d49c1e38722d15b06eb6))
+* **sidecar:** read Gemini function responses in model-role contents ([#476](https://github.com/meridianlabs-ai/inspect_sentinel/issues/476)) ([cdb671b](https://github.com/meridianlabs-ai/inspect_sentinel/commit/cdb671baf1a903d0fbe64827e4545452c0931b81))
+* **sidecar:** refuse a Responses part that would be read for another field ([#487](https://github.com/meridianlabs-ai/inspect_sentinel/issues/487)) ([ce3a40b](https://github.com/meridianlabs-ai/inspect_sentinel/commit/ce3a40bf469c45addcdafa97114a756dc74f318a))
+
 ## [0.5.2](https://github.com/meridianlabs-ai/inspect_sentinel/compare/0.5.1...0.5.2) (2026-12-29)
 
 
