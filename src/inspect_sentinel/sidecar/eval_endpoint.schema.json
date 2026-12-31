@@ -96,7 +96,7 @@
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that has no token for the eval, as after a restart, treats the eval as not registered.",
           "title": "Mac",
           "type": "string"
         },
@@ -626,7 +626,7 @@
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that has no token for the eval, as after a restart, treats the eval as not registered.",
           "title": "Mac",
           "type": "string"
         },
@@ -1359,7 +1359,7 @@
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that has no token for the eval, as after a restart, treats the eval as not registered.",
           "title": "Mac",
           "type": "string"
         },
@@ -1643,7 +1643,7 @@
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that has no token for the eval, as after a restart, treats the eval as not registered.",
           "title": "Mac",
           "type": "string"
         },
@@ -1929,7 +1929,7 @@
             }
           ],
           "default": null,
-          "description": "The token the eval made for this sentinel server, at least 32 characters, sent only to a sentinel server that holds no token for the eval: at the eval's first registration, when that registration is sent again because its answer was lost, or after the sentinel server lost the token in a restart or once it expired. The sentinel server keeps it once the registration succeeds, and never sends it back. A sentinel server that keeps another token for the eval answers `unauthorized`.",
+          "description": "The token the eval made for this sentinel server, at least 32 characters, sent only to a sentinel server that has no token for the eval: at the eval's first registration, when that registration is sent again because its answer was lost, or after the sentinel server lost the token in a restart or once it expired. The sentinel server keeps it once the registration succeeds, and never sends it back. A sentinel server that keeps another token for the eval answers `unauthorized`.",
           "title": "Token"
         },
         "timestamp": {
@@ -1955,7 +1955,7 @@
             }
           ],
           "default": null,
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. Sent in place of the token once the sentinel server holds it. A sentinel server that holds no token for the eval answers `unknown_task`, and the eval registers again with its token.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. Sent in place of the token once the sentinel server has it. A sentinel server that has no token for the eval answers `unknown_task`, and the eval must register again with its token.",
           "title": "Mac"
         },
         "expiry": {
@@ -2089,7 +2089,7 @@
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that has no token for the eval, as after a restart, treats the eval as not registered.",
           "title": "Mac",
           "type": "string"
         },
@@ -2586,7 +2586,7 @@
           "type": "integer"
         },
         "mac": {
-          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that keeps no token for the eval, as after a restart, holds nothing of it for anyone.",
+          "description": "An HMAC-SHA256, in hex, made with the eval's token over `json.dumps([str(v) for v in [method, eval_id, timestamp]], separators=(\",\", \":\"))`, such as `[\"sample_result\",\"eval_789\",\"1794182400\"]`. It proves only that the caller holds the token, not the call's other parameters. A call whose `mac` isn't made with the token the sentinel server keeps for the eval is refused with `unauthorized`. A sentinel server that has no token for the eval, as after a restart, treats the eval as not registered.",
           "title": "Mac",
           "type": "string"
         },
@@ -3214,23 +3214,23 @@
   "errors": {
     "-32001": {
       "name": "registration_refused",
-      "description": "The sentinel server takes no tasks registered by an eval, and this task was not registered beforehand; or, for `complete_registration`, the sentinel server takes only the samples a task's registration names, and this sample isn't one."
+      "description": "The sentinel server doesn't let an eval register tasks, and this task wasn't registered beforehand. Or, for `complete_registration`, the sentinel server accepts only the samples a task's registration lists, and this sample isn't one of them."
     },
     "-32008": {
       "name": "registrations_full",
-      "description": "The sentinel server keeps as many task registrations as it takes, and takes another once a kept one expires; or, for `complete_registration`, the task's registration holds as much as the sentinel server takes for a task. A failure, not a refusal: the deployment has not said that the task may not run."
+      "description": "The sentinel server is at its limit of task registrations or of evals' tokens, and accepts another once one expires. Or, for `complete_registration`, the task's registration is at the size limit for one task. This is a failure, not a refusal: the deployment has not said that the task may not run."
     },
     "-32002": {
       "name": "unknown_sample",
-      "description": "The sentinel server holds nothing for the sample, so an eval never mistakes a forgotten sample for a clean one."
+      "description": "The sentinel server has no result for the sample of this eval: it never had one, the sample has ended, or its records expired. It answers with this error, not an empty result, so an eval never mistakes a forgotten sample for a clean one."
     },
     "-32009": {
       "name": "unknown_task",
-      "description": "The sentinel server holds no registration of the task by the eval: it was never registered, or is no longer kept. The eval registers the task again, then completes the sample's registration. Answered to a `register_task` with a `mac` when the sentinel server holds no token for the eval, as after a restart or once the token expired: the eval registers again with its token."
+      "description": "The task isn't registered with the sentinel server for the eval: it was never registered, or its registration expired or was lost in a restart. The eval must register the task again, then complete the sample's registration. Also the answer to a `register_task` with a `mac` when the sentinel server has no token for the eval, as after a restart or once the token expired: the eval must register again with its token."
     },
     "-32011": {
       "name": "unknown_question",
-      "description": "The sentinel server holds no such question for the eval. Either the question was never asked, or it belongs to another eval. Or it closed without an answer: it expired and the sentinel server gave the sentinel the cautious answer, or its model call was closed first, for example because the eval cancelled the call or ended the sample. Or it was answered, and the sentinel server no longer keeps the record of that answer, for example after the eval ended the sample."
+      "description": "The sentinel server has no such question for the eval. Either the question was never asked, or it belongs to another eval. Or it closed without an answer: it expired and the sentinel server gave the sentinel the cautious answer, or its model call was closed first, for example because the eval cancelled the call or ended the sample. Or it was answered, and the sentinel server no longer keeps the record of that answer, for example after the eval ended the sample."
     },
     "-32012": {
       "name": "question_answered",
@@ -3246,7 +3246,7 @@
     },
     "-32014": {
       "name": "unlogged",
-      "description": "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). It answers every call so until it restarts."
+      "description": "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server is set to stop letting calls through when that happens (`record_log_fallback: fail_closed`). It answers every call with this error until it restarts."
     }
   }
 }

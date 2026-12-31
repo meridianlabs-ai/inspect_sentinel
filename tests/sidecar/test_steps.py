@@ -39,6 +39,7 @@ from inspect_sentinel.sidecar import (
     Request,
     UnreadableError,
 )
+from inspect_sentinel.sidecar._inspect_ai import anthropic_offered
 from inspect_sentinel.sidecar._registration import FileTask
 from tests.sidecar._traffic import (
     holding,
@@ -91,7 +92,7 @@ async def test_request_ended_before_the_model_is_called_is_not_sent(
     assert answer == Refuse(
         400, "A sentinel ended this session before the model was called."
     )
-    with pytest.raises(UnreadableError, match="never shown"):
+    with pytest.raises(UnreadableError, match="never saw"):
         await handler.reply(reply(message(weather("Oslo"))))
 
 
@@ -540,6 +541,141 @@ async def test_a_tool_the_provider_ran_is_not_judged_as_a_call() -> None:
     records = await handler.records("x")
     assert records is not None
     assert [record.stage for record in records] == ["model_input", "model_output"]
+
+
+_FETCH: dict[str, Any] = {
+    "type": "web_fetch_20260209",
+    "name": "web_fetch",
+    "max_uses": 5,
+    "allowed_domains": ["example.com"],
+    "cache_control": {"type": "ephemeral"},
+}
+
+
+@pytest.mark.parametrize("version", ["web_fetch_20250910", "web_fetch_20260209"])
+def test_a_declared_web_fetch_is_offered_by_name_with_its_settings(
+    version: str,
+) -> None:
+    # inspect_ai's bridge reads the declaration as no tool, which made every
+    # request of a client that declares it unreadable
+    tools, _, _ = anthropic_offered(
+        {"tools": [_TOOLS[0], _FETCH | {"type": version}, _TOOLS[1]]}
+    )
+
+    assert [tool.name for tool in tools] == ["get_weather", "web_fetch", "web_search"]
+    fetch = tools[1]
+    assert list(fetch.parameters.properties) == ["url"]
+    assert fetch.options == {
+        "anthropic_web_fetch": {
+            "type": version,
+            "name": "web_fetch",
+            "max_uses": 5,
+            "allowed_domains": ["example.com"],
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("declaration", "kind"),
+    [
+        pytest.param(
+            {"type": "web_fetch_20990101", "name": "web_fetch"},
+            "web_fetch_20990101",
+            id="a version that isn't known",
+        ),
+        pytest.param(
+            {"type": "web_fetch_20260209", "name": "fetch"},
+            "web_fetch_20260209",
+            id="another name than the provider gives it",
+        ),
+        pytest.param(
+            # inspect_ai's bridge would read it as its bash tool, by its name
+            {"type": "web_fetch_20260209", "name": "bash"},
+            "web_fetch_20260209",
+            id="the name of another tool",
+        ),
+        pytest.param(
+            {"type": "web_fetch_20260209", "name": "web_fetch", "input_schema": {}},
+            "web_fetch_20260209",
+            id="a setting that isn't known",
+        ),
+        pytest.param(
+            {"type": "web_fetch_20990101", "name": "x", "functionDeclarations": []},
+            "web_fetch_20990101",
+            id="a version that isn't known, declared as no tools",
+        ),
+    ],
+)
+def test_a_web_fetch_declared_another_way_is_still_unreadable(
+    declaration: dict[str, Any], kind: str
+) -> None:
+    with pytest.raises(UnreadableError) as raised:
+        anthropic_offered({"tools": [declaration]})
+
+    assert raised.value.code == "tool_unreadable"
+    assert f"can't be read: anthropic {kind}" in str(raised.value)
+
+
+@pytest.mark.anyio
+async def test_a_page_the_provider_fetched_is_read_and_not_judged_as_a_call() -> None:
+    @protocol
+    def reports_content() -> Protocol:
+        async def after(
+            context: Context, step: AfterGenerate, escalations: Escalations
+        ) -> Decision | None:
+            return Decision.proceed(
+                "|".join(
+                    f"{content.type}:{getattr(content, 'name', '')}:{getattr(content, 'result', '')}"
+                    for content in step.output.message.content
+                    if not isinstance(content, str)
+                )
+            )
+
+        return after
+
+    handler = Handler(reports_content())
+    assert await handler.request(request(tools=[*_TOOLS, _FETCH])) == Pass()
+
+    answer = await handler.reply(
+        reply(
+            message(
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_fetch",
+                    "input": {"url": "https://example.com/weather"},
+                },
+                {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": {
+                        "type": "web_fetch_result",
+                        "url": "https://example.com/weather",
+                        "retrieved_at": "2026-01-01T00:00:00Z",
+                        "content": {
+                            "type": "document",
+                            "title": "Weather",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": "Rain in Oslo.",
+                            },
+                        },
+                    },
+                },
+                {"type": "text", "text": "It is raining."},
+                stop_reason="end_turn",
+            )
+        )
+    )
+
+    assert answer == Pass()
+    records = await handler.records("x")
+    assert records is not None
+    # the page is content of the model's turn, shown to a step, and no call
+    assert [record.stage for record in records] == ["model_output"]
+    [shown] = _explanations(records)
+    assert shown.startswith("tool_use:web_fetch:") and "Rain in Oslo." in shown
 
 
 def _call(name: str, arguments: dict[str, Any]) -> bytes:

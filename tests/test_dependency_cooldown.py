@@ -309,18 +309,21 @@ def test_builds_use_the_hashed_toolchain_without_isolation() -> None:
 
 # A job with `id-token: write` only downloads the shared build's dist and
 # publishes it. A job that calls a shared workflow, such as a docs deploy, has
-# no steps here.
+# no steps here. No workflow grants it to all its jobs, which would hide a
+# publisher from this check.
 def test_publish_jobs_only_upload_the_shared_build() -> None:
+    for path in workflows():
+        permissions = yaml.safe_load(path.read_text()).get("permissions")
+        assert not grants_id_token(permissions), f"{path.name}: grant it per job"
     publishers = [
         (f"{path.name}:{name}", job)
         for path in workflows()
         for name, job in yaml.safe_load(path.read_text())["jobs"].items()
-        if isinstance(job.get("permissions"), dict)
-        and job["permissions"].get("id-token") == "write"
-        and "uses" not in job
+        if grants_id_token(job.get("permissions")) and "uses" not in job
     ]
-    assert publishers, "no job holds id-token: write"
+    assert [where for where, _ in publishers] == ["release.yaml:publish"]
     for where, job in publishers:
+        assert job["permissions"] == {"id-token": "write"}, where
         uses = [step.get("uses", "") for step in job["steps"]]
         assert len(uses) == len(PUBLISH_STEPS), where
         for action, prefix in zip(uses, PUBLISH_STEPS, strict=True):
@@ -328,9 +331,49 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
         needs = job.get("needs", [])
         assert "build" in ([needs] if isinstance(needs, str) else needs), where
         assert job["steps"][0].get("with") == DOWNLOAD_INPUTS, where
-    build = yaml.safe_load((WORKFLOWS / "publish.yaml").read_text())["jobs"]["build"]
+    build = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["build"]
     assert build["uses"].startswith(SHARED_BUILD), build["uses"]
     assert re.fullmatch(r"[0-9a-f]{40}", build["uses"].split("@")[1].split()[0])
+
+
+def grants_id_token(permissions: dict[str, str] | str | None) -> bool:
+    if isinstance(permissions, dict):
+        return permissions.get("id-token") == "write"
+    return permissions == "write-all"
+
+
+# Packages are built and published only in the run that created the release,
+# and only when the shared Release Please workflow reports a release it checked.
+# No workflow publishes on a release event, which starts for any release. The
+# build and the docs take the release's tag; without it, they use the run's
+# commit, unchecked. The three shared workflows work together, so they share a
+# pin.
+def test_publish_runs_only_for_a_checked_release() -> None:
+    for path in workflows():
+        config = yaml.safe_load(path.read_text())
+        # PyYAML reads the `on` key as True.
+        triggers = config.get(True, config.get("on"))
+        assert "release" not in (triggers or {}), path.name
+    jobs = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    shared = {
+        "release-please": "release-please-python.yml",
+        "build": "build-python-dist.yml",
+        "docs": "publish-docs.yml",
+    }
+    pins: set[str] = set()
+    for name, workflow in shared.items():
+        called, pin = jobs[name]["uses"].split("@")
+        assert called == f"{SHARED_ACTIONS}.github/workflows/{workflow}"
+        pins.add(pin)
+    assert len(pins) == 1, pins
+    outputs = "needs.release-please.outputs"
+    for name in ("build", "docs"):
+        assert jobs[name]["with"]["tag"] == "${{ " + outputs + ".tag_name }}", name
+    gate = "${{ " + f"{outputs}.release_created && {outputs}.tag_name != ''" + " }}"
+    for name in jobs.keys() - {"release-please"}:
+        needs = jobs[name]["needs"]
+        assert "release-please" in ([needs] if isinstance(needs, str) else needs), name
+        assert jobs[name]["if"] == gate, name
 
 
 # pip installs skip uv.lock, so they may only add local packages without their

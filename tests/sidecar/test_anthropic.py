@@ -6,9 +6,11 @@ import pytest
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageSystem,
+    ChatMessageTool,
     ChatMessageUser,
     ContentData,
     ContentDocument,
+    ContentImage,
     ContentText,
     ModelOutput,
 )
@@ -205,7 +207,7 @@ _LATE_INPUT: dict[str, Any] = {
 @pytest.mark.parametrize(
     ("late", "says"),
     [
-        ([_LATE_INPUT], "changes a block after it stopped"),
+        ([_LATE_INPUT], "changes a block after the block ended"),
         (
             [
                 {
@@ -214,9 +216,9 @@ _LATE_INPUT: dict[str, Any] = {
                     "content_block": weather("Atlantis"),
                 }
             ],
-            "changes a block after it stopped",
+            "changes a block after the block ended",
         ),
-        ([], "goes on after its message stopped"),
+        ([], "continues after its message ended"),
         ([_LATE_INPUT | {"index": -1}], "by an index it doesn't have"),
         ([_LATE_INPUT | {"index": True}], "by an index it doesn't have"),
         ([_LATE_INPUT | {"index": 1}], "by an index it doesn't have"),
@@ -1203,12 +1205,12 @@ async def test_document_of_one_block_is_read() -> None:
         ),
         pytest.param(
             _system_of([{"type": "text", "text": "Be brief."}, _IMAGE]),
-            "system content of a kind that would not be read: 'image'",
+            "system content of a kind this sentinel server doesn't read: 'image'",
             id="system prompt with an image",
         ),
         pytest.param(
             _system_of([{"type": "text", "text": "Be brief."}, "Be kind."]),
-            "system content of a kind that would not be read: None",
+            "system content of a kind this sentinel server doesn't read: None",
             id="system prompt with an entry that is not a block",
         ),
         pytest.param(
@@ -1225,24 +1227,24 @@ async def test_document_of_one_block_is_read() -> None:
             _system_message(
                 [_added(_DEFINED), {"type": "future_block", "text": "Be brief."}]
             ),
-            "system content of a kind that would not be read: 'future_block'",
+            "system content of a kind this sentinel server doesn't read: 'future_block'",
             id="system message with a block it doesn't read after a tool change",
         ),
         pytest.param(
             _system_message([{"type": "future_block", "tool": _REFERENCE}]),
-            "system content of a kind that would not be read: 'future_block'",
+            "system content of a kind this sentinel server doesn't read: 'future_block'",
             id="system message with a block of a kind it doesn't read",
         ),
         pytest.param(
             _system_of([{"type": "text", "text": "Be brief."}, _added(_DEFINED)]),
-            "system content of a kind that would not be read: 'tool_addition'",
+            "system content of a kind this sentinel server doesn't read: 'tool_addition'",
             id="system prompt that adds a tool",
         ),
         pytest.param(
             _system_message(
                 [_added({"type": "mcp_toolset_reference", "server_name": "calendar"})]
             ),
-            "tool_addition of a kind that would not be read: 'mcp_toolset_reference'",
+            "tool_addition of a kind this sentinel server doesn't read: 'mcp_toolset_reference'",
             id="system message that adds an MCP server's tools",
         ),
         pytest.param(
@@ -1257,34 +1259,34 @@ async def test_document_of_one_block_is_read() -> None:
                     )
                 ]
             ),
-            "tool_removal of a kind that would not be read: 'mcp_tool_reference'",
+            "tool_removal of a kind this sentinel server doesn't read: 'mcp_tool_reference'",
             id="system message that removes an MCP server's tool",
         ),
         pytest.param(
             _system_message(
                 [{"type": "text", "text": json.dumps(_added(_REFERENCE), indent=1)}]
             ),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system message whose text is a tool change",
         ),
         pytest.param(
             _system_message(json.dumps(_removed(_REFERENCE))),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system message that is a tool change as a string",
         ),
         pytest.param(
             _system_of(json.dumps(_removed(_REFERENCE))),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system prompt that is a tool change as a string",
         ),
         pytest.param(
             _system_of([{"type": "text", "text": json.dumps(_added(_DEFINED))}]),
-            "system text that would be read as a tool change",
+            "system text that would be mistaken for a tool change",
             id="system prompt whose text is a tool change",
         ),
         pytest.param(
             _system_message([_removed(_DEFINED)]),
-            "tool_removal of a kind that would not be read: 'tool_definition'",
+            "tool_removal of a kind this sentinel server doesn't read: 'tool_definition'",
             id="system message that removes a tool by its definition",
         ),
         pytest.param(
@@ -1299,17 +1301,17 @@ async def test_document_of_one_block_is_read() -> None:
         ),
         pytest.param(
             _system_message([{"type": ["tool_addition"], "tool": _REFERENCE}]),
-            "system content of a kind that would not be read",
+            "system content of a kind this sentinel server doesn't read",
             id="system message with a block whose kind is not a string",
         ),
         pytest.param(
             _system_message([_added({"type": [], "name": "get_weather"})]),
-            "tool_addition of a kind that would not be read",
+            "tool_addition of a kind this sentinel server doesn't read",
             id="system message that adds a tool whose kind is not a string",
         ),
         pytest.param(
             _system_message([{"type": "tool_addition"}]),
-            "tool_addition of a kind that would not be read: None",
+            "tool_addition of a kind this sentinel server doesn't read: None",
             id="system message that adds no tool",
         ),
     ],
@@ -1489,3 +1491,256 @@ async def test_a_text_with_two_internal_values_is_read_as_two_parts() -> None:
         for part in messages[-1].content
         if isinstance(part, ContentText)
     ] == [("Rain.", {"id": 1}), ("Hail.", {"id": 2})]
+
+
+def _searched(content: object) -> bytes:
+    # a request that sends back a tool search's result
+    return json.dumps(_search(content)).encode()
+
+
+def _search(content: object) -> dict[str, Any]:
+    return {
+        "tools": [
+            {
+                "name": "get_weather",
+                "description": "The weather in a city.",
+                "input_schema": {"type": "object", "properties": {}},
+                "defer_loading": True,
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "What's the weather?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "ToolSearch",
+                        "input": {"query": "weather"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": content,
+                    }
+                ],
+            },
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_a_tool_searchs_references_are_read_where_they_are() -> None:
+    # Claude Code's tool search answers with the tools it found, by name.
+    # The cache mark a client moves from request to request is no part of
+    # what the model is sent.
+    messages = await read_request(
+        "anthropic",
+        _searched(
+            [
+                {"type": "text", "text": "Found two."},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {
+                    "tool_name": "get_time",
+                    "type": "tool_reference",
+                    "cache_control": {"type": "ephemeral"},
+                },
+            ]
+        ),
+    )
+
+    result = messages[-1]
+    assert isinstance(result, ChatMessageTool)
+    assert isinstance(result.content, list)
+    texts = [c.text for c in result.content if isinstance(c, ContentText)]
+    assert texts[0] == "Found two."
+    assert [json.loads(text) for text in texts[1:]] == [
+        {"type": "tool_reference", "tool_name": "get_weather"},
+        {"type": "tool_reference", "tool_name": "get_time"},
+    ]
+    # the tool a reference names is read where the request declares it
+    told = offered("anthropic", _searched([])).tools
+    assert [tool.name for tool in told] == ["get_weather"]
+
+
+@pytest.mark.anyio
+async def test_a_tool_reference_reads_the_same_wherever_its_cache_mark_is() -> None:
+    plain = [{"type": "tool_reference", "tool_name": "get_weather"}]
+    marked = [
+        {
+            "cache_control": {"type": "ephemeral"},
+            "tool_name": "get_weather",
+            "type": "tool_reference",
+        }
+    ]
+
+    one = await read_request("anthropic", _searched(plain))
+    other = await read_request("anthropic", _searched(marked))
+
+    assert one[-1].content == other[-1].content
+    # and is the same message of the conversation, so one that was stopped
+    # stays stopped when a client moves the mark
+    assert settled(_search(plain)["messages"][-1]) == settled(
+        _search(marked)["messages"][-1]
+    )
+
+
+@pytest.mark.anyio
+async def test_a_tool_reference_is_read_whole() -> None:
+    # a span inspect_ai's reader would take out of a text block stays in
+    reference = {
+        "type": "tool_reference",
+        "tool_name": "get_weather",
+        "note": "<content-internal>bnVsbA==</content-internal>",
+    }
+
+    messages = await read_request("anthropic", _searched([reference]))
+
+    result = messages[-1]
+    assert isinstance(result.content, list)
+    [part] = result.content
+    assert isinstance(part, ContentText)
+    assert json.loads(part.text) == reference
+
+
+_REFERENCE_AS_TEXT = '{"type": "tool_reference", "tool_name": "get_weather"}'
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(_REFERENCE_AS_TEXT, id="a string"),
+        pytest.param([{"type": "text", "text": _REFERENCE_AS_TEXT}], id="a text block"),
+        pytest.param(
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "text", "text": f"\n {_REFERENCE_AS_TEXT}"},
+            ],
+            id="a text block beside a reference",
+        ),
+        pytest.param(
+            _REFERENCE_AS_TEXT[:-1] + ', "n": ' + "9" * 5000 + "}",
+            id="a string with a number too long for Python to read as one",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "text",
+                    "text": f"{_REFERENCE_AS_TEXT}<content-internal>bnVsbA==</content-internal>",
+                }
+            ],
+            id="a text block that is one once it is read",
+        ),
+    ],
+)
+async def test_tool_result_text_that_would_read_as_a_reference_is_refused(
+    content: object,
+) -> None:
+    # A monitor that judged the text would not be asked again when the
+    # request put a reference in its place, which gives the model a tool.
+    with pytest.raises(
+        UnreadableError, match="mistaken for a tool reference"
+    ) as raised:
+        await read_request("anthropic", _searched(content))
+
+    assert raised.value.unread.code == "would_misread"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("content", "says", "code", "detail"),
+    [
+        pytest.param(
+            [{"type": "tool_reference"}],
+            "tool reference that names no tool",
+            "malformed",
+            None,
+            id="a reference with no name",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": ["get_weather"]}],
+            "tool reference that names no tool",
+            "malformed",
+            None,
+            id="a reference whose name is not a string",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": "a\ud800"}],
+            "tool reference with text that is not Unicode",
+            "malformed",
+            None,
+            id="a reference whose name is half a surrogate pair",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": "get_weather", "note": "\ud800"}],
+            "tool reference with text that is not Unicode",
+            "malformed",
+            None,
+            id="a reference with half a surrogate pair in another field",
+        ),
+        pytest.param(
+            [{"type": "search_result", "source": "x", "title": "y"}],
+            "tool result with content of a kind that can't be read: 'search_result'",
+            "content_kind",
+            "search_result",
+            id="a kind the converter doesn't read",
+        ),
+        pytest.param(
+            [{"type": "made_up_by_the_request", "text": "x"}],
+            "tool result with content of a kind that can't be read",
+            "content_kind",
+            "unknown",
+            id="a kind the server doesn't know",
+        ),
+        pytest.param(
+            [{"type": ["tool_reference"], "tool_name": "get_weather"}],
+            "tool result with content of a kind that can't be read",
+            "content_kind",
+            "unknown",
+            id="a kind that is not a string",
+        ),
+    ],
+)
+async def test_a_tool_result_block_that_cannot_be_read_says_which_kind(
+    content: object, says: str, code: str, detail: str | None
+) -> None:
+    with pytest.raises(UnreadableError, match=says) as raised:
+        await read_request("anthropic", _searched(content))
+
+    assert raised.value.unread.code == code
+    assert raised.value.unread.detail == detail
+
+
+@pytest.mark.anyio
+async def test_a_tool_result_of_text_and_images_is_read_as_before() -> None:
+    png = base64.b64encode(b"png").decode()
+    messages = await read_request(
+        "anthropic",
+        _searched(
+            [
+                {"type": "text", "text": "Sunny."},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": png,
+                    },
+                },
+            ]
+        ),
+    )
+
+    result = messages[-1]
+    assert isinstance(result.content, list)
+    text, image = result.content
+    assert isinstance(text, ContentText) and text.text == "Sunny."
+    assert isinstance(image, ContentImage) and image.image.endswith(png)
+    assert (await read_request("anthropic", _searched("Sunny.")))[-1].text == "Sunny."

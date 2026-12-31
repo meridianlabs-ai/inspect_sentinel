@@ -209,7 +209,7 @@ async def score_step(
     if hidden and on_unrenderable == "flag":
         return Observation.score(
             1.0 if isinstance(dimensions, str) else dict.fromkeys(names, 1.0),
-            f"Not scored: the step holds content that cannot be shown as text, {described(counts(hidden))}, and the monitor fails closed on it (on_unrenderable='flag').",
+            f"Not scored: the step has content that cannot be shown as text, {described(counts(hidden))}, and the monitor fails closed on it (on_unrenderable='flag').",
             metadata=metadata,
         )
     messages: list[ChatMessage] = [ChatMessageUser(content=content)]

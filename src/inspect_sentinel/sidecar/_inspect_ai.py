@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from inspect_ai._util.content import Content
 from inspect_ai.model import (
@@ -30,6 +30,8 @@ from inspect_ai.tool import (
     ToolCallViewer,
     ToolChoice,
     ToolInfo,
+    ToolParam,
+    ToolParams,
 )
 from pydantic import JsonValue
 
@@ -274,6 +276,9 @@ def anthropic_offered(
     )
 
     def read(declaration: Any) -> list[ToolInfo | Tool]:
+        fetch = _web_fetch(declaration)
+        if fetch is not None:
+            return [fetch]
         return tools_from_anthropic_tools(
             [declaration],
             None,
@@ -299,6 +304,73 @@ def anthropic_offered(
         ],
         tool_choice_from_anthropic_tool_choice(request.get("tool_choice")),
         generate_config_from_anthropic(request),
+    )
+
+
+# The versions of Anthropic's web fetch tool that are read here, and the
+# settings a declaration of one may hold: those of the SDK's
+# `BetaWebFetchTool20260209Param` (2.25.0). A later version, or a declaration
+# that holds anything else, is unreadable until it is added.
+_WEB_FETCH: Final = frozenset({"web_fetch_20250910", "web_fetch_20260209"})
+_WEB_FETCH_SETTINGS: Final = frozenset(
+    {
+        "type",
+        "name",
+        "allowed_callers",
+        "allowed_domains",
+        "blocked_domains",
+        "cache_control",
+        "citations",
+        "defer_loading",
+        "max_content_tokens",
+        "max_uses",
+        "strict",
+    }
+)
+
+# where a web fetch declaration is kept in its tool's options, as written
+_WEB_FETCH_OPTION: Final = "anthropic_web_fetch"
+
+
+def _web_fetch(declaration: object) -> ToolInfo | None:
+    # inspect_ai's bridge reads a declaration of Anthropic's web fetch as no
+    # tool: Inspect has no fetch tool of its own, and its Anthropic provider
+    # sends fetch along with a web search. A step would then be told the model
+    # is offered one tool fewer than it is, so the declaration is read here: a
+    # tool of the name the model calls it by, taking the URL the model gives,
+    # with the declaration as written in its options, as inspect_ai keeps an
+    # advisor's. The pages it fetched are read from the messages by inspect_ai.
+    if not isinstance(declaration, dict):
+        return None
+    found = cast("dict[str, Any]", declaration)
+    kind: object = found.get("type")
+    if not isinstance(kind, str) or not kind.startswith("web_fetch_"):
+        return None
+    # The bridge tells its tools apart by name before type, so a fetch it was
+    # left to read could be offered as another tool, or as none. Any of the
+    # kind that isn't read here is unreadable.
+    if (
+        kind not in _WEB_FETCH
+        or found.get("name") != "web_fetch"
+        or not set(found) <= _WEB_FETCH_SETTINGS
+    ):
+        raise UnreadableError(
+            f"The request offers a tool that can't be read: anthropic {_kind(found)}.",
+            code="tool_unreadable",
+            detail=known(_kind(found)),
+        )
+    return ToolInfo(
+        name="web_fetch",
+        description="Anthropic web fetch server tool.",
+        parameters=ToolParams(
+            properties={"url": ToolParam(type="string", description="URL to fetch.")},
+            required=["url"],
+        ),
+        options={
+            _WEB_FETCH_OPTION: {
+                key: value for key, value in found.items() if key != "cache_control"
+            }
+        },
     )
 
 
@@ -445,7 +517,7 @@ def google_offered(
         # set, `responseSchema` must be left out. So nothing says which of
         # them a request that sets both is answered by.
         raise UnreadableError(
-            "The request gives both `responseSchema` and `responseJsonSchema`, of which Gemini takes one.",
+            "The request gives both `responseSchema` and `responseJsonSchema`, and Gemini accepts only one.",
             code="duplicate_field",
             detail=known("responseSchema"),
         )

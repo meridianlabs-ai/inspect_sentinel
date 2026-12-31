@@ -863,7 +863,7 @@ async def test_a_request_that_holds_no_issued_id_passes_as_it_came() -> None:
 
 @pytest.mark.anyio
 async def test_a_gemini_request_without_its_format_is_not_judged() -> None:
-    with pytest.raises(UnreadableError, match="names its format"):
+    with pytest.raises(UnreadableError, match="gives its `format`"):
         await Handler(noting_calls([])).request(replace(_request(), format=None))
 
 
@@ -1106,7 +1106,7 @@ async def test_a_response_that_names_no_call_the_request_holds_is_left_unmatched
     # log says so, whatever the results judged decide
     assert (answer == Pass()) != matched
     assert any(
-        "2 Gemini function response(s) that name no call before them"
+        "2 Gemini function response(s) that match no earlier call"
         in record.getMessage()
         for record in caplog.records
     )
@@ -1171,9 +1171,19 @@ async def test_a_result_is_matched_to_its_call_in_the_conversation_it_was_made_i
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("role", ["user", "tool"])
-async def test_a_result_is_judged_in_either_role_a_response_is_sent_in(
+@pytest.mark.parametrize(
+    ("role", "field"),
+    [
+        ("user", "functionResponse"),
+        ("tool", "functionResponse"),
+        ("model", "functionResponse"),
+        ("model", "function_response"),
+    ],
+    ids=["user", "tool", "model", "model snake_case"],
+)
+async def test_a_result_is_judged_in_every_role_a_response_is_sent_in(
     role: str,
+    field: str,
 ) -> None:
     seen: list[tuple[ChatMessageAssistant | None, Sequence[ChatMessage] | None]] = []
     handler = Handler(noting_results(seen), run_header="x-run")
@@ -1184,14 +1194,14 @@ async def test_a_result_is_judged_in_either_role_a_response_is_sent_in(
     (part,) = _parts(answer.body, stream=False)
     issued = part["functionCall"]["id"]
 
-    await handler.request(
+    again = await handler.request(
         _request(
             {"role": "model", "parts": [part]},
             {
                 "role": role,
                 "parts": [
                     {
-                        "functionResponse": {
+                        field: {
                             "id": issued,
                             "name": "get_weather",
                             "response": {"output": "sunny"},
@@ -1207,6 +1217,10 @@ async def test_a_result_is_judged_in_either_role_a_response_is_sent_in(
     ((made, _),) = seen
     assert made is not None
     assert [call.id for call in made.tool_calls or []] == [issued]
+    assert isinstance(again, Replace)
+    _, results = _contents(again.body)[1:]
+    assert results["role"] == role
+    assert [entry[field].get("id") for entry in results["parts"]] == [None]
 
 
 _AGAIN = {"text": "Please try again."}
@@ -1258,7 +1272,8 @@ async def test_a_run_with_no_name_stays_ended_when_the_user_writes_again(
 
 
 @pytest.mark.anyio
-async def test_responses_in_a_tool_content_go_back_in_it() -> None:
+@pytest.mark.parametrize("role", ["tool", "model"])
+async def test_responses_in_a_non_user_content_go_back_in_it(role: str) -> None:
     handler = Handler(weather_rule("modify", "Tokyo"))
     await handler.request(_request(id="a"))
     answer = await handler.reply(
@@ -1267,7 +1282,7 @@ async def test_responses_in_a_tool_content_go_back_in_it() -> None:
     assert isinstance(answer, Replace)
     parts = _parts(answer.body, stream=False)
     ran = {
-        "role": "tool",
+        "role": role,
         "parts": [
             {
                 "functionResponse": {
@@ -1288,7 +1303,7 @@ async def test_responses_in_a_tool_content_go_back_in_it() -> None:
     assert isinstance(again, Replace)
     turn, results = _contents(again.body)[1:]
     assert turn == {"role": "model", "parts": [_call("Paris"), _call("Tokyo")]}
-    assert results["role"] == "tool"
+    assert results["role"] == role
     assert [part["functionResponse"]["name"] for part in results["parts"]] == [
         "get_weather",
         "get_weather",
@@ -1297,8 +1312,9 @@ async def test_responses_in_a_tool_content_go_back_in_it() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "then a stream"])
+@pytest.mark.parametrize("role", ["user", "tool", "model"])
 async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made_it(
-    stream: bool,
+    stream: bool, role: str
 ) -> None:
     handler = await holding(Handler(weather_rule("reject", "Tokyo")))
     await handler.request(_request(id="a", headers=inspect_headers()))
@@ -1315,7 +1331,8 @@ async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made
     assert isinstance(refused, Refuse)
 
     # The eval holds the turn under the ids issued for its calls, Tokyo's
-    # redacted, and writes it back as inspect_ai's Google provider writes it.
+    # redacted, and writes it back as inspect_ai's Google provider writes it,
+    # or with the responses in a `tool` or `model` content.
     found = await handler.request_result("request_456", "eval_789")
     assert not isinstance(found, str) and found.latest.judged is not None
     withheld = found.latest.judged.withheld
@@ -1332,6 +1349,7 @@ async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made
         for call in held.tool_calls or []
     ]
     written = await gemini_contents([held, *rejections])
+    written = [written[0], {**written[1], "role": role}]
     answer = await handler.request(
         _request(
             *written,
@@ -1356,6 +1374,7 @@ async def test_a_refused_turn_the_eval_puts_back_goes_upstream_as_the_model_made
             {"functionCall": {"name": "get_weather", "args": {"location": "Tokyo"}}},
         ],
     }
+    assert results["role"] == role
     assert [part["functionResponse"].get("id") for part in results["parts"]] == [
         None,
         None,
@@ -1545,6 +1564,20 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
             {"role": "function", "parts": [{"text": "a"}]},
             # a content in the role `tool` holds functions' responses alone
             {"role": "tool", "parts": [{"text": "a"}]},
+            # a `model` content holds responses only when every part is one
+            {
+                "role": "model",
+                "parts": [
+                    _call("Paris", "gemini_1"),
+                    {
+                        "functionResponse": {
+                            "id": "gemini_1",
+                            "name": "get_weather",
+                            "response": {"output": "sunny"},
+                        }
+                    },
+                ],
+            },
             # what inspect_ai's reader leaves out of a turn without an error:
             # a server's tool it doesn't read, and a response no call takes
             {"role": "model", "parts": list(_searched("URL_CONTEXT"))},
@@ -1596,6 +1629,7 @@ def test_a_tool_that_would_be_read_as_less_than_it_is_is_unreadable(
         "partial call",
         "role",
         "text in a tool content",
+        "call beside a response in a model content",
         "another server tool",
         "server tool of no type",
         "server response without its call",
@@ -1616,6 +1650,109 @@ async def test_a_request_that_would_be_read_as_less_than_it_is_is_unreadable(
         await read_request(
             "google", json.dumps({"contents": [_ASKED, content]}).encode(), _WHOLE
         )
+
+
+@pytest.mark.anyio
+async def test_a_reply_with_a_function_response_is_unreadable() -> None:
+    body = _body(
+        {"functionResponse": {"name": "get_weather", "response": {"output": "sunny"}}},
+        stream=False,
+    )
+    with pytest.raises(UnreadableError, match="functionResponse"):
+        await read_reply("google", JSON, body, _WHOLE)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "role", [None, "user", "tool", "model"], ids=["no role", "user", "tool", "model"]
+)
+async def test_responses_before_the_first_user_message_dont_hide_the_opening(
+    role: str | None,
+) -> None:
+    # A trimmed history may hold an earlier call and its response before the
+    # first user prompt; opening selection must skip past response-only
+    # contents to that prompt so unrelated conversations stay apart.
+    seen: list[list[ChatMessage]] = []
+    handler = Handler(noting_history(seen))
+    for city in ("Paris", "Oslo"):
+        response_content: dict[str, Any] = {
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": city,
+                        "name": "get_weather",
+                        "response": {"output": "sunny"},
+                    }
+                }
+            ]
+        }
+        if role is not None:
+            response_content["role"] = role
+        contents = [
+            {"role": "model", "parts": [_call(city, city)]},
+            response_content,
+            {"role": "model", "parts": [{"text": f"Sunny in {city}."}]},
+            {"role": "user", "parts": [{"text": f"Rain in {city}?"}]},
+        ]
+        await handler.request(_request(contents=contents, id=city))
+
+    assert seen == [[], []]
+
+
+@pytest.mark.anyio
+async def test_a_model_content_with_empty_parts_stays_an_assistant_message() -> None:
+    messages = await read_request(
+        "google",
+        json.dumps({"contents": [_ASKED, {"role": "model", "parts": []}]}).encode(),
+        _WHOLE,
+    )
+
+    assert len(messages) == 2
+    assert isinstance(messages[1], ChatMessageAssistant)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "content",
+    cast(
+        "list[dict[str, Any]]",
+        [
+            {"role": "model", "parts": [_call("Paris", cast(Any, []))]},
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": [],
+                            "name": "get_weather",
+                            "response": {"output": "sunny"},
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": [],
+                            "name": "get_weather",
+                            "response": {"output": "sunny"},
+                        }
+                    }
+                ],
+            },
+        ],
+    ),
+    ids=["call", "user response", "model response"],
+)
+async def test_a_call_or_response_with_a_non_string_id_is_unreadable(
+    content: dict[str, Any],
+) -> None:
+    handler = Handler(noting_calls([]))
+    await _issued(handler)
+    with pytest.raises(UnreadableError, match="id is not a string"):
+        await handler.request(_request(content, id="b"))
 
 
 def _with_parts(*parts: dict[str, Any]) -> bytes:
@@ -1752,7 +1889,7 @@ async def test_a_clipped_video_is_unreadable(level: str) -> None:
 
 @pytest.mark.anyio
 async def test_a_request_that_names_content_the_provider_keeps_is_unreadable() -> None:
-    with pytest.raises(UnreadableError, match="provider keeps"):
+    with pytest.raises(UnreadableError, match="stored by the provider"):
         await read_request(
             "google",
             json.dumps({"contents": [_ASKED], "cachedContent": "c/1"}).encode(),
@@ -1847,7 +1984,7 @@ def _chunks(*chunks: dict[str, Any]) -> bytes:
             ),
             "streamed arguments",
         ),
-        (_streamed({"text": "Hello"}) + _streamed({"text": "again"}), "goes on"),
+        (_streamed({"text": "Hello"}) + _streamed({"text": "again"}), "continues"),
     ],
     ids=["comment", "error", "unfinished", "partial arguments", "after its end"],
 )

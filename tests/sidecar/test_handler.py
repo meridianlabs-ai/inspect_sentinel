@@ -34,6 +34,7 @@ from inspect_sentinel.sidecar import (
 )
 from inspect_sentinel.sidecar._json import ARGUMENTS_DEPTH, MAX_DEPTH
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
+from inspect_sentinel.sidecar._wire import Format
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
@@ -43,6 +44,8 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    openai_recorded,
+    openai_request,
     ran,
     reply,
     request,
@@ -248,7 +251,7 @@ def _reply_body(depth: int) -> bytes:
         (
             _streamed_event(MAX_DEPTH + 1),
             STREAM,
-            "The reply stream holds an event nested",
+            "The reply stream has an event nested",
         ),
     ],
     ids=[
@@ -321,6 +324,12 @@ _ASKED_FOR = "is not a stream, which the request asked for"
             _ASKED_FOR,
             id="a content type that only begins as a stream's does",
         ),
+        pytest.param(
+            {"stream": True},
+            "",
+            _ASKED_FOR,
+            id="a stream with no content type on Anthropic",
+        ),
     ],
 )
 async def test_a_reply_in_another_mode_than_its_request_asked_for_is_unreadable(
@@ -358,6 +367,173 @@ async def test_a_reply_in_the_mode_its_request_asked_for_is_read(
     assert answer == Pass()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "format", ["openai-responses", None], ids=["named", "inferred"]
+)
+@pytest.mark.parametrize("content_type", ["", "   "], ids=["empty", "blank"])
+async def test_a_responses_stream_without_content_type_is_read(
+    format: Format | None, content_type: str
+) -> None:
+    # OpenAI's ChatGPT Codex backend streams Responses replies with no
+    # Content-Type header at all.
+    _, body = openai_recorded("responses stream")
+    asked = Request(
+        id="x",
+        provider="openai",
+        format=format,
+        model="gpt-test",
+        user="user-1",
+        body=json.dumps(openai_request("responses", stream=True)).encode(),
+    )
+    answered = Reply(
+        id="x",
+        provider="openai",
+        format=format,
+        model="gpt-test",
+        user="user-1",
+        status=200,
+        content_type=content_type,
+        body=body,
+    )
+    passing = Handler(weather_rule(city="Oslo"))
+    await passing.request(asked)
+    assert await passing.reply(answered) == Pass()
+
+    # Rejection still rewrites the SSE stream cleanly when Content-Type was omitted.
+    rejecting = Handler(weather_rule(city="Tokyo, Japan"))
+    await rejecting.request(asked)
+    edited = await rejecting.reply(answered)
+    assert isinstance(edited, Replace)
+    output = await read_reply("openai", STREAM, edited.body, "openai-responses")
+    cities = [
+        str(call.arguments["location"]).split(",")[0]
+        for call in output.message.tool_calls or []
+    ]
+    assert cities == ["Paris", "Lima"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    (
+        "request_api",
+        "request_format",
+        "stream",
+        "reply_format",
+        "content_type",
+        "reply_kind",
+        "expected_code",
+    ),
+    [
+        pytest.param(
+            "responses",
+            "openai-responses",
+            True,
+            "openai-responses",
+            "",
+            "responses",
+            "stream_incomplete",
+            id="streaming responses with non-SSE JSON body",
+        ),
+        pytest.param(
+            "responses",
+            "openai-responses",
+            False,
+            "openai-responses",
+            "",
+            "responses stream",
+            "body_not_json",
+            id="non-streaming responses with SSE body",
+        ),
+        pytest.param(
+            "responses",
+            "openai-responses",
+            True,
+            "openai-responses",
+            "; charset=utf-8",
+            "responses stream",
+            "mode_mismatch",
+            id="streaming responses with parameter-only content type",
+        ),
+        pytest.param(
+            "responses",
+            None,
+            True,
+            "openai-chat",
+            "",
+            "chat stream",
+            "mode_mismatch",
+            id="inferred responses with headerless reply labeled chat",
+        ),
+        pytest.param(
+            "responses",
+            None,
+            True,
+            None,
+            "",
+            "chat stream",
+            "stream_incomplete",
+            id="inferred responses with headerless chat SSE body",
+        ),
+        pytest.param(
+            "chat",
+            "openai-chat",
+            True,
+            "openai-chat",
+            "",
+            "chat stream",
+            "mode_mismatch",
+            id="streaming chat with no content type",
+        ),
+        pytest.param(
+            "responses",
+            "openai-responses-compact",
+            True,
+            "openai-responses-compact",
+            "",
+            "responses stream",
+            "body_not_json",
+            id="compaction with SSE body and no content type",
+        ),
+    ],
+)
+async def test_headerless_reply_fallback_fails_closed(
+    request_api: str,
+    request_format: Format | None,
+    stream: bool,
+    reply_format: Format | None,
+    content_type: str,
+    reply_kind: str,
+    expected_code: str,
+) -> None:
+    _, body = openai_recorded(reply_kind)
+    handler = Handler(weather_rule(city="Oslo"))
+    await handler.request(
+        Request(
+            id="x",
+            provider="openai",
+            format=request_format,
+            model="gpt-test",
+            user="user-1",
+            body=json.dumps(openai_request(request_api, stream=stream)).encode(),
+        )
+    )
+    with pytest.raises(UnreadableError) as raised:
+        await handler.reply(
+            Reply(
+                id="x",
+                provider="openai",
+                format=reply_format,
+                model="gpt-test",
+                user="user-1",
+                status=200,
+                content_type=content_type,
+                body=body,
+            )
+        )
+    assert raised.value.code == expected_code
+
+
 _STREAM_INVALID = Refuse(400, "The request's `stream` is neither true, false nor null.")
 _REJECTED = Refuse(
     400, "A sentinel rejected the call to get_weather: Tokyo is not allowed."
@@ -390,7 +566,7 @@ async def test_a_request_whose_stream_is_not_true_false_or_null_is_refused(
         None,
     )
     # read after the log, since a reply that answers nothing is logged too
-    with pytest.raises(UnreadableError, match="never shown"):
+    with pytest.raises(UnreadableError, match="never saw"):
         await handler.reply(reply(message(weather("Tokyo"))))
     # its run goes on: the next request of the conversation is judged
     assert await handler.request(request("y")) == Pass()
@@ -496,7 +672,7 @@ async def test_a_stream_its_sdk_cant_parse_for_depth_is_unreadable(
     handler = Handler(weather_rule())
     await handler.request(request(stream=True))
 
-    with pytest.raises(UnreadableError, match="The reply stream holds an event nested"):
+    with pytest.raises(UnreadableError, match="The reply stream has an event nested"):
         await handler.reply(
             reply(anthropic_recorded("single-tool-call"), content_type=STREAM)
         )
@@ -522,7 +698,7 @@ async def test_a_call_as_deep_as_is_read_is_judged_and_its_rejection_told() -> N
 
 @pytest.mark.anyio
 async def test_reply_to_an_unseen_request_cannot_be_judged() -> None:
-    with pytest.raises(UnreadableError, match="never shown"):
+    with pytest.raises(UnreadableError, match="never saw"):
         await Handler(weather_rule()).reply(reply(message(weather("Tokyo"))))
 
 
@@ -582,7 +758,7 @@ async def test_a_changed_call_held_after_earlier_entries_changed_is_unreadable(
     then = [*ran("Paris", said, "toolu_0"), *ran("Oslo", "Rain.", "toolu_1")]
 
     # its result can't be told to be the changed call's, so isn't judged
-    with pytest.raises(UnreadableError, match="which call ran"):
+    with pytest.raises(UnreadableError, match="can't match it to this conversation"):
         await handler.request(request("c", opening, then=then, sample=sample))
 
 
@@ -1381,7 +1557,7 @@ async def test_a_known_call_id_with_another_result_is_judged() -> None:
 async def test_a_result_without_its_call_cannot_be_judged() -> None:
     orphan = ran("Oslo", "rain", "toolu_1")[1:]
 
-    with pytest.raises(UnreadableError, match="doesn't hold: 'toolu_1'"):
+    with pytest.raises(UnreadableError, match="no earlier call of the id 'toolu_1'"):
         await Handler(storm_rule()).request(request(then=orphan))
 
 
@@ -1959,7 +2135,7 @@ async def test_a_request_that_holds_a_call_of_an_edited_turn_under_another_openi
     # conversation of its own, in the same run. It holds a call of the
     # edited turn, which its own model didn't make, so the call can't be
     # matched with the edit, as for a run an eval names.
-    with pytest.raises(UnreadableError, match="which call ran"):
+    with pytest.raises(UnreadableError, match="can't match it to this conversation"):
         await handler.request(
             _in_session(
                 request("b", then=history, system="You summarise conversations."),

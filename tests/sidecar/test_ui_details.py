@@ -387,7 +387,7 @@ def test_a_url_with_a_user_and_password_is_refused_at_start(
         config = _configuration(
             tmp_path, f"  endpoints:\n    classifier:\n      url: {url}\n"
         )
-        with pytest.raises(ValueError, match="must not hold a user and password"):
+        with pytest.raises(ValueError, match="must not contain a user and password"):
             _run(monkeypatch, "--sentinel", str(config))
 
 

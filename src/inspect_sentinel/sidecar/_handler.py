@@ -236,7 +236,7 @@ _REPLACED = Refuse(400, "A later attempt at this sample replaced this one.")
 
 PENDING = Refuse(
     400,
-    "This model call is waiting for a person's review. Nothing is decided yet. An eval gets the call's state with request_result.",
+    "This model call is waiting for a person's review. Nothing is decided yet. An eval can get the call's state with request_result.",
 )
 """The refusal for a model call that a sentinel asked a person about, and for every try of it that arrives while the call is paused. The sidecar answers at once, because no connection waits for the person."""
 
@@ -256,11 +256,11 @@ _OTHER_REQUEST = Refuse(
 )
 _OVER = Refuse(
     400,
-    "This model call has ended. An eval gets its result with request_result.",
+    "This model call has ended. An eval can get its result with request_result.",
 )
 _RESEND_TOO_LATE = Refuse(
     504,
-    "This try of the model call ran out of the time its client said it waits before the sentinel server could send it on. The call still waits to be sent again.",
+    "The client's timeout for this try of the model call ran out before the sentinel server could send it on. The call is still waiting to be sent again.",
 )
 FAILED_TRY = "x-sentinel-failed-try"
 """The header the sidecar adds when the judged-reply path returns a provider's error. Its value is the number of the failed try. The sidecar's own refusals never carry it, so an eval can tell a provider's error from a refusal by the sidecar."""
@@ -271,15 +271,15 @@ _NO_CALL_NAMED = Refuse(
 )
 _NO_JUDGED_REPLY = Refuse(
     400,
-    f"This sentinel server holds no reply for a model call of the eval with this {REQUEST_ID}. Either no person was asked about the call, or the sentinel server no longer keeps what it held for it. An eval gets a call's state with request_result.",
+    f"This sentinel server has no reply for a model call of the eval with this {REQUEST_ID}. Either no person was asked about the call, or the sentinel server no longer has its record of the call. An eval can get a call's state with request_result.",
 )
 _NOT_ENDED = Refuse(
     400,
-    "This model call has not ended, so the sentinel server holds no reply for the eval yet. An eval gets the call's state with request_result.",
+    "This model call has not ended, so the sentinel server has no reply for the eval yet. An eval can get the call's state with request_result.",
 )
 _NOT_GOING_ON = Refuse(
     400,
-    "This model call ended without its turn going ahead, so the sentinel server holds no reply for the eval. An eval gets the call's result with request_result.",
+    "This model call ended without its turn going ahead, so the sentinel server has no reply for the eval. An eval can get the call's result with request_result.",
 )
 
 # A model call a person was asked about is kept after it has ended, with its reply, for
@@ -314,7 +314,7 @@ _NOT_KEPT = frozenset(
 
 _UNDER_REVIEW = Refuse(
     503,
-    "A tool's result in this request is waiting for a person's review, which another model call of the sample asked for. The sentinel server did not judge this request. A resend is judged once the review has ended.",
+    "A tool's result in this request is waiting for a person's review, which another model call of the sample asked for. The sentinel server did not judge this request. Send it again once the review has ended.",
 )
 """The refusal for a request that holds a tool's result which a person is reviewing for another model call of the same sample. The status is 503 because a client resends a request by itself after a 503."""
 
@@ -332,7 +332,7 @@ _ANOTHER_EVALS = Refuse(
 
 _ATTEMPT_CLOSED = Refuse(
     400,
-    "The eval has scored this attempt at the sample for the last time. The request was not judged.",
+    "The eval has closed this attempt at the sample, so the request was not judged.",
 )
 
 # what inspect_ai tells the model of a rejected call that has no message
@@ -680,25 +680,25 @@ class Handler:
             and release == "early"
         ):
             raise ValueError(
-                "A record log whose fallback is fail_closed needs replies held whole: text released early has gone out before its entries are written. Use release whole, or the fallback fail_open."
+                "A record log whose fallback is fail_closed needs replies held whole: text released early is sent before its entries are written. Use release whole, or the fallback fail_open."
             )
         if judging_timeout is None:
             judging_timeout = math.inf
         if not judging_timeout > 0:
             raise ValueError(
-                f"Judging an agent's model call is given some seconds, not {judging_timeout}."
+                f"The judging timeout must be a number of seconds above 0, not {judging_timeout}."
             )
         if max_agent_calls < 1:
             raise ValueError(
-                f"The sentinel server judges at least one agent model call at once, not {max_agent_calls}."
+                f"The number of agent model calls judged at once must be at least 1, not {max_agent_calls}."
             )
         if keepalive is not None and not keepalive > 0:
             raise ValueError(
-                f"A keepalive is sent after some seconds, not {keepalive}."
+                f"The keepalive interval must be a number of seconds above 0, not {keepalive}."
             )
         if not timestamp_window > 0:
             raise ValueError(
-                f"The timestamp window is some seconds, not {timestamp_window}."
+                f"The timestamp window must be a number of seconds above 0, not {timestamp_window}."
             )
         self._timestamp_window = timestamp_window
         self._run_header = run_header.strip().lower() or None if run_header else None
@@ -888,7 +888,7 @@ class Handler:
         """The error for an answer the gate stopped, which says that the record log failed and what the sidecar does about it."""
         log = self._entries.id if self._entries is not None else ""
         return RecordLogError(
-            f"The record log {log} lost an entry, or didn't write one in time, so the sentinel server hands on nothing that lets a call go on until it restarts (record_log_fallback: fail_closed)."
+            f"The record log {log} lost an entry, or didn't write one in time, so the sentinel server lets no call through until it restarts (record_log_fallback: fail_closed)."
         )
 
     def flush_record_log(self, timeout: float | None = None) -> bool:
@@ -1320,6 +1320,7 @@ class Handler:
         """
         received = time.time()
         held = await self._released(reply.id)
+        reply = _reply_with_stream_type(reply, held)
         attempt = held.attempt if held is not None else None
         # for the record log: a reply to a request never seen still reached
         # its stage
@@ -1911,13 +1912,17 @@ class Handler:
         if budget is not None:
             budget.reply_released()
 
-    async def asked_for_stream(self, id: str) -> bool:
+    async def asked_for_stream(self, id: str, *, format: Format | None = None) -> bool:
         """Whether a request is held for an exchange's reply and asked for a stream, by the proxy's id for the exchange.
 
-        False when the request asked for a whole reply, and when this handler was never shown a request for the id or no longer keeps it.
+        False when the request asked for a whole reply, when `format` is given and the held request is in another API, and when this handler was never shown a request for the id or no longer keeps it.
         """
         held = await self._awaiting_reply(id)
-        return held is not None and held.stream
+        return (
+            held is not None
+            and held.stream
+            and (format is None or held.format == format)
+        )
 
     async def _awaiting_reply(self, id: str) -> Held | None:
         # the request an exchange's reply answers, which stays kept
@@ -2014,7 +2019,7 @@ class Handler:
                         # error its judging raised is part of that result. The exchange
                         # is answered as the call is, so the error is only logged here.
                         logger.warning(
-                            "Judging a try of the model call %s of the eval %s failed. Another try holds the call, so this try is answered as the call is, and its error is only logged: %s",
+                            "Judging a try of the model call %s of the eval %s failed. Another try decides the outcome of the call, so this error is only logged: %s",
                             request_id,
                             sample.eval_id,
                             judging.error,
@@ -2241,11 +2246,11 @@ class Handler:
             )
         if outcome == "tokens_full":
             raise RegistrationsFullError(
-                f"This sentinel server already keeps the {self._max_task_registrations} tasks registered by evals that it takes, or the tokens of as many evals. One is taken again once a kept task or token expires."
+                f"This sentinel server is at its limit of {self._max_task_registrations} evals registering tasks. It accepts another once an earlier eval's token expires."
             )
         if outcome == "full":
             raise RegistrationsFullError(
-                f"This sentinel server already keeps the {self._max_task_registrations} tasks registered by evals that it takes. One is taken again once a kept task expires."
+                f"This sentinel server is at its limit of {self._max_task_registrations} tasks registered by evals. It accepts another once a registered task expires."
             )
 
     async def keep_eval_token(self, eval_id: str, token: str) -> None:
@@ -2309,7 +2314,7 @@ class Handler:
         eval_id = signed.sample.eval_id
         kept = await self._state.eval_token(eval_id, renew=False)
         if kept is None:
-            return f"This sentinel server holds no registration of the eval {eval_id!r}, as after a restart, so it can't check the request's {INSPECT_CONTEXT} header. The eval registers its task again."
+            return f"The eval {eval_id!r} isn't registered with this sentinel server, so it can't check the request's {INSPECT_CONTEXT} header. The server may have restarted, the registration may have expired, or the eval may have registered with a different server. The eval must register its task again with its token."
         problem = unproven(
             kept,
             request_values(signed.sample, signed.request_id, signed.timestamp),
@@ -2655,10 +2660,10 @@ class Handler:
                 return await judge()
         if budget.clients_ran_out:
             raise ClientTimeoutError(
-                f"The {what} {id!r} wasn't judged within the {budget.client:g} seconds its client said it waits for the model call."
+                f"The {what} {id!r} wasn't judged within the {budget.client:g} seconds of its client's timeout for the model call."
             )
         raise JudgingTimeoutError(
-            f"The sentinel didn't finish judging the {what} {id!r} within the {budget.judging:g} seconds of judging its model call is given."
+            f"The sentinel didn't finish judging the {what} {id!r} within the {budget.judging:g} seconds of the judging timeout for its model call."
         )
 
     def _stop(
@@ -2750,7 +2755,7 @@ class Handler:
             return None
         if not self._runtime_task_registration:
             raise RegistrationError(
-                "This sentinel server takes no tasks registered by an eval."
+                "This sentinel server doesn't let an eval register tasks. Its tasks are registered beforehand."
             )
         granted = min(expiry if expiry is not None else TASK_EXPIRY, self._task_expiry)
         kept = RegisteredTask(registration)
@@ -2805,12 +2810,12 @@ class Handler:
         kept = await self._state.registration(eval_id, task)
         if kept is None:
             raise UnknownTaskError(
-                f"This sentinel server holds no registration of the task {task!r} by the eval {eval_id!r}. Register the task, then complete the sample's registration."
+                f"This sentinel server has no registration of the task {task!r} by the eval {eval_id!r}. Register the task, then complete the sample's registration."
             )
         if sample.sample_id not in kept.sample_ids:
             if self._strictness == "registered_only":
                 raise RegistrationError(
-                    f"This sentinel server takes only the samples a task's registration names, and the registration of {task!r} doesn't name the sample {sample.sample_id!r}."
+                    f"This sentinel server accepts only the samples a task's registration lists, and the registration of {task!r} doesn't list the sample {sample.sample_id!r}."
                 )
         if run is not None:
             ended = await self._state.peek_run(_run_key(True, run))
@@ -2826,7 +2831,7 @@ class Handler:
 
     def _full(self, task: str, held: int) -> RegistrationsFullError:
         return RegistrationsFullError(
-            f"The registration of {task!r} would hold {held} bytes, and this sentinel server keeps no more than {self._max_registration_bytes} for a task: its registration, and the facts of each sample with a run in progress."
+            f"The registration of {task!r} would be {held} bytes, over this sentinel server's limit of {self._max_registration_bytes} bytes for a task. The limit covers the task's registration and the details of each sample in progress."
         )
 
     def _view(self, call: ToolCall, run: Run) -> ToolCallView:
@@ -2851,7 +2856,7 @@ class Handler:
             if kept is None:
                 if self._strictness != "open":
                     raise UnregisteredSampleError(
-                        f"This sentinel server judges only the requests of tasks it holds, and holds no task {sample.task!r} of the eval {sample.eval_id!r}."
+                        f"The request names the task {sample.task!r} of the eval {sample.eval_id!r}, and that task isn't registered with this sentinel server."
                     )
                 return None
             found = kept.eval_context(sample)
@@ -2861,14 +2866,14 @@ class Handler:
                 # completes the registration of each run doesn't come here: a
                 # run whose task was registered again meanwhile can.
                 raise UnregisteredSampleError(
-                    f"This sentinel server freed the facts of the sample {sample.sample_id!r} of {sample.task!r} when the last of its epochs in progress ended, and this epoch hasn't completed the sample's registration since."
+                    f"This sentinel server dropped the details of the sample {sample.sample_id!r} of {sample.task!r} when the last of its epochs in progress ended, and this epoch hasn't completed the sample's registration since."
                 )
             if self._strictness == "registered_only":
                 # a run whose sample's facts were freed goes on with those it
                 # found, as it does where the sidecar is less strict
                 if found is None and not (holds and sample.sample_id in kept.freed):
                     raise UnregisteredSampleError(
-                        f"This sentinel server judges only the samples it holds, and the registration of {sample.task!r} isn't complete for the sample {sample.sample_id!r}."
+                        f"This sentinel server judges only registered samples, and the registration of {sample.task!r} isn't complete for the sample {sample.sample_id!r}."
                     )
                 if not 1 <= sample.epoch <= kept.registration.epochs:
                     raise UnregisteredSampleError(
@@ -2883,7 +2888,7 @@ class Handler:
         found = fixed.eval_context(sample)
         if found is None:
             raise UnregisteredSampleError(
-                f"The task {sample.task!r} is registered with this sentinel server beforehand, without the sample {sample.sample_id!r}."
+                f"The task {sample.task!r} was registered with this sentinel server beforehand, and its registration doesn't include the sample {sample.sample_id!r}."
             )
         return found
 
@@ -2900,7 +2905,7 @@ class Handler:
     ) -> Answer:
         if sample is None and self._strictness == "registered_only":
             raise UnregisteredSampleError(
-                f"This sentinel server judges only the requests of samples it holds, and the request has no {INSPECT_CONTEXT} header."
+                f"This sentinel server judges only the requests of registered samples, and the request has no {INSPECT_CONTEXT} header."
             )
         proxy = ProxyContext(
             provider=request.provider,
@@ -3115,7 +3120,7 @@ class Handler:
             run, conversation, edited, client, {back.id for back in put_back.values()}
         ):
             raise UnreadableError(
-                "The request holds a call this sentinel server changed or took out, after earlier entries of its conversation changed, so which call ran can't be told.",
+                "The request refers to a call of a turn this sentinel server edited, and the sentinel server can't match it to this conversation.",
                 code="history_mismatch",
             )
         amended = await amend_request(
@@ -3259,7 +3264,7 @@ class Handler:
                 continue
             if found is None:
                 raise UnreadableError(
-                    f"The request holds a result for a call it doesn't hold: {entry.tool_call_id!r}.",
+                    f"The request has a tool result with no earlier call of the id {entry.tool_call_id!r}.",
                     code="history_mismatch",
                 )
             assistant, call, words = found
@@ -3364,7 +3369,7 @@ class Handler:
             return Pass()
         if held is None:
             raise UnreadableError(
-                f"The reply {reply.id!r} answers a request this sentinel server was never shown, or no longer keeps.",
+                f"The reply {reply.id!r} answers a request this sentinel server never saw, or no longer remembers.",
                 code="unknown_request",
             )
         # The client reads its reply in the mode its own request asked for,
@@ -4732,6 +4737,26 @@ def _reply_format(held: Held, reply: Reply) -> Format | None:
     return held.asked if held.asked is not None else reply.format
 
 
+def _reply_with_stream_type(reply: Reply, held: Held | None) -> Reply:
+    # OpenAI's ChatGPT Codex backend streams Responses replies as SSE with no
+    # Content-Type header at all. Where a Responses request asked for a stream
+    # and a 2xx reply omitted Content-Type without naming another format, read
+    # it specifically as a Responses event stream; a non-SSE body or another
+    # API's events still fail closed when parsed as Responses SSE.
+    if (
+        held is not None
+        and succeeded(reply.status)
+        and held.stream
+        and held.format == "openai-responses"
+        and _reply_format(held, reply) in (None, "openai-responses")
+        and not reply.content_type.strip()
+    ):
+        return replace(
+            reply, content_type="text/event-stream", format="openai-responses"
+        )
+    return reply
+
+
 def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:
     # The reply as the proxy passes it on, kept so that the eval can fetch it and read
     # it as the provider's own reply.
@@ -4777,7 +4802,7 @@ def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
     elif sample.attempt_number == run.attempt_number and sample.attempt != run.attempt:
         return Refuse(
             400,
-            f"Another attempt at this sample has the number {sample.attempt_number}.",
+            f"Another attempt at this sample already uses the attempt number {sample.attempt_number}.",
         )
     return None
 
@@ -4932,7 +4957,7 @@ def _calls(messages: Sequence[ChatMessage]) -> set[str]:
             for call in message.tool_calls or []:
                 if call.id in calls:
                     raise UnreadableError(
-                        f"The request holds two tool calls with the id {call.id!r}.",
+                        f"The request has two tool calls with the id {call.id!r}.",
                         code="history_mismatch",
                     )
                 calls.add(call.id)
@@ -5026,7 +5051,7 @@ _PLACEHOLDER = re.compile(r"\{(?=\{\w+\}\})")
 
 _ARGUMENTS_HIDDEN = ToolCallContent(
     format="text",
-    content="Its arguments are hidden here. A decision acted on this call, and the eval holds it without them. The model is sent them.",
+    content="Its arguments are hidden here. A decision acted on this call, and the eval's copy of it doesn't have them. The model is sent them.",
 )
 
 
@@ -5042,7 +5067,7 @@ def _warn_unmatched(run: str, client: Sequence[ChatMessage]) -> None:
             unmatched.append(entry.function or "")
     if unmatched:
         logger.warning(
-            "A request of the run %r holds %d Gemini function response(s) that name no call before them (%s), so no AfterToolCall step is shown them. A client must copy each call's id onto its response.",
+            "A request of the run %r has %d Gemini function response(s) that match no earlier call (%s), so they are not judged as tool results. A client must copy each call's id onto its response.",
             run,
             len(unmatched),
             ", ".join(sorted(set(unmatched))),

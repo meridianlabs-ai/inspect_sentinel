@@ -754,7 +754,7 @@
     },
     "-32006": {
       "name": "unregistered",
-      "description": "The request names a sample that a task registered with the sentinel server beforehand doesn't hold, so it is not part of the eval that was registered. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+      "description": "The request names a sample that a task registered with the sentinel server beforehand doesn't include, so it is not part of the eval that was registered. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
     },
     "-32007": {
       "name": "unknown_stream",
@@ -762,7 +762,7 @@
     },
     "-32014": {
       "name": "unlogged",
-      "description": "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+      "description": "The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server is set to stop letting calls through when that happens (`record_log_fallback: fail_closed`). Until it restarts, it answers with this error wherever its answer would have let a request or a reply through. Its refusals are unchanged. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
     }
   }
 }

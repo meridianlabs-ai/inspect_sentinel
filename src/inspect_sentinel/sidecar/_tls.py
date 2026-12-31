@@ -134,14 +134,14 @@ def read_tls(
             )
         return None
     if cert is None or key is None:
-        raise ValueError("--tls-cert and --tls-key are given together.")
+        raise ValueError("--tls-cert and --tls-key must be given together.")
     cert_path, key_path = Path(cert), Path(key)
     ca_path = Path(client_ca) if client_ca is not None else None
     pem = _read(cert_path, "--tls-cert")
     chain = _certificates(pem)
     if not chain or _skipped(cert_path, pem, chain, "--tls-cert") is not False:
         raise ValueError(
-            f"--tls-cert {cert} holds certificates that the sentinel server can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes the certificate first, then any intermediate certificates, each in plain PEM."
+            f"--tls-cert {cert} has certificates that the sentinel server can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form. Give the certificate first, then any intermediate certificates, each in plain PEM."
         )
     private_key = _read(key_path, "--tls-key")
     cert_chain = b"".join(
@@ -154,7 +154,7 @@ def read_tls(
         context.load_cert_chain(cert_path, key_path, password=_no_password)
     except _EncryptedKeyError:
         raise ValueError(
-            f"--tls-key {key} is encrypted, and the sentinel server takes only an unencrypted key."
+            f"--tls-key {key} is encrypted, and the sentinel server accepts only an unencrypted key."
         ) from None
     except ssl.SSLError as ex:
         raise ValueError(
@@ -175,17 +175,17 @@ def read_tls(
         skipped = _skipped(ca_path, ca_pem, cas, "--tls-client-ca")
         if skipped is None:
             raise ValueError(
-                f"--tls-client-ca {client_ca} doesn't hold CA certificates in PEM."
+                f"--tls-client-ca {client_ca} has no CA certificates in PEM."
             )
         if not cas or skipped:
             # OpenSSL's TRUSTED CERTIFICATE form can limit what a CA is
             # trusted for, which the shim's copy in plain PEM couldn't say
             raise ValueError(
-                f"--tls-client-ca {client_ca} holds certificates that the sentinel server can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form: it takes each CA in plain PEM."
+                f"--tls-client-ca {client_ca} has certificates that the sentinel server can't read as plain PEM (BEGIN CERTIFICATE), such as one in OpenSSL's TRUSTED CERTIFICATE form. Give each CA in plain PEM."
             )
         if not all(_is_ca(certificate) for certificate in cas):
             raise ValueError(
-                f"--tls-client-ca {client_ca} holds a certificate that is not a CA's: it holds the CAs a client certificate is signed by, not the client certificate."
+                f"--tls-client-ca {client_ca} has a certificate that is not a CA's. Give the CAs that sign client certificates, not a client certificate."
             )
         ca_certs = b"".join(
             certificate.public_bytes(Encoding.PEM) for certificate in cas

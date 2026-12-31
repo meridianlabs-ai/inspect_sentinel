@@ -15,7 +15,7 @@ from starlette.requests import Request as HttpRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from ._errors import unreadable_message
+from ._errors import raised_by, unreadable_message
 from ._exchange import MAX_BODY_BYTES, Answer, Pass, Refuse, Reply, Request
 from ._handler import Handler, JudgingTimeoutError
 from ._http import health_route, read_within
@@ -173,7 +173,7 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     UNREGISTERED: (
         "unregistered",
-        f"The request names a sample that a task registered with the sentinel server beforehand doesn't hold, so it is not part of the eval that was registered. {_NOT_JUDGED}",
+        f"The request names a sample that a task registered with the sentinel server beforehand doesn't include, so it is not part of the eval that was registered. {_NOT_JUDGED}",
     ),
     UNKNOWN_STREAM: (
         "unknown_stream",
@@ -181,7 +181,7 @@ _ERRORS: dict[int, tuple[str, str]] = {
     ),
     UNLOGGED: (
         "unlogged",
-        f"The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server was started to hand nothing on from then (`record_log_fallback: fail_closed`). Until it restarts, it answers so wherever its answer would let a request or a reply go on, and only its refusals are given as they are. {_NOT_JUDGED}",
+        f"The sentinel server's record log lost an entry, or didn't write one in time, and the sentinel server is set to stop letting calls through when that happens (`record_log_fallback: fail_closed`). Until it restarts, it answers with this error wherever its answer would have let a request or a reply through. Its refusals are unchanged. {_NOT_JUDGED}",
     ),
 }
 
@@ -352,7 +352,7 @@ def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
     if isinstance(ex, UnreadableError):
         # the message is kept here, since it may quote the request or the
         # reply, which the code and the detail never do
-        logger.warning("The %s %r was not judged: %s", what, id, ex)
+        logger.warning("The %s %r was not judged: %s%s", what, id, ex, raised_by(ex))
         return RpcError(UNREADABLE, unreadable_message(what, ex))
     logger.error("The %s %r was not judged.", what, id, exc_info=ex)
     return RpcError(
@@ -381,7 +381,8 @@ def _reply(given: JudgeReplyParams) -> Reply:
         # binascii.Error for what isn't base64, and a plain ValueError for
         # what isn't even ASCII
         raise RpcError(
-            INVALID_PARAMS, "The parameters don't fit: body: A reply's body is base64."
+            INVALID_PARAMS,
+            "The parameters are not valid: body: a reply's body must be base64.",
         ) from None
     return Reply(
         id=given.id,

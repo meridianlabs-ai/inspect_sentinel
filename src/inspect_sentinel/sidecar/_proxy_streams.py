@@ -213,7 +213,7 @@ class ReplyStreams:
             if known.begun != given:
                 raise RpcError(
                     INVALID_PARAMS,
-                    f"The reply {given.id!r} was begun with other details.",
+                    f"The reply {given.id!r} was already begun with different details.",
                 )
             known.touched = anyio.current_time()
             return TakenResult()
@@ -248,7 +248,8 @@ class ReplyStreams:
             data = base64.b64decode(given.data, validate=True)
         except ValueError:
             raise RpcError(
-                INVALID_PARAMS, "The parameters don't fit: data: A chunk is base64."
+                INVALID_PARAMS,
+                "The parameters are not valid: data: a chunk must be base64.",
             ) from None
         digest = hashlib.sha256(data).digest()
         if given.seq < len(open.chunks):
@@ -263,7 +264,7 @@ class ReplyStreams:
         if given.seq > len(open.chunks):
             raise RpcError(
                 INVALID_PARAMS,
-                f"Chunk {given.seq} of the reply {given.id!r} comes before chunk {len(open.chunks)}.",
+                f"Chunk {given.seq} of the reply {given.id!r} arrived out of order: chunk {len(open.chunks)} is next.",
             )
         open.chunks.append(digest)
         fed = anyio.Event()
@@ -301,7 +302,7 @@ class ReplyStreams:
         if given.after < open.base:
             raise RpcError(
                 INVALID_PARAMS,
-                f"The outputs of the reply {given.id!r} before {open.base} were collected.",
+                f"The outputs of the reply {given.id!r} before {open.base} were already collected.",
             )
         # what the proxy hook has is collected, which lets the stream go on
         taken = min(given.after, open.base + len(open.outputs)) - open.base

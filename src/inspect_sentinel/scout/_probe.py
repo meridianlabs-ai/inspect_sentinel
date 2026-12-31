@@ -245,7 +245,7 @@ def _digests(row: Located, side: str) -> dict[str, str]:
     metadata = parsed(row.record.get("metadata.metadata"))
     if not isinstance(metadata, dict) or "step" not in metadata:
         raise ValueError(
-            f"The {side} results row for transcript {row.transcript_id!r} holds no replay_check() digests; pass the results of as_scanner(replay_check()) and as_reader('replay_check')."
+            f"The {side} results row for transcript {row.transcript_id!r} has no replay_check() digests; pass the results of as_scanner(replay_check()) and as_reader('replay_check')."
         )
     digests = cast(dict[str, Any], metadata)
     fields = {f"step.{k}": v for k, v in cast(dict[str, str], digests["step"]).items()}

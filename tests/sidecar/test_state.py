@@ -101,7 +101,7 @@ async def test_a_request_whose_reply_never_came_is_dropped() -> None:
 
     await anyio.sleep(0.1)
 
-    with pytest.raises(UnreadableError, match="no longer keeps"):
+    with pytest.raises(UnreadableError, match="no longer remembers"):
         await handler.reply(reply(message(weather("Oslo"))))
 
 

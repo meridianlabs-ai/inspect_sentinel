@@ -283,7 +283,7 @@ async def test_a_registration_past_the_limit_fails_with_its_own_error() -> None:
     # a failure, which Inspect's `optional` covers, and not the refusal of a
     # sidecar that takes no registrations
     assert refused["error"]["code"] == REGISTRATIONS_FULL
-    assert "already keeps the 2 tasks" in refused["error"]["message"]
+    assert "at its limit of 2 evals registering tasks" in refused["error"]["message"]
     # a registration of a task kept already replaces it
     assert "result" in again
 
@@ -306,7 +306,7 @@ async def test_a_sample_past_what_a_registration_holds_fails_with_the_same_error
     # a failure, not a refusal: the task may run once its registration is
     # made again
     assert answered["error"]["code"] == REGISTRATIONS_FULL
-    assert "no more than 1000" in answered["error"]["message"]
+    assert "limit of 1000" in answered["error"]["message"]
 
 
 @pytest.mark.anyio
@@ -431,7 +431,7 @@ async def test_a_sidecar_that_takes_only_registered_samples_refuses_another() ->
         )
 
     assert answered["error"]["code"] == REGISTRATION_REFUSED
-    assert "doesn't name the sample 2" in answered["error"]["message"]
+    assert "doesn't list the sample 2" in answered["error"]["message"]
 
 
 @pytest.mark.anyio
@@ -2251,7 +2251,7 @@ async def test_a_token_past_the_registration_limit_fails_with_its_own_error() ->
 
     assert all("result" in k for k in kept)
     assert refused["error"]["code"] == REGISTRATIONS_FULL
-    assert "or the tokens of as many evals" in refused["error"]["message"]
+    assert "once an earlier eval's token expires" in refused["error"]["message"]
     # a kept eval registers again as before
     assert "result" in again
 
@@ -2533,7 +2533,7 @@ async def test_a_registration_with_a_mac_and_no_token_held_is_unknown_task() -> 
         )
 
     assert answered["error"]["code"] == UNKNOWN_TASK
-    assert "holds no token for the eval" in answered["error"]["message"]
+    assert "isn't registered with this sentinel server" in answered["error"]["message"]
 
 
 @pytest.mark.anyio
@@ -2744,7 +2744,7 @@ async def test_after_a_restart_a_signed_request_is_unregistered_until_the_eval_r
     judged = await handler.request(_asked("y", irid="irid-2"))
 
     assert isinstance(refused, Refuse) and refused.status == 400
-    assert "holds no registration of the eval" in refused.message
+    assert "isn't registered with this sentinel server" in refused.message
     # the request that couldn't be checked was never kept
     assert await handler._state.attempts("irid-1", "eval_789") is None  # pyright: ignore[reportPrivateUsage]
     assert not isinstance(judged, Refuse)
