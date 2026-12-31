@@ -2283,7 +2283,7 @@ async def test_two_protocols_that_return_one_decision_are_neither_named() -> Non
 
 @pytest.mark.anyio
 async def test_a_call_its_eval_ended_names_no_step_that_stopped_it() -> None:
-    judging, ended = anyio.Event(), anyio.Event()
+    judging, never = anyio.Event(), anyio.Event()
 
     @protocol
     def _gate() -> Protocol:
@@ -2293,7 +2293,7 @@ async def test_a_call_its_eval_ended_names_no_step_that_stopped_it() -> None:
             if step.call.arguments.get("location") == "Tokyo":
                 return Decision.reject("Tokyo", message="Tokyo is not allowed.")
             judging.set()
-            await ended.wait()
+            await never.wait()
             return Decision.proceed()
 
         return decide
@@ -2310,15 +2310,15 @@ async def test_a_call_its_eval_ended_names_no_step_that_stopped_it() -> None:
     async with anyio.create_task_group() as tg:
         tg.start_soon(replied)
         await judging.wait()
-        # the eval ends the sample while the second tool call is judged
+        # the eval ends the sample while the second tool call is judged,
+        # which stops its judging there
         assert await handler.end_sample("sample_123", "eval_789") == "ended"
-        ended.set()
 
     (row,) = kept.rows()
     # the sentinel rejected a step and ended nothing: the call's terminate is
     # the eval's, and no step of it is what stopped it
-    assert [step.action for step in kept.call(row.number).steps] == [
-        "reject",
-        "proceed",
+    assert [(step.judged, step.action) for step in kept.call(row.number).steps] == [
+        (True, "reject"),
+        (False, None),
     ]
     assert (row.outcome, row.stopped_at, row.decided_by) == ("terminate", None, None)

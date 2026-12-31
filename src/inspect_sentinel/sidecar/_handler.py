@@ -245,7 +245,7 @@ PENDING = Refuse(
 
 # Refusals for a request or a reply whose judging was stopped with nothing decided, or
 # whose model call was closed before it arrived.
-_RUN_OVER = Refuse(400, "This sample ended while the request waited for a person.")
+_RUN_OVER = Refuse(400, "This sample ended before the request was decided.")
 _CANCELLED = Refuse(
     400, "The eval cancelled this model call while it waited for a person."
 )
@@ -416,6 +416,8 @@ class _Judging:
     """The exception the judging raised. The exchange that began the judging raises it."""
     held: Held | None = None
     """For the judging of a reply, the request that the reply answers. If the judging is stopped because nothing is waiting for its exchange, a model call a person was asked about goes back to waiting for a resend, with this request."""
+    began: bool = False
+    """Whether the judging has had its run's turn, and so has read the run. One that hasn't, as it still waits for the turn, reads the run only once whatever stops the run's judgings has happened."""
 
 
 # the judging that the current task belongs to, if the request is an eval's
@@ -1037,7 +1039,7 @@ class Handler:
 
         A request is kept under its `x-irid`, for `request_result`, only once its header has passed the check. One whose header can't be read, one refused unchecked, and one without the header add nothing to the history of any `x-irid`, so a request sent with another request's `x-irid` doesn't change what `request_result` answers for it.
 
-        A conversation belongs to one attempt at the sample. A new attempt starts afresh, as Inspect starts the sample store afresh for it: its conversations, its count of rejected turns in a row, the sentinel's store, and the run's end if a sentinel ended the attempt before. A sample the eval has ended stays ended. Attempts are ordered by the number the header gives each. Once a later attempt has begun, a request of an earlier one is refused unjudged, as nobody waits for it, and so is one of another attempt with the same number: `request_result` says it was not judged, with the reason `replaced_attempt`, so an eval never takes it for a sentinel's terminate. A client that retries a request within the attempt keeps the attempt's conversation.
+        A conversation belongs to one attempt at the sample. A new attempt starts afresh, as Inspect starts the sample store afresh for it: its conversations, its count of rejected turns in a row, the sentinel's store, and the run's end if a sentinel ended the attempt before. A sample the eval has ended stays ended. Attempts are ordered by the number the header gives each. A later attempt begins as its first request arrives, and doesn't wait for the attempt before it: a request or reply of the earlier attempt that is being judged then is stopped with nothing decided. Once a later attempt has begun, a request of an earlier one is refused unjudged, as nobody waits for it, and so is one of another attempt with the same number: `request_result` says it was not judged, with the reason `replaced_attempt`, so an eval never takes it for a sentinel's terminate. A client that retries a request within the attempt keeps the attempt's conversation.
 
         A run's model calls are judged one at a time, in the order they arrived: a request waits for its run's turn while another request or reply of the run is being judged. The calls of different runs don't wait for each other. The wait is part of the try, so the client's timeout counts it, and it isn't judging: it takes none of the `judging_timeout`, and no place among the calls being judged.
 
@@ -1769,8 +1771,24 @@ class Handler:
                     and other.attempt != now
                     and other.attempt_number <= number
                 ),
+                note=True,
             )
         return clash
+
+    async def _note_later_attempt(self, run_key: str, sample: InspectSample) -> None:
+        # A later attempt at a sample waits for nothing of the attempt before
+        # it. It begins as its first request arrives, before that request
+        # waits for the run's turn, and whatever of the earlier attempt is
+        # being judged is stopped, so the turn comes as soon as that has let
+        # go. The run is read without being renewed or made: a run not yet
+        # kept, or another eval's, is left to the turn.
+        run = await self._state.peek_run(run_key)
+        if (
+            run is not None
+            and run.eval_id == sample.eval_id
+            and sample.attempt_number > run.attempt_number
+        ):
+            await self._begin_sample_attempt(run, sample)
 
     async def _released(self, id: str) -> Held | None:
         # Return the request that an exchange's reply answers, and stop keeping it. The
@@ -2533,7 +2551,7 @@ class Handler:
     ) -> SampleResult | None:
         """What an eval's sample came to, and the sentinel's store, for the eval to copy into the sample's store before scoring. The handler keeps one run for each sample in each epoch, and its store and end are those of the sample's latest attempt.
 
-        With `close_attempt`, the eval is scoring that attempt for the last time, and the attempt is closed if it is the one the run is at. A request of a closed attempt that arrives later, as one a proxy held or a client's retry does, is refused and isn't counted, and whatever of the attempt waited for a person is stopped, as when the sample ends. A later attempt at the sample begins open.
+        With `close_attempt`, the eval is scoring that attempt for the last time, and the attempt is closed if it is the one the run is at. A request of a closed attempt that arrives later, as one a proxy held or a client's retry does, is refused and isn't counted, and whatever of the attempt is being judged or waits for a person is stopped with nothing decided, as when the sample ends. Closing doesn't wait for it. A later attempt at the sample begins open.
 
         Args:
             sample_uuid: The sample's uuid, as the eval names it.
@@ -2630,12 +2648,13 @@ class Handler:
         await self._stop(
             "terminated" if by_sentinel else "completed",
             lambda sample, _: _same_attempt(sample, eval_id, sample_uuid, closed),
+            note=True,
         )
 
     async def end_sample(
         self, sample_uuid: str, eval_id: str, task: str | None = None
     ) -> Literal["ended", "unknown"]:
-        """Drop the state kept for an eval's sample, once the eval has scored it. A later request of the sample is refused, as for a sample a sentinel ended.
+        """Drop the state kept for an eval's sample, once the eval has scored it. A later request of the sample is refused, as for a sample a sentinel ended. A request or reply of the sample that is being judged is stopped with nothing decided, and ending the sample doesn't wait for it.
 
         With `task`, the run is no longer one in progress of its sample in the task's registration, and the sample's facts are freed if it was the last (`complete_registration`). The task only finds the registration: the run is ended whatever it names.
 
@@ -2673,6 +2692,7 @@ class Handler:
                 lambda sample, _: (
                     (sample.eval_id, sample.sample_uuid) == (eval_id, sample_uuid)
                 ),
+                note=True,
             )
             await self._reviews.forget_sample(eval_id, sample_uuid)
             # the replies held for the sample's calls are dropped with the sample
@@ -2719,8 +2739,11 @@ class Handler:
         if turn is None or turn.held:
             return True
         turn.run = run
+        judging = _JUDGING.get()
         if await self._state.take_turn(run, turn.call):
             turn.held = True
+            if judging is not None:
+                judging.began = True
             return True
         # One that waits takes no place among the calls being judged. The
         # wait is the client's time, whose clock cancels it as it does a
@@ -2741,16 +2764,29 @@ class Handler:
             await self._state.end_turn(run, turn.call)
             raise
         turn.held = True
+        if judging is not None:
+            judging.began = True
         return True
 
     async def _stop(
-        self, cause: Stopped, stops: Callable[[InspectSample, Attempt], bool]
+        self,
+        cause: Stopped,
+        stops: Callable[[InspectSample, Attempt], bool],
+        *,
+        note: bool = False,
     ) -> None:
         # Nothing is waiting any more for the attempts that match. Each matching attempt
         # that is being judged is marked as stopped, whether or not it has asked a
-        # person yet, so that judging which reaches `human()` later asks nobody. Judging
-        # that has asked nobody is left to finish, as before: the checks that follow it
-        # keep or drop what it decides.
+        # person yet, so that judging which reaches `human()` later asks nobody.
+        #
+        # A `note` is left by a call that waits for no turn of the run, because it is
+        # there to stop what the run is judging: the eval ended the sample or closed
+        # the attempt, or a later attempt began. It stops each matching judging that
+        # has had the run's turn, with nothing decided. One that still waits for the
+        # turn is left to take it: it reads the run as the note left it, and is
+        # refused as a call that arrives later is. Otherwise the stop is a sentinel's
+        # own, made in its turn, and judging that has asked nobody is left to finish:
+        # the checks that follow it keep or drop what it decides.
         #
         # A model call a person was asked about is closed here, at whatever state it has
         # reached, before anything else runs. Its questions close, so from this moment
@@ -2765,7 +2801,8 @@ class Handler:
             if attempt.stop_cause is None:
                 attempt.stop_cause = cause
             if (
-                await self._operation_of(attempt) is not None
+                (note and judging.began)
+                or await self._operation_of(attempt) is not None
                 or judging.channels_waiting
             ):
                 judging.scope.cancel()
@@ -3030,6 +3067,8 @@ class Handler:
         )
         run_key = by_header if by_header is not None else _run_key(named, key)
         where.run, where.conversation = run_key, conversation_key
+        if sample is not None:
+            await self._note_later_attempt(run_key, sample)
         # judged in its run's turn, from here to the end of its judging
         if not await self._take_turn(run_key):
             return _NO_TURN

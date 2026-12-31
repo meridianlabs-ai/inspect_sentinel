@@ -808,34 +808,39 @@ def waits_at_oslo_and_ends_at_paris() -> Protocol:
 
 
 @pytest.mark.anyio
-async def test_a_judgment_that_outlives_its_attempt_leaves_the_next_alone() -> None:
+async def test_a_later_attempt_stops_what_is_judged_of_the_one_before() -> None:
     _GATE.update(started=anyio.Event(), release=anyio.Event())
     handler = await holding(Handler(waits_at_oslo_and_ends_at_paris()))
-    await handler.request(_from_inspect(request("a")))
+    await handler.request(_from_inspect(request("a"), "irid-a"))
     answers: dict[str, object] = {}
 
     async def judged_slowly() -> None:
-        # Paris is judged once the next attempt's request has arrived
+        # Paris would end the sample, were it judged
         turn = message(weather("Oslo", "toolu_1"), weather("Paris", "toolu_3"))
         answers["a"] = await handler.reply(reply(turn, id="a"))
 
     # The retry's request arrives while the first attempt's reply is still
-    # being judged, and waits its run's turn: the attempt it names begins
-    # once that judging is over.
+    # being judged, and doesn't wait for it: nothing lets that judging go on.
     async with anyio.create_task_group() as group:
         group.start_soon(judged_slowly)
         await _GATE["started"].wait()
-        group.start_soon(
-            handler.request,
-            _from_inspect(request("b"), attempt="attempt_2", attempt_number=2),
-        )
-        await anyio.wait_all_tasks_blocked()
-        _GATE["release"].set()
+        with anyio.fail_after(5):
+            await handler.request(
+                _from_inspect(request("b"), attempt="attempt_2", attempt_number=2)
+            )
     counted = await handler.reply(reply(message(weather("Lima", "toolu_2")), id="b"))
     result = await handler.sample_result("sample_123", "eval_789")
 
-    # its count and its end stay with the attempt it was part of
-    assert isinstance(answers["a"], Refuse)
+    # stopped with nothing decided, and told so as any call of its attempt is
+    assert answers["a"] == Refuse(
+        400, "A later attempt at this sample replaced this one."
+    )
+    assert await _not_judged(handler, "irid-a") == (
+        "not_judged",
+        "replaced_attempt",
+        False,
+    )
+    # the retry's store and its end are its own
     assert isinstance(counted, Refuse)
     assert counted.message == "A sentinel rejected the call to get_weather: Lookup 1."
     assert result is not None
@@ -877,22 +882,83 @@ async def test_a_request_held_up_while_a_retry_begins_keeps_its_attempts_store()
     handler = await holding(Handler(counts_requests(), state=_SlowRecorders()))
 
     # The retry's request arrives while the first attempt's request waits on
-    # the state, and waits its run's turn: the attempt it names begins once
-    # that request has been judged.
+    # the state, and doesn't wait for it: nothing lets that request go on.
     async with anyio.create_task_group() as group:
         group.start_soon(handler.request, _from_inspect(request("a")))
         await _GATE["started"].wait()
-        group.start_soon(
-            handler.request,
-            _from_inspect(request("b"), attempt="attempt_2", attempt_number=2),
-        )
-        await anyio.wait_all_tasks_blocked()
-        _GATE["release"].set()
+        with anyio.fail_after(5):
+            await handler.request(
+                _from_inspect(request("b"), attempt="attempt_2", attempt_number=2)
+            )
     result = await handler.sample_result("sample_123", "eval_789")
 
     # only the retry's own request is counted in its store
     assert result is not None
     assert result.store["_Lookups::count"] == 1
+
+
+async def _ends_the_sample(handler: Handler) -> None:
+    assert await handler.end_sample("sample_123", "eval_789") == "ended"
+
+
+async def _closes_the_attempt(handler: Handler) -> None:
+    await handler.sample_result("sample_123", "eval_789", close_attempt="attempt_1")
+
+
+async def _begins_a_later_attempt(handler: Handler) -> None:
+    retry = _from_inspect(request("c"), attempt="attempt_2", attempt_number=2)
+    assert await handler.request(retry) == Pass()
+
+
+_REPLACED = "A later attempt at this sample replaced this one."
+_UNDECIDED = "This sample ended before the request was decided."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("stops", "judged", "waited"),
+    [
+        (_ends_the_sample, _UNDECIDED, "This sample has ended."),
+        (
+            _closes_the_attempt,
+            _UNDECIDED,
+            "The eval has scored this attempt at the sample for the last time. The request was not judged.",
+        ),
+        (_begins_a_later_attempt, _REPLACED, _REPLACED),
+    ],
+    ids=[
+        "the eval ends the sample",
+        "the eval closes the attempt",
+        "a later attempt begins",
+    ],
+)
+async def test_what_stops_a_sample_doesnt_wait_for_the_call_being_judged(
+    stops: Callable[[Handler], Any], judged: str, waited: str
+) -> None:
+    _GATE.update(started=anyio.Event(), release=anyio.Event())
+    handler = await holding(Handler(waits_at_oslo_and_ends_at_paris()))
+    await handler.request(_from_inspect(request("a"), "irid-a"))
+    answers: dict[str, object] = {}
+
+    async def judged_slowly() -> None:
+        turn = message(weather("Oslo", "toolu_1"))
+        answers["a"] = await handler.reply(reply(turn, id="a"))
+
+    async def waits_its_turn() -> None:
+        answers["b"] = await handler.request(_from_inspect(request("b"), "irid-b"))
+
+    # One call of the sample is being judged, and another waits for the
+    # sample's turn. Nothing lets the judging go on: what stops the sample
+    # stops it, and the call that waited finds the sample as it was left.
+    async with anyio.create_task_group() as group:
+        group.start_soon(judged_slowly)
+        await _GATE["started"].wait()
+        group.start_soon(waits_its_turn)
+        await anyio.wait_all_tasks_blocked()
+        with anyio.fail_after(5):
+            await stops(handler)
+
+    assert answers == {"a": Refuse(400, judged), "b": Refuse(400, waited)}
 
 
 @pytest.mark.anyio

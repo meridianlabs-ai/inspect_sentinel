@@ -4662,7 +4662,7 @@ async def test_ending_the_sample_withdraws_a_channels_question(
     assert desk.withdrawn
     [answer] = answers
     assert isinstance(answer, Refuse)
-    assert answer.message == "This sample ended while the request waited for a person."
+    assert answer.message == "This sample ended before the request was decided."
     assert records is not None
     assert [(r.kind, r.path) for r in records] == [
         ("record", "escalates"),

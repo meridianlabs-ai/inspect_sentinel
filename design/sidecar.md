@@ -2554,7 +2554,7 @@ Considered and not taken:
 
 ### State, redesigned
 
-Partly built. What a run keeps is plain data, what a later call needs is in `State`, and the calls of a run are judged one at a time. The handler still changes the state in place: a turn doesn't yet work on a copy or save, and the notes and the store below are not built. It comes before anything is shared ("Several sidecars sharing state" below), and is worth having with one sidecar.
+Partly built. What a run keeps is plain data, what a later call needs is in `State`, the calls of a run are judged one at a time, and what must not wait for a judging stops it. The handler still changes the state in place: a turn doesn't yet work on a copy or save, a note is not yet something kept, and the store below is not built. It comes before anything is shared ("Several sidecars sharing state" below), and is worth having with one sidecar.
 
 **What was wrong.** `State` looked like a store that could be swapped for another, and only one process could implement it. What is put right so far, with one sidecar behaving as it did:
 
@@ -2568,7 +2568,7 @@ One thing built so far does change how one sidecar behaves: **a run has one turn
 
 - `State` hands out the objects it keeps, and the handler changes them in place. Nothing says when a change is complete, or that there was one.
 - Some of what it keeps can't leave the process: a request awaiting a reply and a paused call hold the objects of their run. `Attempt` no longer holds an event: whether it is settled is read from its state, and a `request_result` that waits for it is woken by the process that settles it, and otherwise looks again every 50 ms, as it did.
-- The handler has places that are right only while the state answers from memory without yielding: it checks and then changes with nothing but the state awaited between, and it tells a try's end in `finally` blocks that can run while a call is being cancelled. A turn replaces both. The turn as built so far covers the first for the calls that take one. The calls that take none, which are to leave notes, and a judging that has let go of its turn, still rely on it.
+- The handler has places that are right only while the state answers from memory without yielding: it checks and then changes with nothing but the state awaited between, and it tells a try's end in `finally` blocks that can run while a call is being cancelled. A turn replaces both. The turn as built so far covers the first for the calls that take one. The calls that take none, which leave notes, and a judging that has let go of its turn, still rely on it.
 - A question is waited for in the process that asked, so it is lost with that process.
 - A tool's result under review is known only to the judging that runs (`Handler._judging`). Nothing of it needs keeping until a judging stops at its question ("A question for a person" below).
 
@@ -2594,7 +2594,7 @@ return answer
 - **Waiting for a turn** uses the client's time, and at most `--judging-timeout`, on a clock of its own. A request that waits longer is refused as busy. A reply can't be sent again, so one that waits longer is left not judged, as one whose judging ran out of time is, and the proxy does with it what its operator chose. A waiting call takes no place under `--max-agent-calls`, so a request whose turn comes when every place is taken is refused as busy then. An operator sets the proxy's own timeout to cover the wait and the judging.
 - **How much of this is built.** The turn itself (`take_turn`, `await_turn` and `end_turn` of `State`): a run's calls are judged one after another in the order they came, a request from where its run is known and a reply from where the whole of it has arrived, and the wait is as above. Nothing limits how many calls wait for one run's turn; each waits no longer than `--judging-timeout`. Not built: the copy and `save()`, so the handler still changes the run in place, and what it does before a judging begins and once it has ended, as telling a try's end, is outside the turn. Three things stand in until they are:
   - A judging can't yet stop at a question ("A question for a person" below). So it lets go of the turn while it waits for a person, for a team's own tool, or for another call's judging of a tool result both hold, and it doesn't take the turn again: what is left of it runs beside the run's other calls, as every judging once did.
-  - The calls that are to leave notes ("A note" below) wait for no turn and change the run directly, as before. A later attempt at a sample is the exception: it begins in the turn of its first request, so it waits for a judging of the attempt before it.
+  - The calls that leave notes ("A note" below) wait for no turn and change the run directly, where every judging of the run holds it, since nothing is copied yet.
   - A reply that is a provider's error takes no turn, since nothing of it is judged.
 
 #### A note
@@ -2606,6 +2606,10 @@ Some calls must not wait for a judging, because they are there to stop it. They 
 - the eval cancelled a paused call (`cancel_paused_request`)
 
 **A note counts from the moment it is left.** Whoever reads the run finds it applied. A judging it concerns is stopped, and what it decided can't be saved: a turn's save fails if a note was left since the turn last looked, and the turn then applies it. A note that doesn't concern the judging, as a cancel of another call, is applied and the turn saved. A sentinel's own `terminate` needs no note, since it happens in a turn.
+
+**A call that still waits for the turn is not stopped.** It has read nothing of the run. When its turn comes it reads the run with the note applied, and is refused as a call that arrives after the note is: as its sample's, its closed attempt's, or its replaced attempt's.
+
+**How much of this is built.** What a note does: none of these calls waits for a turn, and each stops the judgings it concerns that have had the run's turn, with nothing decided. So a later attempt at a sample begins as its first request arrives, before that request waits for the turn, and the turn comes as soon as the stopped judging has let go. A sample that ends, and an attempt that closes, stop what is being judged of them, where before they stopped only what waited for a person and left the rest to finish. Not built: the note as something kept. The call changes the run directly and stops the judgings of its own process, which is all there is while one process holds the state. And what a stopped judging had already changed in the run, as a monitor's count, stays, where a turn that can't save would drop it. So a closed attempt can be scored with what a stopped judging left half done.
 
 #### Reading
 
