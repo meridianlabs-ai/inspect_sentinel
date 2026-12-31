@@ -1102,6 +1102,21 @@ class State(Protocol):
         """
         ...
 
+    async def remember_refused(self, sample: InspectSample) -> None:
+        """Remember an attempt at a sample whose request was refused as busy before the eval's sample had a run, so that the run begins at that attempt once a request of the sample is taken.
+
+        Of an eval's sample it keeps the first attempt id at the highest number, for as long as a run is kept, and another refusal of that same attempt renews it. It is kept under the eval and the sample together, so it claims the sample for no eval: another eval can sign a request for the same sample.
+        """
+        ...
+
+    async def take_refused(self, sample: InspectSample) -> tuple[int, str] | None:
+        """The attempt at an eval's sample that `remember_refused` kept, as its number and its id, and no longer kept. None if none is kept."""
+        ...
+
+    def sweep(self) -> None:
+        """Drop what has expired and that no later call would drop: the refused attempts of samples whose requests have stopped coming. The handler calls it every minute while it serves."""
+        ...
+
 
 class MemoryState:
     """State kept in this process, and lost when it stops."""
@@ -1143,10 +1158,20 @@ class MemoryState:
         self._task_generations: dict[tuple[str, str], int] = {}
         self._tasks_kept = itertools.count(1)
         self._tokens = _Expiring[str](expiry)
+        self._refused = RefusedSampleAttempts(expiry)
 
     @property
     def expiry(self) -> float:
         return self._run_expiry
+
+    async def remember_refused(self, sample: InspectSample) -> None:
+        self._refused.remember(sample)
+
+    async def take_refused(self, sample: InspectSample) -> tuple[int, str] | None:
+        return self._refused.take(sample)
+
+    def sweep(self) -> None:
+        self._refused.sweep()
 
     async def run(self, key: str) -> Run:
         run = self._runs.get(key)

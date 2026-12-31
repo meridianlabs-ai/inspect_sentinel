@@ -171,7 +171,6 @@ from ._state import (
     MemoryState,
     NotJudged,
     Pinned,
-    RefusedSampleAttempts,
     Registered,
     Rejected,
     Run,
@@ -749,7 +748,6 @@ class Handler:
         self._decisions: DecisionCounts | None = None
         self._seen: SeenSamples | None = None
         self._ended: EndedCalls | None = None
-        self._refused_attempts = RefusedSampleAttempts(self._state.expiry)
         self._reject_status = reject_status
         self._judging_timeout = judging_timeout
         self._judged_now = JudgedNow(max_agent_calls)
@@ -1686,7 +1684,7 @@ class Handler:
         if run is None:
             # Keep the ordering without letting a busy request claim the sample
             # UUID for its eval. Another eval can sign a request for the same UUID.
-            self._refused_attempts.remember(sample)
+            await self._state.remember_refused(sample)
             return
         if run.closed or run.eval_id != sample.eval_id:
             return
@@ -1855,7 +1853,7 @@ class Handler:
         """
         now, expiry = time.monotonic(), self._state.expiry
         closed = forgotten = 0
-        self._refused_attempts.sweep()
+        self._state.sweep()
         for key, operation in list(self._operations.items()):
             attempt = operation.attempt
             if operation.ended is not None:
@@ -2965,7 +2963,7 @@ class Handler:
         if sample is not None:
             if run.eval_id is None:
                 run.eval_id = sample.eval_id
-                previous = self._refused_attempts.take(sample)
+                previous = await self._state.take_refused(sample)
                 if previous is not None:
                     run.attempt_number, run.attempt = previous
             clash = self._begin_sample_attempt(run, sample)
