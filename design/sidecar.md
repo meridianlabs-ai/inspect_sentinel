@@ -2554,14 +2554,20 @@ Considered and not taken:
 
 ### State, redesigned
 
-Planned, not built. It comes before anything is shared ("Several sidecars sharing state" below), and is worth having with one sidecar.
+Partly built. What a run keeps is plain data, and what a later call needs is in `State`. The handler still changes it in place, and the turns, the notes and the store below are not built. It comes before anything is shared ("Several sidecars sharing state" below), and is worth having with one sidecar.
 
-**What is wrong now.** `State` looks like a store that could be swapped for another, and only one process can implement it:
+**What was wrong.** `State` looked like a store that could be swapped for another, and only one process could implement it. What is put right so far, with one sidecar behaving as it did:
 
-- It hands out the objects it keeps, and the handler changes them in place. Nothing says when a change is complete, or that there was one.
-- What it keeps can't leave the process: `Attempt` holds an event and a callback, and a try is found by being the same object in four places.
-- Four of its methods are synchronous, so they can't ask anything over a network.
-- Some state isn't in it at all: model calls paused for a person (`Handler._operations` and four indexes of it), open questions and the receipts of answers (`Reviews`), tool results under review (`Handler._judging`), and attempts refused as busy (`RefusedSampleAttempts`).
+- **A run is plain data.** Who ended it is a field, a try is found by its number, messages are compared by their JSON, and the history and what a tool call was made from name messages by their place in the pool. A run, its conversations and its sentinel's store are written as JSON and read back (`_saved.py`), and a run read back after each call goes on as it would have.
+- **What the handler kept on its own is in `State`:** the model calls paused for a person, the open questions and the receipts of answers, and the attempts refused as busy. A question and a receipt are written as JSON and read back.
+
+**What is still wrong:**
+
+- `State` hands out the objects it keeps, and the handler changes them in place. Nothing says when a change is complete, or that there was one.
+- Some of what it keeps can't leave the process: `Attempt` holds an event and a callback, and a request awaiting a reply and a paused call hold the objects of their run.
+- Nineteen of its methods are synchronous, so they can't ask anything over a network: the four the health UI reads, and those that the handler's own synchronous code calls, for paused calls, for questions and for its sweep.
+- A question is waited for in the process that asked, so it is lost with that process.
+- A tool's result under review is known only to the judging that runs (`Handler._judging`). Nothing of it needs keeping until a judging stops at its question ("A question for a person" below).
 
 **The rule: whatever a later call needs is in `State`, as plain data, and changes only in a turn.** The judging itself, and the reading and editing of provider traffic, stay as they are.
 
@@ -2611,17 +2617,17 @@ One tree for each run, in which everything has one place and is referred to by i
 | Run | the eval, sample and attempt; whether it ended, by whom, and what later calls are refused with; the ids issued for calls | `Run`, `RefusedSampleAttempts` |
 | Monitors' state | what monitors and protocols keep with `store_as()` | `Run.store` |
 | Conversations | as now | `Conversation` |
-| Calls | each model call by its `x-irid`, or by its exchange where no eval names it: the request awaiting a reply, the judged reply, and any question with its answer | `Held`, `_Operation`, `Question`, `Review`, `_ResultJudging` |
+| Calls | each model call by its `x-irid`, or by its exchange where no eval names it: the request awaiting a reply, the judged reply, and any question with its answer | `Held`, `PausedCall`, `Question`, `Review`, `_ResultJudging` |
 | Tries of a call | number, state, steps, records, usage | `Attempt`, `Tried`, `ListRecorder` |
 
 **The tree is kept as several documents, and a call loads only those it needs:** the run itself, the monitors' state, one for each conversation, and one for each call. A call's turn loads the run, the monitors' state, its own conversation and its own call. The little a call needs of the run's other conversations is kept with the run: which conversation made each call id, and the calls a decision acted on. Ending a run writes that it ended, and a conversation finds that when it is next loaded.
 
-**A message is kept once**, in its conversation's pool, and everything else names it by its place there: the history, the request awaiting a reply, and what a tool call was made from, as `Made.input_refs` does now. In memory a message is one object that these share. Written out as they are, each would have a copy of it.
+**A message is kept once**, in its conversation's pool, and everything else names it by its place there: the history, the request awaiting a reply, and what a tool call was made from. The history and what a call was made from do so now. The request awaiting a reply still holds its messages, which in memory are the objects the pool holds, and written out as it is it would have a copy of each.
 
 An eval has a tree of its own: its token, and each task's registration, kept apart so that a call loads only the token. A run copies its sample's facts at its first request, as now, and doesn't load the registration again. A call that changes both a run and a registration changes the run first. The tasks kept and the calls awaiting a reply are listed as well, for `--max-task-registrations` and the health UI. An entry is added beside the save and not in one step with it, so after a sidecar fails a count can be off by a call until the entry expires. No decision depends on it.
 
-- **Who ended a run is a field.** Now it is told by whether the refusal is the object `SAMPLE_ENDED`, which a copy never is.
-- **Messages are compared by the JSON they are saved as.** Now two are the same only if the same fields were set on both, which a message read back from JSON fails, so each request would keep its whole conversation again (**measured** in review: 246 KB and not 15 KB after 30 turns).
+- **Who ended a run is a field** (built). It was told by whether the refusal was the object `SAMPLE_ENDED`, which a copy never is.
+- **Messages are compared by the JSON they are saved as** (built). Two were the same only if the same fields were set on both, which a message read back from JSON fails, so each request would have kept its whole conversation again (**measured** in review: 246 KB and not 15 KB after 30 turns).
 - **Times are of the wall clock.** The time a client has left is saved as when it runs out.
 - **What monitors keep must be written by pydantic as JSON** ([#171](https://github.com/meridianlabs-ai/inspect_sentinel/issues/171)). A call whose monitor kept something else fails, and names the field.
 - **Everything expires after `--sample-expiry`** from the last call that named it, refused calls and an eval's reads included, but not a call refused for naming another eval's run, nor the health UI's reads. **A run with a question open doesn't expire**, nor do its eval's token and its task's registration, which takes the place of pinning.
@@ -2658,7 +2664,7 @@ An eval has a tree of its own: its token, and each task's registration, kept apa
 
 **A turn in `MemoryStore` never runs out**, since a process that stops takes its turns with it. Only a shared store needs one that does.
 
-**What stays in the process, on purpose:** the judgings that run and their clocks, a streamed reply while it arrives, `--max-agent-calls`, the connections to judge models, and the numbering of the record log. What the health UI counts is counted in the process too, and written out where several sidecars share a store. What a try's end sets off now, its entry in the record log and its counts, the handler does once the turn is saved.
+**What stays in the process, on purpose:** the judgings that run and their clocks, a streamed reply while it arrives, a provider's error while its body arrives, `--max-agent-calls`, the connections to judge models, and the numbering of the record log. What the health UI counts is counted in the process too, and written out where several sidecars share a store. What a try's end sets off now, its entry in the record log and its counts, the handler does once the turn is saved.
 
 #### What changes for a deployment of one sidecar
 
