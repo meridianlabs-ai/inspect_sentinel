@@ -1011,15 +1011,15 @@ class State(Protocol):
         ...
 
     async def held_count(self) -> int:
-        """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them. Synchronous, so that it can be read in one step with the handler's own counts."""
+        """How many requests are kept until their reply is handed over: each try passed on to the provider whose reply hasn't finished coming back, a streamed reply until its stream ends. A try kept past the state's expiry is no longer kept, and no longer counted, even if its reply arrives later. Asking renews none of them."""
         ...
 
     async def kept_tasks(self) -> list[KeptTask]:
-        """Each task an eval registered that is kept now, in no order. Asking renews none of them and drops none: what the state keeps is the same after as before, so that a reader never decides what a later request finds. Synchronous, so that they are read in one step."""
+        """Each task an eval registered that is kept now, in no order. Asking renews none of them and drops none: what the state keeps is the same after as before, so that a reader never decides what a later request finds."""
         ...
 
     async def held_counts(self) -> HeldCounts:
-        """How many requests are kept until their reply is handed over, by the run of each that no eval names and by the eval and task of each that one does. Asking renews none of them and takes no longer however many are kept. Synchronous, so that they are read in one step."""
+        """How many requests are kept until their reply is handed over, by the run of each that no eval names and by the eval and task of each that one does. Asking renews none of them and takes no longer however many are kept."""
         ...
 
     async def recorder(self, id: str) -> ListRecorder:
@@ -1081,7 +1081,7 @@ class State(Protocol):
         ...
 
     async def run_standing(self, key: str) -> RunStanding | None:
-        """Where a run stands, kept or ended, or None if neither is kept. Asking renews nothing and drops nothing: what the state keeps is the same after as before, of this run and of every other, so that a reader never decides what a later request finds. Synchronous, so that it is read in one step, as a call ends."""
+        """Where a run stands, kept or ended, or None if neither is kept. Asking renews nothing and drops nothing: what the state keeps is the same after as before, of this run and of every other, so that a reader never decides what a later request finds."""
         ...
 
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:

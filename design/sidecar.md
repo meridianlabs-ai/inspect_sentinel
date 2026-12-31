@@ -2560,12 +2560,13 @@ Partly built. What a run keeps is plain data, and what a later call needs is in 
 
 - **A run is plain data.** Who ended it is a field, a try is found by its number, messages are compared by their JSON, and the history and what a tool call was made from name messages by their place in the pool. A run, its conversations and its sentinel's store are written as JSON and read back (`_saved.py`), and a run read back after each call goes on as it would have.
 - **What the handler kept on its own is in `State`:** the model calls paused for a person, the open questions and the receipts of answers, and the attempts refused as busy. A question and a receipt are written as JSON and read back.
+- **Every method of `State` is asynchronous**, so an implementation can ask a store over a network. The handler, the questions and the health UI await each one. Only `expiry`, which is configuration, is read without waiting. That a try has ended is told by an awaited call where the try settles, and no longer by a callback that `Attempt` held.
 
 **What is still wrong:**
 
 - `State` hands out the objects it keeps, and the handler changes them in place. Nothing says when a change is complete, or that there was one.
-- Some of what it keeps can't leave the process: `Attempt` holds an event and a callback, and a request awaiting a reply and a paused call hold the objects of their run.
-- Nineteen of its methods are synchronous, so they can't ask anything over a network: the four the health UI reads, and those that the handler's own synchronous code calls, for paused calls, for questions and for its sweep.
+- Some of what it keeps can't leave the process: `Attempt` holds an event, and a request awaiting a reply and a paused call hold the objects of their run.
+- The handler has places that are right only while the state answers from memory without yielding: it checks and then changes with nothing but the state awaited between, and it tells a try's end in `finally` blocks that can run while a call is being cancelled. A turn replaces both.
 - A question is waited for in the process that asked, so it is lost with that process.
 - A tool's result under review is known only to the judging that runs (`Handler._judging`). Nothing of it needs keeping until a judging stops at its question ("A question for a person" below).
 
@@ -2605,7 +2606,7 @@ Some calls must not wait for a judging, because they are there to stop it. They 
 `request_result`, `sample_result`, `list_pending_questions` and the health UI read a copy of what was last saved, with its notes applied, and wait for no turn.
 
 - **A read also says which calls have the turn or wait for it.** `request_result` answers `judging` for those. Otherwise it would answer from the last save, that the call is unknown or that its reply never came, and Inspect takes either for a lost decision.
-- **What `State` can be asked, it answers for every sidecar that shares it.** `held_count`, `held_counts`, `kept_tasks` and `run_standing`, which now answer at once for one process, stay and become asynchronous. The health UI reads them, and renews nothing by it.
+- **What `State` can be asked, it answers for every sidecar that shares it.** `held_count`, `held_counts`, `kept_tasks` and `run_standing` stay. They are asynchronous already, and answer for one process until a store is shared. The health UI reads them, and renews nothing by it.
 - **`sample_result` with `close_attempt` is final** once every try has ended, and no call of the attempt has the turn or waits for it.
 
 #### What is kept
