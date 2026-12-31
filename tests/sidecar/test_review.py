@@ -2657,8 +2657,8 @@ async def test_requests_approved_together_keep_their_messages_ids_however_they_a
     sent = {"irid-1": _from_eval("a", "irid-1"), "irid-2": _from_eval("b", "irid-2")}
     async with _serving(handler) as client:
         # a person approves two requests alike before the eval resends either
-        for request in sent.values():
-            assert await handler.request(request) is PENDING
+        for first in sent.values():
+            assert await handler.request(first) is PENDING
         for question in await _list_pending(client):
             await _answer(client, question["id"], "approve")
         for irid in sent:
