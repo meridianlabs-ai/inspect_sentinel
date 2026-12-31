@@ -3753,12 +3753,13 @@ async def test_a_closed_question_takes_no_answer_from_the_moment_it_closes() -> 
 
 @pytest.mark.anyio
 async def test_stopping_the_sidecar_stops_what_waits() -> None:
-    handler = _reviewed()
+    state = MemoryState()
+    handler = _reviewed(state=state)
     async with _serving(handler) as client:
         await _paused_question(handler, client)
     # a restart loses a paused call: no question is left once the handler stops
     # serving
-    assert handler.reviews._open == {}  # pyright: ignore[reportPrivateUsage]
+    assert state.open_questions("eval_789") == []
     assert handler.eval_review is False
 
 
@@ -4966,7 +4967,8 @@ async def test_request_result_reports_the_record_of_each_question() -> None:
 
 @pytest.mark.anyio
 async def test_only_a_receipt_is_kept_of_an_answered_question() -> None:
-    handler = _reviewed()
+    state = MemoryState()
+    handler = _reviewed(state=state)
     async with _serving(handler) as client:
         question = await _paused_question(handler, client)
         await _answer(client, question["id"], "approve", "Looks fine.")
@@ -4974,8 +4976,8 @@ async def test_only_a_receipt_is_kept_of_an_answered_question() -> None:
 
         # The sidecar drops a question once its step stops waiting. It keeps a
         # receipt of the answer, which holds nothing of the call.
-        assert handler.reviews._open == {}  # pyright: ignore[reportPrivateUsage]
-        (receipt,) = handler.reviews._receipts.values()  # pyright: ignore[reportPrivateUsage]
+        assert state.open_questions("eval_789") == []
+        receipt = state.receipt(question["id"])
     assert vars(receipt) == {
         "eval_id": "eval_789",
         "sample_uuid": "sample_123",

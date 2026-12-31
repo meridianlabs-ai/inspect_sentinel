@@ -703,7 +703,8 @@ class Handler:
             )
         self._timestamp_window = timestamp_window
         self._run_header = run_header.strip().lower() or None if run_header else None
-        self._reviews = Reviews(review_timeout)
+        self._state: State = state if state is not None else MemoryState()
+        self._reviews = Reviews(self._state, review_timeout)
         self._judgings_in_progress: set[_Judging] = set()
         self._run_judgings: set[_RunJudging] = set()
         # The model calls that a sentinel asked a person about, by eval id and x-irid.
@@ -731,7 +732,6 @@ class Handler:
             stage for stage, step in _STEP_OF.items() if step in self._watched
         )
         self._host: HostNative = host if host is not None else SidecarHost()
-        self._state: State = state if state is not None else MemoryState()
         self._entries = (
             EntryWriter(
                 record_log,
@@ -2381,7 +2381,7 @@ class Handler:
                 # meanwhile. So this wait wakes only when the question stops
                 # waiting, with no looking again in between.
                 with anyio.move_on_after(left):
-                    await shown.stopped_waiting.wait()
+                    await self._reviews.wait_until_stopped(shown.id)
                 continue
             if left <= 0 or latest.state != "judging":
                 break

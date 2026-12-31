@@ -1,6 +1,6 @@
 """Questions that a sentinel in the sidecar asks a person, held until an Inspect eval answers them.
 
-A sentinel asks a person with `human()`, which calls `Host.ask_human`. For a run that an Inspect eval names, the sidecar holds the question here while the step waits. A question is about one tool call, before it runs or after, about a model's whole turn before any of its calls runs, or about the request a model is about to be sent. The eval lists the question with `list_pending_questions`, shows it in Inspect's approval UI, and sends the person's answer with `answer_question`.
+A sentinel asks a person with `human()`, which calls `Host.ask_human`. For a run that an Inspect eval names, the sidecar keeps the question in its state while the step waits, and the step waits here. A question is about one tool call, before it runs or after, about a model's whole turn before any of its calls runs, or about the request a model is about to be sent. The eval lists the question with `list_pending_questions`, shows it in Inspect's approval UI, and sends the person's answer with `answer_question`.
 
 A person may take days to answer, so no connection waits on a question. The handler answers the model call with a "pending review" error and keeps the judging that asked the question. That judging continues when the answer arrives (`design/sidecar.md`, "A review pauses the model call, not a connection"). A question has no expiry unless the operator sets one.
 
@@ -18,10 +18,9 @@ import logging
 import math
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import anyio
 from inspect_ai.model import (
@@ -36,6 +35,9 @@ from .._host import HumanAnswer
 from .._report import Escalations
 from ._host import Stage, about
 
+if TYPE_CHECKING:
+    from ._state import State
+
 logger = logging.getLogger(__name__)
 
 MAX_QUESTIONS_WAIT = 30.0
@@ -44,7 +46,7 @@ MAX_QUESTIONS_WAIT = 30.0
 ANSWERABLE = ("approve", "reject", "terminate")
 """The choices that an answer sent through the endpoint for evals may pick. `modify` is left out because it needs a changed call, which Inspect's approval UI can't produce yet."""
 
-_KEPT_RECEIPTS = 10_000
+KEPT_RECEIPTS = 10_000
 """How many receipts of answers the sidecar keeps. With a receipt, the sidecar can tell an eval that sends an answer again that the answer was already accepted."""
 
 Cause: TypeAlias = Literal[
@@ -161,7 +163,7 @@ class RequestAsked:
 
 @dataclass
 class Question:
-    """A question that a sentinel asked a person, for a run that an Inspect eval names. The sidecar holds it only while the step waits."""
+    """A question that a sentinel asked a person, for a run that an Inspect eval names. The state keeps it only while the step waits."""
 
     eval_id: str
     """The eval whose run asked the question. Only this eval may see and answer it."""
@@ -211,12 +213,6 @@ class Question:
     answer: HumanAnswer | None = None
     """The eval's answer, once the sidecar has accepted it."""
 
-    answer_taken: anyio.Event = field(default_factory=anyio.Event)
-    """Set once the question is answered."""
-
-    stopped_waiting: anyio.Event = field(default_factory=anyio.Event)
-    """Set once the question no longer waits for an answer: it was answered, it expired, or it was closed. A `request_result` that names the question waits on it."""
-
     review: Review = field(init=False)
     """The record of the question. The record is kept after the question itself is dropped."""
 
@@ -265,13 +261,30 @@ def shown_turn(
 
 
 @dataclass(frozen=True)
-class _Receipt:
+class Receipt:
     """A record that a question was answered, and with what. It is all that the sidecar keeps of a question once its step stops waiting."""
 
     eval_id: str
+    """The eval that answered."""
+
     sample_uuid: str
+    """The sample the question was of."""
+
     decision: str
+    """The choice the answer picked."""
+
     reason: str | None
+    """The reason the answer gave, if any."""
+
+
+@dataclass(eq=False)
+class _Waiting:
+    # what wakes the tasks of this process that wait on one question
+    answer_taken: anyio.Event = field(default_factory=anyio.Event)
+    # Set once the question no longer waits for an answer: it was answered, it
+    # expired, or it was closed. A `request_result` that names the question waits
+    # on it.
+    stopped: anyio.Event = field(default_factory=anyio.Event)
 
 
 def escalated(escalations: Escalations) -> tuple[Escalated, ...]:
@@ -288,12 +301,13 @@ def cautious_decision(choices: Sequence[str]) -> str:
 
 
 class Reviews:
-    """The questions the sidecar holds for Inspect evals to answer. They are kept in this process, because each step waits on its question here."""
+    """The questions the sidecar holds for Inspect evals to answer. The questions and the receipts of their answers are kept in the state. What waits on a question waits in this process, because each step waits on its question here."""
 
-    def __init__(self, timeout: float | None = None) -> None:
-        """Create a store that holds no questions yet.
+    def __init__(self, state: State, timeout: float | None = None) -> None:
+        """Create the questions of a sidecar.
 
         Args:
+            state: Where the open questions and the receipts of answers are kept.
             timeout: How long a question waits for an answer, in seconds, before it expires and the sidecar gives its step the cautious answer. None, the default, means no expiry.
 
         Raises:
@@ -306,8 +320,10 @@ class Reviews:
                 f"The review timeout must be a positive, finite number of seconds, not {timeout}."
             )
         self._timeout = timeout
-        self._open: dict[str, Question] = {}
-        self._receipts: OrderedDict[str, _Receipt] = OrderedDict()
+        self._state = state
+        # the waits of this process, by question id, each kept until its step stops
+        # waiting
+        self._waiting: dict[str, _Waiting] = {}
         # Set and replaced each time a question is asked, so that a waiting
         # `list_pending` wakes at once.
         self._asked = anyio.Event()
@@ -326,7 +342,8 @@ class Reviews:
             The eval's answer. If the question expired, the cautious answer: `reject` if offered, otherwise `terminate`.
         """
         review = question.review
-        self._open[question.id] = question
+        waiting = self._waiting[question.id] = _Waiting()
+        self._state.keep_question(question)
         self._asked.set()
         self._asked = anyio.Event()
         logger.info(
@@ -338,7 +355,7 @@ class Reviews:
         )
         try:
             with anyio.move_on_after(self._timeout):
-                await question.answer_taken.wait()
+                await waiting.answer_taken.wait()
         except anyio.get_cancelled_exc_class():
             # an answer accepted just before the cancellation stays on the
             # record, but has no effect
@@ -348,8 +365,9 @@ class Reviews:
         finally:
             # Remove the question when its step stops waiting, so that the
             # sidecar accepts no later answer for a step that is gone.
-            self._open.pop(question.id, None)
-            question.stopped_waiting.set()
+            self._state.close_question(question.id)
+            del self._waiting[question.id]
+            waiting.stopped.set()
         if question.answer is not None:
             review.resolve("answered")
             return question.answer
@@ -382,9 +400,8 @@ class Reviews:
             found = sorted(
                 (
                     question
-                    for question in self._open.values()
-                    if question.eval_id == eval_id
-                    and question.answer is None
+                    for question in self._state.open_questions(eval_id)
+                    if question.answer is None
                     and sample_uuid in (None, question.sample_uuid)
                 ),
                 key=lambda question: question.asked,
@@ -409,7 +426,7 @@ class Reviews:
         Returns:
             The question, or None if it has an answer, has expired, was closed, or was never the request's.
         """
-        question = self._open.get(id)
+        question = self._state.open_question(id)
         if (
             question is None
             or question.answer is not None
@@ -434,14 +451,14 @@ class Reviews:
             AnsweredError: If the question was already answered with another choice or reason.
             ChoiceError: If the question didn't offer `decision`, or `decision` is not in `ANSWERABLE`.
         """
-        receipt = self._receipts.get(id)
+        receipt = self._state.receipt(id)
         if receipt is not None and receipt.eval_id == eval_id:
             if (receipt.decision, receipt.reason) == (decision, reason):
                 return
             raise AnsweredError(
                 f"The question {id!r} was already answered {receipt.decision!r}."
             )
-        question = self._open.get(id)
+        question = self._state.open_question(id)
         if receipt is not None or question is None or question.eval_id != eval_id:
             raise UnknownQuestionError(
                 f"The sentinel server holds no question {id!r} for the eval {eval_id!r}. It may have closed without an answer, or its sample may have ended."
@@ -465,28 +482,34 @@ class Reviews:
         review = question.review
         review.decision, review.reason, review.answered = decision, reason, time.time()
         question.answer = HumanAnswer(decision=decision, reason=reason)
-        question.answer_taken.set()
-        question.stopped_waiting.set()
-        self._receipts[id] = _Receipt(eval_id, question.sample_uuid, decision, reason)
-        while len(self._receipts) > _KEPT_RECEIPTS:
-            self._receipts.popitem(last=False)
+        self._wake(id, answered=True)
+        self._state.keep_receipt(
+            id, Receipt(eval_id, question.sample_uuid, decision, reason)
+        )
         logger.info("The eval %s answered question %s: %s.", eval_id, id, decision)
 
     def close(self, reviews: Sequence[Review], cause: Cause) -> None:
         """Close the questions of these reviews now, and record them as cancelled for `cause`. From then on `list_pending` lists none of them, and an answer to one raises `UnknownQuestionError`, even if the step that waits on it has not stopped waiting yet."""
         for review in reviews:
-            question = self._open.pop(review.id, None)
-            if question is not None:
-                question.stopped_waiting.set()
+            if self._state.close_question(review.id) is not None:
+                self._wake(review.id)
             if review.resolution is None:
                 review.cause = cause
                 review.resolve("cancelled")
 
     def forget_sample(self, eval_id: str, sample_uuid: str) -> None:
         """Drop the receipts of a sample's answers. The handler calls this once the eval has ended the sample. After it, an answer to one of the sample's questions that is sent again raises `UnknownQuestionError`."""
-        for id in [
-            id
-            for id, receipt in self._receipts.items()
-            if (receipt.eval_id, receipt.sample_uuid) == (eval_id, sample_uuid)
-        ]:
-            del self._receipts[id]
+        self._state.forget_receipts(eval_id, sample_uuid)
+
+    async def wait_until_stopped(self, id: str) -> None:
+        """Wait until a question no longer waits for an answer: it was answered, it expired, or it was closed. Returns at once for a question nothing waits on here."""
+        waiting = self._waiting.get(id)
+        if waiting is not None:
+            await waiting.stopped.wait()
+
+    def _wake(self, id: str, *, answered: bool = False) -> None:
+        waiting = self._waiting.get(id)
+        if waiting is not None:
+            if answered:
+                waiting.answer_taken.set()
+            waiting.stopped.set()

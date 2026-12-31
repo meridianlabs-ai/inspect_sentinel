@@ -30,7 +30,7 @@ from ._inspect_client import Exchange
 from ._load import Budget, CallKey
 from ._record_log import Where
 from ._registration import RegisteredTask
-from ._review import Review
+from ._review import KEPT_RECEIPTS, Question, Receipt, Review
 from ._unreadable import Unread
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
 
@@ -1117,6 +1117,34 @@ class State(Protocol):
         """Drop what has expired and that no later call would drop: the refused attempts of samples whose requests have stopped coming. The handler calls it every minute while it serves."""
         ...
 
+    def keep_question(self, question: Question) -> None:
+        """Keep a question a sentinel asked a person, as open. It is kept until `close_question`, however long the person takes: an open question doesn't expire."""
+        ...
+
+    def open_question(self, id: str) -> Question | None:
+        """An open question, by its id, or None if none is kept. One that has its answer is open until its step stops waiting."""
+        ...
+
+    def open_questions(self, eval_id: str) -> list[Question]:
+        """The open questions of an eval's runs, in no order, those that have an answer included."""
+        ...
+
+    def close_question(self, id: str) -> Question | None:
+        """An open question, no longer kept, or None if none is kept."""
+        ...
+
+    def keep_receipt(self, id: str, receipt: Receipt) -> None:
+        """Keep the receipt of an answer, by its question's id. The latest `KEPT_RECEIPTS` are kept, and the oldest is dropped to make room."""
+        ...
+
+    def receipt(self, id: str) -> Receipt | None:
+        """The receipt of the answer to a question, or None if none is kept."""
+        ...
+
+    def forget_receipts(self, eval_id: str, sample_uuid: str) -> None:
+        """Drop the receipts of the answers to the questions of an eval's sample."""
+        ...
+
 
 class MemoryState:
     """State kept in this process, and lost when it stops."""
@@ -1159,6 +1187,8 @@ class MemoryState:
         self._tasks_kept = itertools.count(1)
         self._tokens = _Expiring[str](expiry)
         self._refused = RefusedSampleAttempts(expiry)
+        self._questions: dict[str, Question] = {}
+        self._receipts: OrderedDict[str, Receipt] = OrderedDict()
 
     @property
     def expiry(self) -> float:
@@ -1172,6 +1202,34 @@ class MemoryState:
 
     def sweep(self) -> None:
         self._refused.sweep()
+
+    def keep_question(self, question: Question) -> None:
+        self._questions[question.id] = question
+
+    def open_question(self, id: str) -> Question | None:
+        return self._questions.get(id)
+
+    def open_questions(self, eval_id: str) -> list[Question]:
+        return [q for q in self._questions.values() if q.eval_id == eval_id]
+
+    def close_question(self, id: str) -> Question | None:
+        return self._questions.pop(id, None)
+
+    def keep_receipt(self, id: str, receipt: Receipt) -> None:
+        self._receipts[id] = receipt
+        while len(self._receipts) > KEPT_RECEIPTS:
+            self._receipts.popitem(last=False)
+
+    def receipt(self, id: str) -> Receipt | None:
+        return self._receipts.get(id)
+
+    def forget_receipts(self, eval_id: str, sample_uuid: str) -> None:
+        for id in [
+            id
+            for id, receipt in self._receipts.items()
+            if (receipt.eval_id, receipt.sample_uuid) == (eval_id, sample_uuid)
+        ]:
+            del self._receipts[id]
 
     async def run(self, key: str) -> Run:
         run = self._runs.get(key)
