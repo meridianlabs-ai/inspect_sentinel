@@ -17,7 +17,6 @@ from typing import (
     TypeVar,
 )
 
-import anyio
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ModelUsage
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util import Store
@@ -301,9 +300,6 @@ class Attempt:
     reply_usage: ModelUsage | None = None
     """What the provider billed for the latest reply of the attempt the sidecar read, for the record log: kept as soon as it is read, so that one whose judging then failed or stopped still counts it."""
 
-    settled: anyio.Event = field(default_factory=anyio.Event)
-    """Set once the attempt is decided or not judged, for a `request_result` that waits."""
-
     stop_cause: Stopped | None = None
     """Why nobody waits for the attempt any longer, once that is the case. After it is set, judging that reaches a question asks nobody. An attempt that is waiting on a person when it is set is stopped with no decision."""
 
@@ -395,6 +391,11 @@ class Attempt:
             return self.stop_cause if ended else "terminated"
         return None
 
+    @property
+    def settled(self) -> bool:
+        """Whether nothing more is decided for the attempt: it is decided or not judged, or it was taken out of what `request_result` reports for its request (`Tried.forgotten`)."""
+        return self.state in ("decided", "not_judged") or self.tried.forgotten
+
     def is_try(self, other: Attempt) -> bool:
         """Whether `other` is this attempt, told by what names it and not by which object it is, so that a copy of an attempt is that attempt: its eval, its request, and its number among the request's attempts."""
         return (self.eval_id, self.request, self.tried.number) == (
@@ -407,12 +408,10 @@ class Attempt:
         """Mark the attempt decided. A decided attempt has no `reason`, so this clears one left by an earlier state, such as a provider failure that the attempt waited after."""
         self.state, self.outcome, self.message = "decided", outcome, message
         self.reason = None
-        self.settled.set()
 
     def not_judged(self, reason: NotJudged) -> None:
         """Mark the attempt as one that judging ended without a decision for."""
         self.state, self.reason = "not_judged", reason
-        self.settled.set()
 
     def judging_reply(self) -> None:
         """Forget the steps of an earlier reply to the attempt, as another is awaited or judged. A model call a person was asked about is sent to the provider again after a failure, and the new reply's steps take the place of the failed one's. In place, since the sample's totals read the list."""
@@ -1587,8 +1586,6 @@ class MemoryState:
         ]
         if not attempts:
             self._attempts.pop(key)
-        # an eval waiting on the attempt looks again, and finds it gone
-        attempt.settled.set()
 
     async def attempts(
         self, request: str, eval_id: str

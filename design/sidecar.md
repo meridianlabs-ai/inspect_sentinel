@@ -2565,7 +2565,7 @@ Partly built. What a run keeps is plain data, and what a later call needs is in 
 **What is still wrong:**
 
 - `State` hands out the objects it keeps, and the handler changes them in place. Nothing says when a change is complete, or that there was one.
-- Some of what it keeps can't leave the process: `Attempt` holds an event, and a request awaiting a reply and a paused call hold the objects of their run.
+- Some of what it keeps can't leave the process: a request awaiting a reply and a paused call hold the objects of their run. `Attempt` no longer holds an event: whether it is settled is read from its state, and a `request_result` that waits for it is woken by the process that settles it, and otherwise looks again every 50 ms, as it did.
 - The handler has places that are right only while the state answers from memory without yielding: it checks and then changes with nothing but the state awaited between, and it tells a try's end in `finally` blocks that can run while a call is being cancelled. A turn replaces both.
 - A question is waited for in the process that asked, so it is lost with that process.
 - A tool's result under review is known only to the judging that runs (`Handler._judging`). Nothing of it needs keeping until a judging stops at its question ("A question for a person" below).

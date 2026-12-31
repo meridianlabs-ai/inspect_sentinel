@@ -2731,6 +2731,36 @@ async def test_request_result_waits_for_a_reply_being_judged() -> None:
 
 
 @pytest.mark.anyio
+async def test_a_waiting_request_result_is_answered_as_soon_as_the_reply_is_decided(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # it would look again only after the wait it asked for
+    monkeypatch.setattr(_handler, "_RESULT_POLL", 60.0)
+    _gates[:] = [anyio.Event(), anyio.Event(), anyio.Event()]
+    handler = await holding(Handler(waits_to_be_told()))
+    results: list[dict[str, Any]] = []
+
+    async def ask() -> None:
+        await handler.request(_asked("x"))
+        await handler.reply(reply(_message("Oslo")))
+
+    async def wait_for_it() -> None:
+        results.append(await _request_result(handler, wait=30))
+
+    _gates[0].set()
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask)
+            await _gates[2].wait()
+            group.start_soon(wait_for_it)
+            await anyio.wait_all_tasks_blocked()
+            _gates[1].set()
+
+    (result,) = results
+    assert (result["state"], result["outcome"]) == ("decided", "proceed")
+
+
+@pytest.mark.anyio
 async def test_request_result_waits_no_longer_than_asked() -> None:
     _gates[:] = [anyio.Event(), anyio.Event(), anyio.Event()]
     handler = await holding(Handler(waits_to_be_told()))

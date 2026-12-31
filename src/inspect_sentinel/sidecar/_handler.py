@@ -701,6 +701,9 @@ class Handler:
         # the tool results being judged now, by run, conversation and digest,
         # so that a request holding one waits for the request judging it
         self._judging: dict[tuple[str, str, str], _ResultJudging] = {}
+        # each `request_result` that waits for an attempt to settle, by the
+        # attempt's eval, request and number; woken by this process only
+        self._result_waits: dict[tuple[str, str, int], set[anyio.Event]] = {}
         self._settings: dict[str, Any] = {
             # under the names `sentinel serve` gives them
             "stream_release": release,
@@ -1100,7 +1103,7 @@ class Handler:
             if attempt is not None and signed is not None:
                 # for the eval, which asks with `request_result`, and sends it again
                 attempt.not_judged("busy")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
                 await self._count_refused(signed.sample, attempt)
             else:
                 await self._close_unnamed(where, tried, unjudged="busy")
@@ -1141,7 +1144,7 @@ class Handler:
                     ended = True
                     await self._close_unnamed(where, tried, unjudged=_noted(tried, ex))
                     raise
-                if attempt.settled.is_set():
+                if attempt.settled:
                     # The call was closed while its request was judged (see below). It
                     # stays closed, whatever the judging raised.
                     logger.warning(
@@ -1151,7 +1154,7 @@ class Handler:
                     )
                     return _stopped_answer(attempt)
                 attempt.not_judged(_noted(attempt.tried, ex))
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
                 raise
             if attempt is None or signed is None:
                 ended = True
@@ -1168,7 +1171,7 @@ class Handler:
                 else:
                     tried.standing.request_passed = True
                 return answer
-            if attempt.settled.is_set():
+            if attempt.settled:
                 # The model call was closed while its request was judged, for example
                 # because the eval cancelled it. Closing a call cancels the judging only
                 # at its next wait, so judging that has nothing left to wait for runs to
@@ -1185,6 +1188,8 @@ class Handler:
                 await self._state.forget_attempt(
                     signed.request_id, signed.sample.eval_id, attempt
                 )
+                # an eval waiting on the attempt looks again, and finds it gone
+                self._wake_result_waits(attempt)
                 # its end is the one written here, as no eval's
                 attempt.end_logged = True
                 await self._close_unnamed(
@@ -1209,18 +1214,18 @@ class Handler:
                     operation.last_heard = time.time()
             elif answer is _UNDER_REVIEW:
                 attempt.not_judged("result_under_review")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             elif answer is _STREAM_INVALID:
                 attempt.tried.standing.unread = _STREAM_UNREAD
                 attempt.not_judged("unreadable")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             elif attempt.judged is not None and attempt.judged.replaced:
                 attempt.not_judged("replaced_attempt")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             else:
                 # otherwise a request is refused only when its run has ended
                 attempt.decide("terminate")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             return answer
 
         if attempt is None or signed is None:
@@ -1286,7 +1291,7 @@ class Handler:
         )
         call = held.call if held is not None and held.call else ("reply", reply.id)
         if attempt is not None:
-            if attempt.settled.is_set():
+            if attempt.settled:
                 # The model call was closed while the provider answered, for example
                 # because the eval cancelled it. A closed call stays closed: the sidecar
                 # doesn't judge the reply, keep it or pass it on.
@@ -1325,7 +1330,7 @@ class Handler:
                     ended = True
                     await close(unjudged=_noted(tried, ex))
                     raise
-                if attempt.settled.is_set():
+                if attempt.settled:
                     # The call was closed while its reply was judged (see below). It
                     # stays closed, whatever the judging raised.
                     logger.warning(
@@ -1349,7 +1354,7 @@ class Handler:
                     self._failed(operation, held, "cut_off", None)
                     raise
                 attempt.not_judged(_noted(attempt.tried, ex))
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
                 raise
             if attempt is None or held is None:
                 ended = True
@@ -1365,7 +1370,7 @@ class Handler:
                 else:
                     await close(outcome="reject")
                 return answer
-            if attempt.settled.is_set():
+            if attempt.settled:
                 # The model call was closed while its reply was judged, for example
                 # because the eval cancelled it. Closing a call cancels the judging only
                 # at its next wait, so judging that has nothing left to wait for runs to
@@ -1376,7 +1381,7 @@ class Handler:
             if not succeeded(reply.status):
                 if operation is None:
                     attempt.not_judged("provider_error")
-                    await self._log_settled(attempt)
+                    await self._tell_settled(attempt)
                 else:
                     self._failed(operation, held, "provider_error", reply)
             elif not isinstance(answer, Refuse):
@@ -1385,16 +1390,16 @@ class Handler:
                     # at, because the reply it passes on now may never reach the eval.
                     operation.reply = _judged_reply(reply, held.format, answer)
                 attempt.decide("proceed")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             elif held.exchange.replaced:
                 attempt.not_judged("replaced_attempt")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             elif held.exchange.ended:
                 attempt.decide("terminate")
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             else:
                 attempt.decide("reject", held.exchange.message)
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
             return answer
 
         # A reply is judged however many calls are being judged, since its provider has
@@ -1472,7 +1477,7 @@ class Handler:
             attempt = operation.attempt
             if (
                 operation.ended is None
-                and not attempt.settled.is_set()
+                and not attempt.settled
                 and attempt.state == "awaiting_reply"
                 and operation.current_try == failure.try_number
             ):
@@ -1487,7 +1492,7 @@ class Handler:
             ).standing.unread = unread
         if held is not None and held.attempt is None:
             await self._close_unnamed(held.where, held.tried, unjudged=reason)
-        if held is None or held.attempt is None or held.attempt.settled.is_set():
+        if held is None or held.attempt is None or held.attempt.settled:
             return
         operation = await self._operation_of(held.attempt)
         if operation is not None and reason == "cut_off":
@@ -1495,7 +1500,7 @@ class Handler:
             self._failed(operation, held, "cut_off", None)
             return
         held.attempt.not_judged(reason)
-        await self._log_settled(held.attempt)
+        await self._tell_settled(held.attempt)
         await self._finish(held.attempt)
 
     async def error_body(self, id: str, body: bytes) -> None:
@@ -1518,7 +1523,7 @@ class Handler:
         if (
             failure.reply is None
             or operation.ended is not None
-            or attempt.settled.is_set()
+            or attempt.settled
             or attempt.state != "awaiting_reply"
             or operation.current_try != failure.try_number
         ):
@@ -1572,7 +1577,7 @@ class Handler:
             Whether this cancellation closed the model call. It is False for a call that had already ended, a call no person was asked about, and a call the handler doesn't know. So False doesn't mean the call is still paused.
         """
         operation = await self._state.paused_call(eval_id, id)
-        if operation is None or operation.attempt.settled.is_set():
+        if operation is None or operation.attempt.settled:
             return False
         await self._stop(
             "cancelled", lambda _, attempt: attempt.is_try(operation.attempt)
@@ -1594,7 +1599,7 @@ class Handler:
         operation.tries += 1
         operation.last_heard = time.time()
         attempt = operation.attempt
-        if attempt.settled.is_set():
+        if attempt.settled:
             return _OVER
         held, answer = operation.held, operation.answer_on_resend
         if attempt.state != "awaiting_resend" or held is None or answer is None:
@@ -1780,11 +1785,7 @@ class Handler:
         # sidecar drops what it kept in order to continue the call. It keeps the call's
         # record and its reply, for the eval to read.
         operation = await self._operation_of(attempt)
-        if (
-            operation is None
-            or operation.ended is not None
-            or not attempt.settled.is_set()
-        ):
+        if operation is None or operation.ended is not None or not attempt.settled:
             return
         operation.ended = time.time()
         operation.held = operation.answer_on_resend = operation.with_provider = None
@@ -1853,7 +1854,7 @@ class Handler:
             if judging.attempt.is_try(attempt):
                 judging.scope.cancel()
         _settle_stopped(attempt)
-        await self._log_settled(attempt)
+        await self._tell_settled(attempt)
         await self._finish(attempt)
 
     async def reply_progress(self, id: str) -> None:
@@ -1929,19 +1930,19 @@ class Handler:
                     return await judge()
                 # stopped while it waited on a channel, with nothing decided
                 _settle_stopped(attempt)
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
                 return _stopped_answer(attempt)
             except anyio.get_cancelled_exc_class():
                 # The exchange's caller went away, and nothing waits for the
                 # judging. The try produced no result, as in `_abandoned`.
-                if not attempt.settled.is_set():
+                if not attempt.settled:
                     attempt.not_judged("cut_off")
-                    await self._log_settled(attempt)
+                    await self._tell_settled(attempt)
                 raise
             finally:
                 self._judgings_in_progress.discard(judging)
                 attempt.judgings -= 1
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
                 _JUDGING.reset(current)
 
         async def run() -> None:
@@ -1993,13 +1994,13 @@ class Handler:
                         await self._abandoned(judging)
                     else:
                         _settle_stopped(attempt)
-                        await self._log_settled(attempt)
+                        await self._tell_settled(attempt)
                     judging.answer = _stopped_answer(attempt)
                 await self._finish(attempt)
             finally:
                 self._judgings_in_progress.discard(judging)
                 attempt.judgings -= 1
-                await self._log_settled(attempt)
+                await self._tell_settled(attempt)
                 judging.answerable.set()
 
         self._judgings_in_progress.add(judging)
@@ -2067,14 +2068,14 @@ class Handler:
         # were left at `judging`, every later try would be answered "pending review" for
         # ever.
         attempt = judging.attempt
-        if attempt.settled.is_set():
+        if attempt.settled:
             return
         operation = await self._operation_of(attempt)
         if operation is not None and judging.held is not None:
             self._failed(operation, judging.held, "cut_off", None)
         else:
             attempt.not_judged("cut_off")
-            await self._log_settled(attempt)
+            await self._tell_settled(attempt)
 
     async def _superseded(self, judging: _Judging) -> bool:
         # Whether a try of the model call that began after this one has been decided,
@@ -2139,6 +2140,8 @@ class Handler:
         judging.attempt.tried.forgotten = True
         judging.attempt.tried.detail = None
         await self._state.forget_attempt(request_id, eval_id, judging.attempt)
+        # an eval waiting on the attempt looks again, and finds it gone
+        self._wake_result_waits(judging.attempt)
 
     def _log_discarded(
         self, where: Where, judging: _Judging, into: Attempt | None, paused: bool
@@ -2146,7 +2149,7 @@ class Handler:
         # the end of a try that joined another's call, in the record log
         if self._entries is None:
             return
-        if judging.attempt.settled.is_set():
+        if judging.attempt.settled:
             self._log_unjudged_steps(where, judging.attempt.tried)
         counted = (
             into is not None
@@ -2173,7 +2176,7 @@ class Handler:
             return None
         if first.binding != judging.binding:
             return _OTHER_REQUEST
-        if first.attempt.settled.is_set():
+        if first.attempt.settled:
             return _OVER
         return PENDING
 
@@ -2359,10 +2362,20 @@ class Handler:
                 continue
             if left <= 0 or latest.state != "judging":
                 break
-            # woken at once by a decision, and looking again now and then,
-            # as a retry of the request may have begun another attempt
-            with anyio.move_on_after(min(left, _RESULT_POLL)):
-                await latest.settled.wait()
+            # Woken at once by a decision this process makes, and looking
+            # again now and then: a retry of the request may have begun
+            # another attempt, and nothing here wakes for a decision made
+            # elsewhere.
+            key, settled = _try_key(latest), anyio.Event()
+            waits = self._result_waits.setdefault(key, set())
+            waits.add(settled)
+            try:
+                with anyio.move_on_after(min(left, _RESULT_POLL)):
+                    await settled.wait()
+            finally:
+                waits.discard(settled)
+                if not waits and self._result_waits.get(key) is waits:
+                    del self._result_waits[key]
         each: list[Attempted] = []
         usage: dict[ModelUsed, ModelUsage] = {}
         for number, attempt in enumerate(attempts, 1):
@@ -2450,7 +2463,7 @@ class Handler:
             # The call waits for a resend because the provider failed it. Return the
             # provider's latest error.
             return _served_error(failure)
-        if not attempt.settled.is_set():
+        if not attempt.settled:
             return _NOT_ENDED
         reply = operation.reply
         if attempt.state != "decided" or attempt.outcome != "proceed" or reply is None:
@@ -2667,7 +2680,7 @@ class Handler:
                 judging.scope.cancel()
         for operation in await self._state.paused_calls():
             attempt = operation.attempt
-            if attempt.settled.is_set() or not stops(operation.sample, attempt):
+            if attempt.settled or not stops(operation.sample, attempt):
                 continue
             if attempt.stop_cause is None:
                 attempt.stop_cause = cause
@@ -2683,7 +2696,7 @@ class Handler:
                     stop_cause,
                 )
             _settle_stopped(attempt)
-            await self._log_settled(attempt)
+            await self._tell_settled(attempt)
             await self._finish(attempt)
 
     async def records(self, id: str) -> list[Record] | None:
@@ -3787,7 +3800,7 @@ class Handler:
                 else:
                     # a call no eval follows, for its end in the record log
                     held.tried.judging_time += ended - started
-        if held.attempt is None or not held.attempt.settled.is_set():
+        if held.attempt is None or not held.attempt.settled:
             # judging that had nothing left to wait for runs to its end after
             # its attempt was stopped, and the step stays one it didn't judge
             outcome.judged = True
@@ -4156,6 +4169,18 @@ class Handler:
             ),
         )
 
+    async def _tell_settled(self, attempt: Attempt) -> None:
+        # Called wherever an attempt is decided or not judged, and as each
+        # judging of it ends.
+        if attempt.settled:
+            self._wake_result_waits(attempt)
+        await self._log_settled(attempt)
+
+    def _wake_result_waits(self, attempt: Attempt) -> None:
+        # each `request_result` waiting on the attempt looks again
+        for settled in self._result_waits.pop(_try_key(attempt), ()):
+            settled.set()
+
     async def _log_settled(self, attempt: Attempt) -> None:
         # An eval's attempt has ended: the steps it didn't judge, each step it
         # judged having been written as it was, and how it ended. Written
@@ -4168,7 +4193,7 @@ class Handler:
         if (
             not attempt.end_wanted
             or attempt.end_logged
-            or not attempt.settled.is_set()
+            or not attempt.settled
             or attempt.judgings
         ):
             return
@@ -4418,6 +4443,11 @@ def _header_run_key(headers: Mapping[str, str], header: str | None) -> str | Non
     return f"header:{name}"
 
 
+def _try_key(attempt: Attempt) -> tuple[str, str, int]:
+    # what names an attempt, whichever object holds it (`Attempt.is_try`)
+    return attempt.eval_id, attempt.request, attempt.tried.number
+
+
 def _run_key(named: bool, key: str) -> str:
     # Runs an eval names and runs it doesn't are kept apart. A run no eval
     # names is keyed by how its conversation opens, which anyone who knows the
@@ -4573,7 +4603,7 @@ def _settle_stopped(attempt: Attempt) -> None:
     # Settle an attempt that nothing is waiting for any more. It is settled once, with
     # nothing decided for it. If its run ended, it is reported as a request of an ended
     # run is.
-    if attempt.stop_cause is None or attempt.settled.is_set():
+    if attempt.stop_cause is None or attempt.settled:
         return
     if attempt.stop_cause in ("replaced_attempt", "cancelled", "expired"):
         attempt.not_judged(attempt.stop_cause)
