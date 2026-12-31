@@ -860,6 +860,28 @@ def _check_parts(entries: list[object]) -> None:
                     code="would_misread",
                     detail=known(kind),
                 )
+            if not result and not _own_text(cast("dict[str, Any]", part)):
+                raise UnreadableError(
+                    f"The request has a message with {'an' if kind == 'output_text' else 'a'} {kind!r} part that this sentinel server would read differently from the model.",
+                    code="would_misread",
+                    detail=known(kind),
+                )
+
+
+def _own_text(part: dict[str, Any]) -> bool:
+    # whether a part a model wrote would be read for its own field.
+    # inspect_ai's Responses reader reads either kind for its `text` if it has
+    # one, and for its `refusal` otherwise, as a string whatever it is. So a
+    # refusal with a `text` is read for the `text`, and an output text without
+    # one for a `refusal`, while a provider that took the part would send the
+    # model the field of the part's own kind.
+    match part.get("type"):
+        case "refusal":
+            return "text" not in part and isinstance(part.get("refusal"), str)
+        case "output_text":
+            return isinstance(part.get("text"), str)
+        case _:
+            return True
 
 
 def _whole(part: dict[str, Any]) -> bool:
