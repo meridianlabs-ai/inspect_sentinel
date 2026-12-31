@@ -184,6 +184,7 @@ from ._state import (
     Tried,
     condense_input,
     keep_made,
+    made_from,
     reached,
     resolve_input,
     resolve_sent,
@@ -3304,7 +3305,7 @@ class Handler:
             # it was made in, which a request whose opening changed is not of.
             owner = run.conversations.get(run.given_ids.get(call.id, ""))
             made_in = owner if owner is not None else conversation
-            sent = made_in.made.get(call.id)
+            sent = made_from(made_in, call.id)
             # a call this sidecar did not hand out has only the id its
             # reading of the request gave it
             message_id = sent.message_id if sent is not None else assistant.id
@@ -3550,23 +3551,20 @@ class Handler:
         if not held.named:
             run.answered.add(held.mark)
         if message is not None:
-            # one kept input serves every call of the turn
-            refs = (
-                condense_input(conversation, held.input) if message.tool_calls else None
-            )
-            made: dict[str, Made] = {}
-            for call in message.tool_calls or []:
+            calls = [call.id for call in message.tool_calls or []]
+            conversation.calls.update(calls)
+            made: Made | None = None
+            if calls:
                 assert message.id is not None
-                assert refs is not None
-                conversation.calls.add(call.id)
-                made[call.id] = Made(
-                    refs,
+                # kept once, for every call of the turn
+                made = Made(
+                    condense_input(conversation, held.input),
                     held.offered.tools,
                     held.offered.tool_choice,
                     message.id,
                     produced if produced is not None else message,
                 )
-            keep_made(conversation, made, MADE_KEPT)
+            keep_made(conversation, calls, made, MADE_KEPT)
         return Pass()
 
     async def _edit(

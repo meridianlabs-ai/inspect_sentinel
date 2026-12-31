@@ -118,7 +118,8 @@ def _reply_ids(conversation: Conversation) -> dict[str, str | None]:
     replies: dict[str, str | None] = {}
     made = [
         (id, handed.message_id)
-        for handed_id, handed in conversation.made.items()
+        for handed_id, turn in conversation.made.items()
+        for handed in (conversation.turns[turn],)
         for id in (handed_id, *(call.id for call in handed.message.tool_calls or []))
     ]
     rejected = [

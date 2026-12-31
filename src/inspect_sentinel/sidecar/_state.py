@@ -519,24 +519,39 @@ def _same(a: ChatMessage, b: ChatMessage) -> bool:
     return a.model_dump_json() == b.model_dump_json()
 
 
-def keep_made(conversation: Conversation, made: Mapping[str, Made], kept: int) -> None:
-    """Keep what each of a turn's tool calls was made from, drop the oldest calls past `kept`, and let go of pool messages that neither a kept call nor the history names.
+def keep_made(
+    conversation: Conversation, calls: Sequence[str], made: Made | None, kept: int
+) -> None:
+    """Keep what a turn's tool calls were made from, once for the turn, drop the oldest calls past `kept`, and let go of pool messages that neither a kept call nor the history names.
 
-    A call whose id the conversation already holds replaces the earlier call's entry, as when a model uses the same call id every turn. That counts as a dropped call, as eviction does, so the pool is still checked, and the new entry takes its place as the latest, so it isn't the next to be dropped.
+    A call whose id the conversation already holds comes to name this turn, as when a model uses the same call id every turn. That counts as a dropped call, as eviction does, so the pool is still checked, and the call takes its place as the latest. A turn that no kept call names any more is let go.
 
     Args:
         conversation: The conversation.
-        made: What each call of the turn was made from, by call id.
+        calls: The id of each tool call of the turn.
+        made: What the turn's calls were made from, or None for a turn with none.
         kept: How many calls to keep, `MADE_KEPT`.
     """
-    for call, entry in made.items():
-        if conversation.made.pop(call, None) is not None:
-            conversation.calls_dropped += 1
-        conversation.made[call] = entry
+    if made is not None and calls:
+        conversation.turns_made += 1
+        conversation.turns[conversation.turns_made] = made
+        for call in calls:
+            if conversation.made.pop(call, None) is not None:
+                conversation.calls_dropped += 1
+            conversation.made[call] = conversation.turns_made
     while len(conversation.made) > kept:
         del conversation.made[next(iter(conversation.made))]
         conversation.calls_dropped += 1
+    named = set(conversation.made.values())
+    for turn in [turn for turn in conversation.turns if turn not in named]:
+        del conversation.turns[turn]
     _trim_pool(conversation, kept)
+
+
+def made_from(conversation: Conversation, call: str) -> Made | None:
+    """What a tool call the client was handed was made from, by the call's id, or None for a call the conversation keeps nothing for."""
+    turn = conversation.made.get(call)
+    return conversation.turns[turn] if turn is not None else None
 
 
 def _trim_pool(conversation: Conversation, kept: int) -> None:
@@ -556,15 +571,11 @@ def _trim_pool(conversation: Conversation, kept: int) -> None:
     grown = len(conversation.pool) > 2 * max(conversation.pool_checked, POOL_CHECK_MIN)
     if not grown and conversation.calls_dropped < max(1, kept // 8):
         return
-    # calls of one turn share one list of refs, read once
-    shared = {
-        id(made.input_refs): made.input_refs for made in conversation.made.values()
-    }
     used = sorted(
         {
             position
-            for refs in shared.values()
-            for start, end in refs
+            for made in conversation.turns.values()
+            for start, end in made.input_refs
             for position in range(start, end)
         }.union(conversation.sent)
     )
@@ -575,19 +586,15 @@ def _trim_pool(conversation: Conversation, kept: int) -> None:
         for position, message in enumerate(conversation.pool):
             if message.id is not None:
                 conversation.pool_ids.setdefault(message.id, []).append(position)
-        # calls of one turn share their refs, and go on sharing them
-        renumbered: dict[int, list[tuple[int, int]]] = {}
-        for call, made in list(conversation.made.items()):
-            refs = renumbered.get(id(made.input_refs))
-            if refs is None:
-                refs = renumbered[id(made.input_refs)] = _ranges(
-                    [
-                        moved[position]
-                        for start, end in made.input_refs
-                        for position in range(start, end)
-                    ]
-                )
-            conversation.made[call] = replace(made, input_refs=refs)
+        for turn, made in list(conversation.turns.items()):
+            refs = _ranges(
+                [
+                    moved[position]
+                    for start, end in made.input_refs
+                    for position in range(start, end)
+                ]
+            )
+            conversation.turns[turn] = replace(made, input_refs=refs)
         conversation.sent = [moved[position] for position in conversation.sent]
     conversation.pool_checked = len(conversation.pool)
     conversation.calls_dropped = 0
@@ -595,17 +602,17 @@ def _trim_pool(conversation: Conversation, kept: int) -> None:
 
 @dataclass(frozen=True)
 class Made:
-    """What the model was sent for the generate that made a tool call."""
+    """What the model was sent for the generate that made a turn's tool calls. Kept once for the turn, which each of its calls names."""
 
     input_refs: list[tuple[int, int]]
-    """What the model was sent, as ranges of positions in `Conversation.pool` (`condense_input`). The call's result step is given it as its `input`."""
+    """What the model was sent, as ranges of positions in `Conversation.pool` (`condense_input`). The result step of each of the turn's calls is given it as its `input`."""
     tools: list[ToolInfo]
     tool_choice: ToolChoice
     message_id: str
-    """The id the reply holding the call was given, so the call's two steps share it."""
+    """The id the reply holding the calls was given, so a call's two steps share it."""
 
     message: ChatMessageAssistant
-    """The reply holding the call as the model returned it, before any edit: the call's two steps share it."""
+    """The reply holding the calls as the model returned it, before any edit: a call's two steps share it."""
 
 
 @dataclass(frozen=True)
@@ -638,8 +645,14 @@ class Conversation:
     calls: set[str] = field(default_factory=set[str])
     """The id of every tool call the model made in the conversation. A call is known by its id within its conversation, so these tell a call of its own from another conversation's with the same id."""
 
-    made: dict[str, Made] = field(default_factory=dict[str, Made])
-    """For the latest tool calls the client was handed, by call id, what the model was sent for the generate that made each, as refs into `pool`. The oldest are dropped past `MADE_KEPT`, and `keep_made` then lets go of messages that neither a kept call nor the history names."""
+    made: dict[str, int] = field(default_factory=dict[str, int])
+    """For the latest tool calls the client was handed, by call id, the turn that made each, by its number in `turns` (`made_from`). The oldest are dropped past `MADE_KEPT`, and `keep_made` then lets go of messages that neither a kept call nor the history names."""
+
+    turns: dict[int, Made] = field(default_factory=dict[int, Made])
+    """For each turn a kept call names, what the model was sent for the generate that made its calls, as refs into `pool`: kept once, however many calls the turn made. A turn is numbered from 1 as it is kept, and let go once no kept call names it."""
+
+    turns_made: int = 0
+    """How many turns have been kept in `turns`, which the next is numbered after."""
 
     pool: list[ChatMessage] = field(default_factory=list[ChatMessage])
     """Each message the conversation keeps, once, in the order first kept: what `sent` and `Made.input_refs` name. It holds what the conversation's requests sent the model, and for a request that made tool calls, each message as that request sent it. A message a later request sends again shares its entry, as in inspect_ai's message pool, and one that neither a kept call nor the history names any more is dropped (`keep_made`)."""

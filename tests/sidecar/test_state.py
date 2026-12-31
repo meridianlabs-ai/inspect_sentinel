@@ -515,8 +515,15 @@ def _json(messages: Sequence[ChatMessage]) -> list[str]:
     return [message.model_dump_json() for message in messages]
 
 
+def _from(conversation: _state.Conversation, call: str) -> _state.Made:
+    # what a kept call was made from
+    made = _state.made_from(conversation, call)
+    assert made is not None
+    return made
+
+
 def _made(refs: list[tuple[int, int]], turn: int) -> _state.Made:
-    # what a call of the given turn was made from
+    # what the calls of the given turn were made from
     return _state.Made(
         refs, [], "auto", f"m{turn}", ChatMessageAssistant(id=f"m{turn}", content="")
     )
@@ -630,12 +637,12 @@ def test_messages_no_kept_call_names_are_let_go_once_the_pool_has_doubled(
             for n in range(50)
         ]
         made = _made(_state.condense_input(conversation, request), turn)
-        _state.keep_made(conversation, {"call_0": made}, 1000)
+        _state.keep_made(conversation, ["call_0"], made, 1000)
 
     # one request is in use, and the pool is checked once it holds more than
     # twice what it held at the last check
     assert len(conversation.pool) <= 3 * 50
-    given = _state.resolve_input(conversation, conversation.made["call_0"].input_refs)
+    given = _state.resolve_input(conversation, _from(conversation, "call_0").input_refs)
     assert _json(given) == _json(request)
 
 
@@ -659,12 +666,12 @@ def test_the_history_is_kept_whole_when_the_pool_lets_messages_go(
             ),
         ]
         made = _made(_state.condense_input(conversation, request), turn)
-        _state.keep_made(conversation, {"call_0": made}, 1000)
+        _state.keep_made(conversation, ["call_0"], made, 1000)
 
     # the searches of earlier requests were let go, and nothing of the history
     assert len(conversation.pool) <= 3 * 50 + len(said)
     assert _json(_state.resolve_sent(conversation)) == _json(said)
-    given = _state.resolve_input(conversation, conversation.made["call_0"].input_refs)
+    given = _state.resolve_input(conversation, _from(conversation, "call_0").input_refs)
     assert _json(given) == _json(request)
 
 
@@ -678,18 +685,20 @@ def test_kept_calls_get_their_requests_back_when_the_pool_is_trimmed() -> None:
         searched = ChatMessageUser(id=f"search-{turn}", content="Searched.")
         request = [searched, *_read_again([system]), *_read_again([system])]
         refs = _state.condense_input(conversation, request)
-        calls = {f"c{turn}a": _made(refs, turn), f"c{turn}b": _made(refs, turn)}
+        calls = [f"c{turn}a", f"c{turn}b"]
         requests |= dict.fromkeys(calls, request)
-        _state.keep_made(conversation, calls, 4)
+        _state.keep_made(conversation, calls, _made(refs, turn), 4)
 
     assert list(conversation.made) == ["c38a", "c38b", "c39a", "c39b"]
-    for call, made in conversation.made.items():
-        given = _state.resolve_input(conversation, made.input_refs)
+    for call in conversation.made:
+        given = _state.resolve_input(conversation, _from(conversation, call).input_refs)
         assert _json(given) == _json(requests[call])
     # the system message once, and each kept turn's search
     assert len(conversation.pool) == 3
-    # the calls of a turn go on sharing one list of refs
-    assert conversation.made["c39a"].input_refs is conversation.made["c39b"].input_refs
+    # what the calls of a turn were made from is kept once for the turn, and
+    # a turn none of whose calls is kept is let go
+    assert conversation.made["c39a"] == conversation.made["c39b"]
+    assert len(conversation.turns) == 2
 
 
 def test_a_message_older_than_the_latest_under_its_id_is_kept_again(
@@ -722,13 +731,13 @@ def test_large_messages_no_kept_call_names_are_let_go_once_the_calls_turn_over()
         call = f"c{turn}"
         requests[call] = [ran]
         made = _made(_state.condense_input(conversation, [ran]), turn)
-        _state.keep_made(conversation, {call: made}, 3)
+        _state.keep_made(conversation, [call], made, 3)
 
     # at most the three kept calls' logs, and those of the calls made since
     # the last check
     assert len(conversation.pool) <= 2 * 3
-    for call, made in conversation.made.items():
-        given = _state.resolve_input(conversation, made.input_refs)
+    for call in conversation.made:
+        given = _state.resolve_input(conversation, _from(conversation, call).input_refs)
         assert _json(given) == _json(requests[call])
 
 
@@ -742,12 +751,12 @@ def test_a_call_id_used_again_counts_as_a_dropped_call() -> None:
     for turn in range(100):
         requests.append([ChatMessageUser(id=f"logs-{turn}", content=logs)])
         made = _made(_state.condense_input(conversation, requests[-1]), turn)
-        _state.keep_made(conversation, {"call_0": made}, 3)
+        _state.keep_made(conversation, ["call_0"], made, 3)
 
     assert len(conversation.made) == 1
     # the kept call's request, and those made since the last check
     assert len(conversation.pool) <= 3
-    given = _state.resolve_input(conversation, conversation.made["call_0"].input_refs)
+    given = _state.resolve_input(conversation, _from(conversation, "call_0").input_refs)
     assert _json(given) == _json(requests[-1])
 
 
@@ -758,10 +767,10 @@ def test_a_call_id_used_again_is_kept_as_the_latest() -> None:
     for turn, call in enumerate(["a", "b", "a", "c"]):
         request: list[ChatMessage] = [ChatMessageUser(id=f"u{turn}", content="Go.")]
         made = _made(_state.condense_input(conversation, request), turn)
-        _state.keep_made(conversation, {call: made}, 2)
+        _state.keep_made(conversation, [call], made, 2)
 
     assert list(conversation.made) == ["a", "c"]
-    assert conversation.made["a"].message_id == "m2"
+    assert _from(conversation, "a").message_id == "m2"
 
 
 @pytest.mark.anyio
