@@ -1,6 +1,17 @@
-from pydantic import TypeAdapter
+import dataclasses
+from collections.abc import Mapping
+from typing import Any, get_type_hints
 
-from ._state import Conversation
+from inspect_ai.model import ModelUsage
+from inspect_ai.scorer import Target
+from pydantic import TypeAdapter
+from pydantic_core import from_json, to_json
+
+from .._context import EvalContext
+from ._host import ModelUsed
+from ._review import Review
+from ._state import Conversation, Run, Tried
+from ._ui_ended import CallDetail
 
 _CONVERSATION = TypeAdapter(Conversation)
 
@@ -13,3 +24,99 @@ def write_conversation(conversation: Conversation) -> bytes:
 def read_conversation(written: bytes) -> Conversation:
     """The conversation that `write_conversation` wrote: equal to the one written, and written again as the same JSON."""
     return _CONVERSATION.validate_json(written)
+
+
+def write_run(run: Run) -> bytes:
+    """A run as the JSON it is saved as, which `read_run` reads back: all it keeps but its conversations, which `write_conversation` writes one by one, and its sentinel's store. Two things kept on a try are not written: what the health UI keeps of its call's steps, and the function a question's record calls as its wait ends."""
+    return to_json(
+        {
+            **_written(run, _RUN),
+            "requests": {
+                request: [_written_try(tried) for tried in tries]
+                for request, tries in run.requests.items()
+            },
+            "eval": None if run.eval is None else _written_eval(run.eval),
+        }
+    )
+
+
+def read_run(written: bytes) -> Run:
+    """The run that `write_run` wrote, with no conversation and an empty store, which are kept apart from it. Its other fields are equal to those written, and it is written again as the same JSON."""
+    kept: dict[str, Any] = from_json(written)
+    return Run(
+        **_read(kept, _RUN),
+        requests={
+            request: [_read_try(tried) for tried in tries]
+            for request, tries in kept["requests"].items()
+        },
+        eval=None if kept["eval"] is None else _read_eval(kept["eval"]),
+    )
+
+
+def _adapters(kind: type, *apart: str) -> dict[str, TypeAdapter[Any]]:
+    # how each field of a dataclass is written, by its type, but for those
+    # written apart
+    hints = get_type_hints(
+        kind, localns={"CallDetail": CallDetail}, include_extras=True
+    )
+    return {
+        field.name: TypeAdapter(hints[field.name])
+        for field in dataclasses.fields(kind)
+        if field.name not in apart
+    }
+
+
+def _written(kept: object, adapters: Mapping[str, TypeAdapter[Any]]) -> dict[str, Any]:
+    return {
+        name: adapter.dump_python(getattr(kept, name), mode="json")
+        for name, adapter in adapters.items()
+    }
+
+
+def _read(
+    written: Mapping[str, Any], adapters: Mapping[str, TypeAdapter[Any]]
+) -> dict[str, Any]:
+    return {
+        name: adapter.validate_python(written[name])
+        for name, adapter in adapters.items()
+    }
+
+
+_RUN = _adapters(Run, "store", "conversations", "requests", "eval")
+_TRIED = _adapters(Tried, "detail", "judging_usage", "reviews")
+_REVIEW = _adapters(Review, "on_resolved")
+_EVAL = _adapters(EvalContext, "target")
+# JSON has no keys but strings, so what each model was billed is written as
+# pairs, in the order kept
+_BILLED = TypeAdapter(list[tuple[ModelUsed, ModelUsage]])
+
+
+def _written_try(tried: Tried) -> dict[str, Any]:
+    billed = list(tried.judging_usage.items())
+    return {
+        **_written(tried, _TRIED),
+        "judging_usage": _BILLED.dump_python(billed, mode="json"),
+        "reviews": [_written(review, _REVIEW) for review in tried.reviews],
+    }
+
+
+def _read_try(written: Mapping[str, Any]) -> Tried:
+    billed = _BILLED.validate_python(written["judging_usage"])
+    return Tried(
+        **_read(written, _TRIED),
+        judging_usage=dict(billed),
+        reviews=[Review(**_read(review, _REVIEW)) for review in written["reviews"]],
+    )
+
+
+def _written_eval(eval: EvalContext) -> dict[str, Any]:
+    # a target is a sequence of strings of a class of its own
+    target = None if eval.target is None else list(eval.target)
+    return {**_written(eval, _EVAL), "target": target}
+
+
+def _read_eval(written: Mapping[str, Any]) -> EvalContext:
+    target = written["target"]
+    return EvalContext(
+        **_read(written, _EVAL), target=None if target is None else Target(target)
+    )
