@@ -1544,6 +1544,10 @@
             "title": "Human Review",
             "type": "integer"
           },
+          "awaiting_turn": {
+            "title": "Awaiting Turn",
+            "type": "integer"
+          },
           "max_agent_calls": {
             "title": "Max Agent Calls",
             "type": "integer"
@@ -1553,6 +1557,7 @@
           "judging",
           "running",
           "human_review",
+          "awaiting_turn",
           "max_agent_calls"
         ],
         "title": "InFlightResponse",

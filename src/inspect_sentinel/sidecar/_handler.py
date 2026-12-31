@@ -931,6 +931,7 @@ class Handler:
             judging=self._judged_now.taken(),
             awaiting_reply=await self._state.held_count(),
             awaiting_review=self._judged_now.waiting_for_person(),
+            awaiting_turn=self._judged_now.waiting_for_turn(),
             max_agent_calls=self._judged_now.limit,
         )
 

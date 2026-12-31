@@ -191,7 +191,9 @@ CONFIGURATION = ConfigurationResponse(
     ],
 )
 
-IN_FLIGHT = InFlightResponse(judging=14, running=3, human_review=1, max_agent_calls=60)
+IN_FLIGHT = InFlightResponse(
+    judging=14, running=3, human_review=1, awaiting_turn=2, max_agent_calls=60
+)
 CALLS = CallsResponse(
     window="1h",
     bucket_seconds=60,
@@ -596,7 +598,7 @@ def test_read_status_carries_the_notice() -> None:
 
 # --- the calls in flight ---
 
-_NONE = {"judging": 0, "running": 0, "human_review": 0}
+_NONE = {"judging": 0, "running": 0, "human_review": 0, "awaiting_turn": 0}
 
 
 async def _counts(handler: Handler) -> dict[str, int]:
@@ -706,10 +708,12 @@ async def test_in_flight_counts_calls_as_they_are_judged_and_then_sent_on() -> N
 
 
 @pytest.mark.anyio
-async def test_in_flight_counts_the_try_judged_and_each_try_while_sent_on() -> None:
+async def test_in_flight_counts_the_try_judged_those_waiting_their_turn_and_each_sent_on() -> (
+    None
+):
     # tries of one call sent at once are of one run, so one is judged, which
-    # the limit counts, while the rest wait their turn and take no place;
-    # each try sent on awaits its own reply
+    # the limit counts, while the rest wait their turn, take no place, and
+    # are counted apart, each of them; each try sent on awaits its own reply
     gate = Gate()
     handler = Handler(waits_at_requests(gate))
     tries = 4
@@ -721,8 +725,13 @@ async def test_in_flight_counts_the_try_judged_and_each_try_while_sent_on() -> N
                     handler.request, replace(_asking("a"), id=f"a-{number}")
                 )
             await gate.holds(1)
-            await anyio.wait_all_tasks_blocked()
-            assert await _counts(handler) == _NONE | {"judging": 1}
+            # the rest reach the line in their own time
+            while (await _counts(handler))["awaiting_turn"] < tries - 1:
+                await anyio.sleep(0.01)
+            assert await _counts(handler) == _NONE | {
+                "judging": 1,
+                "awaiting_turn": tries - 1,
+            }
             gate.open.set()
 
     assert await _counts(handler) == _NONE | {"running": tries}
@@ -873,6 +882,7 @@ async def test_the_in_flight_route_answers_counts_and_nothing_else() -> None:
                 "judging": 1,
                 "running": 0,
                 "human_review": 0,
+                "awaiting_turn": 0,
                 "max_agent_calls": 3,
             }
 

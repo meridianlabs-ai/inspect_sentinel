@@ -123,6 +123,7 @@ async def read_in_flight(handler: Handler) -> InFlightResponse:
         judging=counted.judging,
         running=counted.awaiting_reply,
         human_review=counted.awaiting_review,
+        awaiting_turn=counted.awaiting_turn,
         max_agent_calls=counted.max_agent_calls,
     )
 

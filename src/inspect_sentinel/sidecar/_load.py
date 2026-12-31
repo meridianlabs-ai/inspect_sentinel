@@ -312,6 +312,9 @@ class InFlight:
     awaiting_review: int
     """The calls whose judging is waiting for a person: at a question put to an eval, or at a `human()` channel."""
 
+    awaiting_turn: int
+    """The tries whose request or reply waits to be judged until another call of its run has been: a run's calls are judged one at a time. Each try counts, and none takes a place in `judging` while it waits."""
+
     max_agent_calls: int
     """How many calls are judged at once, which `judging` is measured against. At least 1: there is no unlimited."""
 
@@ -348,6 +351,10 @@ class JudgedNow:
     def taken(self) -> int:
         """How many places the calls being judged take now, which `limit` is measured against: one for each call, or more for a call sent more than `TRIES_SHARING_A_PLACE` times at once. A judging waiting for a person takes none. More than `limit` while replies, which are always judged, take places past it."""
         return _taken(self._tries())
+
+    def waiting_for_turn(self) -> int:
+        """How many tries wait for their run's turn now, which another call of the run has. Each try counts, and none takes a place meanwhile."""
+        return sum(budget.in_line for budget in self._judgings)
 
     def waiting_for_person(self) -> int:
         """How many calls have a judging that is waiting for a person now."""

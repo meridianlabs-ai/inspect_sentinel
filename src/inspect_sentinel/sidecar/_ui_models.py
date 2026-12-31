@@ -36,6 +36,9 @@ class InFlightResponse(BaseModel):
     human_review: int
     """Calls whose judging waits for a person's answer."""
 
+    awaiting_turn: int
+    """Tries that wait to be judged until another call of the same sample or session has been: a run's calls are judged one at a time. Each try counts, as in `running`, and none takes a place in `judging` while it waits."""
+
     max_agent_calls: int
     """How many calls are judged at once, which `judging` is measured against. Always a number, at least 1: the limit can't be turned off."""
 
