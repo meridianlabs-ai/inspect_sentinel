@@ -2179,7 +2179,9 @@ class Handler:
         if judging.attempt.settled.is_set():
             self._log_unjudged_steps(where, judging.attempt.tried)
         counted = (
-            into is not None and into is not judging.attempt and not into.end_logged
+            into is not None
+            and not into.is_try(judging.attempt)
+            and not into.end_logged
         )
         billed = None if counted else judging.attempt.judging_usage
         spent = judging.attempt.judging_time if paused and not counted else None
@@ -2195,7 +2197,7 @@ class Handler:
         # try gets: "pending review", or a refusal because the request differs or
         # because the call has ended. None if no other try holds the operation.
         first = self._operations.get((judging.sample.eval_id, judging.request_id))
-        if first is None or first.attempt is judging.attempt:
+        if first is None or first.attempt.is_try(judging.attempt):
             return None
         if first.binding != judging.binding:
             return _OTHER_REQUEST
@@ -3868,7 +3870,7 @@ class Handler:
             choices: Sequence[str],
         ) -> HumanAnswer:
             judging = _JUDGING.get()
-            assert judging is not None and judging.attempt is attempt
+            assert judging is not None and judging.attempt.is_try(attempt)
             # Keep what the try has judged so far, for `request_result`, in case its
             # judging is stopped here. The decisions on the earlier steps stay.
             attempt.judged = held.exchange
