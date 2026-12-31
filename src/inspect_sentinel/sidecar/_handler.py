@@ -355,8 +355,8 @@ _ENDED = "This call was not run, because a sentinel stopped the agent."
 class Attempted:
     """What one attempt at a request an eval names left for `request_result`."""
 
-    records: list[Record]
-    """What was recorded during the attempt, in order."""
+    records: list[dict[str, Any]]
+    """What was recorded during the attempt, in order, each as an eval is sent it (`record_json`), under the model's own ids for its calls."""
     reviews: list[tuple[int, Review]]
     """The record of each question a sentinel asked a person during the attempt, in order. Each comes with the number of the try that asked it, counted from 1."""
     issued: Mapping[str, str]
@@ -379,8 +379,8 @@ class RequestResult:
     """The provider's latest failed exchange, for a model call a person was asked about that is waiting for a resend because of that failure."""
 
     @property
-    def records(self) -> list[Record]:
-        """What was recorded, every attempt's in order."""
+    def records(self) -> list[dict[str, Any]]:
+        """What was recorded, every attempt's in order, each as an eval is sent it."""
         return [record for attempt in self.attempts for record in attempt.records]
 
     @property
@@ -2461,7 +2461,7 @@ class Handler:
                 return "dropped"
             each.append(
                 Attempted(
-                    list(kept),
+                    records_json(kept),
                     [
                         (attempt.review_tries.get(review.id, number), review)
                         for review in attempt.reviews

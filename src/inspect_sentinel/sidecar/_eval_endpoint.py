@@ -24,7 +24,6 @@ from ._inspect_client import (
     as_handed,
     judging_usage,
     judgment,
-    records_json,
 )
 from ._json_rpc import (
     ANSWER_REFUSED,
@@ -910,7 +909,7 @@ async def _answered(
                 [
                     as_handed(record, attempt.issued)
                     for attempt in found.attempts
-                    for record in records_json(attempt.records)
+                    for record in attempt.records
                 ]
                 if results
                 else None
