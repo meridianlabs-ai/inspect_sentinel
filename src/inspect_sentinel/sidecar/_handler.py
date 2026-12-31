@@ -97,6 +97,7 @@ from ._inspect_client import (
     Judged,
     SignedSample,
     Withheld,
+    records_json,
     redacted,
     signed_sample,
 )
@@ -3969,7 +3970,10 @@ class Handler:
                 stage(step),
                 call,
                 decision,
-                held.recorder.records[recorded:],
+                # written as the step is judged, for an eval that is sent them
+                tuple(records_json(held.recorder.records[recorded:]))
+                if held.attempt is not None and self._eval_results
+                else (),
                 tuple(models.called),
                 tuple(
                     review.id

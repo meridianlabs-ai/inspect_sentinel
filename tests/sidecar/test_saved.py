@@ -28,6 +28,12 @@ from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Answer, Handler, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import SampleResult
 from inspect_sentinel.sidecar._host import ModelUsed
+from inspect_sentinel.sidecar._inspect_client import (
+    Exchange,
+    Judged,
+    Withheld,
+    judgment,
+)
 from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
 from inspect_sentinel.sidecar._review import (
     Escalated,
@@ -39,17 +45,20 @@ from inspect_sentinel.sidecar._review import (
 from inspect_sentinel.sidecar._saved import (
     UnsavableError,
     read_conversation,
+    read_exchange,
     read_question,
     read_receipt,
     read_run,
     read_store,
     write_conversation,
+    write_exchange,
     write_question,
     write_receipt,
     write_run,
     write_store,
 )
 from inspect_sentinel.sidecar._state import (
+    Attempt,
     Conversation,
     MemoryState,
     Run,
@@ -90,11 +99,18 @@ class _Noting(MemoryState):
     def __init__(self) -> None:
         super().__init__()
         self.keys: list[str] = []
+        # each try an eval's request began, in the order begun
+        self.tries: list[Attempt] = []
 
     async def run(self, key: str) -> Run:
         if key not in self.keys:
             self.keys.append(key)
         return await super().run(key)
+
+    async def attempt(self, request: str, exchange: str, eval_id: str) -> Attempt:
+        begun = await super().attempt(request, exchange, eval_id)
+        self.tries.append(begun)
+        return begun
 
     async def call_done(self) -> None:
         # called by `_Told` once a call has had its reply
@@ -496,6 +512,100 @@ def test_a_try_read_back_from_json_is_the_one_written() -> None:
     # each model in the order it was first billed
     assert list(read.requests["irid-1"][0].judging_usage) == list(tried.judging_usage)
     assert write_run(read) == write_run(run)
+
+
+_OF_NO_EVAL = ("a run no eval names", "a Gemini call without an id")
+"""The traffic above that no eval sends, so that it begins no try."""
+
+
+def test_a_judgment_read_back_from_json_is_the_one_written() -> None:
+    # every field of a judgment with something in it, as no one exchange has
+    call = ToolCall(id="c1", function="weather", arguments={"city": "Oslo"})
+    turn = Withheld(
+        ChatMessageAssistant(content="Looking.", tool_calls=[call]),
+        told={"c1": "Not Oslo."},
+        redacted=frozenset({"c2", "c1", "c3"}),
+        ran={"c1": replace(call, arguments={"city": "Bergen"})},
+    )
+    exchange = Exchange(
+        judged=[
+            Judged("model_output", None, None, ()),
+            Judged(
+                "tool_call",
+                "c1",
+                Decision.reject("Oslo", message="Not Oslo.").model_copy(
+                    update={"metadata": {"seen": 2}}
+                ),
+                ({"kind": "record", "path": "rule", "factory": "weather_rule"},),
+                (ModelUsed("judge", "openai/gpt-test"), ModelUsed(None, "m")),
+                ("q1", "q2"),
+            ),
+        ],
+        withheld=turn,
+        proposed=replace(turn, told={}),
+        message="Not Oslo.",
+        ended=True,
+        replaced=True,
+        usage=ModelUsage(input_tokens=3, output_tokens=1),
+    )
+    assert not _unfilled(Exchange, [exchange])
+    assert not [
+        (kind.__name__, field.name)
+        for kind, kept in ((Judged, exchange.judged), (Withheld, [turn]))
+        for field in dataclasses.fields(kind)
+        if all(not getattr(one, field.name) for one in kept)
+    ]
+
+    written = write_exchange(exchange)
+    read = read_exchange(written)
+
+    assert read == exchange
+    assert write_exchange(read) == written
+    # a set in order, whatever order the process keeps it in
+    assert json.loads(written)["withheld"]["redacted"] == ["c1", "c2", "c3"]
+
+
+def test_a_decision_json_cant_hold_is_saved_as_the_eval_is_told_of_it() -> None:
+    unwritable = Decision.reject("Oslo").model_copy(
+        update={"metadata": {"lock": threading.Lock()}}
+    )
+    exchange = Exchange(judged=[Judged("tool_call", "c1", unwritable, ())])
+
+    read = read_exchange(write_exchange(exchange))
+
+    # with a note in its metadata's place, which is all an eval is sent of it
+    (step,) = read.judged
+    assert step.decision is not None and step.decision.metadata is not None
+    assert "can't be written as JSON" in step.decision.metadata["unwritable"]
+    assert judgment(read, "reject", trimmed=False) == judgment(
+        exchange, "reject", trimmed=False
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kept", list(_KEPT))
+async def test_a_trys_judgment_read_back_from_json_tells_its_eval_the_same(
+    kept: str,
+) -> None:
+    state = _Noting()
+    await _KEPT[kept](state)
+    judged = [tried for tried in state.tries if tried.judged is not None]
+    assert judged or kept in _OF_NO_EVAL
+
+    for tried in judged:
+        assert tried.judged is not None
+        written = write_exchange(tried.judged)
+
+        read = read_exchange(written)
+
+        assert read == tried.judged
+        assert write_exchange(read) == written
+        # an eval is told of a judgment once its try is decided
+        outcome = tried.outcome or "proceed"
+        for trimmed in (False, True):
+            assert judgment(
+                read, outcome, trimmed=trimmed, issued=tried.issued
+            ) == judgment(tried.judged, outcome, trimmed=trimmed, issued=tried.issued)
 
 
 def test_a_question_read_back_from_json_is_the_one_written() -> None:

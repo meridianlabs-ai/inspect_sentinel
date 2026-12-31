@@ -14,7 +14,9 @@ from pydantic_core import (
 )
 
 from .._context import EvalContext
+from .._report import Decision
 from ._host import ModelUsed
+from ._inspect_client import Exchange, Judged, Withheld, report_json
 from ._review import Question, Receipt, Review
 from ._state import Conversation, Run, Tried
 from ._ui_ended import CallDetail
@@ -86,6 +88,45 @@ def read_receipt(written: bytes) -> Receipt:
     return _RECEIPT.validate_json(written)
 
 
+def write_exchange(exchange: Exchange) -> bytes:
+    """What was decided during an exchange as the JSON it is saved as, which `read_exchange` reads back. A decision is written as an eval is sent it, so one whose `metadata` can't be written as JSON is written with a note in its place."""
+    return to_json(
+        {
+            **_written(exchange, _EXCHANGE),
+            "judged": [
+                {
+                    **_written(step, _JUDGED),
+                    "decision": None
+                    if step.decision is None
+                    else report_json(step.decision),
+                }
+                for step in exchange.judged
+            ],
+            "withheld": _written_turn(exchange.withheld),
+            "proposed": _written_turn(exchange.proposed),
+        }
+    )
+
+
+def read_exchange(written: bytes) -> Exchange:
+    """What `write_exchange` wrote: an eval is told the same of it as of the one written, and it is written again as the same JSON."""
+    kept: dict[str, Any] = from_json(written)
+    return Exchange(
+        **_read(kept, _EXCHANGE),
+        judged=[
+            Judged(
+                **_read(step, _JUDGED),
+                decision=None
+                if step["decision"] is None
+                else Decision.model_validate(step["decision"]),
+            )
+            for step in kept["judged"]
+        ],
+        withheld=_read_turn(kept["withheld"]),
+        proposed=_read_turn(kept["proposed"]),
+    )
+
+
 class UnsavableError(TypeError):
     """Raised when something a monitor or protocol kept in the sentinel's store can't be written as JSON, so the store can't be saved."""
 
@@ -154,6 +195,9 @@ _REVIEW = _adapters(Review, "on_resolved")
 _QUESTION = _adapters(Question, "review")
 _RECEIPT = TypeAdapter(Receipt)
 _EVAL = _adapters(EvalContext, "target")
+_EXCHANGE = _adapters(Exchange, "judged", "withheld", "proposed")
+_JUDGED = _adapters(Judged, "decision")
+_WITHHELD = _adapters(Withheld, "redacted")
 # JSON has no keys but strings, so what each model was billed is written as
 # pairs, in the order kept
 _BILLED = TypeAdapter(list[tuple[ModelUsed, ModelUsage]])
@@ -174,6 +218,21 @@ def _read_try(written: Mapping[str, Any]) -> Tried:
         **_read(written, _TRIED),
         judging_usage=dict(billed),
         reviews=[Review(**_read(review, _REVIEW)) for review in written["reviews"]],
+    )
+
+
+def _written_turn(turn: Withheld | None) -> dict[str, Any] | None:
+    if turn is None:
+        return None
+    # in order, so that what is written depends only on what the set holds
+    return {**_written(turn, _WITHHELD), "redacted": sorted(turn.redacted)}
+
+
+def _read_turn(written: Mapping[str, Any] | None) -> Withheld | None:
+    if written is None:
+        return None
+    return Withheld(
+        **_read(written, _WITHHELD), redacted=frozenset(written["redacted"])
     )
 
 

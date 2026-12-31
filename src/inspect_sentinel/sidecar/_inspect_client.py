@@ -98,11 +98,11 @@ class Judged:
     """The id of the tool call, at a tool stage."""
     decision: Decision | None
     """The step's final decision, or None if no protocol decided."""
-    records: Sequence[Record]
-    """What was recorded while the step was judged."""
-    models: Sequence[ModelUsed] = ()
+    records: tuple[dict[str, Any], ...]
+    """What was recorded while the step was judged, each as an eval is sent it (`record_json`), under the model's own ids for its calls. Empty where no eval is sent what was recorded."""
+    models: tuple[ModelUsed, ...] = ()
     """The models the step's monitors and protocols called."""
-    reviews: Sequence[str] = ()
+    reviews: tuple[str, ...] = ()
     """The ids of the questions a person was asked during the step."""
 
 
@@ -277,9 +277,7 @@ def judgment(
                 ),
                 recorded=None
                 if trimmed
-                else [
-                    as_handed(record, issued) for record in records_json(step.records)
-                ],
+                else [as_handed(record, issued) for record in step.records],
                 models=None
                 if trimmed or not step.models
                 else [SentinelModel(role=m.role, model=m.model) for m in step.models],
