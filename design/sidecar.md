@@ -2618,6 +2618,7 @@ Some calls must not wait for a judging, because they are there to stop it. They 
 - **A read also says which calls have the turn or wait for it.** `request_result` answers `judging` for those. Otherwise it would answer from the last save, that the call is unknown or that its reply never came, and Inspect takes either for a lost decision.
 - **What `State` can be asked, it answers for every sidecar that shares it.** `held_count`, `held_counts`, `kept_tasks` and `run_standing` stay. They are asynchronous already, and answer for one process until a store is shared. The health UI reads them, and renews nothing by it.
 - **`sample_result` with `close_attempt` is final** once every try has ended, and no call of the attempt has the turn or waits for it.
+- **How much of this is built.** What a read answers: none waits for a turn, and a call that has the turn or waits for it reads as `judging`. Both hold because a try is still an object every reader shares, which says `judging` from the moment its request or reply arrives. Not built: the copy a read is to work on, and `State` saying which calls have the turn or wait for it. So `sample_result` still tells that nothing of an attempt is in progress from the judgings of its own process, and it and `request_result` still write to what they read: the tries a closed attempt's totals are of, and when a paused call was last heard of.
 
 #### What is kept
 

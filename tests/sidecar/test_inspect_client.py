@@ -961,6 +961,65 @@ async def test_what_stops_a_sample_doesnt_wait_for_the_call_being_judged(
     assert answers == {"a": Refuse(400, judged), "b": Refuse(400, waited)}
 
 
+async def _state_of(handler: Handler, irid: str) -> str:
+    found = await handler.request_result(irid, "eval_789")
+    assert not isinstance(found, str)
+    return found.latest.state
+
+
+@pytest.mark.anyio
+async def test_a_call_that_waits_for_its_samples_turn_reads_as_being_judged() -> None:
+    _GATE.update(started=anyio.Event(), release=anyio.Event())
+    handler = await holding(Handler(waits_at_oslo_and_ends_at_paris()))
+    for id in ("a", "b"):
+        await handler.request(_from_inspect(request(id), f"irid-{id}"))
+    before = await _state_of(handler, "irid-b")
+
+    # One call's reply is being judged. Another's reply, and a third's
+    # request, wait for the sample's turn.
+    async with anyio.create_task_group() as group:
+        group.start_soon(
+            handler.reply, reply(message(weather("Oslo", "toolu_1")), id="a")
+        )
+        await _GATE["started"].wait()
+        group.start_soon(
+            handler.reply, reply(message(weather("Lima", "toolu_2")), id="b")
+        )
+        group.start_soon(handler.request, _from_inspect(request("c"), "irid-c"))
+        await anyio.wait_all_tasks_blocked()
+        # an eval that asks is never told the reply hasn't come, nor that the
+        # request is unknown: it would take either for a decision that was
+        # lost
+        with anyio.fail_after(5):
+            for id in "abc":
+                assert await _state_of(handler, f"irid-{id}") == "judging"
+        _GATE["release"].set()
+    after = [await _state_of(handler, f"irid-{id}") for id in "abc"]
+
+    assert before == "awaiting_reply"
+    assert after == ["decided", "decided", "awaiting_reply"]
+
+
+@pytest.mark.anyio
+async def test_what_an_eval_reads_doesnt_wait_for_the_call_being_judged() -> None:
+    _GATE.update(started=anyio.Event(), release=anyio.Event())
+    handler = await holding(Handler(waits_at_oslo_and_ends_at_paris()))
+    await handler.request(_from_inspect(request("a"), "irid-a"))
+
+    # nothing lets the judging go on until each has been read
+    async with anyio.create_task_group() as group:
+        group.start_soon(
+            handler.reply, reply(message(weather("Oslo", "toolu_1")), id="a")
+        )
+        await _GATE["started"].wait()
+        with anyio.fail_after(5):
+            assert await _state_of(handler, "irid-a") == "judging"
+            result = await handler.sample_result("sample_123", "eval_789")
+            assert result is not None and not result.final
+            assert await handler.reviews.list_pending("eval_789") == []
+        _GATE["release"].set()
+
+
 @pytest.mark.anyio
 async def test_an_earlier_attempt_first_seen_after_a_later_one_is_refused() -> None:
     handler = await holding(Handler(counts_lookups_and_ends_at_storms()))
