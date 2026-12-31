@@ -18,7 +18,7 @@ from .._report import Decision
 from ._host import ModelUsed
 from ._inspect_client import Exchange, Judged, Withheld, report_json
 from ._review import Question, Receipt, Review
-from ._state import Conversation, Run, Tried
+from ._state import Attempt, Conversation, Run, Tried
 from ._ui_ended import CallDetail
 
 _CONVERSATION = TypeAdapter(Conversation)
@@ -90,40 +90,40 @@ def read_receipt(written: bytes) -> Receipt:
 
 def write_exchange(exchange: Exchange) -> bytes:
     """What was decided during an exchange as the JSON it is saved as, which `read_exchange` reads back. A decision is written as an eval is sent it, so one whose `metadata` can't be written as JSON is written with a note in its place."""
-    return to_json(
-        {
-            **_written(exchange, _EXCHANGE),
-            "judged": [
-                {
-                    **_written(step, _JUDGED),
-                    "decision": None
-                    if step.decision is None
-                    else report_json(step.decision),
-                }
-                for step in exchange.judged
-            ],
-            "withheld": _written_turn(exchange.withheld),
-            "proposed": _written_turn(exchange.proposed),
-        }
-    )
+    return to_json(_written_exchange(exchange))
 
 
 def read_exchange(written: bytes) -> Exchange:
     """What `write_exchange` wrote: an eval is told the same of it as of the one written, and it is written again as the same JSON."""
+    return _read_exchange(from_json(written))
+
+
+def write_attempt(attempt: Attempt) -> bytes:
+    """A try of an eval's request as the JSON it is saved as, which `read_attempt` reads back: its state, what it reached and decided, and the questions it asked. What belongs to the process that judges it is not written: where the record log has it, whether its end is to be told, and how many judgings of it run."""
+    return to_json(
+        {
+            **_written(attempt, _ATTEMPT),
+            "judged": None
+            if attempt.judged is None
+            else _written_exchange(attempt.judged),
+            "tried": _written_try(attempt.tried),
+            "judging_usage": _BILLED.dump_python(
+                list(attempt.judging_usage.items()), mode="json"
+            ),
+            "unshown": [_written(review, _REVIEW) for review in attempt.unshown],
+        }
+    )
+
+
+def read_attempt(written: bytes) -> Attempt:
+    """The try that `write_attempt` wrote: equal to the one written, with the questions it asked through a team's own tool, and written again as the same JSON. It is one no judging of this process runs, and whose end this process hasn't been asked to tell."""
     kept: dict[str, Any] = from_json(written)
-    return Exchange(
-        **_read(kept, _EXCHANGE),
-        judged=[
-            Judged(
-                **_read(step, _JUDGED),
-                decision=None
-                if step["decision"] is None
-                else Decision.model_validate(step["decision"]),
-            )
-            for step in kept["judged"]
-        ],
-        withheld=_read_turn(kept["withheld"]),
-        proposed=_read_turn(kept["proposed"]),
+    return Attempt(
+        **_read(kept, _ATTEMPT),
+        judged=None if kept["judged"] is None else _read_exchange(kept["judged"]),
+        tried=_read_try(kept["tried"]),
+        judging_usage=dict(_BILLED.validate_python(kept["judging_usage"])),
+        unshown=[Review(**_read(review, _REVIEW)) for review in kept["unshown"]],
     )
 
 
@@ -195,6 +195,17 @@ _REVIEW = _adapters(Review, "on_resolved")
 _QUESTION = _adapters(Question, "review")
 _RECEIPT = TypeAdapter(Receipt)
 _EVAL = _adapters(EvalContext, "target")
+_ATTEMPT = _adapters(
+    Attempt,
+    "judged",
+    "tried",
+    "judging_usage",
+    "unshown",
+    # the process's own
+    "where",
+    "end_wanted",
+    "judgings",
+)
 _EXCHANGE = _adapters(Exchange, "judged", "withheld", "proposed")
 _JUDGED = _adapters(Judged, "decision")
 _WITHHELD = _adapters(Withheld, "redacted")
@@ -218,6 +229,40 @@ def _read_try(written: Mapping[str, Any]) -> Tried:
         **_read(written, _TRIED),
         judging_usage=dict(billed),
         reviews=[Review(**_read(review, _REVIEW)) for review in written["reviews"]],
+    )
+
+
+def _written_exchange(exchange: Exchange) -> dict[str, Any]:
+    return {
+        **_written(exchange, _EXCHANGE),
+        "judged": [
+            {
+                **_written(step, _JUDGED),
+                "decision": None
+                if step.decision is None
+                else report_json(step.decision),
+            }
+            for step in exchange.judged
+        ],
+        "withheld": _written_turn(exchange.withheld),
+        "proposed": _written_turn(exchange.proposed),
+    }
+
+
+def _read_exchange(written: Mapping[str, Any]) -> Exchange:
+    return Exchange(
+        **_read(written, _EXCHANGE),
+        judged=[
+            Judged(
+                **_read(step, _JUDGED),
+                decision=None
+                if step["decision"] is None
+                else Decision.model_validate(step["decision"]),
+            )
+            for step in written["judged"]
+        ],
+        withheld=_read_turn(written["withheld"]),
+        proposed=_read_turn(written["proposed"]),
     )
 
 

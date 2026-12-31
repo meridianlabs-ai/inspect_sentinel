@@ -34,6 +34,7 @@ from inspect_sentinel.sidecar._inspect_client import (
     Withheld,
     judgment,
 )
+from inspect_sentinel.sidecar._record_log import Where
 from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
 from inspect_sentinel.sidecar._review import (
     Escalated,
@@ -44,12 +45,14 @@ from inspect_sentinel.sidecar._review import (
 )
 from inspect_sentinel.sidecar._saved import (
     UnsavableError,
+    read_attempt,
     read_conversation,
     read_exchange,
     read_question,
     read_receipt,
     read_run,
     read_store,
+    write_attempt,
     write_conversation,
     write_exchange,
     write_question,
@@ -392,12 +395,13 @@ async def _conversations(kept: str) -> list[Conversation]:
     ]
 
 
-def _unfilled(kind: type, kept: list[Any]) -> set[str]:
-    # the fields of a dataclass that none of those kept has anything in
+def _unfilled(kind: Callable[[], Any], kept: list[Any]) -> set[str]:
+    # the fields of a dataclass that none of those kept has anything in:
+    # `kind` makes an empty one
     empty = kind()
     return {
         field.name
-        for field in dataclasses.fields(kind)
+        for field in dataclasses.fields(empty)
         if all(getattr(one, field.name) == getattr(empty, field.name) for one in kept)
     }
 
@@ -606,6 +610,83 @@ async def test_a_trys_judgment_read_back_from_json_tells_its_eval_the_same(
             assert judgment(
                 read, outcome, trimmed=trimmed, issued=tried.issued
             ) == judgment(tried.judged, outcome, trimmed=trimmed, issued=tried.issued)
+
+
+_THE_PROCESSS_OWN = {"where", "end_wanted", "judgings"}
+"""What a try holds for the process that judges it, which is not written."""
+
+_NOT_COMPARED = {"unshown", "end_logged", "paused"}
+"""What is written of a try that two tries are not compared by."""
+
+
+def test_an_attempt_read_back_from_json_is_the_one_written() -> None:
+    # every field of a try with something in it, as no one try has
+    attempt = Attempt(
+        "x1",
+        "eval_789",
+        state="not_judged",
+        reason="provider_error",
+        outcome="reject",
+        message="Not Oslo.",
+        judged=Exchange(judged=[Judged("model_input", None, None, ())], ended=True),
+        issued={"c1": "call_sentinel_1"},
+        request="irid-1",
+        tried=Tried(
+            stages=[StageOutcome("model_input", judged=True)],
+            reviews=[Review("q1", "tool_call", "c1", asked=1.5, decision="approve")],
+            number=3,
+        ),
+        request_received=10.5,
+        reply_received=12.5,
+        judging_time=0.25,
+        judging_usage={
+            ModelUsed("judge", "openai/gpt-test"): ModelUsage(input_tokens=3),
+            ModelUsed(None, "anthropic/claude-test"): ModelUsage(output_tokens=1),
+        },
+        reply_usage=ModelUsage(input_tokens=7, output_tokens=2),
+        stop_cause="cancelled",
+        review_tries={"q1": 2},
+        unshown=[Review("q2", "tool_call", "c1", asked=2.5, resolution="answered")],
+        where=Where("x1"),
+        end_wanted=True,
+        end_logged=True,
+        judgings=1,
+        paused=True,
+    )
+    assert not _unfilled(lambda: Attempt("", ""), [attempt]) - {"eval_id", "exchange"}
+
+    written = write_attempt(attempt)
+    read = read_attempt(written)
+
+    assert read == attempt
+    assert {name: getattr(read, name) for name in _NOT_COMPARED} == {
+        name: getattr(attempt, name) for name in _NOT_COMPARED
+    }
+    # each model in the order it was first billed
+    assert list(read.judging_usage) == list(attempt.judging_usage)
+    assert write_attempt(read) == written
+    # one no judging of this process runs, whose end it isn't asked to tell
+    assert not _THE_PROCESSS_OWN & set(json.loads(written))
+    assert (read.where, read.end_wanted, read.judgings) == (None, False, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kept", [kept for kept in _KEPT if kept not in _OF_NO_EVAL])
+async def test_each_try_of_an_evals_request_read_back_from_json_is_the_one_written(
+    kept: str,
+) -> None:
+    state = _Noting()
+    await _KEPT[kept](state)
+    assert state.tries
+
+    for tried in state.tries:
+        written = write_attempt(tried)
+
+        read = read_attempt(written)
+
+        assert read == tried
+        assert read.unshown == tried.unshown
+        assert write_attempt(read) == written
 
 
 def test_a_question_read_back_from_json_is_the_one_written() -> None:
