@@ -15,7 +15,7 @@ from pydantic_core import (
 
 from .._context import EvalContext
 from ._host import ModelUsed
-from ._review import Review
+from ._review import Question, Receipt, Review
 from ._state import Conversation, Run, Tried
 from ._ui_ended import CallDetail
 
@@ -57,6 +57,33 @@ def read_run(written: bytes) -> Run:
         },
         eval=None if kept["eval"] is None else _read_eval(kept["eval"]),
     )
+
+
+def write_question(question: Question) -> bytes:
+    """A question a sentinel asked a person as the JSON it is saved as, which `read_question` reads back: all of it but its record, the `Review`. The try that asked keeps that record, and it is written once, with the try (`write_run`)."""
+    return to_json(_written(question, _QUESTION))
+
+
+def read_question(written: bytes, review: Review) -> Question:
+    """The question that `write_question` wrote: equal to the one written, and written again as the same JSON.
+
+    Args:
+        written: What `write_question` wrote.
+        review: The question's record, as the try that asked keeps it, so that an answer goes on the one record.
+    """
+    question = Question(**_read(from_json(written), _QUESTION))
+    question.review = review
+    return question
+
+
+def write_receipt(receipt: Receipt) -> bytes:
+    """The receipt of an answer as the JSON it is saved as, which `read_receipt` reads back."""
+    return _RECEIPT.dump_json(receipt)
+
+
+def read_receipt(written: bytes) -> Receipt:
+    """The receipt that `write_receipt` wrote: equal to the one written."""
+    return _RECEIPT.validate_json(written)
 
 
 class UnsavableError(TypeError):
@@ -124,6 +151,8 @@ def _read(
 _RUN = _adapters(Run, "store", "conversations", "requests", "eval")
 _TRIED = _adapters(Tried, "detail", "judging_usage", "reviews")
 _REVIEW = _adapters(Review, "on_resolved")
+_QUESTION = _adapters(Question, "review")
+_RECEIPT = TypeAdapter(Receipt)
 _EVAL = _adapters(EvalContext, "target")
 # JSON has no keys but strings, so what each model was billed is written as
 # pairs, in the order kept

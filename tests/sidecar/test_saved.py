@@ -8,13 +8,20 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pytest
-from inspect_ai.model import ModelUsage
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ChatMessageUser,
+    ModelUsage,
+)
+from inspect_ai.tool import ToolCall, ToolCallContent, ToolCallView, ToolFunction
 from inspect_ai.util import Store, StoreModel
 from pydantic import BaseModel, Field
 
 from inspect_sentinel import human, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
+from inspect_sentinel._host import HumanAnswer
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
@@ -22,13 +29,23 @@ from inspect_sentinel.sidecar import Answer, Handler, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import SampleResult
 from inspect_sentinel.sidecar._host import ModelUsed
 from inspect_sentinel.sidecar._registration import SampleFacts, TaskRegistration
-from inspect_sentinel.sidecar._review import Review
+from inspect_sentinel.sidecar._review import (
+    Escalated,
+    Question,
+    Receipt,
+    RequestAsked,
+    Review,
+)
 from inspect_sentinel.sidecar._saved import (
     UnsavableError,
     read_conversation,
+    read_question,
+    read_receipt,
     read_run,
     read_store,
     write_conversation,
+    write_question,
+    write_receipt,
     write_run,
     write_store,
 )
@@ -479,6 +496,57 @@ def test_a_try_read_back_from_json_is_the_one_written() -> None:
     # each model in the order it was first billed
     assert list(read.requests["irid-1"][0].judging_usage) == list(tried.judging_usage)
     assert write_run(read) == write_run(run)
+
+
+def test_a_question_read_back_from_json_is_the_one_written() -> None:
+    # every field of a question with something in it, as no one question has:
+    # each stage fills its own
+    call = ToolCall(id="c1", function="weather", arguments={"city": "Oslo"})
+    question = Question(
+        eval_id="eval_789",
+        sample_uuid=_SAMPLE,
+        request_id="irid-1",
+        stage="tool_result",
+        call=call,
+        message="Looking.",
+        view=ToolCallView(call=ToolCallContent(format="markdown", content="Oslo")),
+        result=ChatMessageTool(content="Rain.", tool_call_id="c1", function="weather"),
+        turn=ChatMessageAssistant(content="Looking.", tool_calls=[call]),
+        request=RequestAsked(
+            model="claude-test",
+            messages=3,
+            new=((3, ChatMessageUser(content="And Bergen?")),),
+            tools=("weather",),
+            tool_choice=ToolFunction(name="weather"),
+        ),
+        escalations=(Escalated("escalates", "It names a city."),),
+        choices=("approve", "reject"),
+        closes=90.5,
+        asked=30.5,
+        answer=HumanAnswer("modify", "Elsewhere.", modified=call),
+    )
+    question.review.decision = "modify"
+    assert not [
+        field.name
+        for field in dataclasses.fields(Question)
+        if getattr(question, field.name) in (None, "", ())
+    ]
+
+    written = write_question(question)
+    read = read_question(written, question.review)
+
+    assert read == question
+    assert write_question(read) == written
+    # its record is the try's, and is written with the try
+    assert "review" not in json.loads(written)
+
+
+def test_a_receipt_read_back_from_json_is_the_one_written() -> None:
+    for receipt in (
+        Receipt("eval_789", _SAMPLE, "approve", "Looks fine."),
+        Receipt("eval_789", _SAMPLE, "reject", None),
+    ):
+        assert read_receipt(write_receipt(receipt)) == receipt
 
 
 @pytest.mark.anyio
