@@ -64,7 +64,15 @@ def main(argv: list[str] | None = None) -> int:
         default=defaults.workload.tool_calls,
         help="The tool calls in each reply. Each monitor asks the judge model about each.",
     )
+    parser.add_argument(
+        "--clients-per-run",
+        type=int,
+        default=None,
+        help="How many clients are agents of one run, each with one conversation that goes on from call to call, as a sample's subagents are. If not given, each call is a run of its own.",
+    )
     args = parser.parse_args(argv)
+    if args.clients_per_run is not None and args.clients_per_run < 1:
+        parser.error("--clients-per-run must be at least 1")
     settings = Settings(
         clients=tuple(args.clients),
         seconds=args.seconds,
@@ -73,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         adaptive_connections=args.adaptive_connections,
         warm_up=args.warm_up,
         workload=Workload(tool_calls=args.tool_calls),
+        clients_per_run=args.clients_per_run,
     )
     out = cast(Path, args.out)
     out.mkdir(parents=True, exist_ok=True)

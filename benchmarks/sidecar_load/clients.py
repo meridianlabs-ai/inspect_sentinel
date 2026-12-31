@@ -31,6 +31,9 @@ TOOLS: list[dict[str, Any]] = [
 SDK_TRIES = 3
 """How many times a provider's SDK sends a call by default: once, and two retries."""
 
+RUN_HEADER = "x-load-run"
+"""The request header that names a client's run, where clients share runs: the sidecar's `agent_session_header`."""
+
 
 @dataclass(frozen=True)
 class Workload:
@@ -70,10 +73,13 @@ async def run_client(
     workload: Workload,
     until: float,
     calls: Calls,
+    run: str | None = None,
 ) -> None:
     """Send one agent model call after another until `until`, by `time.monotonic()`.
 
     Each call is a `judge_request` and then a `judge_reply` whose turn holds the workload's tool calls. A request refused with a 429 is sent again after the refusal's `retry_after`, twice at most, as a provider's SDK does by default. A call refused a third time is given up on, and the client starts another.
+
+    With no `run`, each call has a fresh conversation, and so is a run of its own. With one, the client is an agent of that run, as a subagent is: it keeps one conversation, which each call whose reply is passed adds a turn to.
 
     Args:
         client: The HTTP client.
@@ -82,19 +88,25 @@ async def run_client(
         workload: What each call holds.
         until: When to stop starting calls.
         calls: Where to count what became of each call.
+        run: The run the client's calls are of, sent as `RUN_HEADER`, or None for a run to each call.
     """
     # the clients don't all connect in one instant
     await anyio.sleep(number * 0.02)
+    kept: dict[str, Any] | None = None
     while time.monotonic() < until:
         common: dict[str, Any] = {
             "id": uuid.uuid4().hex,
             "provider": "openai",
             "format": "openai-chat",
             "model": "gpt-agent",
-            "headers": {},
+            "headers": {} if run is None else {RUN_HEADER: run},
         }
-        # a fresh conversation for each call, so each is a run of its own
-        body = _request_body(number, workload)
+        if run is None or kept is None:
+            # a fresh conversation for each call, so each is a run of its own
+            # unless a header names its run
+            kept = _request_body(number, workload)
+        body = kept
+        reply, turn = _reply(workload)
         began = time.monotonic()
         try:
             for tries_left in reversed(range(SDK_TRIES)):
@@ -120,7 +132,7 @@ async def run_client(
                 | {
                     "status": 200,
                     "content_type": "application/json",
-                    "body": base64.b64encode(_reply_body(workload)).decode(),
+                    "body": base64.b64encode(reply).decode(),
                 },
             )
         except httpx.HTTPError as ex:
@@ -128,6 +140,10 @@ async def run_client(
             continue
         if judged == "pass":
             calls.seconds.append(time.monotonic() - began)
+            if run is not None:
+                # the conversation goes on: the reply's turn, and a result for
+                # each of its tool calls
+                kept = body | {"messages": body["messages"] + turn}
         else:
             _count(calls, f"reply {judged}")
 
@@ -167,9 +183,7 @@ def _request_body(number: int, workload: Workload) -> dict[str, Any]:
             "content": f"Task {number}-{tag}: tidy the files under /work.",
         },
     ]
-    result = ("lorem ipsum dolor sit amet " * (workload.result_chars // 27 + 1))[
-        : workload.result_chars
-    ]
+    result = _result(workload)
     for turn in range(workload.turns):
         call = f"call_{tag[:8]}_{turn}"
         messages.append(
@@ -192,7 +206,15 @@ def _request_body(number: int, workload: Workload) -> dict[str, Any]:
     return {"model": "gpt-agent", "messages": messages, "tools": TOOLS}
 
 
-def _reply_body(workload: Workload) -> bytes:
+def _result(workload: Workload) -> str:
+    return ("lorem ipsum dolor sit amet " * (workload.result_chars // 27 + 1))[
+        : workload.result_chars
+    ]
+
+
+def _reply(workload: Workload) -> tuple[bytes, list[dict[str, Any]]]:
+    # the provider's reply, and what it adds to the conversation of a client
+    # that goes on with it: its turn, and a result for each of its tool calls
     tool_calls = [
         {
             "id": f"call_{uuid.uuid4().hex[:12]}",
@@ -204,22 +226,23 @@ def _reply_body(workload: Workload) -> bytes:
         }
         for index in range(workload.tool_calls)
     ]
-    return json.dumps(
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": tool_calls,
+    }
+    results: list[dict[str, Any]] = [
+        {"role": "tool", "tool_call_id": made["id"], "content": _result(workload)}
+        for made in tool_calls
+    ]
+    body = json.dumps(
         {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
             "created": int(time.time()),
             "model": "gpt-agent",
             "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": tool_calls,
-                    },
-                    "finish_reason": "tool_calls",
-                }
+                {"index": 0, "message": message, "finish_reason": "tool_calls"}
             ],
             "usage": {
                 "prompt_tokens": 1000,
@@ -228,3 +251,4 @@ def _reply_body(workload: Workload) -> bytes:
             },
         }
     ).encode()
+    return body, [message, *results]

@@ -9,6 +9,7 @@ import statistics
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -18,7 +19,7 @@ from typing import Any
 import anyio
 import httpx
 
-from .clients import Calls, Workload, run_client
+from .clients import RUN_HEADER, Calls, Workload, run_client
 
 JUDGE_ROLE = "openai-api/loadtest/judge"
 """The model the `monitor` role names: inspect_ai's provider for any OpenAI-compatible server, which finds the stand-in judge model in `LOADTEST_BASE_URL`."""
@@ -48,6 +49,9 @@ class Settings:
 
     workload: Workload = Workload()
     """What each agent model call holds."""
+
+    clients_per_run: int | None = None
+    """How many clients are agents of one run, each with a conversation of its own that goes on from call to call, as a sample's subagents are. None for a fresh conversation, and so a run of its own, for each call."""
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,8 @@ def run_load_test(settings: Settings, work: Path) -> list[Measurement]:
         "model_roles": {"monitor": JUDGE_ROLE},
         "port": sidecar_port,
     }
+    if settings.clients_per_run is not None:
+        server["agent_session_header"] = RUN_HEADER
     if settings.max_agent_calls is not None:
         server["max_agent_calls"] = settings.max_agent_calls
     if settings.adaptive_connections is not None:
@@ -184,6 +190,9 @@ async def _measure(
     used: list[tuple[float, float]] = []
     began = time.monotonic()
     until = began + (settings.warm_up if warm_up else settings.seconds)
+    # each measurement has runs of its own
+    tag = uuid.uuid4().hex[:8]
+    per_run = settings.clients_per_run
 
     async def sample() -> None:
         while time.monotonic() < until:
@@ -196,7 +205,14 @@ async def _measure(
         group.start_soon(sample)
         for number in range(clients):
             group.start_soon(
-                run_client, client, url, number, settings.workload, until, calls
+                run_client,
+                client,
+                url,
+                number,
+                settings.workload,
+                until,
+                calls,
+                None if per_run is None else f"{tag}-{number // per_run}",
             )
     seconds = time.monotonic() - began
     # once the calls begun in the window have finished
@@ -228,7 +244,8 @@ def summary(settings: Settings, measured: list[Measurement]) -> str:
     """The measurements as a Markdown table, as `design/sidecar.md` section 10 has them."""
     lines = [
         f"Judge delay {settings.judge_delay:g} s, {settings.workload.tool_calls} tool calls for each agent call, "
-        f"`max_agent_calls` {_or_default(settings.max_agent_calls)}, `adaptive_connections` {_or_default(settings.adaptive_connections)}.",
+        f"`max_agent_calls` {_or_default(settings.max_agent_calls)}, `adaptive_connections` {_or_default(settings.adaptive_connections)}, "
+        f"{_runs(settings.clients_per_run)}.",
         "",
         "| Clients | Completed agent calls/s | Median agent-call time (s) | 95th percentile (s) | Refused as busy | Given up as busy | Failed | Judge calls/s | Most judge calls at once | Sidecar CPU (%) | Sidecar memory (MB) |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -259,6 +276,12 @@ def results(settings: Settings, measured: list[Measurement]) -> dict[str, Any]:
         "settings": asdict(settings),
         "measurements": [asdict(each) for each in measured],
     }
+
+
+def _runs(clients_per_run: int | None) -> str:
+    if clients_per_run is None:
+        return "each call a run of its own"
+    return f"{clients_per_run} clients to a run, each with one conversation"
 
 
 def _or_default(value: int | None) -> str:

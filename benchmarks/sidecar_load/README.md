@@ -23,6 +23,7 @@ It takes about a minute for each number of clients, after a 20 second warm-up. I
 | `--adaptive-connections` | The most connections a judge model's pool adapts up to, as the sidecar's `generate_config`. | the sidecar's own |
 | `--tool-calls` | The tool calls in each reply. | 2 |
 | `--warm-up` | How long five clients send calls first, so that the judge model's pool has grown. | 20 |
+| `--clients-per-run` | How many clients are agents of one run, as a sample's subagents are. | each call a run of its own |
 
 ## What it runs
 
@@ -31,6 +32,8 @@ Three kinds of process, so that the sidecar has a core to itself:
 - **The sidecar** (`sidecar.py`), with a sentinel of two monitors under `threshold()`. Each monitor (`monitors.py`) calls `context.host.score()` for each tool call, as `examples/llm_suspicion.py` does.
 - **The stand-in judge model** (`judge.py`), an OpenAI Chat Completions server that answers each call after the delay with the tool call `score()` asks for.
 - **The clients** (`clients.py`), in the command's own process. Each sends one agent model call after another to the endpoint for proxies, as a proxy hook does: a `judge_request` with a fresh ten-turn conversation, then a `judge_reply` whose turn makes the tool calls. So each agent call has four judge model calls by default. A request refused with a 429 is sent again after the refusal's `retry_after`, twice at most, as a provider's SDK does by default. A call refused a third time is given up on.
+
+By default each call is a run of its own, so no two calls share anything the sidecar keeps. That measures how many calls a sidecar takes at once, and not what calls of one run cost each other. With `--clients-per-run`, the sidecar names a request's run by a header (`agent_session_header`), and the clients are agents of shared runs, that many to a run. Each client then keeps one conversation, which each call whose reply is passed adds a turn to, as a subagent's does. So `--clients 8 --clients-per-run 8` is one run with eight agents, and `--clients 48 --clients-per-run 8` is six such runs.
 
 ## Reading the table
 

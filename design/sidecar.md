@@ -2663,6 +2663,17 @@ An eval has a tree of its own: its token, and each task's registration, kept apa
 
 **`MemoryStore` is the default, and keeps the JSON**, not the objects. So the tests of one sidecar cover what a shared store relies on: a change that wasn't saved, or that JSON loses, fails in them. Writing a conversation of 500 messages and 5 MB takes 5 ms, and reading it 9 ms (**measured**, 2026-12-30), twice for each model call. A sidecar pays none of that now, so the load test is run before and after.
 
+**Before, measured** (2026-12-31, before the turns are built; the judge model takes 3 s, a reply has two tool calls, which two monitors each ask it about, and the provider answers at once):
+
+| Workload | Clients | Completed agent calls/s | Median agent-call time (s) | 95th percentile (s) | Refused as busy | Given up as busy | Sidecar CPU (%) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Each call a run of its own | 50 | 6.87 | 6.21 | 11.65 | 0 | 0 | 25.9 |
+| Each call a run of its own | 200 | 9.0 | 6.75 | 17.92 | 2284 | 651 | 30.8 |
+| One run of eight agents | 8 | 1.31 | 6.05 | 6.23 | 0 | 0 | 14.9 |
+| Six runs of eight agents | 48 | 7.07 | 6.23 | 9.12 | 0 | 0 | 15.2 |
+
+The first two rows are what writing and reading JSON can slow, and the last two what a turn does (`--clients-per-run 8`): a reply takes 6 s to judge, so a run with a turn is expected to complete one call every 6 s however many agents it has, 0.17 a second where eight now complete 1.31. That is expected and not measured, until the load test is run again with the turns built.
+
 **A turn in `MemoryStore` never runs out**, since a process that stops takes its turns with it. Only a shared store needs one that does.
 
 **What stays in the process, on purpose:** the judgings that run and their clocks, a streamed reply while it arrives, a provider's error while its body arrives, `--max-agent-calls`, the connections to judge models, and the numbering of the record log. What the health UI counts is counted in the process too, and written out where several sidecars share a store. What a try's end sets off now, its entry in the record log and its counts, the handler does once the turn is saved.
