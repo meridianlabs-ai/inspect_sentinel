@@ -100,9 +100,13 @@ async def test_openai_request_is_read_as_the_format_the_proxy_names() -> None:
 
 @pytest.mark.anyio
 async def test_provider_with_no_reader() -> None:
-    with pytest.raises(UnreadableError, match="no reader for provider 'somebody'"):
+    with pytest.raises(
+        UnreadableError, match="can't read the API of the provider 'somebody'"
+    ):
         await read_request("somebody", b"{}")
-    with pytest.raises(UnreadableError, match="no reader for provider 'somebody'"):
+    with pytest.raises(
+        UnreadableError, match="can't read the API of the provider 'somebody'"
+    ):
         await read_reply("somebody", STREAM, b"")
 
 

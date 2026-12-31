@@ -77,7 +77,7 @@ async def test_a_request_past_the_limit_is_refused_at_once_and_not_judged() -> N
 
             refused = await handler.request(_asking("c"))
 
-            # the sentinel was never shown it
+            # the sentinel never saw it
             assert gate.reached == 2
             gate.open.set()
 
@@ -440,7 +440,7 @@ async def test_a_judging_that_ends_badly_gives_its_place_back(
 
 
 def test_the_sidecar_judges_at_least_one_call_at_once() -> None:
-    with pytest.raises(ValueError, match="at least one agent model call"):
+    with pytest.raises(ValueError, match="judged at once must be at least 1"):
         Handler(weather_rule(), max_agent_calls=0)
 
 
@@ -500,14 +500,16 @@ async def test_judging_is_cut_at_the_setting_and_a_try_at_its_clients_timeout(
     elif ran_out == "setting":
         # the operator's own limit: the reply was not judged, and the proxy
         # does with it what its operator chose
-        with pytest.raises(JudgingTimeoutError, match="0.05 seconds of judging"):
+        with pytest.raises(
+            JudgingTimeoutError, match="0.05 seconds of the judging timeout"
+        ):
             await handler.reply(reply(message(weather("Oslo"))))
     else:
         # The client's own deadline for the try: a refusal that every proxy
         # carries out, and never a call a proxy may let through unjudged.
         refused = await handler.reply(reply(message(weather("Oslo"))))
         assert isinstance(refused, Refuse) and refused.status == 504
-        assert "within the 0.05 seconds its client said it waits" in refused.message
+        assert "within the 0.05 seconds of its client's timeout" in refused.message
 
 
 @pytest.mark.anyio
@@ -545,7 +547,7 @@ async def test_the_time_the_provider_takes_counts_against_the_clients_timeout() 
     refused = await handler.reply(reply(message(weather("Oslo")), id="a"))
 
     assert isinstance(refused, Refuse) and refused.status == 504
-    assert "within the 0.5 seconds its client said it waits" in refused.message
+    assert "within the 0.5 seconds of its client's timeout" in refused.message
 
     # the client's SDK sends the same call again, and this try's reply comes
     # in time
@@ -600,7 +602,7 @@ async def test_a_client_that_waits_longer_than_the_setting_can_still_run_out_fir
     refused = await handler.reply(reply(message(weather("Oslo"))))
 
     assert isinstance(refused, Refuse) and refused.status == 504
-    assert "within the 0.8 seconds its client said it waits" in refused.message
+    assert "within the 0.8 seconds of its client's timeout" in refused.message
 
 
 @pytest.mark.anyio
@@ -647,7 +649,9 @@ def test_something_sent_while_a_person_decides_resets_only_a_client_still_waitin
 
 @pytest.mark.parametrize("seconds", [0, -5, float("nan")])
 def test_a_call_is_given_some_seconds(seconds: float) -> None:
-    with pytest.raises(ValueError, match="given some seconds"):
+    with pytest.raises(
+        ValueError, match="judging timeout must be a number of seconds above 0"
+    ):
         Handler(weather_rule(), judging_timeout=seconds)
 
 

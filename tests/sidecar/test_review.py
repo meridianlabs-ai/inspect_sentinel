@@ -88,6 +88,8 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    openai_recorded,
+    openai_request,
     ran,
     reply,
     request,
@@ -2386,7 +2388,7 @@ async def test_a_later_request_shows_only_what_the_model_was_not_sent_before() -
 
         question = await _paused_question_at_request(handler, client, _result_request())
 
-    # The request holds the whole conversation. The person is shown the model's
+    # The request has the whole conversation. The person is shown the model's
     # own turn, which the client now sends back, and the tool's result.
     assert question["request"]["messages"] == 4
     assert [(position, role) for position, role, _ in _shown(question)] == [
@@ -3455,7 +3457,7 @@ async def test_closing_the_attempt_closes_its_questions_and_refuses_a_later_try(
     assert closed["final"] is False
     (review,) = result["reviews"]
     assert (review["resolution"], review["cause"]) == ("cancelled", "completed")
-    assert isinstance(resent, Refuse) and "scored this attempt" in resent.message
+    assert isinstance(resent, Refuse) and "closed this attempt" in resent.message
     assert totals["human_reviews"] == {
         "total": 1,
         "answered": 0,
@@ -4107,10 +4109,10 @@ async def test_a_call_keeps_the_request_of_its_latest_try_only(
             assert (await _result(client, "irid-2"))["state"] == "awaiting_reply"
             assert handler.sweep() == (0, 0)
 
-        # the handler no longer keeps the earlier try's request, so it can't read
+        # the handler no longer remembers the earlier try's request, so it can't read
         # a reply to that try, and nothing changes
         body = message({"type": "text", "text": "It rains."}, stop_reason="end_turn")
-        with pytest.raises(UnreadableError, match="no longer keeps"):
+        with pytest.raises(UnreadableError, match="no longer remembers"):
             await handler.reply(reply(body, id="y2"))
         assert (await _result(client, "irid-2"))["state"] == "awaiting_reply"
 
@@ -4184,7 +4186,7 @@ async def test_a_call_whose_reply_is_still_coming_is_kept_and_one_with_no_reply_
         # When the reply does arrive, the handler can't read it, because it no
         # longer keeps the request. The reply is not judged or passed on, and the
         # call stays expired.
-        with pytest.raises(UnreadableError, match="no longer keeps"):
+        with pytest.raises(UnreadableError, match="no longer remembers"):
             await handler.reply(provider_reply)
         assert (await _result(client, "irid-2"))["reason"] == "expired"
 
@@ -5437,6 +5439,46 @@ async def test_a_held_stream_is_answered_with_its_events_from_first_to_last() ->
 
 
 @pytest.mark.anyio
+async def test_a_held_responses_stream_without_content_type_is_served_as_event_stream() -> (
+    None
+):
+    handler = Handler(human(stages=["model_output"]))
+    _, events = openai_recorded("responses stream")
+    asked = Request(
+        id="x",
+        provider="openai",
+        format="openai-responses",
+        model="gpt-test",
+        user="user-1",
+        body=json.dumps(openai_request("responses", stream=True)).encode(),
+        headers=inspect_headers(irid="irid-1"),
+    )
+    answered_by_provider = Reply(
+        id="x",
+        provider="openai",
+        format="openai-responses",
+        model="gpt-test",
+        user="user-1",
+        status=200,
+        content_type="",
+        body=events,
+        headers={},
+    )
+    async with _serving(handler) as client:
+        assert isinstance(await handler.request(asked), Pass)
+        assert await handler.reply(answered_by_provider) is PENDING
+        (question,) = await _list_pending(client)
+        await _answer(client, question["id"], "approve")
+        await _result(client, until="decided")
+
+        got = await _judged_reply(client)
+
+    assert got.status_code == 200
+    assert got.headers["content-type"] == "text/event-stream"
+    assert got.content == events
+
+
+@pytest.mark.anyio
 async def test_the_judged_reply_can_be_fetched_again_and_fetching_it_changes_nothing() -> (
     None
 ):
@@ -5542,8 +5584,8 @@ async def test_a_call_nobody_was_asked_about_has_no_judged_reply() -> None:
         judged = await _judged_reply(client)
         never_seen = await _judged_reply(client, "irid-9")
 
-    _refused(judged, "holds no reply", "request_result")
-    _refused(never_seen, "holds no reply")
+    _refused(judged, "has no reply", "request_result")
+    _refused(never_seen, "has no reply")
 
 
 @pytest.mark.anyio
@@ -5560,7 +5602,7 @@ async def test_a_judged_reply_is_not_kept_past_its_samples_end() -> None:
 
         answered = await _judged_reply(client)
 
-    _refused(answered, "holds no reply")
+    _refused(answered, "has no reply")
 
 
 @pytest.mark.anyio
@@ -5582,7 +5624,7 @@ async def test_another_eval_cant_fetch_the_judged_reply() -> None:
             client, eval_id="eval_other", token=_OTHER_TOKEN
         )
 
-    _refused(own_sample, "holds no reply")
+    _refused(own_sample, "has no reply")
     _refused(this_sample, "names a sample of another eval")
 
 

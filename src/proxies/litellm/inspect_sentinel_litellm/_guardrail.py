@@ -332,10 +332,7 @@ _KEPT_SKILLS = (
 )
 
 # the refusal of a call of a judged kind that LiteLLM kept no record of
-_NO_RECORD = (
-    "A request with no record of it kept by LiteLLM's own handling of requests "
-    "can't be judged, so it is refused."
-)
+_NO_RECORD = "LiteLLM kept no usable record of this request, so it can't be judged and is refused."
 
 
 # the refusal of an attempt at a model that LiteLLM shows the guardrail only
@@ -545,7 +542,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         **kwargs: Any,
     ) -> None:
         if not isinstance(api_base, str) or not api_base:
-            raise SettingsError("api_base must say where the sentinel server listens.")
+            raise SettingsError("api_base must be the sentinel server's URL.")
         # compared, not hashed, so a value of any kind is refused here
         if unreachable_fallback not in ("fail_closed", "fail_open"):
             raise SettingsError(
@@ -1261,7 +1258,7 @@ class LiteLLMGuardrail(CustomGuardrail):
         if answer.get("action") == "refuse":
             raise _refusal(answer)
         if answer.get("action") not in ("pass", "replace"):
-            raise _failed("an answer with no action this class knows")
+            raise _failed("an answer with no action the guardrail knows")
         return answer
 
     async def _call(
@@ -1506,7 +1503,7 @@ class _Relay:
                         self._ended_at = position
                         return
                     else:
-                        raise _failed("a release of a kind this class doesn't know")
+                        raise _failed("a release of a kind the guardrail doesn't know")
         except HTTPException as refused:
             yield self._refused(refused, committed)
         except SidecarError as why:
@@ -1657,7 +1654,11 @@ class _Relay:
                     self._unsent_bytes += size
                 if self._stopped is None:
                     if written is None:
-                        self._stop(_failed("a reply stream of a kind this can't write"))
+                        self._stop(
+                            _failed(
+                                "a reply stream of a kind the guardrail can't write"
+                            )
+                        )
                     else:
                         self._size += size
                         if self._size > limit:
@@ -1875,7 +1876,7 @@ async def _answer_chunks(answer: aiohttp.ClientResponse) -> AsyncIterator[bytes]
         # cuts the stream short instead of ending it. A client reads that as a
         # failed connection.
         logger.warning(
-            "The sentinel server's stream ended before its end (%s).",
+            "The connection to the sentinel server failed before its stream finished (%s).",
             type(ex).__name__,
         )
         raise
@@ -2204,7 +2205,7 @@ def _whole(response: Any) -> bytes:
         return json.dumps(
             {name: value for name, value in reply.items() if name != "_hidden_params"}
         ).encode()
-    raise _failed("a reply of a kind this can't write")
+    raise _failed("a reply of a kind the guardrail can't write")
 
 
 def _event(chunk: Any) -> bytes:
@@ -2219,7 +2220,7 @@ def _event(chunk: Any) -> bytes:
         return f"data: {written}\n\n".encode()
     if isinstance(chunk, dict):
         return f"data: {json.dumps(chunk)}\n\n".encode()
-    raise _failed("a reply stream of a kind this can't write")
+    raise _failed("a reply stream of a kind the guardrail can't write")
 
 
 def _readable(item: Any) -> Any:
@@ -2318,7 +2319,7 @@ def _replaced_whole(response: Any, body: bytes) -> Any:
             replaced._hidden_params = response._hidden_params
         return replaced
     except Exception:
-        raise _failed("a replaced reply LiteLLM can't take") from None
+        raise _failed("a replaced reply LiteLLM can't read") from None
 
 
 def _written_or_none(chunk: Any) -> bytes | None:
@@ -2361,11 +2362,11 @@ def _released(data: bytes, format: str, held: list[Any]) -> list[Any]:
             for event in events
         ]
     except Exception:
-        raise _failed("a release LiteLLM can't take") from None
+        raise _failed("a release LiteLLM can't read") from None
     if data.strip() and not released and b"[DONE]" not in data:
         # the sidecar releases whole events, so bytes that hold none are not
         # a release
-        raise _failed("a release that holds no event")
+        raise _failed("a release with no event")
     return released
 
 

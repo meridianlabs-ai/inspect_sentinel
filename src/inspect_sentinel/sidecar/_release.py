@@ -324,7 +324,7 @@ class ClientCheck:
         except Exception as ex:
             # the accumulators raise errors of many kinds on events out of order
             raise UnreadableError(
-                "The reply stream doesn't hold together.", code="stream_malformed"
+                "The reply stream's events are inconsistent.", code="stream_malformed"
             ) from ex
 
     def _take(self, data: dict[str, Any]) -> None:

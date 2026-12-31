@@ -82,7 +82,7 @@ def _header_problem(key: str, value: str) -> str | None:
     if not _HEADER_NAME.fullmatch(key):
         return f"the header name {key!r} can't be sent."
     if _has_control(value) or not value.isascii():
-        return f"the value of the header {key} holds a line break or other character that can't be sent."
+        return f"the value of the header {key} contains a line break or other character that can't be sent."
     return None
 
 
@@ -279,7 +279,7 @@ class HostEndpoints:
         }
         if _has_control(url):
             raise ValueError(
-                f"endpoint '{name}': url holds a line break or other control character."
+                f"endpoint '{name}': url contains a line break or other control character."
             )
         try:
             parts = urlsplit(url)
@@ -296,7 +296,7 @@ class HostEndpoints:
             )
         if "@" in parts.netloc:
             raise ValueError(
-                f"endpoint '{name}': url must not hold a user and password; send a key in a header."
+                f"endpoint '{name}': url must not contain a user and password; send a key in a header."
             )
         for key, value in headers.items():
             if key.lower() in _HOST_OWNED_HEADERS:

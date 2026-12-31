@@ -670,7 +670,7 @@ def test_an_evals_task_is_named_only_by_a_name_that_looks_like_one(
 
 
 def test_a_kind_needs_room_for_one_session() -> None:
-    with pytest.raises(ValueError, match="room for one"):
+    with pytest.raises(ValueError, match="must be at least 1"):
         Sessions(capacity=0)
 
 

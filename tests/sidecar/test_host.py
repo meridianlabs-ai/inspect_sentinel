@@ -408,7 +408,7 @@ async def test_a_monitors_own_connection_settings_are_dropped_with_one_warning(
         ({"cache": True}, "a judgment made for another"),
         ({"batch": True}, "minutes or hours"),
         ({"max_conections": 5}, "is not a setting of a model's calls"),
-        ({"max_retries": "many"}, "doesn't fit"),
+        ({"max_retries": "many"}, "is not valid"),
     ],
 )
 @pytest.mark.parametrize("where", ["generate_config", "The model role 'monitor'"])
@@ -467,7 +467,8 @@ def test_roles_that_share_a_pool_set_its_connections_alike(
 
     if refused:
         with pytest.raises(
-            ValueError, match="'monitor' and 'reviewer' share a connection pool"
+            ValueError,
+            match="'monitor' and 'reviewer' share their provider's connection pool",
         ):
             SidecarHost(roles)
     else:

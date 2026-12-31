@@ -192,7 +192,7 @@ async def test_a_reply_larger_than_the_limit_is_not_judged() -> None:
     with pytest.raises(ExceptionGroup) as raised:
         await _streamed(stream, answered.body, 40)
 
-    assert raised.group_contains(UnreadableError, match="larger than the 100 bytes")
+    assert raised.group_contains(UnreadableError, match="limit of 100 bytes")
     assert await _not_judged(handler) == ("not_judged", "unreadable")
 
 

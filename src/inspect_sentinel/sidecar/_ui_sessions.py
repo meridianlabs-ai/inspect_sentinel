@@ -137,7 +137,9 @@ class Sessions:
             ValueError: If `capacity` is less than 1.
         """
         if capacity < 1:
-            raise ValueError("A kind of session needs room for one at least.")
+            raise ValueError(
+                "The capacity for each kind of session must be at least 1."
+            )
         self._files: Mapping[str, FileTask] = files if files is not None else {}
         self._live = live
         self._taken: list[int] = []

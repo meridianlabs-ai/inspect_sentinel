@@ -476,7 +476,7 @@ class _Exchange:
             # Handed over as it is, the handler can't read it, and the eval is
             # told so; why is kept here.
             logger.warning(
-                "The request %r is in content encoding %r, which isn't read.",
+                "The request %r is in content encoding %r, which the sentinel server doesn't read.",
                 self._id,
                 self._request_encoding,
             )
@@ -947,7 +947,7 @@ def bind_envoy_server(
             raise ValueError(
                 f"The Envoy shim couldn't listen over TLS on {bound}:{port} ({ex}): the port may be in use, "
                 f"or --tls-cert {tls.cert} and --tls-key {tls.key} may be a certificate and key gRPC can't serve, "
-                "such as a three-prime RSA, Ed448 or Brainpool key, which the HTTP ports take. "
+                "such as a three-prime RSA, Ed448 or Brainpool key, which the HTTP ports accept. "
                 "With --envoy-port, give the sidecar a P-256, P-384 or RSA key, as `python -m inspect_sentinel.sidecar.certs` and `openssl genrsa` make."
             ) from None
     return ShimServer(server, address=f"{bound}:{port}", port=port)

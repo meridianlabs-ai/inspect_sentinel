@@ -89,7 +89,7 @@ _REQUESTS: dict[str, tuple[tuple[str, bytes], str | None, Unread]] = {
         None,
         Unread("nested_too_deep"),
     ),
-    "no reader": (
+    "can't read": (
         ("carrier-pigeon", b"{}"),
         None,
         Unread("no_reader", UNKNOWN),
@@ -210,7 +210,7 @@ async def test_a_reply_that_cant_be_read_says_why_as_a_code(case: str) -> None:
 
 def test_a_client_is_told_the_code_and_detail_and_not_the_message() -> None:
     error = UnreadableError(
-        f"The request holds system content of a kind that would not be read: {SECRET!r}.",
+        f"The request has system content of a kind this sentinel server doesn't read: {SECRET!r}.",
         code="system_content_kind",
         detail=known("tool_addition"),
     )
@@ -237,7 +237,7 @@ def test_the_log_says_what_a_reader_raised_and_never_its_message(
             read()
         except Exception as ex:
             raise UnreadableError(
-                "The request holds a message that can't be read.", code="unparseable"
+                "The request has a message that can't be read.", code="unparseable"
             ) from ex
     error = raised.value
 

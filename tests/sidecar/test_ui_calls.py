@@ -984,7 +984,7 @@ async def _expired_then_answered(run: _Run, late: Reply) -> None:
     # A person approved a tool result, the eval sent its call again, and the
     # provider took longer than the sample expiry: the sweep closes the call
     # as expired, and then the provider's answer arrives, for a request the
-    # handler no longer keeps.
+    # handler no longer remembers.
     with pytest.MonkeyPatch.context() as patch:
         now = _clocks(patch)
         handler = await run.handler(
@@ -998,7 +998,7 @@ async def _expired_then_answered(run: _Run, late: Reply) -> None:
             assert handler.sweep() == (1, 0)
             run.note()
             if late.status == 200:
-                with pytest.raises(UnreadableError, match="no longer keeps"):
+                with pytest.raises(UnreadableError, match="no longer remembers"):
                     await handler.reply(late)
             else:
                 # a provider's error is passed on unjudged
@@ -1045,7 +1045,7 @@ async def _dropped_then_answered(run: _Run, late: Reply, from_eval: bool) -> Non
             run.note()
             answer = replace(late, id="a")
             if late.status == 200:
-                with pytest.raises(UnreadableError, match="no longer keeps"):
+                with pytest.raises(UnreadableError, match="no longer remembers"):
                     await handler.reply(answer)
             else:
                 assert await handler.reply(answer) == Pass()

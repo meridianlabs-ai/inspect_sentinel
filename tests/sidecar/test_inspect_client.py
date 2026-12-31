@@ -916,7 +916,10 @@ async def test_two_attempts_with_the_same_number_are_told_apart_by_refusal() -> 
     counted = await handler.reply(reply(message(weather("Lima", "toolu_1")), id="a"))
 
     assert isinstance(other, Refuse)
-    assert other.message == "Another attempt at this sample has the number 1."
+    assert (
+        other.message
+        == "Another attempt at this sample already uses the attempt number 1."
+    )
     assert await _not_judged(handler, "irid-b") == (
         "not_judged",
         "replaced_attempt",
@@ -2250,7 +2253,7 @@ async def _judged_a_turn_with_a_computer_call(
     rule: Callable[[], Protocol], others: int, names: dict[int, str]
 ) -> tuple[Handler, dict[str, Any]]:
     # A handler that judged the recorded Responses reply, and what the eval is
-    # told of it. The reply holds a computer call, and then that many of its
+    # told of it. The reply has a computer call, and then that many of its
     # other calls, each at a place in `names` made a call of a custom tool.
     content_type, recorded = _recorded_with_custom_calls(names)
     calls = [item for item in recorded["output"] if "call_id" in item]
@@ -2586,7 +2589,7 @@ async def test_a_request_naming_another_evals_sample_is_refused() -> None:
 
     # the sidecar holds no token for that eval, so it can't check the request
     assert isinstance(answer, Refuse) and answer.status == 400
-    assert "holds no registration of the eval" in answer.message
+    assert "isn't registered with this sentinel server" in answer.message
     assert not await _kept(handler, "irid-b", "eval_other")
     # and nothing of the other eval's run changed or became readable
     assert await handler.sample_result("sample_123", "eval_other") is None
