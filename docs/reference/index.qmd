@@ -46,6 +46,12 @@ A `Step` here is the payload a monitor or protocol receives, and `Context` is wh
 ### Sentinels
 ### PortabilityError
 
+## Shipped monitors
+
+### auto_mode
+### policy_monitor
+### Policy
+
 ## Shipped protocols
 
 ### observe_only

@@ -100,9 +100,12 @@ class FakeHost:
         eval: EvalContext | None = None,
         budget: int = 10**9,
         chars_per_token: int = 1,
+        roles: Sequence[str] = (),
         responses: Sequence[HostResponse | BaseException] = (),
     ) -> None:
         self.eval = eval
+        # the model roles this host has a model for
+        self.roles = set(roles)
         self.answers = list(answers)
         self.asked: list[Asked] = []
         self.completion = completion
@@ -119,6 +122,9 @@ class FakeHost:
         # what fetch returns or raises, in turn, and the calls it was given
         self.responses = list(responses)
         self.fetched: list[dict[str, Any]] = []
+
+    def role_configured(self, role: str) -> bool:
+        return role in self.roles
 
     async def input_budget(
         self,

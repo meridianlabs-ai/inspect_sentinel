@@ -23,7 +23,13 @@ from pydantic import ValidationError
 
 from .._context import Context, EvalContext
 from .._endpoints import Endpoints, HostEndpoints
-from .._host import FetchError, HostNative, HostResponse, HumanAnswer
+from .._host import (
+    FetchError,
+    HostNative,
+    HostResponse,
+    HumanAnswer,
+    native_role_configured,
+)
 from .._report import Decision, Escalations, Failed, Report, Reported
 from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall, Step
 from .._times import Fetched, FunctionTimes
@@ -506,6 +512,10 @@ class SidecarHost:
             input, self._call_config(resolved, settings, config)
         )
 
+    def role_configured(self, role: str) -> bool:
+        """Whether the sidecar has a model configured for `role`."""
+        return role in self._roles
+
     def _resolve(
         self, model: str | None, role: str | None
     ) -> tuple[Model, GenerateConfig]:
@@ -733,6 +743,10 @@ class RunHost:
         return await self._host.count_tokens(
             input, model=model, role=role, config=config
         )
+
+    def role_configured(self, role: str) -> bool:
+        """Whether the sidecar's host has a model configured for `role`."""
+        return native_role_configured(self._host, role)
 
     async def ask_human(
         self, step: Step, escalations: Escalations, choices: Sequence[str]
